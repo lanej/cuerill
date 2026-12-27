@@ -2,6 +2,8 @@ import { fail, limits, present } from "./ast.js";
 import type { Bound, Presence, Scalar, Span } from "./ast.js";
 import { labelSteps, testLabel } from "./label.js";
 import type { LabelMatcher } from "./label.js";
+import { conflictsAtPresentLength, intersectListLength, violatesPresentListLength } from "./list-length.js";
+import type { ListLength } from "./list-length.js";
 import type { RegexConstraint } from "./regex.js";
 import { matchesStringTests, stringTestsWork } from "./string-tests.js";
 import type { StringTest } from "./string-tests.js";
@@ -17,6 +19,9 @@ export interface Choice extends Located {
   readonly lastMarked?: readonly Atom[];
   readonly nestedDefaults?: true;
   readonly unresolvedDefaults?: true;
+  /** Reviving these branches can change default inheritance in an enclosing disjunction. */
+  readonly pendingListDefaults?: readonly Atom[];
+  readonly unresolvedListDefaults?: true;
   /** A computed list may postpone a mixed-kind and() conflict until unification. */
   readonly foldMayDefer?: true;
   /** Closure provenance needed when a package re-exports a value. */
@@ -82,6 +87,7 @@ export interface List extends Located {
   readonly kind: "list";
   readonly prefix: readonly Choice[];
   readonly rest: Choice | undefined;
+  readonly lengthBounds?: ListLength;
   readonly sliceOrigin?: { readonly span: Span; readonly writtenList: boolean };
 }
 
@@ -106,9 +112,20 @@ export function operandBranches(value: Choice): readonly Atom[] {
   return value.defaults !== undefined &&
     value.defaults.length > 0 &&
     value.unresolvedDefaults !== true &&
+    value.unresolvedListDefaults !== true &&
     value.patternDefaults !== "ambiguous"
     ? value.defaults
     : value.branches;
+}
+
+export function presentOperandBranches(value: Choice, spend: () => void): readonly Atom[] {
+  if (value.branches.length < 2) return operandBranches(value);
+
+  const candidates = operandBranches(value);
+  const preferred = candidates.filter((atom) => !conflictsAtPresentLength(atom, spend));
+  if (preferred.length > 0 || candidates === value.branches) return preferred;
+
+  return value.branches.filter((atom) => !conflictsAtPresentLength(atom, spend));
 }
 
 export function isNumber(value: unknown): value is number {
@@ -452,7 +469,16 @@ function listMeet(
   // conjuncts still need CUE's deferred closure when moved into a definition.
   const sliceOrigin = a.sliceOrigin && b.sliceOrigin && (a.sliceOrigin.writtenList ? a.sliceOrigin : b.sliceOrigin);
 
-  return { kind: "list", prefix, rest, sources, ...(sliceOrigin ? { sliceOrigin } : {}) };
+  const bounds = intersectListLength(a.lengthBounds, b.lengthBounds);
+
+  return {
+    kind: "list",
+    prefix,
+    rest,
+    sources,
+    ...(bounds ? { lengthBounds: bounds } : {}),
+    ...(sliceOrigin ? { sliceOrigin } : {}),
+  };
 }
 
 export function joinSources(a: readonly Span[], b: readonly Span[]): readonly Span[] {
@@ -512,7 +538,13 @@ export function viable(atom: Atom, budget: Budget, depth = 0, memo?: WeakMap<Ato
       }
     }
   } else if (atom.kind === "list") {
-    possible = atom.prefix.every((item) => item.branches.some((branch) => viable(branch, budget, depth + 1, memo)));
+    possible =
+      (atom.rest === undefined
+        ? !violatesPresentListLength(atom)
+        : atom.lengthBounds === undefined ||
+          atom.lengthBounds.withoutShape === true ||
+          atom.prefix.length <= atom.lengthBounds.maximum) &&
+      atom.prefix.every((item) => item.branches.some((branch) => viable(branch, budget, depth + 1, memo)));
   }
 
   memo?.set(atom, possible);
@@ -563,6 +595,8 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPatter
   const preferences: { result: Atom; left: boolean; right: boolean }[] = [];
   let leftSurvives = false;
   let rightSurvives = false;
+  let unresolvedListDefaults = a.unresolvedListDefaults === true || b.unresolvedListDefaults === true;
+  let pendingListDefaults: Atom[] | undefined;
   for (const left of a.branches) {
     for (const right of b.branches) {
       budget.consume(span);
@@ -571,17 +605,28 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPatter
         continue;
       }
 
+      // Keep each product separate when multiple pairs produce the same atom.
+      const pending = a.pendingListDefaults?.includes(left) === true || b.pendingListDefaults?.includes(right) === true;
+      const branch = a.defaults || b.defaults || pending ? { ...result } : result;
+      if (pending) {
+        if (
+          conflictsAtPresentLength(branch, () => {
+            budget.consume(span);
+          })
+        ) {
+          (pendingListDefaults ??= []).push(branch);
+        } else {
+          unresolvedListDefaults = true;
+        }
+      }
+
+      branches.push(branch);
       if (a.defaults || b.defaults) {
-        // Keep each product separate when multiple pairs produce the same atom.
-        const branch = { ...result };
         const leftPreferred = a.defaults?.includes(left) ?? false;
         const rightPreferred = b.defaults?.includes(right) ?? false;
         leftSurvives ||= leftPreferred || (a.lastMarked?.includes(left) ?? false);
         rightSurvives ||= rightPreferred;
         preferences.push({ result: branch, left: leftPreferred, right: rightPreferred });
-        branches.push(branch);
-      } else {
-        branches.push(result);
       }
     }
   }
@@ -640,6 +685,8 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPatter
     ...(a.foldMayDefer || b.foldMayDefer ? { foldMayDefer: true } : {}),
     ...(importClosure !== undefined && branches.some((atom) => atom.kind !== "scalar") ? { importClosure } : {}),
     ...(unresolved ? { unresolvedDefaults: true } : {}),
+    ...(pendingListDefaults ? { pendingListDefaults } : {}),
+    ...(unresolvedListDefaults && branches.length > 1 ? { unresolvedListDefaults: true } : {}),
     ...(patternDefaults !== undefined ? { patternDefaults } : {}),
     ...(nestedPattern ? { nestedDefaults: true } : {}),
     ...(branches.length > 1 && conjunctCount > 1

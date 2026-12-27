@@ -3212,7 +3212,7 @@ test('list calls respect file-local aliases and reject unsupported use or excess
   );
 
   for (const expression of [
-    'l.MinItems(2)', 'l.UniqueItems', 'l.UniqueItems()', 'l.Sum([1, 2])',
+    'l.UniqueItems', 'l.UniqueItems()', 'l.Sum([1, 2])',
     'l.UniqueItems([int, int])', 'l.Contains([int, 1],1)', 'l.Take(and([[1,2]]),1)',
     'l.SortStrings([and(["a"]), "b"])',
   ]) {
@@ -3233,4 +3233,187 @@ test('list calls respect file-local aliases and reject unsupported use or excess
       expression,
     );
   }
+});
+
+test('list length validators distinguish constraints, present entries and later conjuncts', () => {
+  const expressions = [
+    'l.MinItems(0)', 'l.MaxItems(0)', 'l.MaxItems(-1)',
+    'l.MinItems(3) & l.MaxItems(2)',
+    'l.MinItems(0) & [...int]', 'l.MinItems(2) & [1,...int]', 'l.MaxItems(0) & [1,...int]',
+    'l.MinItems(2) & [1,...int] & [1,2]', '[1,2] & ([1,...int] & l.MinItems(2))',
+    '(l.MinItems(2) & [1,...int] | 9) & [1,2]',
+    '*(l.MinItems(2) & [1,...int]) | [8,9]',
+    '(*(l.MinItems(2) & [1,...int]) | [8,9]) & [1,2]',
+    '*(l.MinItems(3) & l.MaxItems(2)) | 9',
+    '(*(l.MinItems(2)&[1,...int]) | *9) | 99',
+    '((l.MinItems(2)&[1,...int]) | *8) | 9',
+    '((l.MinItems(2)&[1,...int]) | *8) | (*9 | 10)',
+    '*(*(l.MinItems(2)&[1,...int]) | 8) | 9',
+    '(*(l.MinItems(2)&[1,...int]) | *9) | 9',
+    '(*(l.MinItems(2)&[1,...int]) | *9) & 9',
+    'l.FlattenN([[[[1,...int]&l.MinItems(2)]]],-1) | 9',
+    '(*[1] | [2,3]) & l.MinItems(2)',
+    'l.MinItems(*2|3) & [1,2]', 'l.MinItems(2|3) & [1,2] | 9', 'l.MinItems(2.0) & [1,2] | 9',
+    'l.MinItems(-1) & []', 'l.MaxItems(-1) & [] | 9', 'l.MaxItems(0) & [...int]',
+    '[l.MinItems(2) & [1,...int]] | 9',
+    '[[l.MinItems(2) & [1,...int]]] | 9',
+    '[[l.MaxItems(0) & [1,...int]]] | 9',
+    '{a?: l.MinItems(2) & [1,...int]} | 9',
+    '{a!: l.MinItems(2) & [1,...int]} | 9',
+    'len(l.MinItems(2)) | 9', 'len(l.MinItems(2)&[1,...int])',
+    'len(l.MinItems(2)&[1])', 'len(*(l.MinItems(2)&[1,...int]) | [8,9])',
+    '(*(l.MinItems(2)&[1,...int]) | [8,9])[0]',
+    '(*(l.MinItems(2)&[1,...int]) | [8,9])[0:1]',
+    '(*(l.MinItems(2)&[1,...int]) | 9)+1',
+    '!(*(l.MinItems(2)&[1,...int]) | true)',
+    '[for v in (*(l.MinItems(2)&[1,...int]) | [8,9]) {v}]',
+    '(l.MinItems(2)&[1,...int])[0]', '(l.MinItems(2)&[1,...int])[0:1]',
+    '(l.MinItems(0))[0:0] | 9', '[for v in l.MinItems(0) {v}] | 9',
+    'l.Take(l.MinItems(2),1) | 9', 'l.Reverse(l.MinItems(2)&[1,...int]) | 9',
+    '(l.MinItems(2)&[1,...int]) == _|_',
+    'l["MinItems"](1) & [1]', 'l.Concat([l.MinItems(0)]) | 9',
+  ];
+  for (const expression of expressions) {
+    const source = 'import l "list"\nx: ' + expression;
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    const actual = load(source).evaluate('x');
+    assert.equal(actual.ok, oracle.status === 0, source + '\n' + oracle.stderr);
+    if (actual.ok) assert.deepEqual(JSON.parse(JSON.stringify(actual.value)), JSON.parse(oracle.stdout), source);
+  }
+
+  const source = 'import (\n"list"\n"strings"\n)\nx: strings.Join(list.MinItems(2) & ["a",...string], ",") | 9';
+  const oracle = reference(source, ['export', '-e', 'x', '-']);
+  assert.equal(oracle.status, 0, oracle.stderr);
+  assert.equal(load(source).exportJson('x'), oracle.stdout.trim());
+});
+
+test('list length contracts agree with official CUE on external data and schema projection', async () => {
+  const schema = `
+import "list"
+#Record: {
+  entries!: [1, ...int] & list.MinItems(2) & list.MaxItems(3)
+  loose!: list.MinItems(1)
+  labels: *["go"] | (list.MinItems(1) & list.MaxItems(2) & [...string])
+  empty?: list.MaxItems(0)
+}
+#Never: list.MinItems(4) & list.MaxItems(1)
+#Huge: list.MinItems(9007199254740991)
+#Candidate: (list.MinItems(2) & [1,...int]) | [9]
+#Fallback: *(list.MinItems(2) & [1,...int]) | [9]
+`;
+  const program = load([{ file: 'bounds.cue', text: schema }]);
+  const compiled = program.compile('#Record');
+  const { default: Ajv2020 } = await import('ajv/dist/2020.js');
+  const ajv = new Ajv2020({ strict: true, strictTuples: false, ownProperties: true });
+  const jsonSchema = program.jsonSchema('#Record');
+  const projected = ajv.compile(jsonSchema);
+  const directory = mkdtempSync(join(tmpdir(), 'cuerill-list-length-oracle-'));
+  const schemaPath = join(directory, 'schema.cue');
+  const dataPath = join(directory, 'input.json');
+  try {
+    writeFileSync(schemaPath, schema);
+    const valid = { entries: [1,2], loose: [true] };
+    for (const input of [
+      valid,
+      { ...valid, entries: [1,2,3], labels: ['a','b'], empty: [] },
+      { ...valid, entries: [1] },
+      { ...valid, entries: [1,2,3,4] },
+      { ...valid, entries: [1,'2'] },
+      { ...valid, entries: [3,2] },
+      { ...valid, loose: [] },
+      { ...valid, loose: [null, { p: false }] },
+      { ...valid, loose: 'text' },
+      { ...valid, labels: [] },
+      { ...valid, labels: ['a','b','c'] },
+      { ...valid, empty: [null] },
+    ]) {
+      writeFileSync(dataPath, JSON.stringify(input));
+      const oracle = reference(undefined, ['export', '-d', '#Record', schemaPath, dataPath]);
+      const result = program.complete('#Record', input);
+      const context = JSON.stringify(input) + '\n' + oracle.stderr;
+      const candidate = { labels: ['go'], ...input };
+      assert.equal(result.ok, oracle.status === 0, context);
+      assert.equal(compiled.check(candidate), result.ok, context);
+      assert.equal(compiled.validate(candidate).ok, result.ok, context);
+      assert.equal(projected(candidate), result.ok, context);
+      if (result.ok) assert.deepEqual(JSON.parse(JSON.stringify(result.value)), JSON.parse(oracle.stdout), context);
+    }
+
+    assert.equal(program.exportJson('#Fallback'), '[9]');
+    for (const input of [[1, 2], [1], [9]]) {
+      // CUE accepts a list at the root via an expression. Data files are object-shaped.
+      const source = schema + '\nx: #Candidate & ' + JSON.stringify(input);
+      const oracle = reference(source, ['export', '-e', 'x', '-']);
+      const result = program.complete('#Candidate', input);
+      assert.equal(result.ok, oracle.status === 0, source + '\n' + oracle.stderr);
+      assert.equal(program.compile('#Candidate').check(input), result.ok);
+    }
+
+    const bad = compiled.validate({ ...valid, entries: [1], labels: ['go'] });
+    assert.equal(bad.ok, false);
+    assert.deepEqual(bad.error.path, ['entries']);
+    assert.ok(bad.error.sources.some(({ file, line }) => file === 'bounds.cue' && line === 4));
+    const type = program.types('#Record');
+    assert.ok(type.runtimeOnly.includes('list length bounds'));
+    assert.match(type.declaration, /"entries": \[1, \.\.\.\(number\)\[\]\]/);
+    assert.equal(jsonSchema.properties.entries.minItems, 2);
+    assert.equal(jsonSchema.properties.entries.maxItems, 3);
+    assert.equal(program.evaluate('#Never').error.code, 'incomplete');
+    assert.equal(program.compile('#Never').check([]), false);
+    assert.equal(ajv.compile(program.jsonSchema('#Never'))([]), false);
+    assert.match(program.types('#Never').declaration, / = never;/);
+    assert.equal(program.compile('#Huge').check([]), false);
+    assert.equal(program.complete('#Huge', []).ok, false);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('list length unification projects consistent commutative and idempotent constraints', () => {
+  const schema = `
+import "list"
+#A: (list.MinItems(2) & list.MaxItems(4)) & ([1,...int] & list.MinItems(3))
+#B: ([1,...int] & list.MinItems(3)) & (list.MaxItems(4) & list.MinItems(2))
+#C: #A & #A
+`;
+  const program = load(schema);
+  const a = program.jsonSchema('#A');
+  for (const name of ['#B', '#C']) assert.deepEqual(program.jsonSchema(name), a);
+  for (const input of [[1,2], [1,2,3], [1,2,3,4], [1,2,3,4,5]]) {
+    for (const name of ['#A', '#B', '#C']) {
+      const oracle = reference(schema + '\nx: ' + name + ' & ' + JSON.stringify(input), ['export', '-e', 'x', '-']);
+      assert.equal(program.compile(name).check(input), oracle.status === 0, name + JSON.stringify(input) + '\n' + oracle.stderr);
+    }
+  }
+});
+
+test('reviving a bounded list preserves validation and surfaces ambiguous inherited defaults', () => {
+  const schema = `
+import l "list"
+#S: ({a:l.MinItems(2)&[1,...int], x:1} | *{a:[1,...int], x:2}) | ({a:[1,...int], x:3} | *{a:[1,...int],x:4})
+`;
+  const program = load(schema);
+
+  const short = reference(schema + '\nr: #S & {a:[1]}', ['export', '-e', 'r', '-']);
+  assert.equal(short.status, 0, short.stderr);
+  const unchanged = program.complete('#S', { a: [1] });
+  assert.equal(unchanged.ok, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(unchanged.value)), JSON.parse(short.stdout));
+
+  const long = reference(schema + '\nr: #S & {a:[1,2]}', ['export', '-e', 'r', '-']);
+  assert.notEqual(long.status, 0);
+  assert.match(long.stderr, /incomplete value/);
+  const unresolved = program.complete('#S', { a: [1, 2] });
+  assert.equal(unresolved.ok, false);
+  assert.equal(unresolved.error.code, 'unsupported');
+  assert.match(unresolved.error.message, /inherited defaults/);
+
+  const explicit = { a: [1, 2], x: 2 };
+  const chosen = reference(schema + '\nr: #S & ' + JSON.stringify(explicit), ['export', '-e', 'r', '-']);
+  assert.equal(chosen.status, 0, chosen.stderr);
+  const resolved = program.complete('#S', explicit);
+  assert.equal(resolved.ok, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(resolved.value)), JSON.parse(chosen.stdout));
+  assert.equal(program.compile('#S').check(explicit), true);
+  assert.equal(program.compile('#S').check({ a: [1], x: 1 }), false);
 });

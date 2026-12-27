@@ -3,6 +3,7 @@ import { fail, limits, wellFormed, present } from "./ast.js";
 import type { Diagnostic, Path } from "./ast.js";
 import { labelSteps, testLabel } from "./label.js";
 import type { LabelMatcher } from "./label.js";
+import { listLengthRange } from "./list-length.js";
 import { stringTestsWork } from "./string-tests.js";
 import { acceptsScalar, isNumber } from "./value.js";
 import type { Atom, Choice, Constraint, Struct } from "./value.js";
@@ -328,12 +329,11 @@ class Compiler {
         };
       }
       case "list": {
+        const [minimum, maximum] = listLengthRange(atom);
         const prefix = atom.prefix.map((item) => this.choice(item, depth + 1));
         const rest = atom.rest && this.choice(atom.rest, depth + 1);
         const list = (input: unknown): input is unknown[] =>
-          Array.isArray(input) &&
-          input.length >= prefix.length &&
-          (rest !== undefined || input.length === prefix.length);
+          Array.isArray(input) && input.length >= minimum && input.length <= maximum;
 
         return {
           check: (input, fuel, level) => {

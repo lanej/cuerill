@@ -1,5 +1,6 @@
 import { sameStringTests } from "./string-tests.js";
 import { fail, limits, present } from "./ast.js";
+import { sameListLength } from "./list-length.js";
 import type { Span } from "./ast.js";
 import type { Atom, Budget, Choice, Limit } from "./value.js";
 
@@ -98,6 +99,7 @@ export function sameAlternative(
       a.unresolvedDefaults !== b.unresolvedDefaults ||
       a.patternDefaults !== b.patternDefaults ||
       a.nestedDefaults !== b.nestedDefaults ||
+      a.unresolvedListDefaults !== b.unresolvedListDefaults ||
       a.disjunctiveConjuncts?.count !== b.disjunctiveConjuncts?.count ||
       a.disjunctiveConjuncts?.marked !== b.disjunctiveConjuncts?.marked
     ) {
@@ -110,13 +112,17 @@ export function sameAlternative(
         (a.defaults?.length ?? 0) +
         (b.defaults?.length ?? 0) +
         (a.lastMarked?.length ?? 0) +
-        (b.lastMarked?.length ?? 0),
+        (b.lastMarked?.length ?? 0) +
+        (a.pendingListDefaults?.length ?? 0) +
+        (b.pendingListDefaults?.length ?? 0),
     );
     const defaultA = new Set(a.defaults);
     const defaultB = new Set(b.defaults);
     const lastA = new Set(a.lastMarked);
     const lastB = new Set(b.lastMarked);
-    if (defaultA.size !== defaultB.size || lastA.size !== lastB.size) {
+    const pendingA = new Set(a.pendingListDefaults);
+    const pendingB = new Set(b.pendingListDefaults);
+    if (defaultA.size !== defaultB.size || lastA.size !== lastB.size || pendingA.size !== pendingB.size) {
       return false;
     }
 
@@ -135,6 +141,7 @@ export function sameAlternative(
       return (
         defaultA.has(branch) === defaultB.has(other) &&
         lastA.has(branch) === lastB.has(other) &&
+        pendingA.has(branch) === pendingB.has(other) &&
         sameAlternative(branch, other, budget, span, mode, depth + 1)
       );
     });
@@ -148,6 +155,7 @@ export function sameAlternative(
 
     return (
       (mode === "declaredFields" || left.sliceOrigin === right.sliceOrigin) &&
+      sameListLength(left.lengthBounds, right.lengthBounds) &&
       left.prefix.length === right.prefix.length &&
       matchingTail &&
       left.prefix.every((item, index) => sameChild(item, present(right.prefix[index])))

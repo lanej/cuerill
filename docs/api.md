@@ -64,7 +64,16 @@ selected: list.Take(parts, 1)
 valid: list.UniqueItems(parts)
 ```
 
-Use the full argument lists for boolean predicates such as `list.MinItems(parts, 2)`. Partial validator calls, comparisons requiring incomplete elements, and mixed-kind folds of computed lists that require deferred materialization are outside the supported subset. `Contains` and `UniqueItems` compare numeric kinds as well as values, so the authored integer `1` and float `1.0` are distinct.
+Use the full argument lists for boolean predicates such as `list.MinItems(parts, 2)`. Use `list.MinItems(2)` and `list.MaxItems(4)` as constraints that apply after unification supplies a list. A length constraint by itself cannot be exported as a value. An open list can accept additional entries through a conjunct or external data, and configuration export checks its present entries. Length bounds project to JSON Schema and appear in TypeScript runtime-only metadata when the tuple shape does not express them.
+
+```cue
+import "list"
+
+#Tags: [...string] & list.MinItems(1) & list.MaxItems(4)
+tags: #Tags & ["embedded", "configuration"]
+```
+
+If later data revives a branch in a grouped disjunction and Cuerill cannot resolve the inherited preference, completion reports `unsupported`. Supply values that narrow the disjunction to a single branch to complete that configuration. The other list predicates require full argument lists. `Contains` and `UniqueItems` compare numeric kinds as well as values, so the authored integer `1` and float `1.0` are distinct. Comparisons with incomplete elements and operations that need deferred materialization remain outside the supported subset.
 
 ## Data and trust boundaries
 

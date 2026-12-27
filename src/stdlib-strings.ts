@@ -1,6 +1,7 @@
 import { fail, limits, present } from "./ast.js";
 import type { Scalar, Span } from "./ast.js";
 import { builtinOperand, utf8Length } from "./builtins.js";
+import { violatesPresentListLength } from "./list-length.js";
 import { matchesStringTests, runeCount, stringTestsWork } from "./string-tests.js";
 import type { StringTest } from "./string-tests.js";
 import { choice } from "./value.js";
@@ -151,7 +152,15 @@ export function callStrings(name: string, args: readonly (Atom | undefined)[], s
   }
 
   if (name === "Join") {
-    if (args.length !== 2 || first?.kind !== "list" || separator === undefined) return bottom;
+    if (
+      args.length !== 2 ||
+      first?.kind !== "list" ||
+      first.lengthBounds?.withoutShape === true ||
+      violatesPresentListLength(first) ||
+      separator === undefined
+    ) {
+      return bottom;
+    }
 
     const parts: string[] = [];
     let size = separator.length * Math.max(0, first.prefix.length - 1);
