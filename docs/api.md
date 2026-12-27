@@ -26,6 +26,12 @@ Completion treats supplied object fields as concrete data. A missing regular fie
 
 Completion accepts finite numbers with safe integral values, well-formed strings, booleans, null, dense arrays, and plain objects with enumerable string-keyed data properties. It rejects accessors and cycles. Data diagnostics use a synthetic `<data>` source and an input path. Unification conflicts can be reported at the selected schema root. As with evaluation and compile, unknown selections throw `CueError`.
 
+## Numbers
+
+Decimal literals such as `.25`, `1.0`, `1.`, and `2e-3` retain CUE’s float kind during evaluation and unification. Bounds such as `>=.25` can constrain both integers and floats. A decimal must represent the same value after conversion to a JavaScript number and back to decimal text. Numeric literals outside the safe integer range or available decimal precision fail explicitly. An exponent makes a source literal a CUE float even without a decimal point. Base-10 digits can use CUE digit separators, as in `1_000` and `1.2e-1_0`. Numeric suffixes and non-decimal bases remain outside the supported subset.
+
+For JavaScript input, `compile()` and `complete()` treat integral numbers as CUE integers and fractional numbers as CUE floats. JavaScript cannot retain the spelling distinction between `1` and `1.0`. Evaluation returns JavaScript numbers, and canonical JSON uses JavaScript numeric serialization. TypeScript declarations represent numeric values with `number` or numeric literal types, with CUE float kind and bounds listed as runtime constraints.
+
 ## Local field references
 
 Bare references look for an unquoted field in the nearest enclosing struct, then continue toward the package scope. Forward references are allowed. Static selectors such as `local.options.port`, `local."http-port"`, and `#Defaults.port` can traverse unambiguous regular structs. Ordinary lookups require a concrete scalar in the analyzed schema. A direct assignment such as `copy: source` inside a struct can defer a sibling scalar lookup until conjunctions and external data have been combined. A selector such as `copyOf: settings.port` can also defer a lookup from inside `settings`.

@@ -12,6 +12,7 @@ const stringSchema = { type: "string", ...unicode };
 export function generateSchema(value: Choice): { [key: string]: Json } {
   let remaining: number = limits.work;
   let size = 0;
+
   function spend(amount: number, depth: number): void {
     remaining--;
     size += amount;
@@ -23,8 +24,10 @@ export function generateSchema(value: Choice): { [key: string]: Json } {
   function choice(input: Choice, depth: number): Schema {
     spend(24, depth);
     if (input.branches.length === 0) return false;
-    const branches = input.branches.map(branch => atom(branch, depth));
+
+    const branches = input.branches.map((branch) => atom(branch, depth));
     if (branches.length === 1) return present(branches[0]);
+
     return { anyOf: branches };
   }
 
@@ -33,58 +36,81 @@ export function generateSchema(value: Choice): { [key: string]: Json } {
     switch (input.kind) {
       case "scalar": {
         if (input.type === "any") return jsonValue;
-        const type = input.type === "bool" ? "boolean"
-          : input.type === "int" ? "integer"
-          : input.type === "float" ? "number" : input.type;
+
+        let type: string = input.type;
+        if (input.type === "bool") type = "boolean";
+
+        if (input.type === "int") type = "integer";
+
+        if (input.type === "float") type = "number";
+
         const result: { [key: string]: Json } = { type };
         if (type === "number" || type === "integer") {
           Object.assign(result, numberRange);
-          if (input.type === "float") result.not = { type: "integer" };
+          if (input.type === "float") result["not"] = { type: "integer" };
+
           if (input.lower) {
             if (input.lower.value >= numberRange.minimum) {
               result[input.lower.inclusive ? "minimum" : "exclusiveMinimum"] = input.lower.value;
             }
           }
+
           if (input.upper) {
             if (input.upper.value <= numberRange.maximum) {
               result[input.upper.inclusive ? "maximum" : "exclusiveMaximum"] = input.upper.value;
             }
           }
         }
+
         if (type === "string") Object.assign(result, unicode);
-        if ("literal" in input && input.literal !== undefined) {
+
+        if ("literal" in input) {
           spend(JSON.stringify(input.literal).length, depth);
-          result.const = input.literal;
+          result["const"] = input.literal;
         }
-        if (input.regex?.length) {
-          result.allOf = input.regex.map(regex => {
+
+        if (input.regex !== undefined && input.regex.length > 0) {
+          result["allOf"] = input.regex.map((regex) => {
             spend(regex.expression.source.length, depth);
             return { pattern: regex.expression.source };
           });
         }
+
         return result;
       }
       case "struct": {
-        const properties: { [key: string]: Json } = Object.create(null);
+        const fields = [...input.fields].sort(([a], [b]) => {
+          if (a < b) return -1;
+
+          if (a > b) return 1;
+
+          return 0;
+        });
         const required: string[] = [];
-        for (const [key, field] of [...input.fields].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
-          spend(key.length * 2, depth);
-          properties[key] = choice(field.value, depth + 1);
-          if (field.presence !== "optional") required.push(key);
-        }
+        const properties = Object.fromEntries(
+          fields.map(([key, field]) => {
+            spend(key.length * 2, depth);
+            if (field.presence !== "optional") required.push(key);
+
+            return [key, choice(field.value, depth + 1)];
+          }),
+        );
+        let additionalProperties: Schema = input.closed ? false : jsonValue;
+        if (input.pattern) additionalProperties = choice(input.pattern, depth + 1);
+
         return {
           type: "object",
           propertyNames: stringSchema,
           properties,
-          ...(required.length ? { required } : {}),
-          additionalProperties: input.pattern ? choice(input.pattern, depth + 1) : input.closed ? false : jsonValue,
+          ...(required.length > 0 ? { required } : {}),
+          additionalProperties,
         };
       }
       case "list":
         return {
           type: "array",
           minItems: input.prefix.length,
-          ...(input.prefix.length ? { prefixItems: input.prefix.map(item => choice(item, depth + 1)) } : {}),
+          ...(input.prefix.length > 0 ? { prefixItems: input.prefix.map((item) => choice(item, depth + 1)) } : {}),
           items: input.rest ? choice(input.rest, depth + 1) : false,
         };
     }
@@ -96,7 +122,10 @@ export function generateSchema(value: Choice): { [key: string]: Json } {
     $defs: {
       JsonValue: {
         anyOf: [
-          { type: "null" }, { type: "boolean" }, { type: "number", ...numberRange }, stringSchema,
+          { type: "null" },
+          { type: "boolean" },
+          { type: "number", ...numberRange },
+          stringSchema,
           { type: "array", items: jsonValue },
           { type: "object", propertyNames: stringSchema, additionalProperties: jsonValue },
         ],
@@ -107,5 +136,6 @@ export function generateSchema(value: Choice): { [key: string]: Json } {
   if (JSON.stringify(schema).length > limits.source) {
     fail("limit", "JSON Schema generation output limit exceeded", present(value.sources[0]));
   }
+
   return schema;
 }
