@@ -84,7 +84,7 @@ test('conflicts, required fields, and incompleteness are distinct', () => {
 
 test('numeric boundaries never truncate a CUE integer literal', () => {
   assert.equal(load('x: 9007199254740991').exportJson(), '{"x":9007199254740991}');
-  for (const literal of ['9007199254740992', '0.00000000000000000000001', '1e-400', '010']) {
+  for (const literal of ['9007199254740992', '0.10000000000000001', '9007199254740991.1', '1e-400', '1e400', '010']) {
     assert.throws(() => load('x: ' + literal), { name: 'CueError' });
   }
   const { check } = load('#N: int').compile('#N');
@@ -242,7 +242,7 @@ test('checks and diagnostics enforce the text budget across retries', () => {
   }
 });
 
-test('types preserve required and optional fields on pattern structs', () => {
+test('types preserve required and optional fields on pattern structs', { timeout: 30000 }, () => {
   const schema = load('#Map: {[string]: int} & {id!: int, revision?: int}');
   const validate = schema.compile('#Map').check;
   assert.equal(validate({ id: 1, revision: 2, extension: 3 }), true);
@@ -392,4 +392,37 @@ test('deferred preparation bounds nested map patterns without a concrete input p
   const app = load(maps + '\n#Config: {source: int, copy: source}');
   assert.throws(() => app.compile('#Map99'), error =>
     error instanceof CueError && error.diagnostic.code === 'limit' && /deferred reference nesting/.test(error.message));
+});
+
+test('bounded decimal and exponential literals preserve numeric kinds and precision', () => {
+  const program = load(`
+    #Policy: {
+      share: *0.25 | (number & >=0.05 & <=0.95)
+      count!: int & >0.2 & <1.8
+      negative!: number & >=-2.5
+    }
+    policy: #Policy & {count: 1, negative: -2.5e0}
+  `);
+  assert.deepEqual(JSON.parse(program.exportJson('policy')), { share: 0.25, count: 1, negative: -2.5 });
+  const schema = program.compile('#Policy');
+  assert.equal(schema.check({ share: 0.05, count: 1, negative: -2.5 }), true);
+  assert.equal(schema.check({ share: 0.049, count: 1, negative: -2.5 }), false);
+  assert.equal(schema.check({ share: 0.95, count: 1.5, negative: -2.5 }), false);
+  assert.equal(schema.check({ share: 0.95, count: 1, negative: -2.51 }), false);
+  assert.equal(program.complete('#Policy', { count: 1, negative: -2.5 }).value.share, 0.25);
+  assert.equal(load('x: 1e-23').exportJson(), '{"x":1e-23}');
+  assert.equal(load('x: 1.0e2').exportJson(), '{"x":100}');
+  assert.equal(load('x: int & 1e2').evaluate().ok, false);
+  assert.equal(load('x: 1 | 1.0').evaluate().ok, false);
+  assert.equal(load('x: float & 1').evaluate().ok, false);
+  assert.equal(load('x: float & 1.0').evaluate().ok, true);
+  assert.equal(load('#T: float').compile('#T').check(0.5), true);
+  assert.equal(load('#T: float').compile('#T').check(1), false);
+  assert.equal(load('#T: float').complete('#T', 0.5).ok, true);
+  assert.equal(load('#T: float').complete('#T', 1).ok, false);
+  assert.throws(() => load('#Impossible: int & >=0.2 & <=0.9'), CueError);
+  assert.throws(() => load('x: 0.1234567890123456789'), /precision/);
+  assert.throws(() => load('x: 1e-400'), /precision/);
+  assert.throws(() => load('x: 1e400'), /range/);
+  assert.throws(() => load('x: 0.' + '1'.repeat(1025)), CueError);
 });

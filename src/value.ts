@@ -5,7 +5,7 @@ import type { RegexConstraint } from "./regex.js";
 interface Located {
   readonly sources: readonly Span[];
 }
-export type Kind = "string" | "number" | "int" | "bool" | "null" | "any";
+export type Kind = "string" | "number" | "int" | "float" | "bool" | "null" | "any";
 
 export interface Choice extends Located {
   readonly branches: readonly Atom[];
@@ -79,7 +79,7 @@ export function isNumber(value: unknown): value is number {
   );
 }
 
-export function acceptsScalar(value: unknown, scalar: Constraint): boolean {
+export function acceptsScalar(value: unknown, scalar: Constraint, authoredFloat = false): boolean {
   switch (scalar.type) {
     case "string":
       if (typeof value !== "string") {
@@ -101,6 +101,15 @@ export function acceptsScalar(value: unknown, scalar: Constraint): boolean {
       break;
     case "number":
       if (!isNumber(value)) {
+        return false;
+      }
+
+      break;
+    case "float":
+      // A decoded JS integer has lost any source float spelling. For external
+      // data use the type JSON.stringify would emit; authored literals retain
+      // their CUE float kind even when their numeric value is integral.
+      if (!isNumber(value) || (!authoredFloat && Number.isInteger(value))) {
         return false;
       }
 
@@ -172,8 +181,10 @@ function scalarMeet(a: Constraint, b: Constraint, sources: readonly Span[]): Con
     type = a.type;
   } else if (a.type === "any") {
     type = b.type;
-  } else if ((a.type === "number" && b.type === "int") || (b.type === "number" && a.type === "int")) {
-    type = "int";
+  } else if (a.type === "number" && (b.type === "int" || b.type === "float")) {
+    type = b.type;
+  } else if (b.type === "number" && (a.type === "int" || a.type === "float")) {
+    type = a.type;
   } else {
     return undefined;
   }
@@ -185,8 +196,8 @@ function scalarMeet(a: Constraint, b: Constraint, sources: readonly Span[]): Con
   const lower = moreRestrictive(a.lower, b.lower, true);
   const upper = moreRestrictive(a.upper, b.upper, false);
   if (lower && upper) {
-    const min = lower.value + (type === "int" && !lower.inclusive ? 1 : 0);
-    const max = upper.value - (type === "int" && !upper.inclusive ? 1 : 0);
+    const min = type === "int" ? (lower.inclusive ? Math.ceil(lower.value) : Math.floor(lower.value) + 1) : lower.value;
+    const max = type === "int" ? (upper.inclusive ? Math.floor(upper.value) : Math.ceil(upper.value) - 1) : upper.value;
     if (min > max || (type !== "int" && min === max && (!lower.inclusive || !upper.inclusive))) {
       return undefined;
     }
@@ -202,7 +213,7 @@ function scalarMeet(a: Constraint, b: Constraint, sources: readonly Span[]): Con
     ...(upper ? { upper } : {}),
     ...(regex ? { regex } : {}),
   };
-  if ("literal" in result && !acceptsScalar(result.literal, result)) {
+  if ("literal" in result && !acceptsScalar(result.literal, result, result.type === "float")) {
     return undefined;
   }
 

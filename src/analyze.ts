@@ -442,7 +442,7 @@ class Analyzer {
     switch (expr.kind) {
       case "literal": {
         const value = expr.value;
-        let type: "null" | "bool" | "string" | "int" = "int";
+        let type: "null" | "bool" | "string" | "int" | "float" = expr.numberKind ?? "int";
         if (value === null) {
           type = "null";
         } else if (typeof value === "boolean") {

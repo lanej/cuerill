@@ -9,7 +9,7 @@ export interface Span {
 }
 
 export type Scalar = string | number | boolean | null;
-export type Primitive = "string" | "number" | "int" | "bool" | "_";
+export type Primitive = "string" | "number" | "int" | "float" | "bool" | "_";
 export type Bound = "<" | "<=" | ">" | ">=";
 export type Presence = "regular" | "required" | "optional";
 
@@ -23,7 +23,7 @@ export interface FieldSelector extends Located {
 
 export type Expr = Located &
   (
-    | { readonly kind: "literal"; readonly value: Scalar }
+    | { readonly kind: "literal"; readonly value: Scalar; readonly numberKind?: "int" | "float" }
     | { readonly kind: "primitive"; readonly type: Primitive }
     | { readonly kind: "reference"; readonly name: string; readonly selectors?: readonly FieldSelector[] }
     | { readonly kind: "bound"; readonly op: Bound; readonly value: number }

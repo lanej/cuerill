@@ -8,6 +8,34 @@ interface Token {
 
 const identifier = /^[A-Za-z][A-Za-z_0-9]*$/;
 const definition = /^#[A-Za-z_][A-Za-z_0-9]*$/;
+
+// Normalize a bounded base-10 spelling without rounding or using BigInt on
+// untrusted exponents. This is the decimal value represented by a JSON number.
+function decimalKey(text: string): string | undefined {
+  if (text.length > 1024) {
+    return undefined;
+  }
+
+  const match = /^(-?)(0|[1-9]\d*)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(text);
+  if (!match) {
+    return undefined;
+  }
+
+  const fraction = match[3] ?? "";
+  const exponent = Number(match[4] ?? "0");
+  if (!Number.isSafeInteger(exponent) || Math.abs(exponent) > 1_000_000) {
+    return undefined;
+  }
+
+  const digits = present(match[2]) + fraction;
+  let start = 0;
+  let end = digits.length;
+  while (start < end && digits[start] === "0") start++;
+  if (start === end) return "0";
+  while (end > start && digits[end - 1] === "0") end--;
+
+  return (match[1] ?? "") + digits.slice(start, end) + "e" + String(exponent - fraction.length + digits.length - end);
+}
 const lexeme =
   /[ \t\r\n]+|\/\/[^\r\n]*|"(?:[^"\\\r\n]|\\.)*"|#[A-Za-z_][A-Za-z_0-9]*|[A-Za-z_][A-Za-z_0-9]*|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|\.\.\.|=~|!~|!=|>=|<=|[{}[\]():,!?&|<>*.]/gy;
 
@@ -124,17 +152,24 @@ class Parser {
     return value;
   }
 
-  private integer(token: Token): number {
-    if (!/^-?(0|[1-9]\d*)$/.test(token.text)) {
-      fail("unsupported", "Only decimal integer literals are supported", token.span);
+  private number(token: Token): { value: number; numberKind: "int" | "float" } {
+    const text = token.text;
+    const key = decimalKey(text);
+    if (key === undefined) {
+      fail("unsupported", "Unsupported decimal literal or exponent", token.span);
     }
 
-    const value = Number(token.text);
-    if (!Number.isSafeInteger(value)) {
-      fail("unsupported", "Integer literal exceeds the safe JavaScript range", token.span);
+    const value = Number(text);
+    if (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value))) {
+      fail("unsupported", "Numeric literal exceeds the supported JavaScript range", token.span);
+    }
+    // Compare decimal values, not binary fractions: accept only spellings
+    // that round-trip through the shortest JavaScript decimal representation.
+    if (decimalKey(String(value)) !== key) {
+      fail("unsupported", "Numeric literal would lose decimal precision", token.span);
     }
 
-    return value === 0 ? 0 : value;
+    return { value: value === 0 ? 0 : value, numberKind: /[.eE]/.test(text) ? "float" : "int" };
   }
 
   file(): CueFile {
@@ -211,7 +246,7 @@ class Parser {
       fail("unsupported", `Unsupported declaration ${text}`, span);
     }
 
-    if (!quoted && ["int", "number", "string", "bool"].includes(text)) {
+    if (!quoted && ["int", "float", "number", "string", "bool"].includes(text)) {
       fail("unsupported", "Shadowing a predeclared CUE type is unsupported", span);
     }
 
@@ -307,6 +342,7 @@ class Parser {
         return { kind: "default", value, span: this.span(span) };
       }
       case "int":
+      case "float":
       case "number":
       case "string":
       case "bool":
@@ -325,7 +361,7 @@ class Parser {
       case "<=":
       case ">":
       case ">=": {
-        const value = this.integer(this.take());
+        const { value } = this.number(this.take());
         return { kind: "bound", op: text satisfies Bound, value, span: this.span(span) };
       }
       default:
@@ -338,7 +374,7 @@ class Parser {
         }
 
         if (/^-?\d/.test(text)) {
-          return { kind: "literal", value: this.integer(token), span };
+          return { kind: "literal", ...this.number(token), span };
         }
 
         fail("unsupported", `Unsupported CUE expression ${text}`, span);

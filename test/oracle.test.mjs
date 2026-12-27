@@ -259,3 +259,41 @@ test('fixed repeats and leading-zero braces agree with official RE2', () => {
     }
   }
 });
+
+test('decimal and exponential evaluation matches official CUE on supported numeric forms', () => {
+  const cases = [
+    'x: 0.25',
+    'x: -2.5e0',
+    'x: 0.00000000000000000000001',
+    'x: 5e-324',
+    'x: 1e2',
+    'x: 1.0e2',
+    'x: int & 1.0',
+    'x: int & 1e2',
+    'x: float & 1',
+    'x: float & 1.0',
+    'x: 1 | 1.0',
+    'x: float & 1.25 & >=1.2 & <1.3',
+    'x: int & >0.2 & <1.8 & 1',
+    'x: int & >=0.2 & <=0.9',
+    'x: *0.25 | (number & >=0.05 & <=0.95)',
+    'x: (*0.25 | number) & >=0.5 & 0.75',
+  ];
+  for (const source of cases) {
+    const official = reference(source);
+    const actual = load(source).evaluate();
+    assert.equal(actual.ok, official.status === 0, source + '\n' + official.stderr);
+    if (actual.ok) assert.deepEqual(JSON.parse(load(source).exportJson()), JSON.parse(official.stdout), source);
+  }
+
+  const source = '#Policy: {share!: number & >=0.05 & <=0.95, count!: int & >0.2 & <1.8}';
+  const validator = load(source).compile('#Policy');
+  for (const share of [-0.5, 0.049, 0.05, 0.5, 0.95, 0.951]) {
+    for (const count of [0, 0.5, 1, 1.5, 2]) {
+      const input = { share, count };
+      const result = reference(source + '\nresult: #Policy & ' + JSON.stringify(input), ['export', '-e', 'result', '-']);
+      assert.equal(validator.check(input), result.status === 0, JSON.stringify(input));
+      assert.equal(load(source).complete('#Policy', input).ok, result.status === 0, JSON.stringify(input));
+    }
+  }
+});

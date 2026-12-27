@@ -35,6 +35,7 @@ export function generate(value: Choice, name: string): TypeOutput {
     const types = choice.branches.map((atom) => {
       switch (atom.kind) {
         case "scalar":
+          if (atom.type === "float") runtimeOnly.add("floating-point kind and decimal precision");
           if ("literal" in atom) {
             return JSON.stringify(atom.literal);
           }
@@ -51,7 +52,7 @@ export function generate(value: Choice, name: string): TypeOutput {
             runtimeOnly.add("integer and safe range");
           }
 
-          if (atom.type === "int" || atom.type === "number") {
+          if (atom.type === "int" || atom.type === "number" || atom.type === "float") {
             return "number";
           }
 
