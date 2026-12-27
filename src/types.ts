@@ -18,7 +18,7 @@ function compare(a: string, b: string): number {
   return 0;
 }
 
-export function generate(value: Choice, name: string): TypeOutput {
+export function generate(selections: readonly { value: Choice; name: string }[]): TypeOutput {
   const runtimeOnly = new Set<string>();
   let remaining: number = limits.work;
   let outputLength = 0;
@@ -32,6 +32,21 @@ export function generate(value: Choice, name: string): TypeOutput {
       runtimeOnly.add("default selection");
     }
 
+    // A closed branch cannot contain fields declared only by another branch.
+    // Express this explicitly so TypeScript can read optional union members
+    // without introducing fields that open or patterned structs may accept.
+    const unionKeys = new Set<string>();
+    if (choice.branches.length > 1 && choice.branches.every(atom => atom.kind === "struct")) {
+      for (const atom of choice.branches) {
+        if (atom.kind !== "struct") continue;
+        for (const key of atom.fields.keys()) {
+          if (--remaining < 0) {
+            fail("limit", "Type generation work limit exceeded", present(choice.sources[0]));
+          }
+          unionKeys.add(key);
+        }
+      }
+    }
     const types = choice.branches.map((atom) => {
       switch (atom.kind) {
         case "scalar":
@@ -82,6 +97,13 @@ export function generate(value: Choice, name: string): TypeOutput {
 
           if (!atom.closed) {
             parts.push("[key: string]: unknown");
+          } else {
+            for (const key of [...unionKeys].sort(compare)) {
+              if (--remaining < 0) {
+                fail("limit", "Type generation work limit exceeded", present(choice.sources[0]));
+              }
+              if (!atom.fields.has(key)) parts.push(`${JSON.stringify(key)}?: never`);
+            }
           }
 
           return parts.length > 0 ? `{ ${parts.join("; ")} }` : "Record<string, never>";
@@ -101,6 +123,13 @@ export function generate(value: Choice, name: string): TypeOutput {
     return type;
   }
 
-  const declaration = `export type Cue_${name} = ${render(value, 0)};\n`;
+  const declaration = [...selections].sort((a, b) => compare(a.name, b.name)).map(({ value, name }) => {
+    const alias = `export type Cue_${name} = ${render(value, 0)};\n`;
+    outputLength += alias.length;
+    if (outputLength > limits.source) {
+      fail("limit", "Type generation output limit exceeded", present(value.sources[0]));
+    }
+    return alias;
+  }).join("");
   return { declaration, runtimeOnly: [...runtimeOnly].sort() };
 }

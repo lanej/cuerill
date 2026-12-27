@@ -60,14 +60,25 @@ export function load(source: string | readonly Source[]) {
     compile: (name: string) => compile(compileTime(select(name))),
     /** Unify external JSON-compatible data with a named schema and return a concrete value. */
     complete: (name: string, input: unknown) => complete(select(name), input, program.deferred),
-    /** Generate a TypeScript alias and list the constraints left to runtime. */
-    types: (name: string) => {
-      const value = select(name);
-      if (!/^#?[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
-        fail("unsupported", "Type generation requires an identifier selection", present(value.sources[0]));
+    /** Generate TypeScript aliases and list the constraints left to runtime. */
+    types: (names: string | readonly string[]) => {
+      const selections = typeof names === "string" ? [names] : names;
+      if (selections.length > limits.files) {
+        fail("limit", "Too many TypeScript selections", present(program.root.sources[0]));
       }
-
-      return generate(compileTime(value), name.replace(/^#/, ""));
+      const aliases = new Set<string>();
+      return generate(selections.map(name => {
+        const value = select(name);
+        if (!/^#?[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+          fail("unsupported", "Type generation requires an identifier selection", present(value.sources[0]));
+        }
+        const alias = name.replace(/^#/, "");
+        if (aliases.has(alias)) {
+          fail("conflict", `Duplicate TypeScript alias Cue_${alias}`, present(value.sources[0]));
+        }
+        aliases.add(alias);
+        return { value: compileTime(value), name: alias };
+      }));
     },
   };
 }

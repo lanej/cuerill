@@ -393,3 +393,41 @@ test('deferred preparation bounds nested map patterns without a concrete input p
   assert.throws(() => app.compile('#Map99'), error =>
     error instanceof CueError && error.diagnostic.code === 'limit' && /deferred reference nesting/.test(error.message));
 });
+
+
+test('closed struct unions support direct optional member access and multi-alias generation', { timeout: 30000 }, () => {
+  const schema = load(`
+#Record: { kind!: "source", supersedes?: [...string] } | { kind!: "claim", confidence!: number }
+#Envelope: { record!: #Record }
+#Open: ({[string]: _} & {kind!: "open"}) | {kind!: "closed", extra!: string}
+Record: string
+`);
+  const names = ['#Record', '#Envelope', '#Open'];
+  const output = schema.types(names);
+  assert.deepEqual(output, schema.types([...names].reverse()));
+  assert.throws(() => schema.types(['#Record', 'Record']), CueError);
+  assert.throws(() => schema.types(['#Record', '#Record']), CueError);
+  assert.match(output.declaration, /"supersedes"\?: never/);
+  assert.equal(schema.compile('#Record').check({ kind: 'claim', confidence: 0.8, supersedes: [] }), false);
+  assert.equal(schema.compile('#Open').check({ kind: 'open', extra: 2 }), true);
+  const file = 'projection.ts';
+  const source = output.declaration + `
+function read(record: Cue_Record): string[] | undefined { return record.supersedes; }
+function nested(envelope: Cue_Envelope) { return envelope.record.supersedes; }
+const claim: Cue_Record = { kind: 'claim', confidence: 0.8 };
+const source: Cue_Record = { kind: 'source', supersedes: ['old'] };
+const open: Cue_Open = { kind: 'open', extra: 2 };
+// @ts-expect-error closed alternative does not accept a sibling key
+const invalid: Cue_Record = { kind: 'claim', confidence: 1, supersedes: [] };
+// @ts-expect-error closed alternative requires its own key
+const missing: Cue_Record = { kind: 'claim' };
+`;
+  const options = { strict: true, noEmit: true, exactOptionalPropertyTypes: true };
+  const host = ts.createCompilerHost(options);
+  const readSource = host.getSourceFile.bind(host);
+  host.getSourceFile = (name, version, ...rest) => name === file
+    ? ts.createSourceFile(name, source, version)
+    : readSource(name, version, ...rest);
+  const diagnostics = ts.getPreEmitDiagnostics(ts.createProgram([file], options, host));
+  assert.deepEqual(diagnostics.map(d => ts.flattenDiagnosticMessageText(d.messageText, '\n')), []);
+});

@@ -8,7 +8,7 @@
 | `program.exportJson(name?)` | Returns compact JSON sorted by UTF-16 key order, including integer-like property names. Conflicts and incomplete output throw `CueError`. Numeric serialization uses the JavaScript representation. |
 | `program.compile(name)` | Specializes the semantic model into reusable closures. `check(input)` returns a boolean. `validate(input)` returns the first failure with an input path and contributing CUE spans. Reuse the compiled result across records. |
 | `program.complete(name, input)` | Unifies a named schema with a plain JSON-compatible JavaScript value and returns an evaluation result. A successful result contains a new concrete value with applicable defaults resolved. The input is left intact. |
-| `program.types(name)` | Returns a deterministic `Cue_Name` alias and `runtimeOnly` list. Save the declaration as TypeScript or in a declaration file. The alias describes data accepted by the shape validator and leaves numeric refinements, exact keys, defaults and regexes to runtime. |
+| `program.types(name or names)` | Returns deterministic, alias-sorted `Cue_Name` declarations and a shared `runtimeOnly` list. Duplicate alias names are rejected. Closed struct unions explicitly mark absent sibling fields as optional `never`, allowing direct access to variant-specific fields in strict TypeScript. Save the declaration as TypeScript or in a declaration file. The alias describes data accepted by the shape validator and leaves numeric refinements, exact keys, defaults and regexes to runtime. |
 | `compileCueValidator(text, name)` | Shortcut for `load(text).compile(name).check`. |
 
 ## Data and trust boundaries
