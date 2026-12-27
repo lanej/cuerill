@@ -40,6 +40,15 @@ class Exporter {
       throw issue("conflict", "Incompatible CUE constraints", path, value.sources);
     }
 
+    if (value.unresolvedDefaults === true && value.branches.length > 1) {
+      throw issue(
+        "unsupported",
+        "Nested defaults on the right of an unresolved conjunction require branch-local evaluation",
+        path,
+        value.sources,
+      );
+    }
+
     const candidates = value.defaults && value.defaults.length > 0 ? value.defaults : value.branches;
     if (candidates.length === 1) {
       return this.fromAtom(present(candidates[0]), path);

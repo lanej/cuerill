@@ -32,6 +32,7 @@ test('differential export against official CUE', () => {
     'x: (*1 | 2 | 3) & ((1 | *2 | 3) & (*2 | 3))',
     'x: ((*1 | 2 | 3) & (*int | 2 | 3)) & (*2 | 3)',
     'x: ((1 | *2 | 3) & (2 | *4)) | (*3 | 2)',
+    'x: ((*2 | 3) | 3) & (2 | 3)',
     'x: {a!: (1 & 2)} | {b: 3}',
     'x: ({a!: 1} & {a!: 2}) | {b: 3}',
     'x: {a?: (1 & 2)} | {b: 3}',
@@ -72,4 +73,17 @@ test('differential shape validation across generated boundary data', () => {
       assert.equal(check(input), reference(source, ['export', '-e', 'result', '-']).status === 0, JSON.stringify(input));
     }
   }
+});
+
+test('nested right-hand defaults fail closed in configuration export', () => {
+  const source = 'x: (*1 | 2 | 3) & (2 | 3) & ((*2 | 3) | 3)';
+  const official = reference(source);
+  assert.notEqual(official.status, 0);
+  assert.match(official.stderr, /incomplete value/);
+  const program = load(source);
+  const result = program.evaluate();
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, 'unsupported');
+  assert.equal(program.compile('x').check(2), true);
+  assert.equal(program.compile('x').check(3), true);
 });

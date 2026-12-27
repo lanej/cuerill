@@ -11,6 +11,8 @@ export interface Choice extends Located {
   readonly branches: readonly Atom[];
   readonly defaults?: readonly Atom[];
   readonly lastMarked?: readonly Atom[];
+  readonly nestedDefaults?: true;
+  readonly unresolvedDefaults?: true;
 }
 
 export interface Constraint extends Located {
@@ -379,15 +381,21 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0): Choice {
     }
   }
 
+  const unresolved =
+    a.unresolvedDefaults === true ||
+    b.unresolvedDefaults === true ||
+    (a.branches.length > 1 && b.nestedDefaults === true);
+  const combined: Choice = { sources, branches, ...(unresolved ? { unresolvedDefaults: true } : {}) };
+
   // The most recent disjunction can keep a marked branch alive even when the
   // accumulated conjunction has no default for that branch.
   if (!leftSurvives && !rightSurvives) {
-    return { sources, branches };
+    return combined;
   }
 
   const defaults = preferences
     .filter(({ left, right }) => (!leftSurvives || left) && (!rightSurvives || right))
     .map(({ result }) => result);
   const lastMarked = preferences.filter(({ right }) => right).map(({ result }) => result);
-  return { sources, branches, defaults, lastMarked };
+  return { ...combined, defaults, lastMarked };
 }

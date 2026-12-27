@@ -302,13 +302,17 @@ class Analyzer {
         const branches: Atom[] = [];
         const defaults: Atom[] = [];
         const hasMarks = expr.values.some((operand) => operand.kind === "default");
+        let nested = false;
+        let unresolved = false;
         for (const operand of expr.values) {
           const marked = operand.kind === "default";
           const value = this.expr(marked ? operand.value : operand, closed, root);
           const surviving = value.branches.filter((atom) => viable(atom, this.budget));
           branches.push(...surviving);
           const inherited = value.branches.length > 1 ? value.defaults : undefined;
+          unresolved ||= surviving.length > 0 && value.unresolvedDefaults === true;
           if (marked || (!hasMarks && inherited !== undefined)) {
+            nested ||= inherited !== undefined;
             defaults.push(...(inherited ?? surviving).filter((atom) => surviving.includes(atom)));
           }
 
@@ -316,7 +320,14 @@ class Analyzer {
             fail("limit", "Too many disjunction alternatives", expr.span);
           }
         }
-        return { branches, sources, ...(defaults.length > 0 ? { defaults } : {}) };
+
+        return {
+          branches,
+          sources,
+          ...(defaults.length > 0 ? { defaults } : {}),
+          ...(nested ? { nestedDefaults: true } : {}),
+          ...(unresolved ? { unresolvedDefaults: true } : {}),
+        };
       }
     }
   }
