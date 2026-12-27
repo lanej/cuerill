@@ -1,6 +1,6 @@
 import { CueError, limits, present } from "./ast.js";
 import type { Diagnostic, ErrorCode, Path, Scalar, Span } from "./ast.js";
-import type { Atom, Choice } from "./value.js";
+import type { Atom, Choice, Limit } from "./value.js";
 
 export type Json = Scalar | Json[] | { [key: string]: Json };
 
@@ -25,6 +25,10 @@ function encode(value: Json): string {
   }
 
   return JSON.stringify(value);
+}
+
+function sameLimit(left: Limit | undefined, right: Limit | undefined): boolean {
+  return left === right || (left !== undefined && right?.value === left.value && right.inclusive === left.inclusive);
 }
 
 class Exporter {
@@ -60,10 +64,87 @@ class Exporter {
     const first = present(exported[0]);
     const canonical = encode(first);
     if (exported.every((candidate) => encode(candidate) === canonical)) {
-      return first;
+      const firstAtom = present(candidates[0]);
+      if (candidates.every((candidate) => this.sameAtom(firstAtom, candidate, path))) {
+        return first;
+      }
+
+      throw issue(
+        "unsupported",
+        "Cannot establish equivalence of disjunctions with the same exported value",
+        path,
+        value.sources,
+      );
     }
 
     throw issue("incomplete", "Disjunction does not resolve to a single concrete value", path, value.sources);
+  }
+
+  private sameChoice(left: Choice, right: Choice, path: Path): boolean {
+    return (
+      left === right ||
+      (left.branches.length === right.branches.length &&
+        left.unresolvedDefaults === right.unresolvedDefaults &&
+        left.branches.every((atom, index) => {
+          const other = present(right.branches[index]);
+
+          return (
+            (left.defaults?.includes(atom) ?? false) === (right.defaults?.includes(other) ?? false) &&
+            this.sameAtom(atom, other, path)
+          );
+        }))
+    );
+  }
+
+  private sameAtom(left: Atom, right: Atom, path: Path): boolean {
+    if (--this.remaining < 0) {
+      throw issue("limit", "CUE export work limit exceeded", path, left.sources);
+    }
+
+    if (left === right) {
+      return true;
+    }
+
+    if (left.kind === "scalar" && right.kind === "scalar") {
+      if ("literal" in left || "literal" in right) {
+        return left.literal === right.literal;
+      }
+
+      return (
+        left.type === right.type &&
+        sameLimit(left.lower, right.lower) &&
+        sameLimit(left.upper, right.upper) &&
+        left.regex?.length === right.regex?.length &&
+        (left.regex?.every((regex, index) => regex.expression.source === right.regex?.[index]?.expression.source) ??
+          true)
+      );
+    }
+
+    // Optional fields and unresolved nested choices can distinguish otherwise
+    // identical JSON projections. Pattern and tail constraints describe additions.
+    if (left.kind === "struct" && right.kind === "struct") {
+      if (left.closed !== right.closed || left.fields.size !== right.fields.size) {
+        return false;
+      }
+
+      for (const [key, field] of left.fields) {
+        const other = right.fields.get(key);
+        if (other?.presence !== field.presence || !this.sameChoice(field.value, other.value, [...path, key])) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    if (left.kind === "list" && right.kind === "list") {
+      return (
+        (left.rest === undefined) === (right.rest === undefined) &&
+        left.prefix.length === right.prefix.length &&
+        left.prefix.every((item, index) => this.sameChoice(item, present(right.prefix[index]), [...path, index]))
+      );
+    }
+
+    return false;
   }
 
   private fromAtom(atom: Atom, path: Path): Json {

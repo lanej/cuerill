@@ -110,6 +110,13 @@ test('external data completion against official CUE export with a JSON data file
     ['{kind: "a", a: *1 | int} | {kind: "b", b: *2 | int}', { kind: 'b' }],
     ['*{kind: "a", a: *1 | int} | {kind: "b", b: *2 | int}', {}],
     ['{kind: "a", a: *1 | int} | {kind: "b", b: *2 | int}', {}],
+    ['{a: 1} | {a: 1, b?: 2}', { a: 1 }],
+    ['{a: 1, b?: 2} | {a: 1, b?: 2}', { a: 1 }],
+    ['{x: {a: 1, b?: 2}} | {x: {a: 1, b?: 3}}', { x: {} }],
+    ['{a: *1 | 2} | {a: 1}', {}],
+    ['{a: []} | {a: [...int]}', {}],
+    ['{a: [...int]} | {a: [...number]}', {}],
+    ['{[string]: int} | {[string]: number}', {}],
     ['{zero: *5 | int, flag: *true | bool, empty: *"x" | string, nullable: *"x" | null, fraction!: number}', {
       zero: 0, flag: false, empty: '', nullable: null, fraction: 2.5,
     }],
