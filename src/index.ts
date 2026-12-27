@@ -21,6 +21,7 @@ export type {
   LabelPattern,
   Path,
   Selector,
+  SliceSelector,
   Span,
 } from "./ast.js";
 export type { Validator } from "./compiler.js";

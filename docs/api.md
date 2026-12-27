@@ -67,12 +67,16 @@ service: {
 }
 ```
 
+## Labels and selection
+
+A parenthesized field label such as `(key): value` must resolve to a concrete string during loading. It can contribute constraints to an existing field and can be selected through its enclosing struct. It does not introduce a lexical identifier. Labels that depend on data supplied later through `complete()` are unsupported.
+
+Bracket selection reads a struct field by concrete string or a present list element by nonnegative CUE integer. It can be chained with dot selection. A list tail constraint does not create elements. An index into a missing field or open tail of a live ordinary field requires data and fails explicitly. An indexed projection from a named value requires a concrete scalar or a fixed composite.
+
+List slices use half-open bounds such as `items[1:3]`. Omitted bounds start at zero or end after the last present element. A slice produces a fixed-length list. A live open list needs an explicit end within its known prefix. A root definition can slice a literal list directly. When using that slice as a field in a closed schema, combine it with an explicit list constraint such as `#Window & [..._]`. Slice-only fields that require deferred closure fail explicitly.
+
 ## Limits
 
 The default limits are 64 source files, 1,000,000 UTF-16 code units per package, 100,000 tokens per file, 96 levels of syntax and semantic nesting, 128 alternatives per disjunction or conjunction product, and 250,000 work units per semantic operation. Compiled validators bound traversal, including depth, total work and string input. Completion bounds input by depth, work, and an aggregate limit of 1,000,000 UTF-16 code units for keys and strings. The caller controls file discovery, JSON decoding and I/O budgets. Limits can reject configurations within the supported grammar.
 
 Cuerill's JSON export provides deterministic serialization under this version's policy. Applications with existing hashes should verify compatibility and version any change to their canonical form.
-
-A parenthesized field label such as `(key): value` must resolve to a concrete string during loading. It can contribute constraints to an existing field and can be selected through its enclosing struct. It does not introduce a lexical identifier. Labels that depend on data supplied later through `complete()` are unsupported.
-
-Bracket selection reads a struct field by concrete string or a present list element by nonnegative CUE integer. It can be chained with dot selection. A list tail constraint does not create elements. An index into a missing field or open tail of a live ordinary field requires data and fails explicitly. Projection from a named value requires a concrete scalar or a fixed composite when the selection uses brackets.

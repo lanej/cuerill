@@ -306,10 +306,7 @@ class Parser {
       }
 
       if (operator.text === "[") {
-        const index = this.expression();
-        this.accept(",");
-        this.expect("]");
-        selectors.push({ index, span: this.span(operator.span) });
+        selectors.push(this.bracketSelector(operator.span));
       } else {
         const label = this.take();
         if (
@@ -328,6 +325,25 @@ class Parser {
     return operand.kind === "reference" || operand.kind === "selection"
       ? { ...operand, selectors, span }
       : { kind: "selection", value: operand, selectors, span };
+  }
+
+  private bracketSelector(span: Span): Selector {
+    const start = this.peek().text === ":" ? undefined : this.expression();
+    if (this.accept(":")) {
+      const end = this.peek().text === "]" ? undefined : this.expression();
+      if (end) {
+        this.sameLine("]");
+      }
+
+      this.expect("]");
+
+      return { kind: "slice", start, end, span: this.span(span) };
+    }
+
+    this.accept(",");
+    this.expect("]");
+
+    return { index: present(start), span: this.span(span) };
   }
 
   private hasSelector(): boolean {
