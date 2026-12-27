@@ -1,3 +1,5 @@
+import { calculate, calculateInteger, exactNumber, negate, roundTrip } from "./arithmetic.js";
+import type { ExactNumber } from "./arithmetic.js";
 import { fail, limits, present } from "./ast.js";
 import type { CueFile, Declaration, Expr, FieldSelector, Selector, SliceSelector, Span } from "./ast.js";
 import { evaluate } from "./evaluate.js";
@@ -23,6 +25,7 @@ type DefDecl = Extract<Declaration, { kind: "definition" | "embedding" }>;
 type StructExpr = Extract<Expr, { kind: "struct" }>;
 type Reference = Extract<Expr, { kind: "reference" }>;
 type Binding = readonly Declaration[];
+type ArithmeticValue = ExactNumber | string;
 interface ResolvedSlice {
   readonly range: readonly [start: number, end: number | undefined] | undefined;
   readonly span: Span;
@@ -434,7 +437,7 @@ class Analyzer {
       return this.resolveSlice(selector, scope);
     }
 
-    const value = this.indexLiteral(selector.index, scope);
+    const value = this.literalOperand(selector.index, scope, "index");
     const key = typeof value?.literal === "string" ? value.literal : this.nonnegativeInteger(value);
 
     return { key, span: selector.span };
@@ -442,7 +445,7 @@ class Analyzer {
 
   private resolveSlice(selector: SliceSelector, scope: Scope): ResolvedSlice {
     const bound = (expression: Expr): number | undefined => {
-      const value = this.indexLiteral(expression, scope);
+      const value = this.literalOperand(expression, scope, "index");
       if (value?.type === "float") {
         fail("unsupported", "Floating-point CUE slice bounds are unsupported", expression.span);
       }
@@ -460,12 +463,16 @@ class Analyzer {
     return value?.type === "int" && typeof value.literal === "number" && value.literal >= 0 ? value.literal : undefined;
   }
 
-  private indexLiteral(index: Expr, scope: Scope): Constraint | undefined {
-    const value = this.indexValue(index, scope);
+  private literalOperand(
+    expr: Expr,
+    scope: Scope,
+    role: "index" | "arithmetic operand" | "bound",
+  ): Constraint | undefined {
+    const value = this.operandValue(expr, scope);
     const candidates = this.selectionDefaults(value) ? present(value.defaults) : value.branches;
     for (const candidate of candidates) {
       const size = candidate.kind === "scalar" && typeof candidate.literal === "string" ? candidate.literal.length : 0;
-      this.budget.consume(index.span, 1 + Math.ceil(size / 32));
+      this.budget.consume(expr.span, 1 + Math.ceil(size / 32));
     }
 
     const first = candidates[0];
@@ -483,7 +490,7 @@ class Analyzer {
         )
       )
     ) {
-      fail("unsupported", "A CUE index must resolve to a single concrete key", index.span);
+      fail("unsupported", `A CUE ${role} must resolve to a single concrete value`, expr.span);
     }
 
     if (first.kind !== "scalar") {
@@ -491,27 +498,27 @@ class Analyzer {
     }
 
     if (!("literal" in first)) {
-      fail("unsupported", "A CUE index must resolve to a single concrete key", index.span);
+      fail("unsupported", `A CUE ${role} must resolve to a single concrete value`, expr.span);
     }
 
     return first;
   }
 
-  private indexValue(index: Expr, scope: Scope): Choice {
+  private operandValue(expr: Expr, scope: Scope): Choice {
     // A package scalar has no enclosing value that complete() could narrow.
     if (
-      index.kind === "reference" &&
-      index.selectors === undefined &&
-      !index.name.startsWith("#") &&
-      this.findLexicalScope(scope, index.name, index.span) === this.root
+      expr.kind === "reference" &&
+      expr.selectors === undefined &&
+      !expr.name.startsWith("#") &&
+      this.findLexicalScope(scope, expr.name, expr.span) === this.root
     ) {
-      const field = this.field(this.root, index.name, index.span);
+      const field = this.field(this.root, expr.name, expr.span);
       if (field.presence === "regular" && field.references === undefined) {
         return field.value;
       }
     }
 
-    return this.expr(index, scope.closed, scope);
+    return this.expr(expr, scope.closed, scope);
   }
 
   private selectionDefaults(value: Choice): boolean {
@@ -1164,6 +1171,74 @@ class Analyzer {
     return result;
   }
 
+  private chargeArithmetic(left: ExactNumber, right: ExactNumber, division: boolean, span: Span): void {
+    const leftDigits = left.coefficient.toString().length + Math.max(-left.scale, 0);
+    const rightDigits = right.coefficient.toString().length + Math.max(-right.scale, 0);
+    const width = leftDigits + rightDigits + Math.abs(left.scale - right.scale);
+    const divisorWork = division ? Math.ceil((leftDigits * rightDigits) / 64) : 0;
+    this.budget.consume(span, Math.ceil(width / 16) + divisorWork);
+  }
+
+  private arithmeticValue(expr: Expr, scope: Scope): ArithmeticValue | undefined {
+    if (expr.kind === "sign") {
+      this.budget.consume(expr.span);
+      const value = this.arithmeticValue(expr.value, scope);
+      if (typeof value !== "object") {
+        return undefined;
+      }
+
+      return expr.op === "-" ? negate(value) : value;
+    }
+
+    if (expr.kind === "integerArithmetic") {
+      this.budget.consume(expr.span);
+      if (this.findLexicalScope(scope, expr.op, expr.span)) {
+        fail("unsupported", `Cannot call a field that shadows the ${expr.op} builtin`, expr.span);
+      }
+
+      const left = this.arithmeticValue(expr.left, scope);
+      const right = this.arithmeticValue(expr.right, scope);
+      if (typeof left !== "object" || typeof right !== "object") {
+        return undefined;
+      }
+
+      this.chargeArithmetic(left, right, true, expr.span);
+
+      return calculateInteger(expr.op, left, right, expr.span);
+    }
+
+    if (expr.kind !== "arithmetic") {
+      const literal = this.literalOperand(expr, scope, "arithmetic operand");
+      if (typeof literal?.literal === "number") {
+        return exactNumber(literal.literal, literal.type === "float");
+      }
+
+      return typeof literal?.literal === "string" ? literal.literal : undefined;
+    }
+
+    let left = this.arithmeticValue(expr.first, scope);
+    for (const { op, value, span } of expr.terms) {
+      this.budget.consume(span);
+      const right = this.arithmeticValue(value, scope);
+      if (typeof left === "object" && typeof right === "object") {
+        this.chargeArithmetic(left, right, op === "/", span);
+        left = calculate(op, left, right, span);
+      } else if (op === "+" && typeof left === "string" && typeof right === "string") {
+        const length = left.length + right.length;
+        this.budget.consume(span, Math.ceil(length / 32));
+        if (length > limits.string) {
+          fail("limit", "CUE concatenation exceeds the string limit", span);
+        }
+
+        left += right;
+      } else {
+        left = undefined;
+      }
+    }
+
+    return left;
+  }
+
   private expr(expr: Expr, closed: boolean, scope: Scope, owner?: Binding, allowStructReference = false): Choice {
     this.budget.consume(expr.span);
     const sources = [expr.span];
@@ -1185,8 +1260,34 @@ class Analyzer {
         return { branches: [], sources };
       case "primitive":
         return choice({ kind: "scalar", type: expr.type === "_" ? "any" : expr.type, sources });
-      case "bound":
-        return choice(bound(expr.op, expr.value, expr.span));
+      case "bound": {
+        const value =
+          typeof expr.value === "number" ? expr.value : this.literalOperand(expr.value, scope, "bound")?.literal;
+        if (typeof value === "string") {
+          fail("unsupported", "CUE string ordering bounds are unsupported", expr.span);
+        }
+
+        return typeof value === "number" ? choice(bound(expr.op, value, expr.span)) : { branches: [], sources };
+      }
+      case "sign":
+      case "integerArithmetic":
+      case "arithmetic": {
+        const value = this.arithmeticValue(expr, scope);
+        if (value === undefined) {
+          return { branches: [], sources };
+        }
+
+        if (typeof value === "string") {
+          return choice({ kind: "scalar", type: "string", literal: value, sources });
+        }
+
+        return choice({
+          kind: "scalar",
+          type: value.float ? "float" : "int",
+          literal: roundTrip(value, expr.span),
+          sources,
+        });
+      }
       case "regex":
         return choice({ kind: "scalar", type: "string", regex: [compileRegex(expr.pattern, expr.span)], sources });
       case "reference":

@@ -7,7 +7,7 @@ const radixLiteral = /^-?0(?:[xX]_?[0-9a-fA-F](?:_?[0-9a-fA-F])*|b_?[01](?:_?[01
 const suffixLiteral = /([KMGTP])(i?)$/;
 const decimalLiteral = /^-?(?:(?!0_)\d(?:_?\d)*(?:\.(?:_?\d(?:_?\d)*)?)?|\.\d(?:_?\d)*)(?:[eE][+-]?_?\d(?:_?\d)*)?$/;
 
-function decimalKey(text: string): string {
+export function decimalKey(text: string): string {
   const parts = text.toLowerCase().split("e");
   const mantissa = present(parts[0]);
   const point = mantissa.indexOf(".");

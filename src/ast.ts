@@ -10,6 +10,8 @@ export interface Span {
 
 export type Scalar = string | number | boolean | null;
 export type Primitive = "string" | "number" | "int" | "float" | "bool" | "_";
+export type ArithmeticOperator = "+" | "-" | "*" | "/";
+export type IntegerOperator = "div" | "mod" | "quo" | "rem";
 export type Bound = "<" | "<=" | ">" | ">=";
 export type Presence = "regular" | "required" | "optional";
 
@@ -33,6 +35,11 @@ export interface SliceSelector extends Located {
 
 export type Selector = FieldSelector | IndexSelector | SliceSelector;
 
+export interface ArithmeticTerm extends Located {
+  readonly op: ArithmeticOperator;
+  readonly value: Expr;
+}
+
 export type Expr = Located &
   (
     | { readonly kind: "literal"; readonly value: Scalar; readonly decimal?: true }
@@ -40,7 +47,15 @@ export type Expr = Located &
     | { readonly kind: "bottom" }
     | { readonly kind: "reference"; readonly name: string; readonly selectors?: readonly Selector[] }
     | { readonly kind: "selection"; readonly value: Expr; readonly selectors: readonly Selector[] }
-    | { readonly kind: "bound"; readonly op: Bound; readonly value: number }
+    | { readonly kind: "bound"; readonly op: Bound; readonly value: number | Expr }
+    | { readonly kind: "arithmetic"; readonly first: Expr; readonly terms: readonly ArithmeticTerm[] }
+    | {
+        readonly kind: "integerArithmetic";
+        readonly op: IntegerOperator;
+        readonly left: Expr;
+        readonly right: Expr;
+      }
+    | { readonly kind: "sign"; readonly op: "+" | "-"; readonly value: Expr }
     | { readonly kind: "regex"; readonly pattern: string }
     | { readonly kind: "and" | "or"; readonly values: readonly Expr[] }
     | { readonly kind: "default"; readonly value: Expr }
