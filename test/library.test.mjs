@@ -393,3 +393,33 @@ test('deferred preparation bounds nested map patterns without a concrete input p
   assert.throws(() => app.compile('#Map99'), error =>
     error instanceof CueError && error.diagnostic.code === 'limit' && /deferred reference nesting/.test(error.message));
 });
+
+test('multiline strings retain UTF-16 spans and use the closing line for separator checks', () => {
+  const text = 'message: #"""\r\n  😀\r\n  """#\r\nnext: 3';
+  const ast = parse(text, 'strings.cue');
+  const message = ast.declarations[0].value;
+  assert.equal(message.value, '😀');
+  assert.deepEqual(message.span, { file: 'strings.cue', start: 9, end: text.indexOf('\r\nnext'), line: 1, column: 10 });
+  assert.equal(ast.declarations[1].span.line, 4);
+  assert.throws(() => parse('message: """\n  😀\n  """ next: 3'), error =>
+    error instanceof CueError && error.diagnostic.code === 'syntax' &&
+    error.diagnostic.sources[0].line === 3 && error.diagnostic.sources[0].column === 7);
+});
+
+test('string parsing rejects interpolation explicitly and bounds delimiter handling', () => {
+  for (const text of [String.raw`x: "\(1)"`, String.raw`x: #"\#(1)"#`]) {
+    assert.throws(() => parse(text), error => error instanceof CueError &&
+      error.diagnostic.code === 'unsupported' && /interpolation/.test(error.message));
+  }
+  for (const text of [String.raw`x: '\xFF'`, String.raw`x: #"\##n"#`]) {
+    assert.throws(() => parse(text), CueError);
+  }
+
+  const hashes = '#'.repeat(50_000);
+  const body = 'prefix"' + hashes.slice(1) + 'suffix';
+  const text = 'x: ' + hashes + '"' + body + '"' + hashes;
+  assert.equal(parse(text).declarations[0].value.value, body);
+  assert.throws(() => parse(text.slice(0, -1)), CueError);
+  assert.throws(() => parse('x: ' + '#'.repeat(1_000_001)), error =>
+    error instanceof CueError && error.diagnostic.code === 'limit');
+});

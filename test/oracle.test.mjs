@@ -259,3 +259,87 @@ test('fixed repeats and leading-zero braces agree with official RE2', () => {
     }
   }
 });
+
+test('raw and multiline strings agree with official CUE on escapes, indentation and composition', () => {
+  const cases = [
+    String.raw`x: #"first "quoted" \(literal) \#n \#U0001F604"#`,
+    String.raw`x: ##"\#n\##n"#more"##`,
+    String.raw`x: #"a\#"#b"#`,
+    'one: #"""#\nempty: ##""##\nleading: ##""quote"##',
+    'x: """\n"""',
+    'x: """\n\n"""',
+    'x: """\n  a\n\n  b\n  """',
+    'x: """\n  a\n    \n  b\n  """',
+    'x: """\n\t a\n\t  b\n\t """',
+    'x: """\r\n  a\r\n  b\r\n  """',
+    'x: """\n  a """ b\n  """',
+    'x: #"""\n  """\n  a\\n\\#n\n  """#',
+    'x: ("""\n  alpha\n  """) & "alpha"\ny: ["x", """\n  beta\n  """, "z"]',
+    'x: *"""\n  alpha\n  """ | string\ny: 1',
+    '#"quoted key"#: 1\n"""\n  another key\n  """: 2',
+    String.raw`#Pattern: =~#"^\d+$"#` + '\nx: #Pattern & "12"',
+    String.raw`x: "\a\v\U0001F604\uD800\uDC00\u0000\uFEFF"`,
+    'x: "a\rb"\ny: #"a\rb"#\nz: "a\rb\\t"',
+    'x: #"a\\\r#n"#',
+    'x: #"""\n  \\\r#n\n  """#',
+  ];
+  for (const source of cases) {
+    const expected = reference(source);
+    assert.equal(expected.status, 0, source + '\n' + expected.stderr);
+    const program = load(source);
+    assert.deepEqual(JSON.parse(program.exportJson()), JSON.parse(expected.stdout), source);
+  }
+
+  const invalid = [
+    'x: "unterminated',
+    'x: ##"bad"#',
+    'x: """missing opening newline"""',
+    'x: """\nmissing closing newline"""',
+    'x: """\n  a\n \n  """',
+    'x: """\n  a\n""" y: 1',
+    'x: """\n  a\r\n\r\n  b\r\n  """',
+    'x: """\n  a\\\n  b\n  """',
+    'x: """\n  a\\\n  """',
+    'x: #"""\n  a\\#\n  b\n  """#',
+    String.raw`x: #"\#q"#`,
+    String.raw`x: "\uD800"`,
+    'x: "\\uD800\r\\uDC00"',
+    'x: "\\u0\r041"',
+    String.raw`x: "\U00110000"`,
+    String.raw`x: "\xff"`,
+    'x: "a\u0000b"',
+    'x: "a\ufeffb"',
+    'obj: {"a": 1}\nx: obj.#"a"#',
+    'obj: {"a": 1}\nx: obj."""\na\n"""',
+  ];
+  for (const source of invalid) {
+    assert.notEqual(reference(source).status, 0, source);
+    assert.throws(() => load(source), { name: 'CueError' }, source);
+  }
+});
+
+test('raw string literals enforce the same value in validation and external completion', () => {
+  const schema = '#Config: {message: *#"""\n  literal \\n and "quotes"\n  """# | string, id!: #"a\\"#}';
+  const program = load(schema);
+  const validator = program.compile('#Config');
+  for (const input of [
+    { id: 'a\\' },
+    { id: 'a\\', message: 'override' },
+    { id: 'a' },
+    { id: 'a\\', message: 1 },
+  ]) {
+    const authored = schema + '\nx: #Config & ' + JSON.stringify(input);
+    const expected = reference(authored, ['export', '-e', 'x', '-']);
+    const actual = program.complete('#Config', input);
+    assert.equal(actual.ok, expected.status === 0, JSON.stringify(input));
+    if (actual.ok) {
+      const value = JSON.parse(JSON.stringify(actual.value));
+      assert.deepEqual(value, JSON.parse(expected.stdout), JSON.stringify(input));
+      assert.equal(validator.check(value), true);
+      assert.equal(validator.validate(value).ok, true);
+    } else {
+      assert.equal(validator.check(input), false);
+      assert.equal(validator.validate(input).ok, false);
+    }
+  }
+});

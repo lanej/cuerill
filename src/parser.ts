@@ -1,15 +1,18 @@
-import { fail, limits, wellFormed, present } from "./ast.js";
+import { fail, limits, present } from "./ast.js";
 import type { Bound, CueFile, Declaration, Expr, FieldSelector, Presence, Span } from "./ast.js";
+import { scanString } from "./string.js";
 
 interface Token {
   readonly text: string;
   readonly span: Span;
+  readonly endLine: number;
+  readonly value?: string;
 }
 
 const identifier = /^[A-Za-z][A-Za-z_0-9]*$/;
 const definition = /^#[A-Za-z_][A-Za-z_0-9]*$/;
 const lexeme =
-  /[ \t\r\n]+|\/\/[^\r\n]*|"(?:[^"\\\r\n]|\\.)*"|#[A-Za-z_][A-Za-z_0-9]*|[A-Za-z_][A-Za-z_0-9]*|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|\.\.\.|=~|!~|!=|>=|<=|[{}[\]():,!?&|<>*.]/gy;
+  /[ \t\r\n]+|\/\/[^\r\n]*|#[A-Za-z_][A-Za-z_0-9]*|[A-Za-z_][A-Za-z_0-9]*|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|\.\.\.|=~|!~|!=|>=|<=|[{}[\]():,!?&|<>*.]/gy;
 
 function tokenize(source: string, file: string): Token[] {
   const tokens: Token[] = [];
@@ -21,22 +24,17 @@ function tokenize(source: string, file: string): Token[] {
   }
 
   while (offset < source.length) {
+    const start = { file, start: offset, end: offset + 1, line, column };
+    const literal = source[offset] === '"' || source[offset] === "#" ? scanString(source, start) : undefined;
     lexeme.lastIndex = offset;
-    const match = lexeme.exec(source);
-    const span = { file, start: offset, end: lexeme.lastIndex, line, column };
-    if (!match) {
-      fail("unsupported", `Unsupported CUE token ${JSON.stringify(source[offset])}`, { ...span, end: offset + 1 });
+    const match = literal ? undefined : lexeme.exec(source);
+    if (!literal && !match) {
+      fail("unsupported", `Unsupported CUE token ${JSON.stringify(source[offset])}`, start);
     }
 
-    const text = match[0];
-    if (!/^[ \t\r\n/]/.test(text)) {
-      tokens.push({ text, span });
-    }
-
-    if (tokens.length > limits.tokens) {
-      fail("limit", "Too many CUE tokens", span);
-    }
-
+    const end = literal?.end ?? lexeme.lastIndex;
+    const span = { ...start, end };
+    const text = literal ? source.slice(offset, end) : present(match?.[0]);
     for (const char of text) {
       if (char === "\n") {
         line++;
@@ -45,9 +43,17 @@ function tokenize(source: string, file: string): Token[] {
         column += char.length;
       }
     }
-    offset = lexeme.lastIndex;
+    if (!/^[ \t\r\n/]/.test(text)) {
+      tokens.push({ text, span, endLine: line, ...(literal ? { value: literal.value } : {}) });
+    }
+
+    if (tokens.length > limits.tokens) {
+      fail("limit", "Too many CUE tokens", span);
+    }
+
+    offset = end;
   }
-  tokens.push({ text: "", span: { file, start: offset, end: offset, line, column } });
+  tokens.push({ text: "", endLine: line, span: { file, start: offset, end: offset, line, column } });
   return tokens;
 }
 
@@ -91,7 +97,7 @@ class Parser {
 
   private sameLine(text: string): void {
     const token = this.peek();
-    if (token.span.line !== this.tokens[this.index - 1]?.span.line) {
+    if (token.span.line !== this.tokens[this.index - 1]?.endLine) {
       fail("syntax", `Unexpected newline before ${text}`, token.span);
     }
   }
@@ -101,27 +107,7 @@ class Parser {
   }
 
   private string(token: Token): string {
-    if (!token.text.startsWith('"')) {
-      fail("syntax", "Expected a quoted string", token.span);
-    }
-    // JSON escapes form an intentionally narrow subset of CUE string escapes.
-
-    let value: unknown;
-    try {
-      value = JSON.parse(token.text);
-    } catch {
-      fail("unsupported", "Unsupported CUE string escape", token.span);
-    }
-    if (
-      typeof value !== "string" ||
-      token.text.includes("\uFEFF") ||
-      !wellFormed(value) ||
-      /\\u[dD][89a-fA-F][0-9a-fA-F]{2}/.test(token.text)
-    ) {
-      fail("unsupported", "Unsupported CUE Unicode escape or byte order mark", token.span);
-    }
-
-    return value;
+    return token.value ?? fail("syntax", "Expected a quoted string", token.span);
   }
 
   private integer(token: Token): number {
@@ -160,7 +146,7 @@ class Parser {
     }
 
     const previous = this.tokens[this.index - 1];
-    if (previous && previous.span.line < this.peek().span.line) {
+    if (previous && previous.endLine < this.peek().span.line) {
       return;
     }
 
@@ -203,7 +189,7 @@ class Parser {
       return { kind: "embedding", name: text, value: { kind: "reference", name: text, span }, span };
     }
 
-    const quoted = text.startsWith('"');
+    const quoted = token.value !== undefined;
     if (
       !quoted &&
       (!identifier.test(text) || ["import", "let", "for", "if", "package", "true", "false", "null"].includes(text))
@@ -242,7 +228,7 @@ class Parser {
   private sequence(kind: "or" | "and", operator: string, read: () => Expr): Expr {
     const first = read();
     const values = [first];
-    while (this.peek().span.line === this.tokens[this.index - 1]?.span.line && this.accept(operator)) {
+    while (this.peek().span.line === this.tokens[this.index - 1]?.endLine && this.accept(operator)) {
       values.push(read());
     }
     return values.length === 1 ? first : { kind, values, span: this.span(first.span) };
@@ -250,9 +236,12 @@ class Parser {
 
   private reference(name: string, span: Span): Expr {
     const selectors: FieldSelector[] = [];
-    while (this.peek().span.line === this.tokens[this.index - 1]?.span.line && this.accept(".")) {
+    while (this.peek().span.line === this.tokens[this.index - 1]?.endLine && this.accept(".")) {
       const label = this.take();
-      if (!identifier.test(label.text) && !label.text.startsWith('"')) {
+      if (
+        !identifier.test(label.text) &&
+        (label.value === undefined || !label.text.startsWith('"') || label.text.startsWith('"""'))
+      ) {
         fail("unsupported", "A CUE field selector must use a static label", label.span);
       }
 
@@ -260,7 +249,7 @@ class Parser {
         fail("limit", "CUE selector depth limit exceeded", label.span);
       }
 
-      selectors.push({ name: label.text.startsWith('"') ? this.string(label) : label.text, span: label.span });
+      selectors.push({ name: label.value ?? label.text, span: label.span });
     }
 
     return selectors.length > 0
@@ -333,8 +322,8 @@ class Parser {
           return this.reference(text, span);
         }
 
-        if (text.startsWith('"')) {
-          return { kind: "literal", value: this.string(token), span };
+        if (token.value !== undefined) {
+          return { kind: "literal", value: token.value, span };
         }
 
         if (/^-?\d/.test(text)) {
