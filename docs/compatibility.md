@@ -1,0 +1,19 @@
+# CUE compatibility
+
+Reference oracle v0.17.0. Supported syntax is exercised against the upstream CUE CLI in CI. Rejections due to scope or resource limits are part of the release-candidate contract.
+
+| Area | Supported in 0.1.0-rc.1 | Explicit exclusions and boundaries |
+| --- | --- | --- |
+| Files and packages | Anonymous single file, named package, composition of files with the same name, top-level selection | Imports, registries, package discovery, build tags, modules and tool commands |
+| Literals | JSON-escaped quoted strings, booleans, null, safe decimal integer literals | Floating-point and scientific notation in CUE source, arbitrary precision, bytes, raw/multiline strings, interpolation |
+| Types and constraints | `_`, `string`, `bool`, `number`, `int`, integer-valued numeric bounds, narrow RE2 matching | `float`, literal bottom syntax, comparisons as general expressions, arithmetic, builtins, string ordering, decimal bounds |
+| Numeric data | Finite JavaScript numbers, with safe range enforced for integral values | Lossless CUE arbitrary precision and distinguishing spelling such as `1.0` from `1` after external JSON decoding |
+| Regex | Character classes, selected RE2 escapes, fixed repeats, narrow anchored single-variable repeats, the segmented ASCII identifier form from the prototype | Arbitrary RE2 syntax and execution, backreferences, lookarounds, alternation, Unicode properties, arbitrary repeated groups |
+| Structs | Open data structs, recursively closed definitions, duplicate fields, explicit required and optional fields, standalone `[string]` maps, named struct embedding with disjoint fields | Mixed pattern and named declarations in one struct literal, multiple patterns, overlapping embeddings, dynamic and hidden labels, ellipses, `close()` |
+| Lists | Fixed lists and typed open tails, including nonempty prefixes | Comprehensions, indexing, slicing, list builtins |
+| Unification and disjunctions | Scalar constraints, structural meets, concrete conflict checking, marked alternatives, compatible defaults | Full CUE subsumption and general graph evaluation. Export rejects residual ambiguity and incompleteness. |
+| References | Acyclic top-level definitions and concrete package scalar fields | Nested definitions, selectors, ordinary references within structs, predeclared type shadowing, recursive references and fixpoints |
+| TypeScript output | Deterministic aliases, scalar literals, unions, tuples, variadic tails, maps and fields | Whole-program declaration bundling, nominal refinements, static exactness for closed structs |
+| Validation | In-place boolean shape checks and first path-addressed diagnostic. Optional standalone module generation. | Applying defaults or filling fields in external input during validation. Use package evaluation for authored CUE data. |
+
+Canonical JSON and generated types are Cuerill interfaces. Configuration export selects defaults, omits optional fields and rejects missing required values. The release targets trusted CUE schema authors and bounded untrusted data. Runtime limits and the narrowed regex grammar apply to authored CUE input as well.

@@ -1,0 +1,62 @@
+import { analyze } from './analyze.js';
+import { fail, limits } from './ast.js';
+import { compile } from './compiler.js';
+import { emitValidator } from './emit.js';
+import { evaluate, exportJson } from './evaluate.js';
+import { parse } from './parser.js';
+import { generate } from './types.js';
+import type { Choice } from './value.js';
+
+export { CueError } from './ast.js';
+export type { CueFile, Declaration, Diagnostic, Expr, Path, Span } from './ast.js';
+export type { Validator } from './compiler.js';
+export type { Evaluation, Json } from './evaluate.js';
+export { parse } from './parser.js';
+export type { TypeOutput } from './types.js';
+
+export interface Source {
+  readonly file: string;
+  readonly text: string;
+}
+
+/** Parse and analyze one CUE file or a group of files in the same package.
+ * Hosts supply text and source names. This function performs no I/O.
+ */
+export function load(source: string | readonly Source[]) {
+  const inputs = typeof source === 'string' ? [{ file: '<input>', text: source }] : source;
+  if (inputs.length > limits.files || inputs.reduce((size, input) => size + input.text.length, 0) > limits.source) {
+    throw new RangeError('CUE package input exceeds the source limit');
+  }
+  const files = inputs.map(input => parse(input.text, input.file));
+  const program = analyze(files);
+  const select = (name?: string): Choice => {
+    if (name === undefined) return program.root;
+    const field = program.fields.get(name);
+    const value = name.startsWith('#') ? program.definitions.get(name) : field?.presence === 'regular' ? field.value : undefined;
+    if (!value) fail('reference', `Unknown CUE selection ${name}`, program.root.sources[0]!);
+    return value;
+  };
+  return {
+    /** Project concrete fields and resolve defaults. Omit optional fields. */
+    evaluate: (name?: string) => evaluate(select(name)),
+    /** Export compact JSON with UTF-16-sorted object keys. Throws CueError on failure. */
+    exportJson: (name?: string) => exportJson(select(name)),
+    /** Compile a reusable shape validator for already parsed JSON-compatible input. */
+    compile: (name: string) => compile(select(name)),
+    /** Emit a standalone ES module exporting a specialized boolean check. */
+    emitValidator: (name: string) => emitValidator(select(name)),
+    /** Generate a TypeScript alias and list the constraints left to runtime. */
+    types: (name: string) => {
+      const value = select(name);
+      if (!/^#?[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+        fail('unsupported', 'Type generation requires an identifier selection', value.sources[0]!);
+      }
+      return generate(value, name.replace(/^#/, ''));
+    },
+  };
+}
+
+/** Compile a reusable boolean validator for a named CUE definition. */
+export function compileCueValidator(source: string, definition: string): (input: unknown) => boolean {
+  return load(source).compile(definition).check;
+}

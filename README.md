@@ -1,0 +1,48 @@
+# Cuerill
+
+Cuerill embeds a bounded subset of CUE in TypeScript applications. Use one CUE source to assemble configuration, define data contracts, generate TypeScript types, and validate JSON-compatible values. The strict TypeScript runtime has zero dependencies and runs in Node.js, Bun, and browser bundles.
+
+This release candidate covers the CUE forms used in Crux's knowledge and lender-policy trial. Check the [compatibility matrix](docs/compatibility.md) before adopting it. Use official CUE as the language oracle.
+
+## Quick start
+
+```ts
+import { load } from 'cuerill';
+
+const app = load(`
+  #Service: {
+    host!: string
+    port: *8080 | (int & >=1 & <=65535)
+  }
+  service: #Service & {host: "localhost"}
+`);
+
+console.log(app.exportJson('service'));
+// {"host":"localhost","port":8080}
+
+const validate = app.compile('#Service');
+console.log(validate.check({ host: 'localhost', port: 8080 })); // true
+console.log(validate.validate({ host: 'localhost', port: 0 })); // error at ["port"]
+
+const { declaration, runtimeOnly } = app.types('#Service');
+console.log(declaration, runtimeOnly);
+```
+
+The configuration evaluator resolves defaults and emits concrete data. Compiled validators check the supplied shape in place and require concrete values for regular and required fields. They leave input identity and serialization untouched. Use `emitValidator` during your build to ship a standalone ES module for boolean checks.
+
+```sh
+bun install --frozen-lockfile
+bun run test
+CUE_BIN=/path/to/cue bun run test:oracle
+bun run build
+bun examples/service.mjs
+bun pm pack --dry-run
+```
+
+The development and CI oracle is CUE v0.17.0. Review builds use the normal npm tarball format and can be installed from the PR release artifact. Registry publication is a separate release step.
+
+- [API and host integration](docs/api.md)
+- [Language compatibility](docs/compatibility.md)
+- [Prior art and architectural decision](docs/architecture.md)
+- [Benchmark methodology and results](docs/benchmarks.md)
+- [License](LICENSE) and [attribution](NOTICE)
