@@ -32,7 +32,7 @@ class DataReader {
     }
 
     if (isNumber(input)) {
-      return this.literal(input === 0 ? 0 : input, Number.isInteger(input) ? "int" : "number");
+      return this.literal(input === 0 ? 0 : input, Number.isInteger(input) ? "int" : "float");
     }
 
     if (typeof input !== "object") {

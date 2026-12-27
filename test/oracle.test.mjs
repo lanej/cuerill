@@ -106,6 +106,12 @@ test('external data completion against official CUE export with a JSON data file
     ['{child: {port: *443 | int}, items!: [...{visible: *true | bool}]}', { items: [{}, { visible: false }] }],
     ['{items!: [1, ...int]}', { items: [1, 2] }],
     ['{items!: [1, ...int]}', { items: [1, 2.5] }],
+    ['{rate: *0.125 | (number & >=.1 & <.75)}', {}],
+    ['{rate: *0.125 | (number & >=.1 & <.75)}', { rate: 0.25 }],
+    ['{rate: *0.125 | (number & >=.1 & <.75)}', { rate: 0.75 }],
+    ['{rate!: float & >=.5 & <2.}', { rate: 1.25 }],
+    ['{rate!: float & >=.5 & <2.}', { rate: 1 }],
+    ['{rate!: 1.0}', { rate: 1 }],
     ['{values!: {[string]: {n: *2 | int}}}', { values: { first: {}, other: { n: 3 } } }],
     ['{kind: "a", a: *1 | int} | {kind: "b", b: *2 | int}', { kind: 'b' }],
     ['*{kind: "a", a: *1 | int} | {kind: "b", b: *2 | int}', {}],
@@ -258,4 +264,58 @@ test('fixed repeats and leading-zero braces agree with official RE2', () => {
       assert.equal(load(source).evaluate().ok, expected, label);
     }
   }
+});
+
+test('decimal literals and bounds agree with official CUE evaluation', () => {
+  const cases = [
+    '.5', '-.5', '1.', '01.5', '-0.0', '0.0000001', '0.00000000000000000000001',
+    '0.10 & .1', '1. & 1.0', '0.1 & 0.10000000000000002',
+    '1 & 1.0', '1 | 1.0', 'int & 1.0', 'float & 1', 'float & 1.0',
+    'number & 1.0', '>=1.0 & 1', '1.0 & <=1', '>.5 & 0.5',
+    'int & >0.5 & <1.5 & 1', 'int & >1.5 & <2.5 & 2',
+    'int & >-1.5 & < -0.5 & -1',
+    '(int & >.5 & <.75) | 3',
+    '(int & >=.5 & <=.5) | 3',
+    '(int & >.5 & <1.5) | 3',
+    '(>0.1 & <0.1) | 3',
+    '(.1 & >=.1 & <=.10)',
+    '(*.1 | number) & <0.2',
+  ];
+  for (const expr of cases) {
+    const source = 'x: ' + expr;
+    const official = reference(source);
+    const program = load(source);
+    assert.equal(program.evaluate().ok, official.status === 0, source + '\n' + official.stderr);
+    if (official.status === 0) {
+      assert.deepEqual(JSON.parse(program.exportJson()), JSON.parse(official.stdout), source);
+    }
+  }
+});
+
+test('decimal validators agree with CUE at numeric boundary values', () => {
+  for (const constraint of ['>=.1 & <.75', '>-1.5 & <=.5', 'int & >.5 & <2.5', 'float & >=.5', '1.0', '0.10']) {
+    const schema = '#N: ' + constraint;
+    const validator = load(schema).compile('#N');
+    for (const input of [-1.5, -1, -0.5, 0, 0.09999999999999999, 0.1, 0.10000000000000002, 0.5, 0.75, 1, 1.25, 2, 2.5]) {
+      const source = schema + '\nx: #N & ' + JSON.stringify(input);
+      const expected = reference(source).status === 0;
+      assert.equal(validator.check(input), expected, source);
+      assert.equal(validator.validate(input).ok, expected, source);
+    }
+  }
+});
+
+test('decimals beyond the supported round-trip boundary fail explicitly', () => {
+  const outside = ['0.10000000000000001', '9007199254740991.1', '9007199254740992.0', '0.' + '0'.repeat(400) + '1'];
+  for (const decimal of outside) {
+    const source = 'x: ' + decimal;
+    assert.equal(reference(source).status, 0, source);
+    assert.throws(() => load(source), error => error instanceof CueError && error.diagnostic.code === 'unsupported', source);
+  }
+  assert.throws(() => load('x: 0.' + '0'.repeat(512) + '1'), error =>
+    error instanceof CueError && error.diagnostic.code === 'limit');
+  assert.notEqual(reference('x: <-.5').status, 0);
+  assert.throws(() => load('x: <-.5'), CueError);
+  assert.throws(() => load('x: 1.25e1'), error =>
+    error instanceof CueError && error.diagnostic.code === 'unsupported');
 });
