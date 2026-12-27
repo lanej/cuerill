@@ -26,6 +26,7 @@ export function compileRegex(pattern: string, span: Span): RegexConstraint {
   const anchored = pattern.startsWith("^") && pattern.endsWith("$");
   const body = anchored ? pattern.slice(1, -1) : pattern;
   let asciiOnly = anchored;
+  let jsPattern = pattern;
   if (pattern.length > 512) {
     fail("limit", "CUE regex exceeds 512 code units", span);
   }
@@ -34,6 +35,7 @@ export function compileRegex(pattern: string, span: Span): RegexConstraint {
     let offset = 0;
     let variable = 0;
     let count = 0;
+    let jsBody = "";
     while (offset < body.length) {
       term.lastIndex = offset;
       const match = term.exec(body);
@@ -41,21 +43,31 @@ export function compileRegex(pattern: string, span: Span): RegexConstraint {
         fail("unsupported", "Unsupported RE2 expression", span);
       }
 
-      asciiOnly &&= asciiAtom(present(match[1]));
+      const token = present(match[1]);
+      const suffix = match[2];
+      asciiOnly &&= asciiAtom(token);
       offset = term.lastIndex;
       count++;
-      if (match[2] !== undefined && !match[2].startsWith("{")) {
-        variable++;
+      // RE2 reads a multi-digit count beginning with zero as literal braces.
+      if (suffix?.startsWith("{0") === true && suffix.length > 3) {
+        jsBody += token + "\\{" + suffix.slice(1, -1) + "\\}";
+      } else {
+        jsBody += match[0];
+        if (suffix !== undefined && !suffix.startsWith("{")) {
+          variable++;
+        }
       }
     }
     if (variable > 1 || (!anchored && (variable > 0 || count > 1))) {
       fail("unsupported", "Regular expression is outside the bounded RE2 subset", span);
     }
+
+    jsPattern = anchored ? "^" + jsBody + "$" : jsBody;
   }
 
   try {
     // With multiline mode disabled, RE2 and JavaScript anchor $ to the end of input.
-    const translated = pattern.replace(
+    const translated = jsPattern.replace(
       /\\(x\{([0-9A-Fa-f]+)\}|.)/gu,
       (raw: string, _escape: string, cp: string | undefined) => (cp !== undefined ? "\\u{" + cp + "}" : raw),
     );

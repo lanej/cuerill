@@ -233,3 +233,29 @@ test('definition-qualified references do not read the narrowed instance', () => 
   assert.throws(() => load(source), error =>
     error instanceof CueError && error.diagnostic.code === 'unsupported');
 });
+
+test('fixed repeats and leading-zero braces agree with official RE2', () => {
+  const cases = [
+    ['^[a-z]{001}$', ['a{001}', 'a', '']],
+    ['^[a-z]{000}$', ['a{000}', 'a', '']],
+    ['^a{0}$', ['', 'a', 'a{0}']],
+    ['^a{12}$', ['a'.repeat(12), 'a{12}', 'a']],
+    ['a{01}', ['prefix a{01} suffix', 'prefix a suffix']],
+    ['^a{01}b{2}$', ['a{01}bb', 'abb', 'a{01}b{2}']],
+    ['^[a{001}]$', ['a', '{', '0', '}', 'a{001}']],
+    [String.raw`^a\{001\}$`, ['a{001}', 'a']],
+    [String.raw`^\x{001}$`, ['\u0001', 'x{001}']],
+  ];
+  for (const [pattern, inputs] of cases) {
+    const schema = '#Text: =~' + JSON.stringify(pattern);
+    const validator = load(schema).compile('#Text');
+    for (const input of inputs) {
+      const source = schema + '\nvalue: #Text & ' + JSON.stringify(input);
+      const official = reference(source);
+      const expected = official.status === 0;
+      const label = pattern + ' with ' + JSON.stringify(input);
+      assert.equal(validator.check(input), expected, label);
+      assert.equal(load(source).evaluate().ok, expected, label);
+    }
+  }
+});
