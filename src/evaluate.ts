@@ -45,29 +45,24 @@ class Exporter {
       throw issue("conflict", "Incompatible CUE constraints", path, value.sources);
     }
 
-    if (value.unresolvedDefaults === true && value.branches.length > 1) {
+    if (value.branches.length > 1 && (value.unresolvedDefaults === true || value.patternDefaults === "ambiguous")) {
+      const first = present(value.branches[0]);
+      if (
+        first.kind === "scalar" &&
+        "literal" in first &&
+        value.branches.every((branch) => this.sameAtom(first, branch, path))
+      ) {
+        return this.fromAtom(first, path);
+      }
+
       throw issue(
         "unsupported",
-        "Nested defaults on the right of an unresolved conjunction require branch-local evaluation",
+        value.unresolvedDefaults === true
+          ? "Nested defaults on the right of an unresolved conjunction require branch-local evaluation"
+          : "Pattern defaults across unresolved alternatives require branch-local evaluation",
         path,
         value.sources,
       );
-    }
-
-    if (value.patternDefaults === "ambiguous" && value.branches.length > 1) {
-      const first = present(value.branches[0]);
-      if (
-        first.kind !== "scalar" ||
-        !("literal" in first) ||
-        !value.branches.every((branch) => this.sameAtom(first, branch, path))
-      ) {
-        throw issue(
-          "unsupported",
-          "Pattern defaults across unresolved alternatives require branch-local evaluation",
-          path,
-          value.sources,
-        );
-      }
     }
 
     const candidates = value.defaults && value.defaults.length > 0 ? value.defaults : value.branches;

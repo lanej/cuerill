@@ -973,3 +973,16 @@ test('comprehension clauses retain source locations and share the analysis budge
   assert.throws(() => load(`xs: [${items}]\nout: [for a in xs for b in xs for c in xs {a+b+c}]`), (error) =>
     error instanceof CueError && error.diagnostic.code === 'limit');
 });
+
+test('struct comprehensions expose their declarations and bound expansion work', () => {
+  const source = 'x: {if true {value: 1}}';
+  const declaration = parse(source, 'generated.cue').declarations[0].value.declarations[0];
+  assert.equal(declaration.kind, 'comprehension');
+  assert.equal(declaration.span.file, 'generated.cue');
+  assert.equal(source.slice(declaration.span.start, declaration.span.end), 'if true {value: 1}');
+  assert.equal(declaration.body.declarations[0].name, 'value');
+
+  const items = Array(100).fill('1').join(',');
+  assert.throws(() => load(`xs: [${items}]\nx: {for a in xs for b in xs for c in xs {value: a+b+c}}`),
+    (error) => error instanceof CueError && error.diagnostic.code === 'limit');
+});

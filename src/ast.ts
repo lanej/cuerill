@@ -53,12 +53,13 @@ export type ComprehensionClause = Located &
     | { readonly kind: "let"; readonly name: string; readonly value: Expr }
   );
 
-export interface ListComprehension extends Located {
+export interface Comprehension extends Located {
   readonly kind: "comprehension";
   readonly clauses: readonly ComprehensionClause[];
   readonly body: Expr;
 }
 
+export type ListComprehension = Comprehension;
 export type ListItem = Expr | ListComprehension;
 
 export type Expr = Located &
@@ -100,6 +101,7 @@ export type LabelPattern = Located &
 
 export type Declaration = Located &
   (
+    | Comprehension
     | {
         readonly kind: "field";
         readonly name: string;
