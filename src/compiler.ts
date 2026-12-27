@@ -1,8 +1,10 @@
 // See NOTICE for attribution.
 import { fail, limits, wellFormed, present } from "./ast.js";
 import type { Diagnostic, Path } from "./ast.js";
-import { acceptsScalar, isNumber, testLabel } from "./value.js";
-import type { Atom, Choice, Constraint, LabelMatcher, Struct } from "./value.js";
+import { labelSteps, testLabel } from "./label.js";
+import type { LabelMatcher } from "./label.js";
+import { acceptsScalar, isNumber } from "./value.js";
+import type { Atom, Choice, Constraint, Struct } from "./value.js";
 
 interface Fuel {
   remaining: number;
@@ -47,6 +49,10 @@ function string(input: string, fuel: Fuel): boolean {
 
 // Both validation paths count each label test, including tests of an empty key.
 function labelMatch(matcher: LabelMatcher, key: string, fuel: Fuel, level: number): boolean | undefined {
+  const extra = labelSteps(matcher) - 1;
+  fuel.remaining -= extra;
+  fuel.text -= key.length * extra;
+
   return spend(fuel, level) && spendText(key, fuel) ? testLabel(matcher, key) : undefined;
 }
 

@@ -802,8 +802,8 @@ test('selective label patterns retain known TypeScript fields and report dynamic
 
 test('selective label matching rejects unsupported syntax and charges key work', () => {
   for (const source of [
-    '#D: {[string & =~"^x"]: int}',
-    '#D: {[!~"^x"]: int}',
+    '#D: {[string & <"m"]: int}',
+    '#D: {[*"x" | "z"]: int}',
     '#D: {[=~"x+$"]: int}',
     '#D: {[=~"(x|z)"]: int}',
   ]) {
@@ -818,4 +818,16 @@ test('selective label matching rejects unsupported syntax and charges key work',
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'limit');
   assert.equal(program.complete('data', expensive).error.code, 'limit');
+});
+
+test('compound label predicates bound syntax, external completion, and both validator paths', () => {
+  const input = { ['x'.repeat(300_000)]: 1 };
+  const union = (count) => Array.from({ length: count }, (_, i) => '!= "x' + i + '"').join(' & ');
+  const source = 'data: { [' + union(41) + ']: int }';
+  const program = load(source);
+  const shape = program.compile('data');
+  assert.equal(shape.check(input), false);
+  assert.equal(shape.validate(input).error.code, 'limit');
+  assert.equal(program.complete('data', input).error.code, 'limit');
+  assert.throws(() => load('data: { [' + union(65) + ']: int }'), (error) => error.diagnostic?.code === 'limit');
 });

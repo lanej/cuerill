@@ -1,5 +1,7 @@
 import { fail, limits, present } from "./ast.js";
 import type { Bound, Presence, Scalar, Span } from "./ast.js";
+import { labelSteps, testLabel } from "./label.js";
+import type { LabelMatcher } from "./label.js";
 import type { RegexConstraint } from "./regex.js";
 
 interface Located {
@@ -45,10 +47,6 @@ export interface FieldValue {
   readonly value: Choice;
   readonly references?: readonly SiblingReference[];
 }
-
-export type LabelMatcher =
-  | { readonly kind: "literal"; readonly text: string }
-  | { readonly kind: "regex"; readonly expression: RegExp };
 
 export interface LabelRule {
   readonly matcher: LabelMatcher;
@@ -257,20 +255,8 @@ export function withPresence(a: Presence, b: Presence): Presence {
   return "optional";
 }
 
-export function testLabel(matcher: LabelMatcher, key: string): boolean {
-  return matcher.kind === "literal" ? key === matcher.text : matcher.expression.test(key);
-}
-
-export function escapePatternLiteral(text: string): string {
-  return text.replace(/[.*+?^$${}|[\]\\]/gu, "\\$&");
-}
-
-export function labelPatternSource(matcher: LabelMatcher): string {
-  return matcher.kind === "regex" ? matcher.expression.source : "^" + escapePatternLiteral(matcher.text) + "$";
-}
-
 function matchesLabel(matcher: LabelMatcher, key: string, budget: Budget, span: Span): boolean {
-  budget.consume(span, 1 + Math.ceil(key.length / 32));
+  budget.consume(span, labelSteps(matcher) * (1 + Math.ceil(key.length / 32)));
 
   return testLabel(matcher, key);
 }
