@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { load } from 'cuerill';
 
@@ -86,4 +88,45 @@ test('nested right-hand defaults fail closed in configuration export', () => {
   assert.equal(result.error.code, 'unsupported');
   assert.equal(program.compile('x').check(2), true);
   assert.equal(program.compile('x').check(3), true);
+});
+
+test('external data completion against official CUE export with a JSON data file', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'cuerill-oracle-complete-'));
+  const schemaPath = join(directory, 'schema.cue');
+  const dataPath = join(directory, 'input.json');
+  const cases = [
+    ['{host!: string, port: *8080 | int}', { host: 'localhost' }],
+    ['{host!: string, port: *8080 | int}', { host: 'localhost', port: 3000 }],
+    ['{host!: string, port: *8080 | int}', { port: 3000 }],
+    ['{host!: string, port: *8080 | int}', { host: 'localhost', port: '3000' }],
+    ['{port!: *8080 | int}', {}],
+    ['{port?: *8080 | int}', {}],
+    ['{port?: *8080 | int}', { port: 4000 }],
+    ['{host!: string, port: *8080 | int}', { host: 'localhost', extra: 1 }],
+    ['{child: {port: *443 | int}, items!: [...{visible: *true | bool}]}', { items: [{}, { visible: false }] }],
+    ['{items!: [1, ...int]}', { items: [1, 2] }],
+    ['{items!: [1, ...int]}', { items: [1, 2.5] }],
+    ['{values!: {[string]: {n: *2 | int}}}', { values: { first: {}, other: { n: 3 } } }],
+    ['{kind: "a", a: *1 | int} | {kind: "b", b: *2 | int}', { kind: 'b' }],
+    ['*{kind: "a", a: *1 | int} | {kind: "b", b: *2 | int}', {}],
+    ['{kind: "a", a: *1 | int} | {kind: "b", b: *2 | int}', {}],
+    ['{zero: *5 | int, flag: *true | bool, empty: *"x" | string, nullable: *"x" | null, fraction!: number}', {
+      zero: 0, flag: false, empty: '', nullable: null, fraction: 2.5,
+    }],
+  ];
+  try {
+    for (const [definition, input] of cases) {
+      const source = '#Config: ' + definition;
+      const json = JSON.stringify(input);
+      writeFileSync(schemaPath, source);
+      writeFileSync(dataPath, json);
+      const official = reference(undefined, ['export', '-d', '#Config', schemaPath, dataPath]);
+      const result = load([{ file: 'schema.cue', text: source }]).complete('#Config', input);
+      const label = source + '\n' + json + '\n' + official.stderr;
+      assert.equal(result.ok, official.status === 0, label + JSON.stringify(result));
+      if (result.ok) assert.deepEqual(JSON.parse(JSON.stringify(result.value)), JSON.parse(official.stdout), label);
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });

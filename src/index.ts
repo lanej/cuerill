@@ -1,5 +1,6 @@
 import { analyze } from "./analyze.js";
 import { fail, limits, present } from "./ast.js";
+import { complete } from "./complete.js";
 import { compile } from "./compiler.js";
 import { evaluate, exportJson } from "./evaluate.js";
 import { parse } from "./parser.js";
@@ -54,6 +55,8 @@ export function load(source: string | readonly Source[]) {
     exportJson: (name?: string) => exportJson(select(name)),
     /** Compile a reusable shape validator for already parsed JSON-compatible input. */
     compile: (name: string) => compile(select(name)),
+    /** Unify external JSON-compatible data with a named schema and return a concrete value. */
+    complete: (name: string, input: unknown) => complete(select(name), input),
     /** Generate a TypeScript alias and list the constraints left to runtime. */
     types: (name: string) => {
       const value = select(name);

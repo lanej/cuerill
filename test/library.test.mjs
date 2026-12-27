@@ -266,3 +266,59 @@ const invalidExtension: Cue_Map = { id: 1, extension: "bad" };
   const diagnostics = ts.getPreEmitDiagnostics(ts.createProgram([file], options, host));
   assert.deepEqual(diagnostics.map(d => ts.flattenDiagnosticMessageText(d.messageText, '\n')), []);
 });
+
+test('completing external data leaves the source and reusable schema intact', () => {
+  const app = load('config: {nested: {mode: *"auto" | string}}');
+  const data = Object.freeze(JSON.parse('{"nested":{},"__proto__":{"safe":true}}'));
+  Object.freeze(data.nested);
+  const first = app.complete('config', data);
+  assert.equal(first.ok, true);
+  assert.equal(Object.getPrototypeOf(first.value), null);
+  assert.equal(first.value.__proto__.safe, true);
+  assert.equal(first.value.nested.mode, 'auto');
+  assert.deepEqual(data.nested, {});
+  first.value.nested.mode = 'changed';
+  assert.equal(app.complete('config', data).value.nested.mode, 'auto');
+  assert.equal(app.compile('config').check(data), false);
+  assert.equal(app.complete('config', { nested: { mode: 'manual' } }).value.nested.mode, 'manual');
+  assert.throws(() => app.complete('missing', data), CueError);
+
+  const required = load('#Config: {name!: string, port: *8080 | int}');
+  const missing = required.complete('#Config', {});
+  assert.equal(missing.error.code, 'required');
+  assert.deepEqual(missing.error.path, ['name']);
+  const conflict = required.complete('#Config', { name: 1 });
+  assert.equal(conflict.error.code, 'conflict');
+  assert.deepEqual(conflict.error.sources.map(source => source.file), ['<input>', '<data>']);
+});
+
+test('completion rejects non-JSON data and bounds traversal without invoking accessors', () => {
+  const app = load('#Config: _');
+  const getter = {
+    get value() { throw new Error('completion invoked an accessor'); },
+  };
+  const cyclic = {};
+  cyclic.self = cyclic;
+  const shared = { value: 1 };
+  assert.equal(app.complete('#Config', { left: shared, right: shared }).ok, true);
+  let deep = {};
+  for (let i = 0; i <= 96; i++) deep = { next: deep };
+  for (const [input, code, path] of [
+    [getter, 'type', ['value']],
+    [cyclic, 'cycle', ['self']],
+    [{ x: [,,] }, 'type', ['x', 0]],
+    [{ x: Infinity }, 'type', ['x']],
+    [{ x: 9007199254740992 }, 'type', ['x']],
+    [{ x: undefined }, 'type', ['x']],
+    [{ x: new Date() }, 'type', ['x']],
+    [{ x: '\ud800' }, 'type', ['x']],
+    [{ ['x'.repeat(600_000)]: 'x'.repeat(600_000) }, 'limit', null],
+    [{ x: Array(250_000).fill(0) }, 'limit', null],
+    [deep, 'limit', null],
+  ]) {
+    const result = app.complete('#Config', input);
+    assert.equal(result.ok, false, code);
+    assert.equal(result.error.code, code);
+    if (path) assert.deepEqual(result.error.path, path);
+  }
+});
