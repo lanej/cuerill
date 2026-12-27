@@ -8,8 +8,10 @@
 | `program.exportJson(name?)` | Returns compact JSON sorted by UTF-16 key order, including integer-like property names. Conflicts and incomplete output throw `CueError`. Numeric serialization uses the JavaScript representation. |
 | `program.compile(name)` | Specializes the semantic model into reusable closures. `check(input)` returns a boolean. `validate(input)` returns the first failure with an input path and contributing CUE spans. Reuse the compiled result across records. |
 | `program.complete(name, input)` | Unifies a named schema with a plain JSON-compatible JavaScript value and returns an evaluation result. A successful result contains a new concrete value with applicable defaults resolved. The input is left intact. |
-| `program.types(name)` | Returns a deterministic `Cue_Name` alias and `runtimeOnly` list. Save the declaration as TypeScript or in a declaration file. The alias describes data accepted by the shape validator and leaves numeric refinements, exact keys, defaults and regexes to runtime. |
+| `program.types(nameOrNames, options?)` | Returns one or more deterministic aliases and a combined `runtimeOnly` list. Pass a selection name or a nonempty list of names with distinct generated aliases. Save the declaration as TypeScript or in a declaration file. The alias describes data accepted by the shape validator and leaves numeric refinements, exact keys, defaults and regexes to runtime. |
 | `compileCueValidator(text, name)` | Shortcut for `load(text).compile(name).check`. |
+
+Pass `{ normalizeUnions: true }` to make properties accessible across unions of closed structs without pattern fields. A variant that forbids a property found on another variant receives an optional `never` property. Enable TypeScript's `exactOptionalPropertyTypes` to reject a forbidden property explicitly set to `undefined`. Open structs and pattern maps keep their existing projection. Inherited TypeScript `Object` members such as `constructor` retain their usual projection on other variants. This option affects declaration generation only.
 
 ## Data and trust boundaries
 

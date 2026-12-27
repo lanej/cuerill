@@ -6,6 +6,7 @@ import { resolveDeferred } from "./deferred.js";
 import { evaluate, exportJson } from "./evaluate.js";
 import { parse } from "./parser.js";
 import { generate } from "./types.js";
+import type { TypeOptions } from "./types.js";
 import type { Choice } from "./value.js";
 
 export { CueError } from "./ast.js";
@@ -13,7 +14,7 @@ export type { CueFile, Declaration, Diagnostic, Expr, FieldSelector, Path, Span 
 export type { Validator } from "./compiler.js";
 export type { Evaluation, Json } from "./evaluate.js";
 export { parse } from "./parser.js";
-export type { TypeOutput } from "./types.js";
+export type { TypeOptions, TypeOutput } from "./types.js";
 
 export interface Source {
   readonly file: string;
@@ -60,14 +61,22 @@ export function load(source: string | readonly Source[]) {
     compile: (name: string) => compile(compileTime(select(name))),
     /** Unify external JSON-compatible data with a named schema and return a concrete value. */
     complete: (name: string, input: unknown) => complete(select(name), input, program.deferred),
-    /** Generate a TypeScript alias and list the constraints left to runtime. */
-    types: (name: string) => {
-      const value = select(name);
-      if (!/^#?[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
-        fail("unsupported", "Type generation requires an identifier selection", present(value.sources[0]));
+    /** Generate TypeScript declarations and list constraints left to runtime. */
+    types: (nameOrNames: string | readonly string[], options?: TypeOptions) => {
+      const names = typeof nameOrNames === "string" ? [nameOrNames] : nameOrNames;
+      if (names.length === 0 || names.length > limits.alternatives) {
+        fail("limit", "Expected a nonempty list of at most 128 type selections", present(program.root.sources[0]));
       }
 
-      return generate(compileTime(value), name.replace(/^#/, ""));
+      const selections = names.map((name) => {
+        const value = select(name);
+        if (!/^#?[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+          fail("unsupported", "Type generation requires an identifier selection", present(value.sources[0]));
+        }
+
+        return { name: name.replace(/^#/, ""), span: present(value.sources[0]), prepare: () => compileTime(value) };
+      });
+      return generate(selections, options);
     },
   };
 }
