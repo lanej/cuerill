@@ -406,3 +406,25 @@ test('decimal syntax retains float kind, even when its JS value is integral', ()
   assert.match(types.declaration, /"fixed": 1/);
   assert.deepEqual(types.runtimeOnly, ['CUE float kind', 'exact object keys', 'numeric bounds']);
 });
+
+test('numeric bases and multipliers preserve source spans, integer kind, and resource limits', () => {
+  const text = 'mask: -0x_Ff\ncapacity: 1.125Ki\nthreshold: >=.0009765625Ki';
+  const ast = parse(text, 'numbers.cue');
+  const mask = ast.declarations[0].value;
+  const capacity = ast.declarations[1].value;
+  const threshold = ast.declarations[2].value;
+  assert.equal(mask.value, -255);
+  assert.equal(capacity.value, 1152);
+  assert.equal(mask.decimal, undefined);
+  assert.equal(capacity.decimal, undefined);
+  assert.equal(threshold.value, 1);
+  assert.equal(text.slice(mask.span.start, mask.span.end), '-0x_Ff');
+  assert.equal(text.slice(capacity.span.start, capacity.span.end), '1.125Ki');
+
+  for (const form of ['0x' + '0'.repeat(512), '0.' + '0'.repeat(512) + 'Ki']) {
+    assert.throws(() => parse('x: ' + form), error =>
+      error instanceof CueError && error.diagnostic.code === 'limit');
+  }
+  assert.throws(() => parse('x: 9.007199254740992P'), error =>
+    error instanceof CueError && error.diagnostic.code === 'unsupported');
+});

@@ -348,3 +348,86 @@ test('base-10 exponents and digit separators agree with official CUE', () => {
     assert.throws(() => load(source), error => error instanceof CueError && error.diagnostic.code === 'unsupported', source);
   }
 });
+
+test('base-prefixed and scaled integer literals agree with official CUE', () => {
+  const forms = [
+    '0xBad_Face', '-0X_Ff', '0b_0101_0001', '0o_0755', '-0b_1', '-0o755', '0x0', '-0x0',
+    '0x1f_ffff_ffff_ffff', '-0x1f_ffff_ffff_ffff', '0o' + Number.MAX_SAFE_INTEGER.toString(8),
+    '0b' + Number.MAX_SAFE_INTEGER.toString(2), '0x1e', '0x1E',
+    '0K', '-0Ki', '1K', '1Mi', '1G', '1Ti', '1P', '1Pi', '1_0Ki',
+    '-1.5Ki', '00.1K', '01.K', '1._2K', '.1K', '.0009765625Ki',
+    '9.007199254740991P', '7.99999999999999911182158029987476766109466552734375Pi',
+    '0.00000000000000088817841970012523233890533447265625Pi',
+  ];
+  for (const value of [1, 2, 7, 15, 32, 64, 95, 255, 1024, 90_071, 2 ** 32 + 15]) {
+    for (const [base, prefix] of [[2, '0b'], [8, '0o'], [16, '0x']]) {
+      const digits = value.toString(base).split('').join('_');
+      forms.push(prefix + digits, '-' + prefix + digits);
+    }
+  }
+
+  const source = 'values: [' + forms.join(', ') + ']';
+  const expected = reference(source);
+  assert.equal(expected.status, 0, expected.stderr);
+  assert.deepEqual(JSON.parse(load(source).exportJson()), JSON.parse(expected.stdout));
+
+  for (const expression of [
+    'int & 1.5Ki', 'float & 1.5Ki', 'float & 0x1e', '0b10 & 2.0',
+    '>=1.5Ki & 1536.0', '>=1.5Ki & 1535.9999', 'int & > -0o_10 & -7', '*0x10 | int',
+  ]) {
+    const authored = 'x: ' + expression;
+    const oracle = reference(authored);
+    const program = load(authored);
+    assert.equal(program.evaluate().ok, oracle.status === 0, authored);
+    if (oracle.status === 0) assert.deepEqual(JSON.parse(program.exportJson()), JSON.parse(oracle.stdout), authored);
+  }
+});
+
+test('malformed bases and multipliers fail explicitly, including precision loss', () => {
+  for (const form of [
+    '0b2', '0b10_2', '0o8', '0O1', '0B1', '0x', '0b_', '0x__1', '0xF_', '0x_F__F', '0xFG',
+    '00K', '0_1K', '1_K', '1__0K', '.1_K', '1e2K', '1Ki2', '0x1Ki', '1k', '1KI', '1Ei',
+    '1.3Ki', '-1.3Ki', '.0001K',
+  ]) {
+    const source = 'x: ' + form;
+    assert.notEqual(reference(source).status, 0, source);
+    assert.throws(() => load(source), CueError, source);
+  }
+
+  // Official CUE accepts the extended range and can round the product at 34 significant digits.
+  for (const form of ['0x20_0000_0000_0000', '-0x20000000000000', '9.007199254740992P',
+    '0.0009765625000000000000000000000000001Ki']) {
+    const source = 'x: ' + form;
+    assert.equal(reference(source).status, 0, source);
+    assert.throws(() => load(source), error =>
+      error instanceof CueError && error.diagnostic.code === 'unsupported', source);
+  }
+});
+
+test('base-prefixed and scaled bounds agree across compilation and completion', () => {
+  const schema = '#Config: {size!: int & >=0x_FF & <=2Ki, offset!: int & > -0o_10, bucket: *0.5Ki | int}';
+  const program = load(schema);
+  const validator = program.compile('#Config');
+  for (const input of [
+    { size: 255, offset: -7 },
+    { size: 2048, offset: 0, bucket: 3 },
+    { size: 254, offset: -7, bucket: 1 },
+    { size: 2049, offset: -7, bucket: 1 },
+    { size: 1024, offset: -8, bucket: 1 },
+    { size: 255.5, offset: 0, bucket: 1 },
+  ]) {
+    const data = JSON.stringify(input);
+    const oracle = reference(schema + '\nx: #Config & ' + data, ['export', '-e', 'x', '-']);
+    const completed = program.complete('#Config', input);
+    assert.equal(completed.ok, oracle.status === 0, data);
+    if (completed.ok) {
+      const value = JSON.parse(JSON.stringify(completed.value));
+      assert.deepEqual(value, JSON.parse(oracle.stdout), data);
+      assert.equal(validator.check(value), true, data);
+      assert.equal(validator.validate(value).ok, true, data);
+    } else {
+      assert.equal(validator.check(input), false, data);
+      assert.equal(validator.validate(input).ok, false, data);
+    }
+  }
+});
