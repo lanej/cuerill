@@ -2956,3 +2956,107 @@ test('folds requiring additional materialization remain explicit across aliases 
     assert.deepEqual(JSON.parse(load(source).exportJson('x')), JSON.parse(official.stdout), source);
   }
 });
+
+test('native strings calls agree with CUE for Unicode, counting, splitting and replacement', () => {
+  const cases = [
+    's.Contains("é🙂", "🙂")', 's.HasPrefix("abc","z")', String.raw`s.HasSuffix("a\n", "a")`,
+    's.MinRunes("é🙂",2)', 's.MinRunes("é🙂",3)', 's.MaxRunes("é",1)', 's.MaxRunes("🙂",1)',
+    's.MaxRunes("",-1)', 's.MinRunes("",-1)', 's.MinRunes("abc",2.0) | 7',
+    's.TrimPrefix("aba","a")', 's.TrimSuffix("aba","a")',
+    's.TrimSpace("\\u0085 x \\ufeff")', 's.TrimSpace("\\u1680 x \\u2000 \\u3000")',
+    's.Runes("é🙂")', 's.Runes("")', 's.Split("é🙂","")', 's.Split("", "")',
+    's.Split("a,b,", ",")', 's.Split("x||y||","||")[1]',
+    's.Join(["a","b"], "|")', 's.Join(["a",...string], "|")', 's.Join([*"a"|"b"], "|")', 's.Join([string], "|") | 9',
+    's.Join(and([["a","b"]]),"-") | 9', 's.Join([and(["a"])],"-")', 's.TrimSpace(and([" a "]))',
+    's.Count("é🙂","")', 's.Count("aaa","aa")', 's.Index("é🙂a","a")', 's.LastIndex("é🙂é","é")',
+    's.Index("é🙂","x")', 's.LastIndex("é🙂","")', 's.Index("é🙂","")',
+    's.Replace("é🙂","","-",-1)', 's.Replace("é🙂","","-",2)', 's.Replace("aaa","a","xy",2)',
+    's.Replace("aaa","a","xy",0)', 's.Repeat("xxx",2)', 's.Repeat("xxx",-1) | 42',
+    's.HasPrefix(*"abc"|"xyz","a")', 's.Contains("abc"|"axy","a") | 42',
+    's.Contains(and(["abc"]),"a")', 's["Contains"]("abc","a")', 's."HasPrefix"("abc","a")',
+    '*(s.MinRunes(3) & s.MaxRunes(2)) | 11',
+  ];
+  for (const expression of cases) {
+    const source = 'import s "strings"\nx: ' + expression;
+    const official = reference(source, ['export', '-e', 'x', '-']);
+    const result = load(source).evaluate('x');
+    assert.equal(result.ok, official.status === 0, source + '\n' + official.stderr);
+    if (result.ok) assert.deepEqual(JSON.parse(JSON.stringify(result.value)), JSON.parse(official.stdout), source);
+  }
+});
+
+test('strings validators preserve defaults and agree with CUE across completion and schema projections', async () => {
+  const schema = String.raw`
+import s "strings"
+#Record: {
+  label!: s.HasPrefix("🙂") & s.HasSuffix("z") & s.MinRunes(3) & s.MaxRunes(5)
+  tag: *"pre.a+end" | (s.Contains(".a+") & s.HasSuffix("end"))
+  anchored?: s.HasPrefix("x") & =~"^x[a-z]+$"
+}
+#Impossible: s.MinRunes(4) & s.MaxRunes(2)
+`;
+  const program = load([{ file: 'strings.cue', text: schema }]);
+  const { check, validate } = program.compile('#Record');
+  const { default: Ajv2020 } = await import('ajv/dist/2020.js');
+  const ajv = new Ajv2020({ strict: true, ownProperties: true });
+  const projected = ajv.compile(program.jsonSchema('#Record'));
+  const inputs = [
+    { label: '🙂éz' }, { label: '🙂éz' }, { label: '🙂🙂🙂🙂z' },
+    { label: '🙂🙂🙂🙂🙂z' }, { label: '🙂z' }, { label: '🙂éz\n' },
+    { label: 'é🙂z' }, { label: '🙂éz', tag: 'a+end' }, { label: '🙂éz', tag: 'x.a+end' },
+    { label: '🙂éz', tag: 'x.a+end\n' }, { label: '🙂éz', anchored: 'xyz' },
+    { label: '🙂éz', anchored: 'x1' }, { label: 42 },
+  ];
+  const directory = mkdtempSync(join(tmpdir(), 'cuerill-strings-oracle-'));
+  const schemaPath = join(directory, 'schema.cue');
+  const dataPath = join(directory, 'input.json');
+  try {
+    writeFileSync(schemaPath, schema);
+    for (const input of inputs) {
+      writeFileSync(dataPath, JSON.stringify(input));
+      const official = reference(undefined, ['export', '-d', '#Record', schemaPath, dataPath]);
+      const label = JSON.stringify(input) + '\n' + official.stderr;
+      const result = program.complete('#Record', input);
+      assert.equal(result.ok, official.status === 0, label);
+      const completed = { tag: 'pre.a+end', ...input };
+      assert.equal(check(completed), official.status === 0, label);
+      assert.equal(projected(completed), official.status === 0, label);
+      if (result.ok) assert.deepEqual(JSON.parse(JSON.stringify(result.value)), JSON.parse(official.stdout), label);
+    }
+
+    const bad = validate({ label: '🙂z', tag: 'pre.a+end' });
+    assert.equal(bad.ok, false);
+    assert.deepEqual(bad.error.path, ['label']);
+    assert.ok(bad.error.sources.some(({ file, line }) => file === 'strings.cue' && line === 4));
+    assert.match(program.types('#Record').declaration, /"label": string/);
+    assert.ok(program.types('#Record').runtimeOnly.includes('string rune bounds'));
+    assert.ok(program.types('#Record').runtimeOnly.includes('string content constraints'));
+    assert.equal(ajv.compile(program.jsonSchema('#Impossible'))('abc'), false);
+    assert.equal(program.compile('#Impossible').check('abc'), false);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('strings alias visibility agrees with CUE across files', () => {
+  const main = 'package root\nimport s "strings"\nx: s.TrimSpace("  a  ")';
+  const directory = mkdtempSync(join(tmpdir(), 'cuerill-strings-scope-'));
+  const first = join(directory, 'first.cue');
+  const second = join(directory, 'second.cue');
+  try {
+    writeFileSync(first, main);
+    for (const [side, expected] of [
+      ['package root\ns: {data: 7}\ny: s.data', true],
+      ['package root\ny: s.Contains("a","a")', false],
+    ]) {
+      writeFileSync(second, side);
+      const official = reference(undefined, ['export', first, second]);
+      assert.equal(official.status === 0, expected, official.stderr);
+      const files = [{ file: 'first.cue', text: main }, { file: 'second.cue', text: side }];
+      if (expected) assert.deepEqual(JSON.parse(load(files).exportJson()), JSON.parse(official.stdout));
+      else assert.throws(() => load(files), (error) => error instanceof CueError && error.diagnostic.code === 'reference');
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

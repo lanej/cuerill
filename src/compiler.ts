@@ -3,6 +3,7 @@ import { fail, limits, wellFormed, present } from "./ast.js";
 import type { Diagnostic, Path } from "./ast.js";
 import { labelSteps, testLabel } from "./label.js";
 import type { LabelMatcher } from "./label.js";
+import { stringTestsWork } from "./string-tests.js";
 import { acceptsScalar, isNumber } from "./value.js";
 import type { Atom, Choice, Constraint, Struct } from "./value.js";
 
@@ -92,10 +93,21 @@ function matchScalar(atom: Constraint): Check {
   }
 
   if (atom.type === "string") {
-    const { literal, regex } = atom;
+    const { literal, regex, stringTests } = atom;
     if (typeof literal === "string") {
       // Analysis already checked a concrete literal against its refinements.
       return (input, fuel) => typeof input === "string" && spendText(input, fuel) && input === literal;
+    }
+
+    if (stringTests) {
+      return (input, fuel) => {
+        if (typeof input !== "string" || !string(input, fuel)) {
+          return false;
+        }
+
+        fuel.remaining -= stringTestsWork(input, stringTests);
+        return fuel.remaining >= 0 && acceptsScalar(input, atom);
+      };
     }
 
     const first = regex?.[0];
@@ -307,7 +319,11 @@ class Compiler {
               return failure(path, "limit", "Validation work limit exceeded");
             }
 
-            return matches(input, fuel, path.length) ? undefined : failure(path);
+            if (matches(input, fuel, path.length)) {
+              return undefined;
+            }
+
+            return fuel.remaining < 0 ? failure(path, "limit", "Validation work limit exceeded") : failure(path);
           },
         };
       }

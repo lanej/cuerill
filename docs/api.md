@@ -37,7 +37,20 @@ const service = load(
 service.complete("#Service", {}); // { ok: true, value: { port: 8080 } }
 ```
 
-Each alias belongs to its source file, so files in one package can use different aliases for the same imported package. The default alias is its package name. Use dot selectors for definitions such as `limits.#Port`, and dot or string-index selection for regular fields. Missing packages, cycles, duplicate aliases and unused imports raise diagnostics. Give each file a distinct source name within any package that declares imports. A missing or nonregular selector is bottom and can be eliminated by a disjunction. Package values used without a selector, standard-library imports, and projections that require re-expanding copied closed definitions are outside the current subset.
+Each alias belongs to its source file, so files in one package can use different aliases for the same imported package. The default alias is its package name. Use dot selectors for definitions such as `limits.#Port`, and dot or string-index selection for regular fields. Missing packages, cycles, duplicate aliases and unused imports raise diagnostics. Give each file a distinct source name within any package that declares imports. A missing or nonregular selector is bottom and can be eliminated by a disjunction. The built-in `strings` import is resolved internally. Other standard-library packages, package namespace values, and projections that require re-expanding copied closed definitions remain outside the current subset.
+
+## String constraints and functions
+
+Import `"strings"` to use `MinRunes`, `MaxRunes`, `Contains`, `HasPrefix`, and `HasSuffix` as string constraints. Supply the string as the first argument to call the predicate for a boolean result. Rune limits count Unicode code points, including each character of a decomposed sequence. They project to JSON Schema length limits and appear in the TypeScript runtime-only metadata.
+
+```cue
+import "strings"
+
+#Label: strings.HasPrefix("id-") & strings.MinRunes(4) & strings.MaxRunes(16)
+parts: strings.Split("one,two", ",")
+```
+
+The supported concrete calls also include trimming, conversion to code points, joining, repeating, replacing, counting, and indexing. `Index` and `LastIndex` return UTF-8 byte offsets. Output size and analysis work are bounded. See the [compatibility matrix](compatibility.md) for supported names.
 
 ## Data and trust boundaries
 

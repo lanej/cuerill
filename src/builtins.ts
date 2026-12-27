@@ -13,7 +13,7 @@ export function builtinOperand(value: Choice, budget: Budget, span: Span): Atom 
     : undefined;
 }
 
-function utf8Length(text: string, budget: Budget, span: Span): number {
+export function utf8Length(text: string, budget: Budget, span: Span): number {
   budget.consume(span, 1 + text.length);
   let bytes = 0;
   for (const character of text) {
