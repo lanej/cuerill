@@ -17,7 +17,8 @@ export interface Choice extends Located {
   readonly lastMarked?: readonly Atom[];
   readonly nestedDefaults?: true;
   readonly unresolvedDefaults?: true;
-  readonly fromAlternative?: true;
+  /** A computed list may postpone a mixed-kind and() conflict until unification. */
+  readonly foldMayDefer?: true;
   /** Closure provenance needed when a package re-exports a value. */
   readonly importClosure?: "shallow" | "merged" | "view";
   readonly patternDefaults?: "unmarked" | "marked" | "ambiguous";
@@ -636,7 +637,7 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPatter
   const combined: Choice = {
     sources,
     branches,
-    ...(a.fromAlternative || b.fromAlternative ? { fromAlternative: true } : {}),
+    ...(a.foldMayDefer || b.foldMayDefer ? { foldMayDefer: true } : {}),
     ...(importClosure !== undefined && branches.some((atom) => atom.kind !== "scalar") ? { importClosure } : {}),
     ...(unresolved ? { unresolvedDefaults: true } : {}),
     ...(patternDefaults !== undefined ? { patternDefaults } : {}),

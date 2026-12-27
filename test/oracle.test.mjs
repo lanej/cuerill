@@ -3060,3 +3060,177 @@ test('strings alias visibility agrees with CUE across files', () => {
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test('list transformations agree with CUE on present entries, defaults and bounds', () => {
+  const expressions = [
+    'l.Concat([[1,...int],[2],[]])',
+    'l.Concat([[*1|2]]) & [2]',
+    'l.Concat([*[1]|[2]])',
+    'l.Concat([[1]|[2]]) | 9',
+    'l.Concat([[1],2]) | 9',
+    'l.Reverse([1,2,...int])',
+    'l.Reverse(*[1,2]|[3])',
+    'l.Reverse([1]|[2]) | 9',
+    'l.Reverse([int,1]) & [1,2]',
+    'l.Reverse([*1|2]) & [2]',
+    'l.Take([1,2,...int],4)',
+    'l.Take([1,2],0)',
+    'l.Take([1,2],-1) | 9',
+    'l.Take([1,2],1.0) | 9',
+    'l.Take([1,_|_],1) | 9',
+    'l.Drop([1,2,...int],1)',
+    'l.Drop([1,2,...int],4)',
+    'l.Drop([1,2],-1) | 9',
+    'l.Drop([_|_,1],1) | 9',
+    'l.Slice([1,2,3],1,2)',
+    'l.Slice([1,2,...int],1,2)',
+    'l.Slice([1,2],2,2)',
+    'l.Slice([1,2],2,1) | 9',
+    'l.Slice([1,2],-1,1) | 9',
+    'l.Slice([1,2,...int],0,3) | 9',
+    'l.Repeat([int],2) & [1,2]',
+    'l.Repeat([*1|2],2) & [2,2]',
+    'l.Repeat([1,...int],2)',
+    'l.Repeat([],2)',
+    'l.Repeat([1],-1) | 9',
+    'l.FlattenN([1,[[2,3],[]],[4]],1)',
+    'l.FlattenN([1,[[2,3],[]],[4]],-1)',
+    'l.FlattenN([1,[2,...int],...int],1)',
+    'l.FlattenN([*[1]|2],1)',
+    'l.FlattenN([[1]|[2]],1) & [[1]]',
+    'l.FlattenN([[*1|2]],0) & [[2]]',
+    'l.FlattenN([*1|2],1) & [2]',
+    'l.FlattenN([1,int,[2]],-1) & [1,3,2]',
+    'l.FlattenN([{m:_|_}],0) | 9',
+    'l.SortStrings(["𐀀","","é","a","","a"])',
+    'l.SortStrings([*"a"|"c","b"])',
+    'l.SortStrings([string,"a"]) | 9',
+    'l["Reverse"]([1,2])',
+    'and(l.Reverse([1,2])) | 99',
+  ];
+  for (const expression of expressions) {
+    const source = 'import l "list"\nx: ' + expression;
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    const actual = load(source).evaluate('x');
+    assert.equal(actual.ok, oracle.status === 0, source + '\n' + oracle.stderr);
+    if (actual.ok) assert.deepEqual(JSON.parse(JSON.stringify(actual.value)), JSON.parse(oracle.stdout), source);
+  }
+});
+
+
+test('mixed-kind folds of transformed lists fail explicitly when CUE defers the conflict', () => {
+  for (const expression of [
+    'and(l.Reverse([1,"x"])) | 99',
+    'and(l.Reverse(or([[1,2.0]]))) | 99',
+    'and(l.FlattenN([[1,"x"]],1)) | 99',
+    'and(l.Concat([[1],["x"]])) | 99',
+  ]) {
+    const source = 'import l "list"\nx: ' + expression;
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    assert.notEqual(oracle.status, 0, source);
+    assert.match(oracle.stderr, /incomplete value/);
+    assert.throws(
+      () => load(source),
+      (error) => error instanceof CueError && error.diagnostic.code === 'unsupported',
+      source,
+    );
+  }
+});
+
+test('full list predicates agree with CUE on length, UTF-8 order and typed equality', () => {
+  const expressions = [
+    'l.MinItems([int],1)', 'l.MinItems([1,...int],2)', 'l.MinItems([_|_],1) | 9',
+    'l.MinItems([1|2],1)', 'l.MinItems([], -1)', 'l.MaxItems([1,...int],0)',
+    'l.MaxItems([], -1)', 'l.MaxItems([], 0.0) | 9', 'l.MaxItems([],0,0) | 9',
+    'l.IsSortedStrings(["a","","𐀀"])', 'l.IsSortedStrings(["a","a"])', 'l.IsSortedStrings([])',
+    'l.IsSortedStrings(["𐀀",""])', 'l.IsSortedStrings(["a",...string])', 'l.IsSortedStrings([1]) | 9',
+    'l.Contains([1,...int],1)', 'l.Contains([1],1.0)', 'l.Contains([1],_|_) | 9',
+    'l.Contains([1],int) | 9', 'l.Contains([1],1|2) | 9', 'l.Contains([{x:1}],{x:1,a?:2})',
+    'l.Contains([[1,...int]],[1,...string])', 'l.Contains([[1]],[1.0])', 'l.Contains([{x:1}],{x:1.0})',
+    'l.UniqueItems([])', 'l.UniqueItems([int])', 'l.UniqueItems([1,1.0])', 'l.UniqueItems([1.0,1.00])',
+    'l.UniqueItems([{a:1,b:2},{b:2,a:1}])', 'l.UniqueItems([{a:1},{a:1.0}])',
+    'l.UniqueItems([[1,...int],[1,...string]])', 'l.UniqueItems([*1|2,1])', 'l.UniqueItems([_|_]) | 9',
+  ];
+  for (const expression of expressions) {
+    const source = 'import l "list"\nx: ' + expression;
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    const actual = load(source).evaluate('x');
+    assert.equal(oracle.status, 0, source + '\n' + oracle.stderr);
+    assert.equal(actual.ok, true, source);
+    assert.equal(actual.value, JSON.parse(oracle.stdout), source);
+  }
+});
+
+test('list-produced contracts agree with CUE across completion and projections', async () => {
+  const schema = `
+import l "list"
+#Record: {
+  pair!: l.Concat([[int], [string]]) & l.Reverse([string, int])
+  count: l.Take([2, 3], 1)
+}
+`;
+  const program = load([{ file: 'list.cue', text: schema }]);
+  const validator = program.compile('#Record');
+  const { default: Ajv2020 } = await import('ajv/dist/2020.js');
+  const projected = new Ajv2020({ strict: true, ownProperties: true }).compile(program.jsonSchema('#Record'));
+  const directory = mkdtempSync(join(tmpdir(), 'cuerill-list-oracle-'));
+  const schemaPath = join(directory, 'schema.cue');
+  const dataPath = join(directory, 'input.json');
+  try {
+    writeFileSync(schemaPath, schema);
+    for (const input of [{ pair: [42, 'x'] }, { pair: [0, ''], count: [2] }, { pair: [1] }, { pair: ['x', 1] }, { pair: [1, 'x'], count: [3] }, {}]) {
+      writeFileSync(dataPath, JSON.stringify(input));
+      const oracle = reference(undefined, ['export', '-d', '#Record', schemaPath, dataPath]);
+      const completed = program.complete('#Record', input);
+      assert.equal(completed.ok, oracle.status === 0, JSON.stringify(input) + '\n' + oracle.stderr);
+      const candidate = { count: [2], ...input };
+      assert.equal(validator.check(candidate), completed.ok);
+      assert.equal(validator.validate(candidate).ok, completed.ok);
+      assert.equal(projected(candidate), completed.ok);
+      if (completed.ok) assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), JSON.parse(oracle.stdout));
+    }
+    assert.match(program.types('#Record').declaration, /"pair": \[number, string\]/);
+    const invalid = validator.validate({ pair: ['wrong', 'x'], count: [2] });
+    assert.equal(invalid.ok, false);
+    assert.deepEqual(invalid.error.path, ['pair', 0]);
+    assert.ok(invalid.error.sources.some(({ file }) => file === 'list.cue'));
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('list calls respect file-local aliases and reject unsupported use or excessive expansion', () => {
+  const sources = [
+    { file: 'first.cue', text: 'package config\nimport l "list"\na: l.Take([1,2],1)' },
+    { file: 'second.cue', text: 'package config\nimport ls "list"\nb: ls.Drop([1,2],1)' },
+  ];
+  const program = load(sources, { resolveImport() { assert.fail('standard-library names resolve internally'); } });
+  assert.deepEqual(JSON.parse(program.exportJson()), { a: [1], b: [2] });
+  assert.throws(
+    () => load([sources[0], { file: 'second.cue', text: 'package config\nb: l.Drop([1,2],1)' }]),
+    (error) => error instanceof CueError && error.diagnostic.code === 'reference',
+  );
+
+  for (const expression of [
+    'l.MinItems(2)', 'l.UniqueItems', 'l.UniqueItems()', 'l.Sum([1, 2])',
+    'l.UniqueItems([int, int])', 'l.Contains([int, 1],1)', 'l.Take(and([[1,2]]),1)',
+    'l.SortStrings([and(["a"]), "b"])',
+  ]) {
+    assert.throws(
+      () => load('import l "list"\nx: ' + expression),
+      (error) => error instanceof CueError && error.diagnostic.code === 'unsupported',
+      expression,
+    );
+  }
+
+  for (const expression of [
+    'l.Repeat([1,2],9007199254740991)',
+    'l.UniqueItems([for i, x in l.Repeat([0],1000) {i}])',
+  ]) {
+    assert.throws(
+      () => load('import l "list"\nx: ' + expression),
+      (error) => error instanceof CueError && error.diagnostic.code === 'limit',
+      expression,
+    );
+  }
+});

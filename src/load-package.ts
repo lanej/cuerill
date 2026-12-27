@@ -104,7 +104,8 @@ export function loadPackage(source: string | readonly Source[], options: LoadOpt
       const bindings = new Map<string, ImportBinding>();
       for (const spec of file.imports) {
         context.budget.consume(spec.span, 1 + Math.ceil(spec.path.length / 32));
-        const request = spec.path === "strings" ? { location: "strings", packageName: "strings" } : importRequest(spec);
+        const standard = spec.path === "strings" || spec.path === "list" ? spec.path : undefined;
+        const request = standard !== undefined ? { location: standard, packageName: standard } : importRequest(spec);
         const alias = spec.alias ?? request.packageName;
         if (localNames.has(alias) || bindings.has(alias)) {
           fail("reference", `CUE import name ${alias} is already declared in this file`, spec.span);
@@ -130,8 +131,8 @@ export function loadPackage(source: string | readonly Source[], options: LoadOpt
           fail("unsupported", "This CUE import name shadows a reserved or predeclared name", spec.span);
         }
 
-        if (spec.path === "strings") {
-          bindings.set(alias, { spec, standard: "strings" });
+        if (standard !== undefined) {
+          bindings.set(alias, { spec, standard });
           continue;
         }
 
