@@ -46,10 +46,27 @@ export interface FieldValue {
   readonly references?: readonly SiblingReference[];
 }
 
+export type LabelMatcher =
+  | { readonly kind: "literal"; readonly text: string }
+  | { readonly kind: "regex"; readonly expression: RegExp };
+
+export interface LabelRule {
+  readonly matcher: LabelMatcher;
+  readonly value: Choice;
+}
+
+/** A label must pass every closed scope, even if an open conjunct accepts it. */
+export interface LabelClosure {
+  readonly fields: ReadonlyMap<string, FieldValue>;
+  readonly matchers: readonly LabelMatcher[];
+}
+
 export interface Struct extends Located {
   readonly kind: "struct";
   readonly fields: ReadonlyMap<string, FieldValue>;
   readonly pattern: Choice | undefined;
+  readonly labelRules?: readonly LabelRule[];
+  readonly labelClosures?: readonly LabelClosure[];
   readonly closed: boolean;
 }
 
@@ -64,8 +81,9 @@ export type Atom = Constraint | Struct | List;
 export class Budget {
   remaining: number = limits.work;
 
-  consume(span: Span): void {
-    if (--this.remaining < 0) {
+  consume(span: Span, amount = 1): void {
+    this.remaining -= amount;
+    if (this.remaining < 0) {
       fail("limit", "CUE semantic work limit exceeded", span);
     }
   }
@@ -239,6 +257,70 @@ export function withPresence(a: Presence, b: Presence): Presence {
   return "optional";
 }
 
+export function testLabel(matcher: LabelMatcher, key: string): boolean {
+  return matcher.kind === "literal" ? key === matcher.text : matcher.expression.test(key);
+}
+
+export function escapePatternLiteral(text: string): string {
+  return text.replace(/[.*+?^$${}|[\]\\]/gu, "\\$&");
+}
+
+export function labelPatternSource(matcher: LabelMatcher): string {
+  return matcher.kind === "regex" ? matcher.expression.source : "^" + escapePatternLiteral(matcher.text) + "$";
+}
+
+function matchesLabel(matcher: LabelMatcher, key: string, budget: Budget, span: Span): boolean {
+  budget.consume(span, 1 + Math.ceil(key.length / 32));
+
+  return testLabel(matcher, key);
+}
+
+export function labelConstraint(
+  key: string,
+  pattern: Choice | undefined,
+  rules: readonly LabelRule[] | undefined,
+  budget: Budget,
+  depth: number,
+): Choice | undefined {
+  if (!rules) {
+    return pattern;
+  }
+
+  let value = pattern;
+  for (const rule of rules) {
+    if (matchesLabel(rule.matcher, key, budget, present(rule.value.sources[0]))) {
+      value = value ? meet(value, rule.value, budget, depth, true) : rule.value;
+    }
+  }
+
+  return value;
+}
+
+function labelClosure(atom: Struct): LabelClosure {
+  return { fields: atom.fields, matchers: atom.labelRules?.map((rule) => rule.matcher) ?? [] };
+}
+
+export function closeLabels(atom: Struct): Struct {
+  return {
+    ...atom,
+    closed: true,
+    ...(!atom.closed && atom.labelRules && !atom.pattern ? { labelClosures: [labelClosure(atom)] } : {}),
+  };
+}
+
+function permitsLabel(atom: Struct, key: string, budget: Budget): boolean {
+  if (atom.labelClosures) {
+    const span = present(atom.sources[0]);
+
+    return atom.labelClosures.every(
+      (closure) =>
+        closure.fields.has(key) || closure.matchers.some((matcher) => matchesLabel(matcher, key, budget, span)),
+    );
+  }
+
+  return !atom.closed || atom.pattern !== undefined || atom.fields.has(key);
+}
+
 function structMeet(
   a: Struct,
   b: Struct,
@@ -248,6 +330,7 @@ function structMeet(
   patternContext: boolean,
 ): Struct | undefined {
   const fields = new Map<string, FieldValue>();
+  const selective = a.labelRules !== undefined || b.labelRules !== undefined;
   for (const key of new Set([...a.fields.keys(), ...b.fields.keys()])) {
     const left = a.fields.get(key);
     const right = b.fields.get(key);
@@ -257,9 +340,11 @@ function structMeet(
     }
 
     const presence = left && right ? withPresence(left.presence, right.presence) : field.presence;
-    const va = left?.value ?? a.pattern;
-    const vb = right?.value ?? b.pattern;
-    if ((!va && a.closed) || (!vb && b.closed)) {
+    if (
+      selective
+        ? (!left && !permitsLabel(a, key, budget)) || (!right && !permitsLabel(b, key, budget))
+        : (!left && !a.pattern && a.closed) || (!right && !b.pattern && b.closed)
+    ) {
       if (presence === "regular") {
         return undefined;
       }
@@ -268,6 +353,8 @@ function structMeet(
       continue;
     }
 
+    const va = left?.value ?? labelConstraint(key, a.pattern, a.labelRules, budget, depth + 1);
+    const vb = right?.value ?? labelConstraint(key, b.pattern, b.labelRules, budget, depth + 1);
     const value = va && vb ? meet(va, vb, budget, depth + 1, patternContext || !left || !right) : field.value;
     if (value.branches.length === 0 && presence === "regular") {
       return undefined;
@@ -282,7 +369,7 @@ function structMeet(
   let pattern: Choice | undefined;
   if (a.pattern && b.pattern) {
     pattern = meet(a.pattern, b.pattern, budget, depth + 1, true);
-  } else if (!a.closed && !b.closed) {
+  } else if (selective || (!a.closed && !b.closed)) {
     pattern = a.pattern ?? b.pattern;
   } else if (a.closed && !b.closed) {
     pattern = a.pattern;
@@ -290,7 +377,23 @@ function structMeet(
     pattern = b.pattern;
   }
 
-  return { kind: "struct", fields, pattern, closed: a.closed || b.closed, sources };
+  const result: Struct = { kind: "struct", fields, pattern, closed: a.closed || b.closed, sources };
+  if (!selective) {
+    return result;
+  }
+
+  const leftClosures = a.labelClosures ?? (a.closed && !a.pattern ? [labelClosure(a)] : []);
+  const rightClosures = b.labelClosures ?? (b.closed && !b.pattern ? [labelClosure(b)] : []);
+  budget.consume(
+    present(sources[0]),
+    (a.labelRules?.length ?? 0) + (b.labelRules?.length ?? 0) + leftClosures.length + rightClosures.length,
+  );
+
+  return {
+    ...result,
+    labelRules: [...(a.labelRules ?? []), ...(b.labelRules ?? [])],
+    labelClosures: [...leftClosures, ...rightClosures],
+  };
 }
 
 function listMeet(

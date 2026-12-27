@@ -23,9 +23,10 @@ function asciiAtom(token: string): boolean {
 }
 
 export function compileRegex(pattern: string, span: Span): RegexConstraint {
-  const anchored = pattern.startsWith("^") && pattern.endsWith("$");
-  const body = anchored ? pattern.slice(1, -1) : pattern;
-  let asciiOnly = anchored;
+  const start = pattern.startsWith("^");
+  const end = /(?<!\\)(?:\\\\)*\$$/.test(pattern);
+  const body = pattern.slice(start ? 1 : 0, end ? -1 : undefined);
+  let asciiOnly = start && end;
   let jsPattern = pattern;
   if (pattern.length > 512) {
     fail("limit", "CUE regex exceeds 512 code units", span);
@@ -35,6 +36,7 @@ export function compileRegex(pattern: string, span: Span): RegexConstraint {
     let offset = 0;
     let variable = 0;
     let count = 0;
+    let repeated = false;
     let jsBody = "";
     while (offset < body.length) {
       term.lastIndex = offset;
@@ -53,16 +55,19 @@ export function compileRegex(pattern: string, span: Span): RegexConstraint {
         jsBody += token + "\\{" + suffix.slice(1, -1) + "\\}";
       } else {
         jsBody += match[0];
-        if (suffix !== undefined && !suffix.startsWith("{")) {
-          variable++;
+        if (suffix !== undefined) {
+          repeated = true;
+          if (!suffix.startsWith("{")) {
+            variable++;
+          }
         }
       }
     }
-    if (variable > 1 || (!anchored && (variable > 0 || count > 1))) {
+    if (variable > 1 || (!start && (end ? repeated : variable > 0 || count > 1))) {
       fail("unsupported", "Regular expression is outside the bounded RE2 subset", span);
     }
 
-    jsPattern = anchored ? "^" + jsBody + "$" : jsBody;
+    jsPattern = (start ? "^" : "") + jsBody + (end ? "$" : "");
   }
 
   try {

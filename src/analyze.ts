@@ -1,8 +1,20 @@
 import { fail, limits, present } from "./ast.js";
 import type { CueFile, Declaration, Expr, FieldSelector, Span } from "./ast.js";
 import { compileRegex } from "./regex.js";
-import { bound, Budget, choice, joinSources, meet, viable, withPresence } from "./value.js";
-import type { Atom, Choice, FieldValue, SiblingReference, Struct } from "./value.js";
+import {
+  bound,
+  Budget,
+  choice,
+  closeLabels,
+  joinSources,
+  labelConstraint,
+  labelPatternSource,
+  meet,
+  testLabel,
+  viable,
+  withPresence,
+} from "./value.js";
+import type { Atom, Choice, FieldValue, LabelMatcher, LabelRule, SiblingReference, Struct } from "./value.js";
 
 type FieldDecl = Extract<Declaration, { kind: "field" }>;
 type PatternDecl = Extract<Declaration, { kind: "pattern" }>;
@@ -20,6 +32,11 @@ interface Scope {
   readonly names: ReadonlySet<string>;
   readonly hasEmbeddings: boolean;
   readonly fields: Map<string, FieldValue>;
+}
+
+interface Patterns {
+  readonly pattern: Choice | undefined;
+  readonly labelRules?: readonly LabelRule[];
 }
 
 interface ProjectionCheck {
@@ -75,7 +92,7 @@ class Analyzer {
   private readonly shallowClosed = new WeakSet<Choice>();
   private readonly active = new Set<Binding>();
   private readonly scopes = new WeakMap<StructExpr, Scope>();
-  private readonly patterns = new WeakMap<Scope, Choice>();
+  private readonly patterns = new WeakMap<Scope, Patterns>();
   private readonly definitions = new Map<string, Choice>();
   private readonly defDecls: Map<string, DefDecl[]>;
   private readonly root: Scope;
@@ -155,7 +172,7 @@ class Analyzer {
     });
   }
 
-  private pattern(scope: Scope): Choice | undefined {
+  private pattern(scope: Scope): Patterns | undefined {
     const first = scope.patterns[0];
     if (!first) {
       return undefined;
@@ -166,15 +183,36 @@ class Analyzer {
       return known;
     }
 
-    return this.resolve(scope.patterns, "[string]", first.span, () => {
-      let value = this.expr(first.value, scope.closed, scope);
-      for (const pattern of scope.patterns.slice(1)) {
-        value = this.meet(value, this.expr(pattern.value, scope.closed, scope), true);
+    return this.resolve(scope.patterns, "label patterns", first.span, () => {
+      let pattern: Choice | undefined;
+      const labelRules: LabelRule[] = [];
+      for (const declaration of scope.patterns) {
+        const { label } = declaration;
+        const value = this.expr(declaration.value, scope.closed, scope);
+        if (label.kind === "all") {
+          pattern = pattern ? this.meet(pattern, value, true) : value;
+        } else {
+          if (label.text.length > 512) {
+            fail("limit", "CUE label pattern exceeds 512 code units", label.span);
+          }
+
+          const matcher: LabelMatcher =
+            label.kind === "regex"
+              ? { kind: "regex", expression: compileRegex(label.text, label.span).expression }
+              : { kind: "literal", text: label.text };
+          labelRules.push({ matcher, value });
+        }
       }
 
-      this.patterns.set(scope, value);
-      return value;
+      const result = { pattern, ...(labelRules.length > 0 ? { labelRules } : {}) };
+      this.patterns.set(scope, result);
+
+      return result;
     });
+  }
+
+  private fieldPattern(name: string, patterns: Patterns | undefined): Choice | undefined {
+    return labelConstraint(name, patterns?.pattern, patterns?.labelRules, this.budget, 0);
   }
 
   private field(scope: Scope, name: string, span: Span): FieldValue {
@@ -197,7 +235,7 @@ class Analyzer {
         presence = withPresence(presence, declaration.presence);
         value = this.meet(value, this.fieldConstraint(declaration, scope, declarations, references));
       }
-      const pattern = this.pattern(scope);
+      const pattern = this.fieldPattern(name, this.pattern(scope));
       if (pattern) {
         value = this.meet(value, pattern, true);
       }
@@ -470,7 +508,7 @@ class Analyzer {
 
   private struct(declarations: readonly Declaration[], scope: Scope, span: Span): Struct {
     const fields = new Map<string, FieldValue>();
-    const pattern = this.pattern(scope);
+    const patterns = this.pattern(scope);
     for (const declaration of declarations) {
       if (declaration.kind === "definition" && scope.parent !== undefined) {
         fail("unsupported", "Nested definitions are unsupported", declaration.span);
@@ -483,7 +521,7 @@ class Analyzer {
 
         const value = this.definition(declaration.name, declaration.span);
         const atom = value.branches[0];
-        if (value.branches.length !== 1 || atom?.kind !== "struct" || atom.pattern) {
+        if (value.branches.length !== 1 || atom?.kind !== "struct" || atom.pattern || atom.labelRules) {
           fail("unsupported", "Embedding requires an unambiguous named struct with explicit fields", declaration.span);
         }
 
@@ -493,6 +531,7 @@ class Analyzer {
           }
 
           const embedded = this.shallowClosed.has(value) ? { ...field, value: this.close(field.value, 1) } : field;
+          const pattern = this.fieldPattern(name, patterns);
           fields.set(name, pattern ? { ...embedded, value: this.meet(embedded.value, pattern, true) } : embedded);
         }
       }
@@ -506,7 +545,7 @@ class Analyzer {
 
       fields.set(name, this.field(scope, name, first.span));
     }
-    return { kind: "struct", fields, pattern, closed: false, sources: [span] };
+    return { kind: "struct", fields, pattern: undefined, ...patterns, closed: false, sources: [span] };
   }
 
   private *conjuncts(expressions: readonly Expr[]): Generator<Expr> {
@@ -562,9 +601,54 @@ class Analyzer {
       );
     }
 
-    const result = this.structOperand({ ...atom, closed: true, sources: joinSources([expr.span], atom.sources) });
+    const result = this.structOperand(closeLabels({ ...atom, sources: joinSources([expr.span], atom.sources) }));
     this.shallowClosed.add(result);
     return result;
+  }
+
+  private closeLabelRules(atom: Struct, depth: number): readonly LabelRule[] | undefined {
+    if (!atom.labelRules) {
+      return undefined;
+    }
+
+    const span = present(atom.sources[0]);
+    const byMatcher = new Map<string, LabelRule>();
+    for (const rule of atom.labelRules) {
+      this.budget.consume(span);
+      const source = labelPatternSource(rule.matcher);
+      const previous = byMatcher.get(source);
+      byMatcher.set(source, previous ? { ...previous, value: this.meet(previous.value, rule.value, true) } : rule);
+    }
+
+    // CUE combines overlapping structural rules before applying their shared
+    // definition closure. Closing distinct rules independently can lose fields.
+    const structural = (value: Choice) =>
+      this.closed.get(value) !== value && value.branches.some((branch) => branch.kind !== "scalar");
+    const composite: LabelRule[] = [];
+    for (const rule of byMatcher.values()) {
+      if (!structural(rule.value)) {
+        continue;
+      }
+
+      let overlaps = atom.pattern !== undefined && structural(atom.pattern);
+      for (const previous of composite) {
+        const left = rule.matcher.kind === "literal" ? rule.matcher.text : undefined;
+        const right = previous.matcher.kind === "literal" ? previous.matcher.text : undefined;
+        const exact = left ?? right;
+        this.budget.consume(span, 1 + Math.ceil((exact?.length ?? 0) / 32));
+        overlaps ||= exact === undefined || (testLabel(rule.matcher, exact) && testLabel(previous.matcher, exact));
+        if (overlaps) {
+          break;
+        }
+      }
+      if (overlaps) {
+        fail("unsupported", "Overlapping structural label patterns under recursive closure are unsupported", span);
+      }
+
+      composite.push(rule);
+    }
+
+    return [...byMatcher.values()].map((rule) => ({ ...rule, value: this.close(rule.value, depth + 1) }));
   }
 
   private close(value: Choice, depth: number): Choice {
@@ -594,8 +678,9 @@ class Analyzer {
         for (const [name, field] of atom.fields) {
           fields.set(name, { ...field, value: this.close(field.value, depth + 1) });
         }
+        const labelRules = this.closeLabelRules(atom, depth);
         const pattern = atom.pattern && this.close(atom.pattern, depth + 1);
-        closed = { ...atom, fields, pattern, closed: true };
+        closed = closeLabels({ ...atom, fields, pattern, ...(labelRules ? { labelRules } : {}) });
       }
 
       if (atom.kind === "list") {

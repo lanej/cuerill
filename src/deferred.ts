@@ -145,7 +145,18 @@ class DeferredFields {
     }
     const pattern = this.requireConcrete && atom.pattern ? this.resolve(atom.pattern, path, depth + 1) : atom.pattern;
 
-    return changed || pattern !== atom.pattern ? { ...atom, fields, pattern } : atom;
+    const labelRules = this.requireConcrete
+      ? atom.labelRules?.map((rule) => {
+          const value = this.resolve(rule.value, path, depth + 1);
+
+          return value === rule.value ? rule : { ...rule, value };
+        })
+      : atom.labelRules;
+    changed ||= labelRules?.some((rule, index) => rule !== atom.labelRules?.[index]) ?? false;
+
+    return changed || pattern !== atom.pattern
+      ? { ...atom, fields, pattern, ...(labelRules ? { labelRules } : {}) }
+      : atom;
   }
 }
 
