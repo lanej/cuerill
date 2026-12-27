@@ -40,6 +40,12 @@ For JavaScript input, `compile()` and `complete()` treat integral numbers as CUE
 
 Hash delimiters keep ordinary backslashes literal. For example, `#"C:\logs\app"#` preserves both backslashes, and `#"first\#nsecond"#` contains a newline because its escape uses the matching hash. Triple-quoted strings remove the indentation of the closing delimiter from each nonempty line. They can also use hash delimiters.
 
+## Universal field patterns
+
+A `[string]: constraint` declaration applies to every ordinary field in its struct, including named declarations. For example, `{ [string]: int, count!: >=0 }` requires a nonnegative integer `count` and allows other integer-valued fields. Multiple `[string]` declarations combine by unification. An optional field whose constraints conflict may still be omitted.
+
+A universal pattern continues to admit matching fields within a closed struct. Patterns that match a subset of names, bind a label, or need recursive evaluation remain unsupported. Export reports an unsupported diagnostic when pattern defaults require resolving branch-local preferences across several unresolved alternatives.
+
 ## Explicit bottom
 
 Use `_|_` for an impossible value. An optional field such as `secret?: _|_` may be omitted and rejects every supplied value. It projects to `"secret"?: never` in TypeScript and a false JSON Schema property. Fields whose names match inherited Object members, such as `constructor`, retain their own-property restriction at runtime because TypeScript includes the inherited member in ordinary object types. Impossible alternatives are removed from disjunctions.

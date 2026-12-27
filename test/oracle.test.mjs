@@ -763,3 +763,139 @@ test('an open struct still forbids an own __proto__ property constrained to bott
     }
   }
 });
+
+test('universal patterns constrain named fields and combine across declarations in official CUE', () => {
+  for (const [source, valid] of [
+    ['x: {[string]: int, count: 1}', true],
+    ['x: {count: "bad", [string]: int}', false],
+    ['x: {[string]: int, count?: "bad"}', true],
+    ['x: {[string]: int, count!: "bad"}', false],
+    ['x: {[string]: int, [string]: >=0, count: 0}', true],
+    ['x: {[string]: int, [string]: >=0, count: -1}', false],
+    ['x: {[string]: int, [string]: string, count?: int}', true],
+    ['x: {[string]: int, [string]: string} & {count: 1}', false],
+    ['x: {[string]: 1, a: int, b: a}', true],
+    ['limit: 2\nx: {[string]: limit, value: int, echo: value}', true],
+    ['[string]: int\n#Marker: "ok"\nconfig: 2', true],
+    ['[string]: int\nconfig: "bad"', false],
+    ['#A: {count: 1}\n#B: {#A, [string]: int}\nx: #B & {other: 2}', true],
+    ['#A: {count: "bad"}\n#B: {#A, [string]: int}\nx: #B', false],
+    ['x: close({[string]: int, count: 1}) & {other: 2}', true],
+    ['x: close({[string]: int, count: 1}) & {other: "bad"}', false],
+    ['x: close({count: 1}) & {[string]: int} & {other: 2}', false],
+    ['x: {[string]: *1 | int, count: int}', true],
+    ['x: {[string]: *1 | int, count: *2 | int}', false],
+    ['x: {count: *2 | int, [string]: *1 | int}', false],
+    ['x: {[string]: *1 | int, [string]: *2 | int, count: int}', false],
+    ['x: {[string]: *1 | int, [string]: *1 | int, count: *1 | int}', true],
+    ['x: {[string]: 1 | 2 | 3, [string]: 1 | 2, count: *1 | int}', true],
+    ['x: {[string]: int, count: *"bad" | 2}', true],
+    ['x: {[string]: *(1|2) | 3, count: *2 | 1}', true],
+    ['x: {[string]: int, "": 1, "λ": 2}', true],
+    ['x: {[string]: {a: 1}, n: {b: 2}}', true],
+    ['#D: {[string]: {a: 1}, n: {b: 2}}\nx: #D & {n: {c: 3}}', false],
+  ]) {
+    const expected = reference(source);
+    assert.equal(expected.status === 0, valid, source + '\n' + expected.stderr);
+    const program = load(source);
+    assert.equal(program.evaluate().ok, valid, source);
+    if (valid) assert.deepEqual(JSON.parse(program.exportJson()), JSON.parse(expected.stdout), source);
+  }
+});
+
+test('mixed universal patterns agree across CUE, completion, validation and schema export', async () => {
+  const { default: Ajv2020 } = await import('ajv/dist/2020.js');
+  const schema = '#Config: close({[string]: number, [string]: >=0, quota!: int & <=0x10, fallback: *1.5 | number, off?: string})';
+  const program = load(schema);
+  const validator = program.compile('#Config');
+  const json = new Ajv2020({ strict: false, ownProperties: true }).compile(program.jsonSchema('#Config'));
+  for (const [input, valid] of [
+    [{ quota: 0 }, true],
+    [{ quota: 16, extra: 2.5 }, true],
+    [{ quota: 4, fallback: 1 }, true],
+    [{ quota: 4, '': 2, 'λ': 0 }, true],
+    [{ quota: -1 }, false],
+    [{ quota: 17 }, false],
+    [{ quota: 3.5 }, false],
+    [{ quota: 4, extra: -1 }, false],
+    [{ quota: 4, extra: 'wrong' }, false],
+    [{ quota: 4, off: 'forbidden' }, false],
+    [{ quota: 4, off: 1 }, false],
+    [{ fallback: 2 }, false],
+  ]) {
+    const data = JSON.stringify(input);
+    const oracle = reference(schema + '\nx: #Config & ' + data, ['export', '-e', 'x', '-']);
+    assert.equal(oracle.status === 0, valid, data + '\n' + oracle.stderr);
+    const completed = program.complete('#Config', input);
+    assert.equal(completed.ok, valid, data);
+    const value = completed.ok ? JSON.parse(JSON.stringify(completed.value)) : input;
+    if (completed.ok) assert.deepEqual(value, JSON.parse(oracle.stdout), data);
+    assert.equal(validator.check(value), valid, data);
+    assert.equal(validator.validate(value).ok, valid, data);
+    assert.equal(json(value), valid, data);
+  }
+});
+
+test('forward and reversed selectors read fields constrained by universal patterns', () => {
+  for (const source of [
+    'a: x.inner.n\nx: {[string]: {n: 1}, inner: {n: int}}',
+    'x: {[string]: {n: 1}, inner: {n: int}}\na: x.inner.n',
+    'a: x.inner.n\nx: {[string]: {n: 1}, inner: {}}',
+    '#A: {a: #B.inner.n}\n#B: {[string]: {n: 1}, inner: {n: int}}\nx: #A',
+  ]) {
+    const expected = reference(source);
+    assert.equal(expected.status, 0, source + '\n' + expected.stderr);
+    assert.deepEqual(JSON.parse(load(source).exportJson()), JSON.parse(expected.stdout), source);
+  }
+});
+
+test('unresolved pattern defaults fail explicitly while concrete completion remains valid', () => {
+  for (const [source, oracleSucceeds] of [
+    ['x: {[string]: (((*1|int)&(*2|int)) | 2) & (*1|int), a: int}', false],
+    ['x: {[string]: int, a: (((*1|int)&(*2|int)) | 2) & (*1|int)}', false],
+    ['x: {[string]: *1 | int, [string]: *2 | int, a: *3 | int}', false],
+    ['x: {[string]: *1 | int, [string]: 2 | 3, a: *3 | int}', false],
+    ['x: {[string]: *1 | int, [string]: *2 | int} & {a: *3 | int}', false],
+    ['x: {[string]: {a: *1 | int}, [string]: {a: *2 | int}, member: {a: *3 | int}}', false],
+    ['x: {[string]: int, [string]: ((*1|2)|3), a: *3 | int}', true],
+  ]) {
+    const oracle = reference(source);
+    assert.equal(oracle.status === 0, oracleSucceeds, source);
+    const program = load(source);
+    const result = program.evaluate('x');
+    assert.equal(result.ok, false, source);
+    assert.equal(result.error.code, 'unsupported', source);
+  }
+
+  const schema = '#D: {[string]: *1 | int, [string]: *2 | int, a: *3 | int}';
+  const program = load(schema);
+  const actual = program.complete('#D', { a: 4 });
+  const oracle = reference(schema + '\nx: #D & {a: 4}', ['export', '-e', 'x', '-']);
+  assert.equal(oracle.status, 0, oracle.stderr);
+  assert.equal(actual.ok, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(actual.value)), JSON.parse(oracle.stdout));
+  assert.equal(program.compile('#D').check({ a: 4 }), true);
+});
+
+test('exported mixed patterns preserve the exact own __proto__ refinement in Ajv', async () => {
+  const { default: Ajv2020 } = await import('ajv/dist/2020.js');
+  const schema = '#Shape: {[string]: int, "__proto__"?: 2}';
+  const program = load(schema);
+  const compiled = program.compile('#Shape');
+  const json = new Ajv2020({ strict: true, ownProperties: true }).compile(program.jsonSchema('#Shape'));
+  for (const [input, valid] of [
+    ['{}', true],
+    ['{"__proto__":2}', true],
+    ['{"__proto__":3}', false],
+    ['{"__proto__\\n":3}', true],
+    ['{"__proto__":"2"}', false],
+  ]) {
+    const data = JSON.parse(input);
+    const oracle = reference(schema + '\nx: #Shape & ' + input, ['export', '-e', 'x', '-']);
+    assert.equal(oracle.status === 0, valid, input + '\n' + oracle.stderr);
+    assert.equal(compiled.check(data), valid, input);
+    assert.equal(compiled.validate(data).ok, valid, input);
+    assert.equal(program.complete('#Shape', data).ok, valid, input);
+    assert.equal(json(data), valid, input);
+  }
+});
