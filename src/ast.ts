@@ -21,12 +21,19 @@ export interface FieldSelector extends Located {
   readonly name: string;
 }
 
+export interface IndexSelector extends Located {
+  readonly index: Expr;
+}
+
+export type Selector = FieldSelector | IndexSelector;
+
 export type Expr = Located &
   (
     | { readonly kind: "literal"; readonly value: Scalar; readonly decimal?: true }
     | { readonly kind: "primitive"; readonly type: Primitive }
     | { readonly kind: "bottom" }
-    | { readonly kind: "reference"; readonly name: string; readonly selectors?: readonly FieldSelector[] }
+    | { readonly kind: "reference"; readonly name: string; readonly selectors?: readonly Selector[] }
+    | { readonly kind: "selection"; readonly value: Expr; readonly selectors: readonly Selector[] }
     | { readonly kind: "bound"; readonly op: Bound; readonly value: number }
     | { readonly kind: "regex"; readonly pattern: string }
     | { readonly kind: "and" | "or"; readonly values: readonly Expr[] }

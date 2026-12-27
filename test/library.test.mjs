@@ -873,3 +873,23 @@ test('reused long dynamic label values consume the shared analysis budget', () =
     (error) => error.diagnostic?.code === 'limit',
   );
 });
+
+test('bracket selection retains index source spans and rejects unresolved or cyclic projections', () => {
+  const source = 'x: rows[1]["key"]';
+  const [field] = parse(source, 'schema.cue').declarations;
+  assert.equal(field.value.kind, 'reference');
+  assert.deepEqual(field.value.selectors.map((selector) => [
+    source.slice(selector.span.start, selector.span.end),
+    selector.index.value,
+  ]), [['[1]', 1], ['["key"]', 'key']]);
+
+  for (const source of [
+    '#D: {key!: int, list: [1, 2], value: list[key]}',
+    'a: [1, ...int]\nx: a[1]',
+    'a: [{b: 1}]\nx: a[0]',
+    'a: [a[0]]\nx: a[0]',
+    'x: [1]' + '[0]'.repeat(100),
+  ]) {
+    assert.throws(() => load(source), CueError, source);
+  }
+});
