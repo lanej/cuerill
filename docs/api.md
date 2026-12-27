@@ -23,6 +23,10 @@ Completion treats supplied object fields as concrete data. A missing regular fie
 
 Completion accepts finite numbers with safe integral values, well-formed strings, booleans, null, dense arrays, and plain objects with enumerable string-keyed data properties. It rejects accessors and cycles. Data diagnostics use a synthetic `<data>` source and an input path. Unification conflicts can be reported at the selected schema root. As with evaluation and compile, unknown selections throw `CueError`.
 
+## Shallow struct closure
+
+`close({ settings: { mode: string } })` allows only `settings` at the outer boundary. The nested `settings` struct can still accept additional fields. Use `close()` on a nested struct to close that boundary explicitly. A surrounding recursive definition can also close nested fields. The [compatibility matrix](compatibility.md) describes the supported argument forms.
+
 ## Local field references
 
 Bare references look for an unquoted field in the nearest enclosing struct, then continue toward the package scope. Forward references are allowed. Static selectors such as `local.options.port`, `local."http-port"`, and `#Defaults.port` can traverse unambiguous regular structs. Ordinary lookups require a concrete scalar in the analyzed schema. A direct assignment such as `copy: source` inside a struct can defer a sibling scalar lookup until conjunctions and external data have been combined. A selector such as `copyOf: settings.port` can also defer a lookup from inside `settings`.

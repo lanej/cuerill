@@ -298,6 +298,16 @@ class Parser {
         this.expect(")");
         return { ...value, span: this.span(span) };
       }
+      case "close": {
+        if (this.peek().span.line !== span.line || !this.accept("(")) {
+          return this.reference(text, span);
+        }
+
+        const value = this.expression();
+        this.accept(",");
+        this.expect(")");
+        return { kind: "close", value, span: this.span(span) };
+      }
       case "*": {
         if (this.peek().text === "*") {
           fail("unsupported", "Repeated default marker", this.peek().span);

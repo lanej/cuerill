@@ -393,3 +393,65 @@ test('deferred preparation bounds nested map patterns without a concrete input p
   assert.throws(() => app.compile('#Map99'), error =>
     error instanceof CueError && error.diagnostic.code === 'limit' && /deferred reference nesting/.test(error.message));
 });
+
+test('close() marks an outer struct, preserving optional fields, source locations and nested openness', () => {
+  const source = 'base: {settings: {mode: *"auto" | string}, note?: string}\nconfig: close(base)';
+  const parsed = parse(source);
+  const call = parsed.declarations[1].value;
+  assert.equal(call.kind, 'close');
+  assert.equal(source.slice(call.span.start, call.span.end), 'close(base)');
+  assert.equal(call.value.kind, 'reference');
+
+  const program = load(source);
+  const validator = program.compile('config');
+  const valid = { settings: { mode: 'auto', level: 1 } };
+  assert.equal(validator.check(valid), true);
+  assert.equal(validator.validate(valid).ok, true);
+  const invalid = { ...valid, unexpected: 1 };
+  const checked = validator.validate(invalid);
+  assert.equal(validator.check(invalid), false);
+  assert.equal(checked.ok, false);
+  assert.deepEqual(checked.error.path, ['unexpected']);
+  assert.equal(checked.error.sources[0].line, 2);
+
+  const completed = program.complete('config', { settings: { level: 1 } });
+  assert.equal(completed.ok, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), valid);
+  assert.equal(program.complete('config', invalid).ok, false);
+  // Closing the alias must not mutate the source struct.
+  assert.equal(program.compile('base').check(invalid), true);
+});
+
+test('close() keeps unsupported closure provenance explicit and bounds nested calls', () => {
+  for (const source of [
+    'x: close(*{a: 1} | {b: 2})',
+    'x: close(({a: 1} | {a: 2}) & {a: 1})',
+    '#T: {n: {a: 1}}\nx: close(#T)',
+    'a: #T\n#T: {x: 1}\nb: close(a)',
+    'close: 1\nx: close({a: 1})',
+    'x: close(_)',
+  ]) {
+    assert.throws(() => load(source), error => error instanceof CueError && error.diagnostic.code === 'unsupported');
+  }
+  assert.throws(() => load('x: ' + 'close('.repeat(100) + '{}' + ')'.repeat(100)),
+    error => error instanceof CueError && error.diagnostic.code === 'limit');
+  assert.throws(() => load('x: close({}, {})'), CueError);
+});
+
+test('close() refuses nested aliases and bounds provenance through package aliases', () => {
+  for (const source of [
+    'x: {base: {a: 1}, copy: close(base)} & {base: {b: 1}}',
+    '#T: {a: {n: {x: 1}}, b: close(a)}\nx: #T & {b: {n: {extra: 1}}}',
+  ]) {
+    assert.throws(() => load(source), error =>
+      error instanceof CueError && error.diagnostic.code === 'unsupported' &&
+      /unqualified package field/.test(error.message));
+  }
+
+  const lines = ['item0: close({})'];
+  for (let index = 1; index < 1000; index++) lines.push(`item${index}: close(item${index - 1})`);
+  const result = load(lines.join('\n')).compile('item999').validate({ extra: true });
+  assert.equal(result.ok, false);
+  assert.equal(result.error.sources.length, 16);
+  assert.equal(result.error.sources[0].line, 1000);
+});
