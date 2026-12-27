@@ -18,28 +18,28 @@ BENCH_ALLOCATIONS=1 BENCH_SIZES=641 node --expose-gc bench/run.mjs
 
 Heap delta measures retained JavaScript heap before and after a timed batch and collection. Parent RSS includes the runtime and earlier benchmark phases. The optional Node inspector pass measures sampled JavaScript allocation bytes per operation separately from timing. It cannot attribute native Go allocations or child process memory and is sensitive to JIT activity and sample interval. Run individual sizes in fresh processes when comparing RSS. See the JSON output for measured heap deltas and allocation samples.
 
-## Bun 1.4.5 on macOS arm64
+## Bun 1.5.0 on macOS arm64
 
 Median milliseconds per operation, seven batches. Source parsing, cold compile, warm checks and export are timed independently. CLI rows include process startup. Ajv and Cuerill return boolean results. Zod produces a parsed copy. FFI rows include schema unification and materializing a returned JSON value. Each comparator is checked against the expected result before timing.
 
 | Operation | 32 records | 641 records | 2,048 records |
 | --- | ---: | ---: | ---: |
-| Cuerill warm closures | 0.00284 | 0.0573 | 0.201 |
-| Cuerill warm standalone JS | 0.00227 | 0.0457 | 0.169 |
-| Ajv warm | 0.00053 | 0.00540 | 0.0228 |
-| Zod warm parse and clone | 0.00257 | 0.0562 | 0.206 |
-| Cuerill parse configuration | 0.0297 | 0.558 | 1.89 |
-| Cuerill export after load | 0.00766 | 0.157 | 0.556 |
-| Cuerill load and export | 0.0920 | 2.17 | 7.56 |
-| Official CUE CLI load and export | 4.48 | 11.25 | 25.96 |
-| Crux FFI cached unify and materialize | 0.919 | 6.45 | 20.81 |
-| Crux FFI fresh unify and materialize | 0.757 | 6.33 | 21.12 |
-| cue-ts parse data-only CUE | 0.0212 | 0.441 | 1.45 |
-| Cuerill parse data-only CUE | 0.0265 | 0.563 | 1.92 |
-| cue-ts deserialize data-only CUE | 0.0238 | 0.497 | 1.64 |
-| Cuerill load and materialize data-only CUE | 0.0358 | 0.787 | 2.70 |
+| Cuerill warm closures | 0.00267 | 0.0445 | 0.165 |
+| Cuerill warm standalone JS | 0.0015 | 0.0293 | 0.113 |
+| Ajv warm | 0.000529 | 0.0061 | 0.0226 |
+| Zod warm parse and clone | 0.00214 | 0.0445 | 0.144 |
+| Cuerill parse configuration | 0.0271 | 0.515 | 1.74 |
+| Cuerill export after load | 0.00909 | 0.176 | 0.606 |
+| Cuerill load and export | 0.0907 | 2 | 7.26 |
+| Official CUE CLI load and export | 4.73 | 11.9 | 26.4 |
+| Crux FFI cached unify and materialize | 0.339 | 6.57 | 21.7 |
+| Crux FFI fresh unify and materialize | 0.33 | 6.32 | 21.9 |
+| cue-ts parse data-only CUE | 0.0206 | 0.422 | 1.42 |
+| Cuerill parse data-only CUE | 0.0243 | 0.533 | 1.77 |
+| cue-ts deserialize data-only CUE | 0.0232 | 0.49 | 1.69 |
+| Cuerill load and materialize data-only CUE | 0.0332 | 0.732 | 2.46 |
 
-At 641 records, schema compile took 0.0059 ms and standalone emission took 0.0076 ms. Standalone validation was about 20% faster than closures on that input. Compared with Zod, standalone validation saved about 19% of warm time. The warm Ajv target remains open. The CLI and FFI results demonstrate end-to-end overhead for those entrypoints. Use the Crux integration benchmark for the authored schema and corpus.
+At 641 records, schema compile took 0.00573 ms and standalone emission took 0.00743 ms. Standalone validation took 0.0293 ms and Zod's parse-and-clone path took 0.0445 ms. The warm Ajv target remains open. The CLI and FFI results demonstrate end-to-end overhead for those entrypoints. Use the Crux integration benchmark for the authored schema and corpus.
 
 ## Bun native AOT
 
