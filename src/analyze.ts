@@ -66,6 +66,8 @@ interface Scope {
     fields: ReadonlyMap<string, readonly FieldValue[]> | undefined;
     reads: Set<string> | undefined;
     failure: readonly Span[] | undefined;
+    generatedPatterns?: readonly Patterns[];
+    resolvedPatterns?: Patterns;
   };
   readonly dynamic?: {
     readonly pending: readonly DynamicFieldDecl[];
@@ -164,6 +166,8 @@ class Analyzer {
   private readonly scopes = new WeakMap<Scope, WeakMap<StructExpr, Scope>>();
   private readonly checkedComprehensions = new WeakSet<Expr>();
   private readonly patterns = new WeakMap<Scope, Patterns>();
+  private readonly directStructs = new WeakSet<Struct>();
+  private readonly beforePattern = new WeakMap<FieldValue, Choice>();
   private readonly definitions = new Map<string, Choice>();
   private readonly defDecls: Map<string, DefDecl[]>;
   private readonly root: Scope;
@@ -249,6 +253,32 @@ class Analyzer {
   }
 
   private pattern(scope: Scope): Patterns | undefined {
+    const authored = this.authoredPatterns(scope);
+    const comprehensions = scope.comprehensions;
+    if (!comprehensions?.generatedPatterns) {
+      return authored;
+    }
+
+    return (comprehensions.resolvedPatterns ??= this.mergePatterns(authored, comprehensions.generatedPatterns));
+  }
+
+  private mergePatterns(authored: Patterns | undefined, generated: readonly Patterns[]): Patterns {
+    let pattern = authored?.pattern;
+    const labelRules = [...(authored?.labelRules ?? [])];
+    for (const contribution of generated) {
+      if (contribution.pattern) {
+        pattern = pattern ? this.meet(pattern, contribution.pattern, true) : contribution.pattern;
+      }
+
+      for (const rule of contribution.labelRules ?? []) {
+        labelRules.push(rule);
+      }
+    }
+
+    return { pattern, ...(labelRules.length > 0 ? { labelRules } : {}) };
+  }
+
+  private authoredPatterns(scope: Scope): Patterns | undefined {
     const first = scope.patterns[0];
     if (!first) {
       return undefined;
@@ -439,13 +469,75 @@ class Analyzer {
       }
     }
 
-    const pattern = this.fieldPattern(name, this.pattern(scope));
-    if (pattern) {
-      value = this.meet(value, pattern, true);
+    const field = { presence, value, ...(references.length > 0 ? { references } : {}) };
+    const result = this.applyFieldPattern(
+      name,
+      field,
+      this.authoredPatterns(scope),
+      scope.comprehensions?.generatedPatterns,
+    );
+    scope.fields.set(name, result);
+    return result;
+  }
+
+  private applyFieldPattern(
+    name: string,
+    field: FieldValue,
+    authored: Patterns | undefined,
+    generated?: readonly Patterns[],
+  ): FieldValue {
+    const constraint = this.fieldPattern(name, authored);
+    let value = field.value;
+    if (!generated) {
+      value = constraint ? this.meet(value, constraint, true) : value;
+    } else {
+      const preferred: Choice[] = [];
+      const apply = (match: Choice) => {
+        if (
+          match.defaults !== undefined ||
+          match.disjunctiveConjuncts?.marked === true ||
+          match.patternDefaults === "marked" ||
+          match.patternDefaults === "ambiguous"
+        ) {
+          preferred.push(match);
+        } else {
+          value = this.meet(value, match, true);
+        }
+      };
+      if (constraint) {
+        apply(constraint);
+      }
+
+      for (const group of generated) {
+        this.budget.consume(present(field.value.sources[0]));
+        const match = this.fieldPattern(name, group);
+        if (match) {
+          apply(match);
+        }
+      }
+
+      // Unmarked constraints can eliminate defaults before their preferences interact.
+      const hadFieldDefault =
+        (field.value.defaults?.length ?? 0) > 0 ||
+        field.value.disjunctiveConjuncts?.marked === true ||
+        field.value.patternDefaults === "marked";
+      const lostFieldDefault = hadFieldDefault && (value.defaults?.length ?? 0) === 0;
+      const competingPatterns = preferred.length > 1 || (preferred[0]?.disjunctiveConjuncts?.count ?? 0) > 1;
+      for (const match of preferred) {
+        value = this.meet(value, match, true);
+      }
+
+      if (lostFieldDefault && competingPatterns && value.branches.length > 1) {
+        value = { ...value, patternDefaults: "ambiguous" };
+      }
     }
 
-    const result = { presence, value, ...(references.length > 0 ? { references } : {}) };
-    scope.fields.set(name, result);
+    if (value === field.value) {
+      return field;
+    }
+
+    const result = { ...field, value };
+    this.beforePattern.set(result, field.value);
     return result;
   }
 
@@ -1058,11 +1150,12 @@ class Analyzer {
     }
 
     const fields = new Map<string, FieldValue[]>();
+    const generatedPatterns: Patterns[] = [];
     const reads = new Set<string>();
     state.reads = reads;
     try {
       for (const node of state.declarations) {
-        const yielded: [string, FieldValue][] = [];
+        const yielded: Struct[] = [];
         const expanded = this.comprehension(node, scope, scope.closed, (value) => {
           if (value.branches.length === 0) {
             state.failure ??= value.sources;
@@ -1074,19 +1167,11 @@ class Analyzer {
             fail("unsupported", "A CUE struct comprehension must yield an unambiguous struct", node.body.span);
           }
 
-          if (atom.pattern || atom.labelRules || atom.closed) {
-            fail(
-              "unsupported",
-              "A CUE struct comprehension cannot yet embed a closed struct or contribute field patterns",
-              node.body.span,
-            );
+          if (atom.closed) {
+            fail("unsupported", "A CUE struct comprehension cannot yet embed a closed struct", node.body.span);
           }
 
-          for (const [key, field] of atom.fields) {
-            this.budget.consume(node.span, 1 + Math.ceil(key.length / 32));
-            yielded.push([key, field]);
-          }
-
+          yielded.push(atom);
           return true;
         });
         if (!expanded) {
@@ -1094,12 +1179,35 @@ class Analyzer {
           continue;
         }
 
-        for (const [key, field] of yielded) {
-          const previous = fields.get(key);
-          if (previous) {
-            previous.push(field);
-          } else {
-            fields.set(key, [field]);
+        for (const atom of yielded) {
+          if (atom.pattern || atom.labelRules) {
+            this.budget.consume(node.span, 1 + (atom.labelRules?.length ?? 0));
+            generatedPatterns.push({
+              pattern: atom.pattern,
+              ...(atom.labelRules ? { labelRules: atom.labelRules } : {}),
+            });
+          }
+
+          for (const [key, field] of atom.fields) {
+            this.budget.consume(node.span, 1 + Math.ceil(key.length / 32));
+            // Apply the body's patterns once, together with the receiving struct's patterns.
+            const hasPatterns = atom.pattern !== undefined || atom.labelRules !== undefined;
+            if (hasPatterns && !this.directStructs.has(atom) && this.fieldPattern(key, atom)) {
+              fail(
+                "unsupported",
+                "A composed CUE comprehension body cannot contribute a field constrained by its own patterns",
+                node.body.span,
+              );
+            }
+
+            const raw = hasPatterns ? this.beforePattern.get(field) : undefined;
+            const contribution = raw ? { ...field, value: raw } : field;
+            const previous = fields.get(key);
+            if (previous) {
+              previous.push(contribution);
+            } else {
+              fields.set(key, [contribution]);
+            }
           }
         }
       }
@@ -1115,7 +1223,36 @@ class Analyzer {
             );
           }
         }
+      }
 
+      if (generatedPatterns.length > 0) {
+        if (reads.size > 0) {
+          for (const key of reads) {
+            const original = scope.fields.get(key);
+            if (!original) {
+              continue;
+            }
+
+            const constrained = this.applyFieldPattern(key, original, undefined, generatedPatterns);
+            if (constrained !== original && !this.repeatsConcreteField(original, constrained)) {
+              fail(
+                "unsupported",
+                "A generated CUE pattern cannot change a field used during comprehension expansion",
+                present(constrained.value.sources[0]),
+              );
+            }
+          }
+
+          // Recheck cached fields against the final rules after their values are proven stable.
+          for (const key of reads) {
+            scope.fields.delete(key);
+          }
+        }
+
+        state.generatedPatterns = generatedPatterns;
+      }
+
+      for (const key of fields.keys()) {
         scope.fields.delete(key);
       }
 
@@ -1136,17 +1273,24 @@ class Analyzer {
     }
 
     const left = original.value.branches[0];
-    const right = contribution.value.branches[0];
+    if (original.value.branches.length !== 1 || left?.kind !== "scalar" || !("literal" in left)) {
+      return false;
+    }
 
     return (
-      original.value.branches.length === 1 &&
-      contribution.value.branches.length === 1 &&
-      left?.kind === "scalar" &&
-      right?.kind === "scalar" &&
-      "literal" in left &&
-      left.type === right.type &&
-      left.literal === right.literal &&
-      left.numberText === right.numberText
+      contribution.value.branches.length > 0 &&
+      contribution.value.branches.every((right) => {
+        const span = present(right.sources[0]);
+        const textUnits = right.kind === "scalar" && typeof right.literal === "string" ? right.literal.length : 0;
+        this.budget.consume(span, 1 + Math.ceil(textUnits / 32));
+
+        return (
+          right.kind === "scalar" &&
+          left.type === right.type &&
+          left.literal === right.literal &&
+          left.numberText === right.numberText
+        );
+      })
     );
   }
 
@@ -1181,8 +1325,7 @@ class Analyzer {
           }
 
           const embedded = this.shallowClosed.has(value) ? { ...field, value: this.close(field.value, 1) } : field;
-          const pattern = this.fieldPattern(name, patterns);
-          fields.set(name, pattern ? { ...embedded, value: this.meet(embedded.value, pattern, true) } : embedded);
+          fields.set(name, this.applyFieldPattern(name, embedded, patterns));
         }
       }
     }
@@ -1206,7 +1349,7 @@ class Analyzer {
         declaration.kind !== "embedding" && declaration.kind !== "dynamicField" && declaration.kind !== "comprehension",
     );
 
-    return {
+    const atom: Struct = {
       kind: "struct",
       fields,
       pattern: undefined,
@@ -1215,6 +1358,8 @@ class Analyzer {
       sources: [span],
       ...(authoredFieldOrder ? { authoredFieldOrder: true } : {}),
     };
+    this.directStructs.add(atom);
+    return atom;
   }
 
   private *conjuncts(expressions: readonly Expr[]): Generator<Expr> {
