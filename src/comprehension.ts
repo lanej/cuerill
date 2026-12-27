@@ -112,6 +112,7 @@ export function checkNames(expr: Expr, known: KnownName, budget: Budget, allowDe
       }
 
       return;
+    case "embeddingGroup":
     case "and":
     case "or":
     case "logicalAnd":
