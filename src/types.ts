@@ -69,16 +69,17 @@ export function generate(value: Choice, name: string): TypeOutput {
             runtimeOnly.add("exact object keys");
           }
 
-          if (atom.pattern) {
-            return `{ [key: string]: ${render(atom.pattern, depth + 1)} }`;
-          }
-
           const fields = [...atom.fields].sort(([a], [b]) => compare(a, b));
           const parts: string[] = [];
           for (const [key, field] of fields) {
             const type = render(field.value, depth + 1);
             parts.push(`${JSON.stringify(key)}${field.presence === "optional" ? "?" : ""}: ${type}`);
           }
+          if (atom.pattern) {
+            const index = `{ [key: string]: ${render(atom.pattern, depth + 1)} }`;
+            return parts.length > 0 ? `{ ${parts.join("; ")} } & ${index}` : index;
+          }
+
           if (!atom.closed) {
             parts.push("[key: string]: unknown");
           }

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import fc from 'fast-check';
+import ts from 'typescript';
 import { compileCueValidator, CueError, load, parse } from 'cuerill';
 
 const registry = String.raw`
@@ -252,4 +253,59 @@ test('struct checks preserve required fields and text budget across disjunctions
     assert.equal(check(hidden), false);
   }
   assert.deepEqual(direct.validate(hidden).error.path, ['tag']);
+});
+
+test('standalone and closure validators spend the same text budget across retries', async () => {
+  const schema = load(`
+#Batch: [...(int | string)]
+#Oversized: "short" | _
+#Object: [...({a!: string, z!: int} | {a!: string, z!: string})]
+#Nested: {z!: ({n!: int, maybe?: int} | {n!: int, extra!: int}), x!: [...string]}
+`);
+  const text = 'x'.repeat(900_000);
+  const full = Array(8).fill('x'.repeat(1_000_000));
+  const record = { n: 1, extra: 2 };
+  const cases = [
+    ['#Nested', { z: record, x: full }, false],
+    ['#Nested', { x: full, z: record }, false],
+    ['#Nested', { z: record, x: full.slice(1) }, true],
+    ['#Batch', Array(8).fill(text), true],
+    ['#Batch', Array(10).fill(text), false],
+    ['#Oversized', 'x'.repeat(1_000_001), false],
+    ['#Object', Array(8).fill({ z: 'text', a: text }), true],
+    ['#Object', Array(8).fill({ a: text, z: 'text' }), false],
+  ];
+  for (const [name, input, expected] of cases) {
+    const source = schema.emitValidator(name);
+    const { check } = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
+    const closure = schema.compile(name);
+    assert.equal(closure.check(input), expected, name + ' closure');
+    assert.equal(closure.validate(input).ok, expected, name + ' diagnostic validator');
+    assert.equal(check(input), expected, name + ' standalone');
+  }
+});
+
+test('types preserve required and optional fields on pattern structs', () => {
+  const schema = load('#Map: {[string]: int} & {id!: int, revision?: int}');
+  const validate = schema.compile('#Map').check;
+  assert.equal(validate({ id: 1, revision: 2, extension: 3 }), true);
+  assert.equal(validate({}), false);
+
+  const file = 'projection.ts';
+  const source = schema.types('#Map').declaration + `
+const withId: Cue_Map = { id: 1, revision: 2, extension: 3 };
+const withoutOptional: Cue_Map = { id: 1 };
+// @ts-expect-error id is required
+const missingId: Cue_Map = {};
+// @ts-expect-error extension values must be numeric
+const invalidExtension: Cue_Map = { id: 1, extension: "bad" };
+`;
+  const options = { strict: true, noEmit: true, exactOptionalPropertyTypes: true };
+  const host = ts.createCompilerHost(options);
+  const readSource = host.getSourceFile.bind(host);
+  host.getSourceFile = (name, version, ...rest) => name === file
+    ? ts.createSourceFile(name, source, version)
+    : readSource(name, version, ...rest);
+  const diagnostics = ts.getPreEmitDiagnostics(ts.createProgram([file], options, host));
+  assert.deepEqual(diagnostics.map(d => ts.flattenDiagnosticMessageText(d.messageText, '\n')), []);
 });

@@ -67,9 +67,12 @@ function matchScalar(atom: Constraint): Check {
     if (!regex) {
       return (input, fuel) => typeof input === "string" && string(input, fuel);
     }
+
+    const checkText = regex.some((constraint) => constraint.asciiOnly) ? spendText : string;
+    return (input, fuel) => typeof input === "string" && checkText(input, fuel) && acceptsScalar(input, atom);
   }
 
-  return (input, fuel) => (typeof input !== "string" || string(input, fuel)) && acceptsScalar(input, atom);
+  return (input) => acceptsScalar(input, atom);
 }
 
 function json(input: unknown, fuel: Fuel, depth: number): boolean {
@@ -411,7 +414,10 @@ class Compiler {
 export function compile(value: Choice): Validator {
   const compiled = new Compiler().choice(value, 0);
   const budget = (): Fuel => ({ remaining: limits.work, text: limits.source * 8, tryingAlternatives: false });
-  const check = (input: unknown) => compiled.check(input, budget(), 0);
+  const check = (input: unknown) => {
+    const fuel = budget();
+    return compiled.check(input, fuel, 0) && fuel.text >= 0;
+  };
 
   return {
     check,

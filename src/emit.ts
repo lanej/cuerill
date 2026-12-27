@@ -22,7 +22,7 @@ function wellFormed(value) {
   }
   return true;
 }
-const spendText = (x, f) => x.length <= ${String(limits.string)} && (f.text -= x.length) >= 0;
+const spendText = (x, f) => (f.text -= x.length) >= 0 && x.length <= ${String(limits.string)};
 const string = (x, f) => typeof x === 'string' && spendText(x, f) && wellFormed(x);
 const object = x => x !== null && typeof x === 'object' && !array(x)
   && (proto(x) === Object.prototype || proto(x) === null);
@@ -86,7 +86,14 @@ class Emitter {
 
     const tag = dispatchKey(value.branches);
     if (tag === undefined) {
-      return `return step(f, d) && (${alternatives.map((name) => name + "(x, f, d)").join(" || ")});`;
+      return `if (!step(f, d)) return false;
+const outer = f.tryingAlternatives;
+f.tryingAlternatives = true;
+try {
+  return ${alternatives.map((name) => name + "(x, f, d)").join(" || ")};
+} finally {
+  f.tryingAlternatives = outer;
+}`;
     }
 
     const key = JSON.stringify(tag);
@@ -164,27 +171,24 @@ ${items}
 return true;`;
       }
       case "struct": {
-        if (atom.closed && !atom.pattern && [...atom.fields.values()].every((field) => field.presence !== "optional")) {
-          const fixed = [...atom.fields].sort(([a], [b]) => Number(a > b) - Number(a < b));
-          const conditions = fixed.map(([key, field]) => {
-            const label = JSON.stringify(key);
-            return `enumerable(x, ${label}) && ${this.function(field.value, depth + 1)}(x[${label}], f, d + 1)`;
-          });
-          const checks = ["step(f, d)", "object(x)", `keys(x).length === ${String(fixed.length)}`, ...conditions];
-          return "return " + checks.join(" && ") + ";";
-        }
-
         const required: string[] = [];
+        const checks: string[] = [];
         const cases: string[] = [];
         for (const [key, field] of [...atom.fields].sort(([a], [b]) => Number(a > b) - Number(a < b))) {
           const label = JSON.stringify(key);
           const check = this.function(field.value, depth + 1);
           if (field.presence !== "optional") {
             required.push(`if (!enumerable(x, ${label})) return false;`);
+            checks.push(`enumerable(x, ${label}) && ${check}(x[${label}], f, d + 1)`);
           }
 
           cases.push(`case ${label}: if (!${check}(x[k], f, d + 1)) return false; break;`);
         }
+        const fixed = atom.closed && !atom.pattern && required.length === atom.fields.size;
+        // Retried branches spend their budget in the same input key order as closures.
+        const fast = fixed
+          ? `if (!f.tryingAlternatives) return ${[`keys(x).length === ${String(checks.length)}`, ...checks].join(" && ")};`
+          : "";
         let fallback = atom.closed ? undefined : "json";
         if (atom.pattern) {
           fallback = this.function(atom.pattern, depth + 1);
@@ -193,10 +197,11 @@ return true;`;
         if (fallback !== undefined) {
           cases.push(`default: if (!string(k, f) || !${fallback}(x[k], f, d + 1)) return false;`);
         } else {
-          cases.push("default: return false;");
+          cases.push("default: string(k, f); return false;");
         }
 
         return `if (!step(f, d) || !object(x)) return false;
+${fast}
 ${required.join("\n")}
 for (const k in x) {
   if (!has(x, k)) continue;
@@ -215,7 +220,7 @@ return true;`;
     return (
       helper +
       this.statements.join("\n") +
-      `\nexport function check(input) { return ${check}(input, { remaining: ${String(limits.work)}, text: ${String(limits.source * 8)} }, 0); }\n`
+      `\nexport function check(input) { const f = { remaining: ${String(limits.work)}, text: ${String(limits.source * 8)}, tryingAlternatives: false }; return ${check}(input, f, 0) && f.text >= 0; }\n`
     );
   }
 }

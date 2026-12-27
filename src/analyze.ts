@@ -1,7 +1,7 @@
 import { fail, limits, present } from "./ast.js";
 import type { CueFile, Declaration, Expr, Span } from "./ast.js";
 import { compileRegex } from "./regex.js";
-import { bound, Budget, choice, conflict, meet, withPresence } from "./value.js";
+import { bound, Budget, choice, conflict, meet, viable, withPresence } from "./value.js";
 import type { Atom, Choice, FieldValue, Struct } from "./value.js";
 
 type FieldDecl = Extract<Declaration, { kind: "field" }>;
@@ -46,7 +46,7 @@ class Analyzer {
   model(): ProgramModel {
     for (const [name, declarations] of this.defDecls) {
       const value = this.definition(name, present(declarations[0]).span);
-      if (!value.branches.some((atom) => this.viable(atom, 0))) {
+      if (!value.branches.some((atom) => viable(atom, this.budget))) {
         conflict(value);
       }
     }
@@ -172,26 +172,14 @@ class Analyzer {
     return { kind: "struct", fields, pattern, closed: false, sources: [span] };
   }
 
-  private viable(atom: Atom, depth: number): boolean {
-    const span = present(atom.sources[0]);
-    this.budget.consume(span);
-    if (depth > limits.depth) {
-      fail("limit", "CUE value nesting limit exceeded", span);
-    }
-
-    if (atom.kind === "struct") {
-      for (const field of atom.fields.values()) {
-        if (field.presence === "regular" && !field.value.branches.some((branch) => this.viable(branch, depth + 1))) {
-          return false;
-        }
+  private *conjuncts(expressions: readonly Expr[]): Generator<Expr> {
+    for (const expr of expressions) {
+      if (expr.kind === "and") {
+        yield* this.conjuncts(expr.values);
+      } else {
+        yield expr;
       }
     }
-
-    if (atom.kind === "list") {
-      return atom.prefix.every((item) => item.branches.some((branch) => this.viable(branch, depth + 1)));
-    }
-
-    return true;
   }
 
   private close(value: Choice, depth: number): Choice {
@@ -230,6 +218,7 @@ class Analyzer {
       ...value,
       branches: [...mapped.values()],
       ...(value.defaults ? { defaults: value.defaults.map((atom) => present(mapped.get(atom))) } : {}),
+      ...(value.lastMarked ? { lastMarked: value.lastMarked.map((atom) => present(mapped.get(atom))) } : {}),
     };
     this.closed.set(value, result);
     this.closed.set(result, result);
@@ -297,8 +286,14 @@ class Analyzer {
       case "default":
         return fail("unsupported", "Default markers must be immediate disjunction alternatives", expr.span);
       case "and": {
-        let result = this.expr(present(expr.values[0]), closed, root);
-        for (const operand of expr.values.slice(1)) {
+        const conjuncts = this.conjuncts(expr.values);
+        const first = conjuncts.next();
+        if (first.done) {
+          return fail("syntax", "Expected a CUE conjunct", expr.span);
+        }
+
+        let result = this.expr(first.value, closed, root);
+        for (const operand of conjuncts) {
           result = meet(result, this.expr(operand, closed, root), this.budget);
         }
         return result;
@@ -307,22 +302,21 @@ class Analyzer {
         const branches: Atom[] = [];
         const defaults: Atom[] = [];
         const hasMarks = expr.values.some((operand) => operand.kind === "default");
-        let preferred = hasMarks;
         for (const operand of expr.values) {
           const marked = operand.kind === "default";
           const value = this.expr(marked ? operand.value : operand, closed, root);
-          const viable = value.branches.filter((atom) => this.viable(atom, 0));
-          branches.push(...viable);
-          if (marked || (!hasMarks && value.defaults)) {
-            preferred = true;
-            defaults.push(...(value.defaults ?? viable).filter((atom) => viable.includes(atom)));
+          const surviving = value.branches.filter((atom) => viable(atom, this.budget));
+          branches.push(...surviving);
+          const inherited = value.branches.length > 1 ? value.defaults : undefined;
+          if (marked || (!hasMarks && inherited !== undefined)) {
+            defaults.push(...(inherited ?? surviving).filter((atom) => surviving.includes(atom)));
           }
 
           if (branches.length > limits.alternatives) {
             fail("limit", "Too many disjunction alternatives", expr.span);
           }
         }
-        return { branches, sources, ...(preferred ? { defaults } : {}) };
+        return { branches, sources, ...(defaults.length > 0 ? { defaults } : {}) };
       }
     }
   }

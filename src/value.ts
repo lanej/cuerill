@@ -10,6 +10,7 @@ export type Kind = "string" | "number" | "int" | "bool" | "null" | "any";
 export interface Choice extends Located {
   readonly branches: readonly Atom[];
   readonly defaults?: readonly Atom[];
+  readonly lastMarked?: readonly Atom[];
 }
 
 export interface Constraint extends Located {
@@ -313,6 +314,28 @@ function meetAtom(a: Atom, b: Atom, budget: Budget, depth: number): Atom | undef
   return undefined;
 }
 
+export function viable(atom: Atom, budget: Budget, depth = 0): boolean {
+  const span = present(atom.sources[0]);
+  budget.consume(span);
+  if (depth > limits.depth) {
+    fail("limit", "CUE value nesting limit exceeded", span);
+  }
+
+  if (atom.kind === "struct") {
+    for (const field of atom.fields.values()) {
+      if (field.presence !== "optional" && !field.value.branches.some((branch) => viable(branch, budget, depth + 1))) {
+        return false;
+      }
+    }
+  }
+
+  if (atom.kind === "list") {
+    return atom.prefix.every((item) => item.branches.some((branch) => viable(branch, budget, depth + 1)));
+  }
+
+  return true;
+}
+
 export function meet(a: Choice, b: Choice, budget: Budget, depth = 0): Choice {
   if (a === b) {
     return a;
@@ -320,7 +343,6 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0): Choice {
 
   const sources = joinSources(a.sources, b.sources);
   const branches: Atom[] = [];
-  const defaults: Atom[] = [];
   const span = present(sources[0]);
   if (depth > limits.depth) {
     fail("limit", "CUE unification nesting limit exceeded", span);
@@ -330,23 +352,42 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0): Choice {
     fail("limit", "CUE disjunction product exceeds the alternative limit", span);
   }
 
+  const hasAlternatives = a.branches.length > 1 || b.branches.length > 1;
+  const preferences: { result: Atom; left: boolean; right: boolean }[] = [];
+  let leftSurvives = false;
+  let rightSurvives = false;
   for (const left of a.branches) {
     for (const right of b.branches) {
       budget.consume(span);
       const result = meetAtom(left, right, budget, depth);
-      if (!result) {
+      if (!result || (hasAlternatives && !viable(result, budget, depth))) {
         continue;
       }
 
-      branches.push(result);
-      if (
-        (a.defaults || b.defaults) &&
-        (!a.defaults || a.defaults.includes(left)) &&
-        (!b.defaults || b.defaults.includes(right))
-      ) {
-        defaults.push(result);
+      if (a.defaults || b.defaults) {
+        // Keep each product separate when multiple pairs produce the same atom.
+        const branch = { ...result };
+        const leftPreferred = a.defaults?.includes(left) ?? false;
+        const rightPreferred = b.defaults?.includes(right) ?? false;
+        leftSurvives ||= leftPreferred || (a.lastMarked?.includes(left) ?? false);
+        rightSurvives ||= rightPreferred;
+        preferences.push({ result: branch, left: leftPreferred, right: rightPreferred });
+        branches.push(branch);
+      } else {
+        branches.push(result);
       }
     }
   }
-  return { sources, branches, ...(a.defaults || b.defaults ? { defaults } : {}) };
+
+  // The most recent disjunction can keep a marked branch alive even when the
+  // accumulated conjunction has no default for that branch.
+  if (!leftSurvives && !rightSurvives) {
+    return { sources, branches };
+  }
+
+  const defaults = preferences
+    .filter(({ left, right }) => (!leftSurvives || left) && (!rightSurvives || right))
+    .map(({ result }) => result);
+  const lastMarked = preferences.filter(({ right }) => right).map(({ result }) => result);
+  return { sources, branches, defaults, lastMarked };
 }
