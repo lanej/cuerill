@@ -32,6 +32,10 @@ Decimal literals such as `.25`, `1.0`, `1.`, and `2e-3` retain CUE’s float kin
 
 For JavaScript input, `compile()` and `complete()` treat integral numbers as CUE integers and fractional numbers as CUE floats. JavaScript cannot retain the spelling distinction between `1` and `1.0`. Evaluation returns JavaScript numbers, and canonical JSON uses JavaScript numeric serialization. TypeScript declarations represent numeric values with `number` or numeric literal types, with CUE float kind and bounds listed as runtime constraints.
 
+## Shallow struct closure
+
+`close({ settings: { mode: string } })` allows only `settings` at the outer boundary. The nested `settings` struct can still accept additional fields. Use `close()` on a nested struct to close that boundary explicitly. A surrounding recursive definition can also close nested fields. The [compatibility matrix](compatibility.md) describes the supported argument forms.
+
 ## Local field references
 
 Bare references look for an unquoted field in the nearest enclosing struct, then continue toward the package scope. Forward references are allowed. Static selectors such as `local.options.port`, `local."http-port"`, and `#Defaults.port` can traverse unambiguous regular structs. Ordinary lookups require a concrete scalar in the analyzed schema. A direct assignment such as `copy: source` inside a struct can defer a sibling scalar lookup until conjunctions and external data have been combined. A selector such as `copyOf: settings.port` can also defer a lookup from inside `settings`.

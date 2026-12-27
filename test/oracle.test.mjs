@@ -453,3 +453,64 @@ test('base-prefixed and scaled bounds agree across compilation and completion', 
     }
   }
 });
+
+test('shallow close() agrees with official CUE for values, conjunctions, and package struct operands', () => {
+  for (const source of [
+    'x: close({nested: {a: 1}}) & {nested: {b: 2}}',
+    'x: close({a: 1}) & {b: 2}',
+    'x: close({}) & {a?: int}',
+    'x: close({}) & {a!: int}',
+    'x: close({[string]: int}) & {a: 2}',
+    'x: close({[string]: int}) & {a: "no"}',
+    'x: close({[string]: {a: 1}}) & {n: {b: 2}}',
+    'x: close({a: 1} & {b: 2})',
+    'x: close({a: 1} & {b: 2}) & {extra: 3}',
+    'x: close({a: 1}) & close({b: 2})',
+    'x: close(close({n: {a: 1}})) & {n: {b: 2}}',
+    'x: close({n: close({a: 1})}) & {n: {b: 2}}',
+    'x: close({n: {a: 1}}) & {n: {b!: 2}}',
+    '#T: close({x: {a: 1}})\nx: #T & {x: {b: 2}}',
+    '#Nested: {a: 1}\nx: close({n: #Nested}) & {n: {b: 2}}',
+    'base: {n: {a: 1}}\nx: close(base) & {n: {b: 2}}',
+    'base: {a: 1}\nbase: {b: 2}\nx: close(base) & {c: 3}',
+    '"close": 3\nx: close({a: 1})',
+    'x: close(\n{a: 1},\n)',
+    'x: close(3)',
+    'x: close(3) | {ok: 1}',
+    'x: close({a: 1} & {a: 2}) | {ok: 1}',
+    'x: close(3 | 4) | {ok: 1}',
+    '#T: {a: close({n: {x: 1}})}\nx: #T & {a: {n: {y: 2}}}',
+    '#D: close({n: {a: 1}})\n#T: close({#D})\nx: #T & {n: {b: 2}}',
+    '#D: close({n: {a: 1}})\n#T: #D\nx: #T & {n: {b: 2}}',
+    '#D: close({n: {a: 1}})\n#T: {a: #D}\nx: #T & {a: {n: {b: 2}}}',
+    '#T: (close({n: {a: 1}}) | {z: 2}) & {n: {c: 3}}\nx: #T & {n: {b: 2}}',
+    '#T: close({n: {a: 1}}) & {n: {b: 2}}\nx: #T & {n: {c: 3}}',
+    '#T: {s: close({[string]: {a: 1}})}\nx: #T & {s: {x: {b: 2}}}',
+    'base: {a: {n: {x: 1}}}\n#T: close(base)\nx: #T & {a: {n: {y: 2}}}',
+    'x: {config: close({input!: int, output: input})} & {config: {input: 3}}',
+  ]) {
+    const expected = reference(source, ['export', '-e', 'x', '-']);
+    const program = load(source);
+    assert.equal(program.evaluate('x').ok, expected.status === 0, source + '\n' + expected.stderr);
+    if (expected.status === 0) assert.deepEqual(JSON.parse(program.exportJson('x')), JSON.parse(expected.stdout), source);
+  }
+});
+
+test('close() agrees with official CUE for external shapes', () => {
+  const schema = '#Config: close({nested!: {name!: string}, count?: int})';
+  const program = load(schema);
+  const validator = program.compile('#Config');
+  for (const input of [
+    { nested: { name: 'test' } },
+    { nested: { name: 'test', note: 'nested fields stay open' }, count: 2 },
+    { nested: { name: 'test' }, extra: true },
+    { nested: { name: 'test' }, count: 'two' },
+    { nested: {} },
+  ]) {
+    const json = JSON.stringify(input);
+    const oracle = reference(schema + '\nvalue: #Config & ' + json, ['export', '-e', 'value', '-']);
+    assert.equal(validator.check(input), oracle.status === 0, json);
+    assert.equal(validator.validate(input).ok, oracle.status === 0, json);
+    assert.equal(program.complete('#Config', input).ok, oracle.status === 0, json);
+  }
+});

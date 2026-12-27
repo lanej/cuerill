@@ -309,7 +309,7 @@ function listMeet(a: List, b: List, sources: readonly Span[], budget: Budget, de
   return { kind: "list", prefix, rest, sources };
 }
 
-function joinSources(a: readonly Span[], b: readonly Span[]): readonly Span[] {
+export function joinSources(a: readonly Span[], b: readonly Span[]): readonly Span[] {
   return [...new Set([...a, ...b])].slice(0, 16);
 }
 

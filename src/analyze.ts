@@ -1,7 +1,7 @@
 import { fail, limits, present } from "./ast.js";
 import type { CueFile, Declaration, Expr, FieldSelector, Span } from "./ast.js";
 import { compileRegex } from "./regex.js";
-import { bound, Budget, choice, conflict, meet, viable, withPresence } from "./value.js";
+import { bound, Budget, choice, conflict, joinSources, meet, viable, withPresence } from "./value.js";
 import type { Atom, Choice, FieldValue, SiblingReference, Struct } from "./value.js";
 
 type FieldDecl = Extract<Declaration, { kind: "field" }>;
@@ -57,6 +57,10 @@ function fieldScope(declarations: readonly Declaration[], closed: boolean, paren
 class Analyzer {
   private readonly budget = new Budget();
   private readonly closed = new Map<Choice, Choice>();
+  // An ordinary struct operand retains its shape through aliases and conjunctions.
+  // CUE treats closing a recursively closed reference or a disjunction differently.
+  private readonly structOperands = new WeakSet<Choice>();
+  private readonly shallowClosed = new WeakSet<Choice>();
   private readonly active = new Set<Binding>();
   private readonly scopes = new WeakMap<StructExpr, Scope>();
   private readonly definitions = new Map<string, Choice>();
@@ -114,7 +118,7 @@ class Analyzer {
     return this.resolve(declarations, name, span, () => {
       let result = this.expr(present(declarations[0]).value, true, this.root, declarations);
       for (const declaration of declarations.slice(1)) {
-        result = meet(result, this.expr(declaration.value, true, this.root, declarations), this.budget);
+        result = this.meet(result, this.expr(declaration.value, true, this.root, declarations));
       }
       result = this.close(result, 0);
       this.definitions.set(name, result);
@@ -140,7 +144,7 @@ class Analyzer {
       let value = this.fieldConstraint(first, scope, declarations, references);
       for (const declaration of declarations.slice(1)) {
         presence = withPresence(presence, declaration.presence);
-        value = meet(value, this.fieldConstraint(declaration, scope, declarations, references), this.budget);
+        value = this.meet(value, this.fieldConstraint(declaration, scope, declarations, references));
       }
       const result = { presence, value, ...(references.length > 0 ? { references } : {}) };
       scope.fields.set(name, result);
@@ -204,15 +208,18 @@ class Analyzer {
     return scope;
   }
 
-  private lexicalScope(start: Scope, name: string, span: Span): Scope {
+  private findLexicalScope(start: Scope, name: string, span: Span): Scope | undefined {
     for (let scope: Scope | undefined = start; scope; scope = scope.parent) {
       this.budget.consume(span);
       if (scope.names.has(name)) {
         return scope;
       }
     }
+    return undefined;
+  }
 
-    return fail("reference", `Unknown CUE field ${name}`, span);
+  private lexicalScope(start: Scope, name: string, span: Span): Scope {
+    return this.findLexicalScope(start, name, span) ?? fail("reference", `Unknown CUE field ${name}`, span);
   }
 
   private declaredChild(
@@ -297,13 +304,14 @@ class Analyzer {
     return field;
   }
 
-  private reference(expr: Reference, scope: Scope): Choice {
+  private reference(expr: Reference, scope: Scope, allowStruct = false): Choice {
     const { name, span, selectors } = expr;
     if (name.startsWith("#") && selectors === undefined) {
       return this.definition(name, span);
     }
 
     let field: FieldValue;
+    let packageField = false;
     if (name.startsWith("#")) {
       const group = this.defDecls.get(name);
       const declaration = group?.length === 1 ? group[0] : undefined;
@@ -318,16 +326,23 @@ class Analyzer {
         ? this.fieldSelection(scope, first.name, first.span, path, 1)
         : this.select({ presence: "regular", value: this.definition(name, span) }, path, 0);
     } else {
-      field = this.fieldSelection(this.lexicalScope(scope, name, span), name, span, selectors ?? [], 0);
+      const origin = this.lexicalScope(scope, name, span);
+      packageField = origin === this.root;
+      field = this.fieldSelection(origin, name, span, selectors ?? [], 0);
     }
 
     const atom = field.value.branches[0];
+    const concreteScalar = atom?.kind === "scalar" && "literal" in atom;
+    const singleStruct = allowStruct && selectors === undefined && atom?.kind === "struct";
+    if (singleStruct && !packageField) {
+      fail("unsupported", "close() requires an unqualified package field for struct references", span);
+    }
+
     if (
       field.presence !== "regular" ||
       field.references !== undefined ||
       field.value.branches.length !== 1 ||
-      atom?.kind !== "scalar" ||
-      !("literal" in atom)
+      (!concreteScalar && !singleStruct)
     ) {
       fail("unsupported", "A CUE field reference must resolve to a concrete regular scalar", span);
     }
@@ -367,7 +382,7 @@ class Analyzer {
             fail("unsupported", "Overlapping embedded fields are unsupported", declaration.span);
           }
 
-          fields.set(name, field);
+          fields.set(name, this.shallowClosed.has(value) ? { ...field, value: this.close(field.value, 1) } : field);
         }
       }
     }
@@ -393,11 +408,66 @@ class Analyzer {
     }
   }
 
+  private structOperand(atom: Struct): Choice {
+    const value = choice(atom);
+    this.structOperands.add(value);
+    return value;
+  }
+
+  private meet(left: Choice, right: Choice): Choice {
+    const result = meet(left, right, this.budget);
+    if (this.structOperands.has(left) && this.structOperands.has(right)) {
+      this.structOperands.add(result);
+    }
+
+    if (this.shallowClosed.has(left) || this.shallowClosed.has(right)) {
+      this.shallowClosed.add(result);
+    }
+
+    return result;
+  }
+
+  private closeStruct(expr: Extract<Expr, { kind: "close" }>, closed: boolean, scope: Scope, owner?: Binding): Choice {
+    if (this.findLexicalScope(scope, "close", expr.span)) {
+      fail("unsupported", "Cannot call a field that shadows the close builtin", expr.span);
+    }
+
+    const value = this.expr(expr.value, closed, scope, owner, true);
+    if (value.branches.length === 0) {
+      return value;
+    }
+
+    if (value.branches.every((atom) => atom.kind === "list" || (atom.kind === "scalar" && atom.type !== "any"))) {
+      return { branches: [], sources: joinSources([expr.span], value.sources) };
+    }
+
+    const atom = present(value.branches[0]);
+
+    if (!this.structOperands.has(value) || value.branches.length !== 1 || atom.kind !== "struct") {
+      fail(
+        "unsupported",
+        "close() requires a single struct from literals, conjunctions, or package field references",
+        expr.span,
+      );
+    }
+
+    const result = this.structOperand({ ...atom, closed: true, sources: joinSources([expr.span], atom.sources) });
+    this.shallowClosed.add(result);
+    return result;
+  }
+
   private close(value: Choice, depth: number): Choice {
     const span = present(value.sources[0]);
     this.budget.consume(span);
     if (depth > limits.depth) {
       fail("limit", "CUE closure nesting limit exceeded", span);
+    }
+
+    // A close() conjunct at the definition root stops inherited closure here.
+    // Its nested occurrences still inherit closure from an enclosing definition.
+    if (depth === 0 && this.shallowClosed.has(value)) {
+      this.structOperands.delete(value);
+      return value;
     }
 
     const existing = this.closed.get(value);
@@ -408,7 +478,7 @@ class Analyzer {
     const mapped = new Map<Atom, Atom>();
     for (const atom of value.branches) {
       let closed: Atom = atom;
-      if (atom.kind === "struct" && !atom.closed) {
+      if (atom.kind === "struct") {
         const fields = new Map<string, FieldValue>();
         for (const [name, field] of atom.fields) {
           fields.set(name, { ...field, value: this.close(field.value, depth + 1) });
@@ -436,7 +506,7 @@ class Analyzer {
     return result;
   }
 
-  private expr(expr: Expr, closed: boolean, scope: Scope, owner?: Binding): Choice {
+  private expr(expr: Expr, closed: boolean, scope: Scope, owner?: Binding, allowStructReference = false): Choice {
     this.budget.consume(expr.span);
     const sources = [expr.span];
     switch (expr.kind) {
@@ -460,9 +530,13 @@ class Analyzer {
       case "regex":
         return choice({ kind: "scalar", type: "string", regex: [compileRegex(expr.pattern, expr.span)], sources });
       case "reference":
-        return this.reference(expr, scope);
+        return this.reference(expr, scope, allowStructReference);
       case "struct":
-        return choice(this.struct(expr.declarations, this.structScope(expr, scope, closed, owner), expr.span));
+        return this.structOperand(
+          this.struct(expr.declarations, this.structScope(expr, scope, closed, owner), expr.span),
+        );
+      case "close":
+        return this.closeStruct(expr, closed, scope, owner);
       case "list":
         return choice({
           kind: "list",
@@ -479,9 +553,9 @@ class Analyzer {
           return fail("syntax", "Expected a CUE conjunct", expr.span);
         }
 
-        let result = this.expr(first.value, closed, scope, owner);
+        let result = this.expr(first.value, closed, scope, owner, allowStructReference);
         for (const operand of conjuncts) {
-          result = meet(result, this.expr(operand, closed, scope, owner), this.budget);
+          result = this.meet(result, this.expr(operand, closed, scope, owner, allowStructReference));
         }
         return result;
       }
