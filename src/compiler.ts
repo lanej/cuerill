@@ -109,7 +109,7 @@ function json(input: unknown, fuel: Fuel, depth: number): boolean {
   return true;
 }
 
-export function dispatchKey(values: readonly Atom[]): string | undefined {
+function dispatchKey(values: readonly Atom[]): string | undefined {
   const first = values[0];
   if (first?.kind !== "struct") {
     return undefined;

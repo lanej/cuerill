@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { runInNewContext } from 'node:vm';
 import fc from 'fast-check';
 import ts from 'typescript';
 import { compileCueValidator, CueError, load, parse } from 'cuerill';
@@ -154,25 +153,7 @@ test('unification laws on bounded mixed scalar, disjunction, struct and list con
   }), { numRuns: 700, seed: 245 });
 });
 
-test('standalone ahead-of-time validator agrees with the portable compiler', async () => {
-  const model = load(registry);
-  const compiled = model.compile('#Document');
-  const module = model.emitValidator('#Document');
-  const emitted = await import('data:text/javascript;base64,' + Buffer.from(module).toString('base64'));
-  for (const datum of [
-    { records: [] },
-    { records: [{ kind: 'stand', id: 'a.b', age: 3, area: 2 }] },
-    { records: [{ kind: 'stand', id: 'a.b', age: -1, area: 2 }] },
-    { records: [{ kind: 'stand', id: 'a.β', area: 2 }] },
-    { records: [{ kind: 'survey', id: 'a', points: [], successful: true }] },
-    { records: [{ kind: 'survey', id: 'a', points: [1, 2], successful: true }], tags: { a: 'b' } },
-    { other: [], records: [] },
-    { records: [{ kind: 'unexpected' }] },
-    { records: [{ kind: 'survey', points: [1] }] },
-  ]) assert.equal(emitted.check(datum), compiled.check(datum), JSON.stringify(datum));
-});
-
-test('native and fallback Unicode checks preserve literal, anchored, and general string constraints', async () => {
+test('Unicode checks preserve literal, anchored, and general string constraints', () => {
   const schema = load(String.raw`
 #Text: string
 #Literal: "😀" & =~"[^ ]"
@@ -199,63 +180,42 @@ test('native and fallback Unicode checks preserve literal, anchored, and general
     ['#Negated', '😀', true],
     ['#Negated', '😀\ud800', false],
   ];
-  const checks = new Map();
-  for (const [name] of cases) {
-    if (checks.has(name)) continue;
-    const source = schema.emitValidator(name);
-    const { check } = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
-    const portable = runInNewContext(
-      'delete String.prototype.isWellFormed;\n' + source.replace(/^export function /m, 'function ') + '\ncheck;',
-    );
-    checks.set(name, [schema.compile(name).check, check, portable]);
-  }
+  const checks = new Map([...new Set(cases.map(([name]) => name))]
+    .map(name => [name, schema.compile(name).check]));
   for (const [name, value, expected] of cases) {
-    for (const check of checks.get(name)) {
-      assert.equal(check(value), expected, name + ' ' + JSON.stringify(value));
-    }
+    assert.equal(checks.get(name)(value), expected, name + ' ' + JSON.stringify(value));
   }
 });
 
-test('ASCII-only checks still enforce both string length limits', async () => {
-  const schema = load('#Batch: [...=~"^[a-z]+$"]');
-  const source = schema.emitValidator('#Batch');
-  const emitted = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
+test('ASCII-only checks still enforce both string length limits', () => {
+  const { check } = load('#Batch: [...=~"^[a-z]+$"]').compile('#Batch');
   const text = 'a'.repeat(1_000_000);
-  for (const check of [schema.compile('#Batch').check, emitted.check]) {
-    assert.equal(check(Array(8).fill(text)), true);
-    assert.equal(check(Array(9).fill(text)), false);
-    assert.equal(check([text + 'a']), false);
-  }
+  assert.equal(check(Array(8).fill(text)), true);
+  assert.equal(check(Array(9).fill(text)), false);
+  assert.equal(check([text + 'a']), false);
 });
 
-test('struct checks preserve required fields and text budget across disjunctions', async () => {
+test('struct checks preserve required fields and text budget across disjunctions', () => {
   const schema = load(`
 #Record: {items!: [...string], tag!: bool} | {items!: [...string]}
 #Tagged: {kind!: "record", record!: #Record} | {kind!: "empty"}
 #Direct: {items!: string, tag!: bool}
 `);
-  const emittedCheck = async name => {
-    const source = schema.emitValidator(name);
-    return (await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'))).check;
-  };
+  const { check } = schema.compile('#Tagged');
   const record = { items: Array(5).fill('x'.repeat(1_000_000)) };
   const value = { kind: 'record', record };
-  for (const check of [schema.compile('#Tagged').check, await emittedCheck('#Tagged')]) {
-    // The missing tag in the first record alternative must not consume five million text units.
-    assert.equal(check(value), true);
-    assert.equal(check({ kind: 'record', record: { items: Array(9).fill(record.items[0]) } }), false);
-  }
+  // The missing tag in the first record alternative must not consume five million text units.
+  assert.equal(check(value), true);
+  assert.equal(check({ kind: 'record', record: { items: Array(9).fill(record.items[0]) } }), false);
 
   const direct = schema.compile('#Direct');
   const hidden = Object.defineProperty({ items: 'ok' }, 'tag', { value: true });
-  for (const check of [direct.check, await emittedCheck('#Direct')]) {
-    assert.equal(check({ items: 'ok', tag: true }), true);
-    assert.equal(check(hidden), false);
-  }
+  assert.equal(direct.check({ items: 'ok', tag: true }), true);
+  assert.equal(direct.check(hidden), false);
   assert.deepEqual(direct.validate(hidden).error.path, ['tag']);
 });
 
-test('standalone and closure validators spend the same text budget across retries', async () => {
+test('checks and diagnostics enforce the text budget across retries', () => {
   const schema = load(`
 #Batch: [...(int | string)]
 #Oversized: "short" | _
@@ -276,12 +236,9 @@ test('standalone and closure validators spend the same text budget across retrie
     ['#Object', Array(8).fill({ a: text, z: 'text' }), false],
   ];
   for (const [name, input, expected] of cases) {
-    const source = schema.emitValidator(name);
-    const { check } = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
-    const closure = schema.compile(name);
-    assert.equal(closure.check(input), expected, name + ' closure');
-    assert.equal(closure.validate(input).ok, expected, name + ' diagnostic validator');
-    assert.equal(check(input), expected, name + ' standalone');
+    const validator = schema.compile(name);
+    assert.equal(validator.check(input), expected, name + ' boolean check');
+    assert.equal(validator.validate(input).ok, expected, name + ' diagnostic validator');
   }
 });
 

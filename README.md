@@ -28,7 +28,7 @@ const { declaration, runtimeOnly } = app.types('#Service');
 console.log(declaration, runtimeOnly);
 ```
 
-The configuration evaluator resolves defaults and emits concrete data. Compiled validators check the supplied shape in place and require concrete values for regular and required fields. They leave input identity and serialization untouched. Use `emitValidator` during your build to ship a standalone ES module for boolean checks.
+The configuration evaluator resolves defaults and emits concrete data. Compiled validators check the supplied shape in place and require concrete values for regular and required fields. They leave input identity and serialization untouched. Compile once per schema and reuse the result across inputs.
 
 ```sh
 bun install --frozen-lockfile
@@ -39,7 +39,7 @@ bun examples/service.mjs
 bun pm pack --dry-run
 ```
 
-Bun 1.5 consumers can compile the library or a generated standalone validator into a native executable with `bun compile`. The package includes a typed `aot` export alongside its portable JavaScript.
+Bun 1.5 consumers can package an application that uses the library into a native executable with `bun compile`. The package includes a typed `aot` export alongside its portable JavaScript.
 
 The development and CI oracle is CUE v0.17.0. Review builds use the normal npm tarball format and can be installed from the PR release artifact. Registry publication is a separate release step.
 

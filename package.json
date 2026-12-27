@@ -19,7 +19,7 @@
     "NOTICE"
   ],
   "scripts": {
-    "build": "tsc --noEmit && bun build src/index.ts --target=node --dts --outdir=dist",
+    "build": "tsc --noEmit && bun -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && bun build src/index.ts --target=node --dts --outdir=dist",
     "test": "bun run build && bun test test/library.test.mjs",
     "test:oracle": "bun run build && bun test test/oracle.test.mjs",
     "bench": "bun run build && bun bench/run.mjs",

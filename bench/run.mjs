@@ -111,17 +111,13 @@ try {
     writeFileSync(join(directory, 'config.cue'), source);
     writeFileSync(join(directory, 'data.json'), dataText);
     const compiled = load(schema).compile('#Fleet');
-    const generated = load(schema).emitValidator('#Fleet');
-    const aot = await import('data:text/javascript;base64,' + Buffer.from(generated).toString('base64'));
     const zodWarm = zod();
     const ajvWarm = ajv.compile(jsonSchema);
     assert.equal(compiled.check(datum), true);
-    assert.equal(aot.check(datum), true);
     assert.equal(ajvWarm(datum), true);
     expectData(zodWarm.parse(datum), datum);
     const invalid = { items: [{ id: 'invalid', kind: 'stock', count: -1 }] };
     assert.equal(compiled.check(invalid), false);
-    assert.equal(aot.check(invalid), false);
     assert.equal(ajvWarm(invalid), false);
     assert.equal(zodWarm.safeParse(invalid).success, false);
     const fullProgram = load(source);
@@ -131,13 +127,11 @@ try {
 
     measure('cuerill parse schema', () => parse(schema), 1000);
     measure('cuerill cold compile schema', () => load(schema).compile('#Fleet'), 500);
-    measure('cuerill cold emit standalone validator', () => load(schema).emitValidator('#Fleet'), 500);
     measure('ajv cold compile (new engine)', () => new Ajv().compile(jsonSchema), 3);
     measure('zod cold construct', zod, 200);
 
     const passes = Math.max(30, Math.floor(30_000 / size));
     measure('cuerill warm shape check', () => compiled.check(datum), passes);
-    measure('cuerill AOT warm shape check', () => aot.check(datum), passes);
     measure('ajv warm shape check', () => ajvWarm(datum), passes);
     measure('zod warm shape parse and clone', () => zodWarm.safeParse(datum).success, passes);
     if (cue) {

@@ -1,16 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { load } from 'cuerill';
+import { fileURLToPath } from 'node:url';
 
 const directory = mkdtempSync(join(tmpdir(), 'cuerill-bun-aot-'));
 const bun = process.execPath;
-const schema = `
-#Item: {id!: string, kind!: "stock", count!: int & >=0} | {id!: string, kind!: "order", active!: bool}
-#Fleet: {items!: [...#Item]}
-`;
+const worker = fileURLToPath(new URL('./bun-aot-worker.mjs', import.meta.url));
 const duration = values => values.sort((a, b) => a - b)[Math.floor(values.length / 2)];
 
 function command(executable, args) {
@@ -22,34 +19,12 @@ function command(executable, args) {
 }
 
 try {
-  writeFileSync(join(directory, 'validator.mjs'), load(schema).emitValidator('#Fleet'));
-  writeFileSync(join(directory, 'runner.mjs'), `
-import { check } from './validator.mjs';
-
-const rows = Array.from({ length: 641 }, (_, i) => i % 2
-  ? {id: 'part-' + i, kind: 'order', active: true}
-  : {id: 'part-' + i, kind: 'stock', count: i});
-const valid = {items: rows};
-const invalid = {items: [{id: 'invalid', kind: 'stock', count: -1}]};
-if (!check(valid) || check(invalid)) throw Error('Incorrect validation');
-if (process.argv.includes('--warm')) {
-  for (let i = 0; i < 200; i++) check(valid);
-  let accepted = 0;
-  const start = performance.now();
-  for (let i = 0; i < 2000; i++) if (check(valid)) accepted++;
-  if (accepted !== 2000) throw Error('Validation changed during the timed workload');
-  console.log(JSON.stringify({ ms: (performance.now() - start) / 2000, rss: process.memoryUsage().rss, accepted }));
-} else {
-  console.log('ok');
-}
-`);
-
   const variants = [
-    { name: 'Bun source', executable: bun, args: ['runner.mjs'] },
+    { name: 'Bun source', executable: bun, args: [worker] },
     { name: 'Bun bytecode', executable: join(directory, 'bytecode'), args: [],
-      build: ['build', '--compile', '--bytecode', 'runner.mjs', '--outfile', 'bytecode'] },
+      build: ['build', '--compile', '--bytecode', worker, '--outfile', 'bytecode'] },
     { name: 'Bun native AOT', executable: join(directory, 'native-aot'), args: [],
-      build: ['compile', 'runner.mjs', '--outfile', 'native-aot'] },
+      build: ['compile', worker, '--outfile', 'native-aot'] },
   ];
   const version = command(bun, ['--version']).output.trim();
   const majorMinor = version.split('.').slice(0, 2).map(Number);

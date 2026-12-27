@@ -24,7 +24,6 @@ Median milliseconds per operation, seven batches. Source parsing, cold compile, 
 | Operation | 32 records | 641 records | 2,048 records |
 | --- | ---: | ---: | ---: |
 | Cuerill warm closures | 0.00267 | 0.0445 | 0.165 |
-| Cuerill warm standalone JS | 0.0015 | 0.0293 | 0.113 |
 | Ajv warm | 0.000529 | 0.0061 | 0.0226 |
 | Zod warm parse and clone | 0.00214 | 0.0445 | 0.144 |
 | Cuerill parse configuration | 0.0271 | 0.515 | 1.74 |
@@ -36,16 +35,16 @@ Median milliseconds per operation, seven batches. Source parsing, cold compile, 
 | cue-ts deserialize data-only CUE | 0.0232 | 0.49 | 1.69 |
 | Cuerill load and materialize data-only CUE | 0.0332 | 0.732 | 2.46 |
 
-At 641 records, schema compile took 0.00573 ms and standalone emission took 0.00743 ms. Standalone validation took 0.0293 ms and Zod's parse-and-clone path took 0.0445 ms. The warm Ajv target remains open. The CLI results include end-to-end overhead for that entrypoint.
+The CLI results include end-to-end overhead for that entrypoint.
 
 ## Bun native AOT
 
-Run `bun run bench:aot` with Bun 1.5 or later. All three paths validate the same 641-record input with the same Cuerill-generated module, including positive and negative smoke checks. Startup includes one full validation and warm timing starts after 200 validations. [Bun native AOT documentation](https://bun.com/docs/compiler/aot)
+Run `bun run bench:aot` with Bun 1.5 or later. All three modes use `load(schema).compile('#Fleet')` against the same 641-record input. Startup includes parsing the schema, compiling the validator, and checking valid and invalid input. Warm timing reuses the validator after 200 checks. [Bun native AOT documentation](https://bun.com/docs/compiler/aot)
 
-| Mode | Startup and one check (ms) | Warm check (ms) | Worker RSS (MB) |
+| Mode | Startup and smoke checks (ms) | Warm check (ms) | Worker RSS (MB) |
 | --- | ---: | ---: | ---: |
-| Bun source | 6.05 | 0.0275 | 31.1 |
-| Bun executable with bytecode | 6.71 | 0.0301 | 30.8 |
-| Bun native AOT executable | 5.90 | 0.0284 | 22.6 |
+| Bun source | 8.86 | 0.0310 | 27.7 |
+| Bun executable with bytecode | 7.25 | 0.0327 | 26.4 |
+| Bun native AOT executable | 5.79 | 0.0349 | 14.5 |
 
-Bun 1.5.0 on macOS arm64. Native AOT used about 27% less worker RSS than source execution in this run. Warm throughput was similar. The native executable was 54 MB on disk and took 68 ms to build. These measurements support the memory case for native AOT on this workload.
+Measured with Bun 1.5.0 on macOS arm64. The native AOT executable was 55.4 MB and took 117 ms to build.

@@ -19,7 +19,7 @@ The surveyed projects cover parts of the required behavior. Build a pure JavaScr
 
 ## Boundaries
 
-`parser.ts` assigns source spans before reference resolution. `analyze.ts` binds package fields and definitions and turns parsed expressions into value choices. `value.ts` computes conjunction and closure over the supported lattice. `evaluate.ts` projects concrete data and owns deterministic JSON output. `compiler.ts` builds in-process closures and diagnostics from the same choices. `emit.ts` emits standalone specialized boolean checks. `types.ts` projects deterministic aliases. `index.ts` accepts text supplied by the caller and composes the stages. Filesystem policy, imports, canonical study hashes, and business constraints remain with the embedding application.
+`parser.ts` assigns source spans before reference resolution. `analyze.ts` binds package fields and definitions and turns parsed expressions into value choices. `value.ts` computes conjunction and closure over the supported lattice. `evaluate.ts` projects concrete data and owns deterministic JSON output. `compiler.ts` builds in-process closures and diagnostics from the same choices. `types.ts` projects deterministic aliases. `index.ts` accepts text supplied by the caller and composes the stages. Filesystem policy, imports, canonical study hashes, and business constraints remain with the embedding application.
 
 ## Consequences
 

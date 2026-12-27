@@ -1,7 +1,6 @@
 import { analyze } from "./analyze.js";
 import { fail, limits, present } from "./ast.js";
 import { compile } from "./compiler.js";
-import { emitValidator } from "./emit.js";
 import { evaluate, exportJson } from "./evaluate.js";
 import { parse } from "./parser.js";
 import { generate } from "./types.js";
@@ -55,8 +54,6 @@ export function load(source: string | readonly Source[]) {
     exportJson: (name?: string) => exportJson(select(name)),
     /** Compile a reusable shape validator for already parsed JSON-compatible input. */
     compile: (name: string) => compile(select(name)),
-    /** Emit a standalone ES module exporting a specialized boolean check. */
-    emitValidator: (name: string) => emitValidator(select(name)),
     /** Generate a TypeScript alias and list the constraints left to runtime. */
     types: (name: string) => {
       const value = select(name);
