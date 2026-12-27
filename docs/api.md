@@ -3,7 +3,7 @@
 | Function or method | Contract |
 | --- | --- |
 | `parse(text, file?)` | Returns a typed AST with UTF-16 offsets and one-based line and column. Throws `CueError` on malformed or unsupported syntax. |
-| `load(textOrSources)` | Parses and analyzes a source string or array of `{file, text}` values. Multi-file inputs must declare the same package name. The application supplies file content and controls discovery and trust. |
+| `load(textOrSources, options?)` | Parses and analyzes a source string or array of `{file, text}` values. Multi-file inputs must declare the same package name. Supply `options.resolveImport` to load imported packages from host-provided source files. |
 | `program.evaluate(name?)` | Returns `{ok: true, value}` or `{ok: false, error}`. With no selection, exports the package's regular fields. Select a named definition with `#Name` or a regular top-level field by its label. Unknown selectors throw `CueError`. |
 | `program.exportJson(name?)` | Returns compact JSON sorted by UTF-16 key order, including integer-like property names. Conflicts and incomplete output throw `CueError`. Numeric serialization uses the JavaScript representation. |
 | `program.compile(name)` | Specializes the semantic model into reusable closures. `check(input)` returns a boolean. `validate(input)` returns the first failure with an input path and contributing CUE spans. Reuse the compiled result across records. |
@@ -13,6 +13,31 @@
 | `compileCueValidator(text, name)` | Shortcut for `load(text).compile(name).check`. |
 
 Pass `{ normalizeUnions: true }` to make properties accessible across unions of closed structs without pattern fields. A variant that forbids a property found on another variant receives an optional `never` property. Enable TypeScript's `exactOptionalPropertyTypes` to reject a forbidden property explicitly set to `undefined`. Open structs and pattern maps keep their existing projection. Inherited TypeScript `Object` members such as `constructor` retain their usual projection on other variants. This option affects declaration generation only.
+
+## Loading imported packages
+
+Use `resolveImport({ location, packageName })` to supply the selected package’s source files. The callback is synchronous and should return `undefined` for a missing package. Every returned file must declare `packageName`. The caller owns I/O, module and version selection, and trust decisions. Cuerill passes through the authored location, including any major-version suffix, and resolves a location and package-name pair at most once per load.
+
+```ts
+import { load } from "cuerill";
+
+const service = load(
+  `import limits "example.test/platform/network:ports"
+   #Service: { port: *8080 | limits.#Port }
+  `,
+  {
+    resolveImport({ location, packageName }) {
+      if (location === "example.test/platform/network" && packageName === "ports") {
+        return [{ file: "ports.cue", text: "package ports\n#Port: int & >=1 & <=65535" }];
+      }
+    },
+  },
+);
+
+service.complete("#Service", {}); // { ok: true, value: { port: 8080 } }
+```
+
+Each alias belongs to its source file, so files in one package can use different aliases for the same imported package. The default alias is its package name. Use dot selectors for definitions such as `limits.#Port`, and dot or string-index selection for regular fields. Missing packages, cycles, duplicate aliases and unused imports raise diagnostics. Give each file a distinct source name within any package that declares imports. A missing or nonregular selector is bottom and can be eliminated by a disjunction. Package values used without a selector, standard-library imports, and projections that require re-expanding copied closed definitions are outside the current subset.
 
 ## Data and trust boundaries
 
@@ -81,6 +106,6 @@ Concrete operands can use unary signs, numeric `+`, `-`, `*`, and `/`, integer `
 
 ## Limits
 
-The default limits are 64 source files, 1,000,000 UTF-16 code units per package, 100,000 tokens per file, 96 levels of syntax and semantic nesting, 128 alternatives per disjunction or conjunction product, and 250,000 work units per semantic operation. Compiled validators bound traversal, including depth, total work and string input. Completion bounds input by depth, work, and an aggregate limit of 1,000,000 UTF-16 code units for keys and strings. The caller controls file discovery, JSON decoding and I/O budgets. Limits can reject configurations within the supported grammar.
+The default limits are 64 source files, 1,000,000 UTF-16 code units across the load, including imported files, 100,000 tokens per file, 96 levels of syntax and semantic nesting, 128 alternatives per disjunction or conjunction product, and 250,000 work units per semantic operation. Compiled validators bound traversal, including depth, total work and string input. Completion bounds input by depth, work, and an aggregate limit of 1,000,000 UTF-16 code units for keys and strings. The caller controls file discovery, JSON decoding and I/O budgets. Limits can reject configurations within the supported grammar.
 
 Cuerill's JSON export provides deterministic serialization under this version's policy. Applications with existing hashes should verify compatibility and version any change to their canonical form.

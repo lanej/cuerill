@@ -15,6 +15,8 @@ export interface Choice extends Located {
   readonly lastMarked?: readonly Atom[];
   readonly nestedDefaults?: true;
   readonly unresolvedDefaults?: true;
+  /** Closure provenance needed when a package re-exports a value. */
+  readonly importClosure?: "shallow" | "merged" | "view";
   readonly patternDefaults?: "unmarked" | "marked" | "ambiguous";
   readonly disjunctiveConjuncts?: {
     readonly count: number;
@@ -605,9 +607,17 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPatter
     }
   }
 
+  const importClosure =
+    a.importClosure === "shallow" ||
+    a.importClosure === "merged" ||
+    b.importClosure === "shallow" ||
+    b.importClosure === "merged"
+      ? "merged"
+      : (a.importClosure ?? b.importClosure);
   const combined: Choice = {
     sources,
     branches,
+    ...(importClosure !== undefined && branches.some((atom) => atom.kind !== "scalar") ? { importClosure } : {}),
     ...(unresolved ? { unresolvedDefaults: true } : {}),
     ...(patternDefaults !== undefined ? { patternDefaults } : {}),
     ...(nestedPattern ? { nestedDefaults: true } : {}),

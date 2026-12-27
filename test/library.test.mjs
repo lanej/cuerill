@@ -1007,3 +1007,65 @@ test('closed comprehension embeddings consume the shared expansion budget', () =
   assert.throws(() => load(source), (error) =>
     error instanceof CueError && error.diagnostic.code === 'limit' && /semantic work/.test(error.message));
 });
+
+test('the import AST preserves aliases, groups and definition selectors', () => {
+  const source = `package root
+import (
+  other "example.test/repo/other:shared"
+  "example.test/repo/numbers"
+)
+#Value: other.#Value & numbers.maximum
+`;
+  const ast = parse(source, 'root.cue');
+  assert.deepEqual(ast.imports.map(({ path, alias, span }) => [path, alias, span.file, span.line]), [
+    ['example.test/repo/other:shared', 'other', 'root.cue', 3],
+    ['example.test/repo/numbers', undefined, 'root.cue', 4],
+  ]);
+  assert.equal(ast.declarations[0].value.values[0].selectors[0].definition, true);
+});
+
+test('loading uses one lookup per package and keeps import names private to their file', () => {
+  const requests = [];
+  const shared = [{ file: 'common.cue', text: 'package common\n#Port: int & >=1 & <=65535\nbase: 80' }];
+  const resolveImport = (request) => {
+    requests.push(request);
+    return shared;
+  };
+  const files = [
+    { file: 'server.cue', text: 'package root\nimport p "example.test/app/common"\n#Server: {port!: p.#Port}\nport: p.base' },
+    { file: 'metrics.cue', text: 'package root\nimport p "example.test/app/common:common"\nmetrics: port+p.base' },
+    { file: 'local.cue', text: 'package root\np: {base: 81}\nlocal: p.base' },
+  ];
+  const program = load(files, { resolveImport });
+  assert.deepEqual(requests, [{ location: 'example.test/app/common', packageName: 'common' }]);
+  assert.equal(program.exportJson('local'), '81');
+  assert.equal(program.exportJson('metrics'), '160');
+  const { check, validate } = program.compile('#Server');
+  assert.equal(check({ port: 443 }), true);
+  const bad = validate({ port: 0 });
+  assert.equal(bad.ok, false);
+  assert.ok(bad.error.sources.some(({ file }) => file === 'common.cue'));
+  assert.throws(
+    () => load([...files, { file: 'undeclared.cue', text: 'package root\nleak: p.#Port' }], { resolveImport }),
+    (error) => error instanceof CueError && error.diagnostic.code === 'unsupported' && error.diagnostic.sources[0].file === 'undeclared.cue',
+  );
+});
+
+test('the import graph bounds source files, resolves cycles and diagnoses invalid resolver results', () => {
+  const entry = 'import dep "example.test/root/dep"\nx: dep.value';
+  const catches = (code, text) => (error) =>
+    error instanceof CueError && error.diagnostic.code === code && error.message.includes(text);
+  assert.throws(() => load(entry), catches('reference', 'Unable to resolve'));
+  for (const [sources, code, message] of [
+    [[], 'reference', 'empty package'],
+    [[{ file: 'wrong.cue', text: 'package different\nvalue: 1' }], 'reference', 'must declare package dep'],
+    [[{ file: 'cycle.cue', text: 'package dep\nimport dep "example.test/root/dep:dep"\nvalue: dep.value' }], 'cycle', 'Cyclic CUE import'],
+    [[{ file: 'large.cue', text: 'package dep\n//' + 'x'.repeat(1_000_000) }], 'limit', 'source limit'],
+  ]) {
+    assert.throws(() => load(entry, { resolveImport: () => sources }), catches(code, message));
+  }
+
+  const files = Array.from({ length: 64 }, (_, index) => ({ file: `part-${index}.cue`, text: 'package dep\nvalue: 1' }));
+  assert.throws(() => load(entry, { resolveImport: () => files }), catches('limit', 'source limit'));
+  assert.throws(() => load('import "math"\nx: math.Pi'), catches('unsupported', 'standard-library package'));
+});

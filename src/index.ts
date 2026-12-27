@@ -1,10 +1,10 @@
-import { analyze } from "./analyze.js";
 import { fail, limits, present } from "./ast.js";
 import { complete } from "./complete.js";
 import { compile } from "./compiler.js";
 import { resolveDeferred } from "./deferred.js";
 import { evaluate, exportJson } from "./evaluate.js";
-import { parse } from "./parser.js";
+import { loadPackage } from "./load-package.js";
+import type { LoadOptions, Source } from "./load-package.js";
 import { generate } from "./types.js";
 import { generateSchema } from "./schema.js";
 import type { TypeOptions } from "./types.js";
@@ -21,6 +21,7 @@ export type {
   Diagnostic,
   Expr,
   FieldSelector,
+  ImportDeclaration,
   IndexSelector,
   IntegerOperator,
   LabelPattern,
@@ -36,22 +37,11 @@ export type { Evaluation, Json } from "./evaluate.js";
 export { parse } from "./parser.js";
 export type { TypeOptions, TypeOutput } from "./types.js";
 
-export interface Source {
-  readonly file: string;
-  readonly text: string;
-}
+export type { ImportRequest, LoadOptions, Source } from "./load-package.js";
 
-/** Parse and analyze one CUE file or a group of files in the same package.
- * Hosts supply text and source names. This function performs no I/O.
- */
-export function load(source: string | readonly Source[]) {
-  const inputs = typeof source === "string" ? [{ file: "<input>", text: source }] : source;
-  if (inputs.length > limits.files || inputs.reduce((size, input) => size + input.text.length, 0) > limits.source) {
-    throw new RangeError("CUE package input exceeds the source limit");
-  }
-
-  const files = inputs.map((input) => parse(input.text, input.file));
-  const program = analyze(files);
+/** Parse and analyze a package and its imports using source text supplied by the host. */
+export function load(source: string | readonly Source[], options: LoadOptions = {}) {
+  const program = loadPackage(source, options);
   const select = (name?: string): Choice => {
     if (name === undefined) {
       return program.root;

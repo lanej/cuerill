@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -2471,5 +2471,283 @@ test('list comprehension embeddings of definitions and close() preserve their di
     const result = load(source).evaluate('x');
     assert.equal(result.ok, expected, source);
     if (result.ok) assert.deepEqual(JSON.parse(JSON.stringify(result.value)), JSON.parse(official.stdout), source);
+  }
+});
+
+function importFixture() {
+  const directory = mkdtempSync(join(tmpdir(), 'cuerill-import-oracle-'));
+  const sources = [
+    { file: 'common/one.cue', text: 'package common\n#Port: int & >=1\nbase: 8000'},
+    { file: 'common/two.cue', text: 'package common\n#Port: <=9000\n"build-id": "b1"'},
+    { file: 'profile/profile.cue', text: `package service
+import "example.test/app/common"
+#Service: {
+  name!: string
+  port: *(common.base+80) | common.#Port
+  nested?: {selected!: bool}
+}
+#Shallow: close({record: {id: 1}})
+#Closed: {record: {id: 1}}
+shallowAlias: #Shallow
+closedAlias: #Closed
+shallowList: [#Shallow]
+shallowObject: {value: #Shallow}
+joinedStruct: {value: #Shallow} & {value: _}
+joinedField: {value: #Shallow, value: _}
+joinedList: [#Shallow] & [_]
+directClose: close({record: {id: 1}})
+details: {tags: ["authored", ...string], mode: "test"}
+preferred: *{q: 1} | {q: 2}
+unresolved: {q: int}
+optional?: int
+required!: int
+` },
+    { file: 'profile/alternate.cue', text: 'package alternate\nlabel: "alternate"' },
+    { file: 'wrapper/wrapper.cue', text: `package wrapper
+import "example.test/app/profile:service"
+copy: service.#Shallow
+box: {nested: service.#Shallow}
+items: [service.#Shallow]
+stable: 17
+` },
+  ];
+  mkdirSync(join(directory, 'cue.mod'));
+  writeFileSync(join(directory, 'cue.mod/module.cue'), 'module: "example.test/app@v0"\nlanguage: version: "v0.17.0"');
+  for (const subdir of ['common', 'profile', 'wrapper']) mkdirSync(join(directory, subdir));
+  for (const { file, text } of sources) writeFileSync(join(directory, file), text);
+  return {
+    directory,
+    resolveImport({ location, packageName }) {
+      if (packageName === 'common' && location === 'example.test/app/common') return sources.slice(0, 2);
+      if (packageName === 'service' && location === 'example.test/app/profile') return [sources[2]];
+      if (packageName === 'alternate' && location === 'example.test/app/profile@v0') return [sources[3]];
+      if (packageName === 'wrapper' && location === 'example.test/app/wrapper') return [sources[4]];
+    },
+    exportRoot(files, selection, input) {
+      for (const { file, text } of files) writeFileSync(join(directory, file), text);
+      const projection = input === undefined ? ['-e', selection] : ['input.json', '-d', selection];
+      if (input !== undefined) writeFileSync(join(directory, 'input.json'), JSON.stringify(input));
+      const result = spawnSync(cue, ['export', ...files.map(({ file }) => file), ...projection], {
+        cwd: directory, encoding: 'utf8', timeout: 10_000,
+      });
+      if (result.error) throw result.error;
+      return result;
+    },
+  };
+}
+
+test('host-resolved imports match CUE for transitive constraints, file names and aliased selections', () => {
+  const fixture = importFixture();
+  const files = [
+    { file: 'main.cue', text: `package root
+import (
+  defs "example.test/app/profile:service"
+  common "example.test/app/common:common"
+  alternate "example.test/app/profile@v0:alternate"
+)
+#App: defs.#Service
+selected: common["build-id"]
+mode: defs.details.mode
+variant: alternate.label
+tag: defs.details.tags[0]
+tags: defs.details.tags[:]
+fallbackIndex: defs.details.tags[5] | "fallback"
+fallbackField: defs.details["missing"] | "fallback"
+preferred: defs.preferred.q
+narrowed: defs.unresolved.q & 2
+inside: {common: {base: 5}, local: common.base}
+numbers: [for n in [1, 2] {n + common.base}]
+` },
+    { file: 'side.cue', text: `package root
+import defs "example.test/app/common"
+extra: defs.base
+common: {base: 2}
+` },
+    { file: 'local.cue', text: 'package root\nlocal: common.base' },
+  ];
+  try {
+    const program = load(files, fixture);
+    for (const name of [
+      'selected', 'mode', 'tag', 'tags', 'fallbackIndex', 'fallbackField', 'preferred', 'narrowed',
+      'inside', 'numbers', 'extra', 'local', 'variant',
+    ]) {
+      const official = fixture.exportRoot(files, name);
+      assert.equal(official.status, 0, name + '\n' + official.stderr);
+      assert.deepEqual(JSON.parse(program.exportJson(name)), JSON.parse(official.stdout), name);
+    }
+
+    const { check } = program.compile('#App');
+    for (const input of [
+      { name: 'app' },
+      { name: 'app', port: 8450, nested: { selected: true } },
+      { name: 'app', port: 9999 },
+      { name: 'app', nested: { selected: true, extra: 1 } },
+      { name: 'app', extra: true },
+      { port: 8080 },
+    ]) {
+      const label = JSON.stringify(input);
+      const official = fixture.exportRoot([
+        ...files, { file: 'evaluate.cue', text: 'package root\nresult: #App & ' + label },
+      ], 'result');
+      const completed = program.complete('#App', input);
+      assert.equal(completed.ok, official.status === 0, label + '\n' + official.stderr);
+      assert.equal(check({ port: 8080, ...input }), official.status === 0, label);
+      if (completed.ok) assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), JSON.parse(official.stdout), label);
+    }
+
+    assert.match(program.types('#App').declaration, /"name": string/);
+    assert.ok(program.jsonSchema('#App').properties.port.anyOf.some((branch) => branch.maximum === 9000));
+  } finally {
+    rmSync(fixture.directory, { recursive: true, force: true });
+  }
+});
+
+test('imported shallow definitions retain recursive embedding provenance when selected through a binding', () => {
+  const fixture = importFixture();
+  const cases = [
+    ['{if true let item = service.#Shallow {item}}', { record: { extra: 2 } }],
+    ['service.#Shallow', { record: { extra: 2 } }],
+    ['service.#Shallow.record', { extra: 2 }],
+    ['service.#Shallow["record"]', { extra: 2 }],
+    ['service.shallowAlias', { record: { extra: 2 } }],
+    ['service.shallowList[0]', { record: { extra: 2 } }],
+    ['service.shallowObject.value', { record: { extra: 2 } }],
+  ];
+  try {
+    for (const [expr, extra] of cases) {
+      const source = 'import "example.test/app/profile:service"\nx: ' + expr;
+      const program = load(source, fixture);
+      for (const [input, expected] of [[{}, true], [extra, false]]) {
+        const official = fixture.exportRoot([{ file: 'main.cue', text: source }], 'x', input);
+        const completed = program.complete('x', input);
+        assert.equal(official.status === 0, expected, expr + '\n' + official.stderr);
+        assert.equal(completed.ok, expected, expr);
+        if (completed.ok) {
+          assert.deepEqual(JSON.parse(program.exportJson('x')), JSON.parse(official.stdout), expr);
+          assert.equal(program.compile('x').check(completed.value), true, expr);
+        }
+      }
+    }
+  } finally {
+    rmSync(fixture.directory, { recursive: true, force: true });
+  }
+});
+
+test('CUE agrees on file-local import errors and nonregular package selectors', () => {
+  const fixture = importFixture();
+  const imports = 'package root\nimport deps "example.test/app/profile:service"\n';
+  const cases = [
+    [imports + 'x: 1'],
+    [imports + 'x: {deps: {foo: 1}, y: deps.foo}'],
+    [imports + 'deps: 1\nx: deps.details.mode'],
+    [imports + 'import deps "example.test/app/common"\nx: deps.base'],
+    [imports + 'x: deps.details.mode', 'package root\ny: deps.details.mode'],
+  ];
+  try {
+    for (const [main, side] of cases) {
+      const sources = [{ file: 'main.cue', text: main }];
+      if (side !== undefined) sources.push({ file: 'side.cue', text: side });
+      const official = fixture.exportRoot(sources, 'x');
+      assert.notEqual(official.status, 0, main);
+      assert.throws(() => load(sources, fixture), (error) => error instanceof CueError && error.diagnostic.code === 'reference', main);
+    }
+
+    for (const selector of ['deps["#Service"]', 'deps.optional', 'deps.required', 'deps.missing', 'deps.#Missing', 'deps.details.missing']) {
+      const source = imports + 'x: ' + selector;
+      const unresolved = [{ file: 'main.cue', text: source }];
+      const fallback = [{ file: 'main.cue', text: source + ' | 9' }];
+      assert.notEqual(fixture.exportRoot(unresolved, 'x').status, 0, selector);
+      assert.equal(load(unresolved, fixture).evaluate('x').ok, false, selector);
+      const official = fixture.exportRoot(fallback, 'x');
+      assert.equal(official.status, 0, official.stderr);
+      assert.deepEqual(JSON.parse(load(fallback, fixture).exportJson('x')), JSON.parse(official.stdout), selector);
+    }
+
+    const inactive = [{ file: 'main.cue', text: imports + 'x: {if false {y: deps.details.mode}}' }];
+    const official = fixture.exportRoot(inactive, 'x');
+    assert.equal(official.status, 0, official.stderr);
+    assert.deepEqual(JSON.parse(load(inactive, fixture).exportJson('x')), JSON.parse(official.stdout));
+  } finally {
+    rmSync(fixture.directory, { recursive: true, force: true });
+  }
+});
+
+test('a local reference to a copied imported shallow definition requires re-expansion', () => {
+  const fixture = importFixture();
+  const alias = 'import "example.test/app/profile:service"\n#Local: service.#Shallow';
+  const source = alias + '\nx: #Local & {record: {extra: 1}}';
+  try {
+    const official = fixture.exportRoot([{ file: 'main.cue', text: source }], 'x');
+    assert.equal(official.status, 0, official.stderr);
+    const schema = load(alias, fixture);
+    assert.equal(schema.complete('#Local', { record: { extra: 1 } }).ok, false);
+    assert.throws(() => load(source, fixture), (error) =>
+      error instanceof CueError && error.diagnostic.code === 'unsupported' && /re-expansion/.test(error.message));
+  } finally {
+    rmSync(fixture.directory, { recursive: true, force: true });
+  }
+});
+
+test('transitive copies of shallow imported definitions require re-expansion', () => {
+  const fixture = importFixture();
+  const header = 'import "example.test/app/wrapper"\n';
+  try {
+    for (const expr of [
+      'wrapper.copy.record & {extra: 2}',
+      'wrapper.box.nested.record & {extra: 2}',
+      'wrapper.items[0].record & {extra: 2}',
+    ]) {
+      const sources = [{ file: 'main.cue', text: header + 'x: ' + expr }];
+      const official = fixture.exportRoot(sources, 'x');
+      assert.equal(official.status, 0, expr + '\n' + official.stderr);
+      assert.throws(() => load(sources, fixture), (error) =>
+        error instanceof CueError && error.diagnostic.code === 'unsupported' && /re-expansion/.test(error.message), expr);
+    }
+
+    const whole = [{ file: 'main.cue', text: header + 'x: wrapper.box & {nested: {record: {extra: 2}}}' }];
+    assert.notEqual(fixture.exportRoot(whole, 'x').status, 0);
+    assert.equal(load(whole, fixture).evaluate('x').ok, false);
+    assert.equal(load(header + 'x: wrapper.stable', fixture).exportJson('x'), '17');
+  } finally {
+    rmSync(fixture.directory, { recursive: true, force: true });
+  }
+});
+
+test('ordinary imports distinguish direct close(), definition aliases and container re-exports', () => {
+  const fixture = importFixture();
+  const header = 'import "example.test/app/profile:service"\n';
+  try {
+    const source = [{ file: 'main.cue', text: header + 'x: service.directClose & {record: {extra: 2}}' }];
+    const official = fixture.exportRoot(source, 'x');
+    assert.equal(official.status, 0, official.stderr);
+    assert.deepEqual(JSON.parse(load(source, fixture).exportJson('x')), JSON.parse(official.stdout));
+    for (const expr of [
+      'service.shallowAlias.record & {extra: 2}',
+      'service.closedAlias.record & {extra: 2}',
+      'service.shallowList[0].record & {extra: 2}',
+      'service.shallowObject.value.record & {extra: 2}',
+    ]) {
+      const sources = [{ file: 'main.cue', text: header + 'x: ' + expr }];
+      const observed = fixture.exportRoot(sources, 'x');
+      assert.equal(observed.status, 0, expr + '\n' + observed.stderr);
+      assert.throws(() => load(sources, fixture), (error) =>
+        error instanceof CueError && error.diagnostic.code === 'unsupported' && /re-expansion/.test(error.message), expr);
+    }
+
+    for (const expr of [
+      'service.shallowList & [{record: {extra: 2}}]',
+      'service.shallowObject & {value: {record: {extra: 2}}}',
+      'service.joinedStruct & {value: {record: {extra: 2}}}',
+      'service.joinedStruct.value & {record: {extra: 2}}',
+      'service.joinedField & {value: {record: {extra: 2}}}',
+      'service.joinedList & [{record: {extra: 2}}]',
+    ]) {
+      const sources = [{ file: 'main.cue', text: header + 'x: ' + expr }];
+      assert.notEqual(fixture.exportRoot(sources, 'x').status, 0);
+      assert.throws(() => load(sources, fixture), (error) =>
+        error instanceof CueError && error.diagnostic.code === 'unsupported' && /re-expansion/.test(error.message), expr);
+    }
+  } finally {
+    rmSync(fixture.directory, { recursive: true, force: true });
   }
 });
