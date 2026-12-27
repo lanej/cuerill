@@ -598,3 +598,51 @@ test('raw string literals enforce the same value in validation and external comp
     }
   }
 });
+
+test('combined configuration agrees across CUE, completion, compiled validation, and JSON Schema', async () => {
+  const { default: Ajv2020 } = await import('ajv/dist/2020.js');
+  const authored = String.raw`
+#Route: {kind!: "direct", retry?: int} | {kind!: "queued", queue!: string}
+#Config: close({
+  capacity: *1.5Ki | (int & >=0x100)
+  greeting: *#"""
+    literal \n and "quotes"
+    """# | string
+  settings!: {mode!: string}
+  route!: #Route
+})
+`;
+  const program = load(authored);
+  const compiled = program.compile('#Config');
+  const jsonSchema = program.jsonSchema('#Config');
+  const checkJson = new Ajv2020({ strict: false, ownProperties: true }).compile(jsonSchema);
+  const { declaration } = program.types(['#Route', '#Config'], { normalizeUnions: true });
+  assert.match(declaration, /^export type Config = /m);
+  assert.match(declaration, /^export type Route = /m);
+  assert.match(declaration, /"queue"\?: never/);
+  const direct = { settings: { mode: 'fast', extension: 1 }, route: { kind: 'direct' } };
+  const cases = [
+    [direct, true],
+    [{ ...direct, capacity: 256, greeting: 'custom', route: { kind: 'queued', queue: 'test' } }, true],
+    [{ ...direct, capacity: 255 }, false],
+    [{ ...direct, extra: true }, false],
+    [{ ...direct, route: { kind: 'direct', queue: 'forbidden' } }, false],
+    [{ ...direct, route: { kind: 'queued' } }, false],
+    [{ ...direct, settings: {} }, false],
+  ];
+  for (const [data, valid] of cases) {
+    const input = JSON.stringify(data);
+    const oracle = reference(authored + '\nx: #Config & ' + input, ['export', '-e', 'x', '-']);
+    assert.equal(oracle.status === 0, valid, input + '\n' + oracle.stderr);
+    const completed = program.complete('#Config', data);
+    assert.equal(completed.ok, oracle.status === 0, input + '\n' + oracle.stderr);
+    const value = completed.ok ? JSON.parse(JSON.stringify(completed.value)) : data;
+    if (completed.ok) {
+      assert.deepEqual(value, JSON.parse(oracle.stdout), input);
+    }
+
+    assert.equal(compiled.check(value), oracle.status === 0, input);
+    assert.equal(compiled.validate(value).ok, oracle.status === 0, input);
+    assert.equal(checkJson(value), oracle.status === 0, input);
+  }
+});
