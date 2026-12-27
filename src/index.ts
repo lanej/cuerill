@@ -14,6 +14,7 @@ export { CueError } from "./ast.js";
 export type {
   ArithmeticOperator,
   ArithmeticTerm,
+  ComprehensionClause,
   CueFile,
   Declaration,
   Diagnostic,
@@ -22,6 +23,8 @@ export type {
   IndexSelector,
   IntegerOperator,
   LabelPattern,
+  ListComprehension,
+  ListItem,
   Path,
   Selector,
   SliceSelector,

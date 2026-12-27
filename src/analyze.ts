@@ -1,8 +1,19 @@
 import { arithmeticText, calculate, calculateInteger, exactNumber, negate, roundTrip } from "./arithmetic.js";
 import type { ExactNumber } from "./arithmetic.js";
 import { fail, limits, present } from "./ast.js";
-import type { CueFile, Declaration, Expr, FieldSelector, Selector, SliceSelector, Span } from "./ast.js";
+import type {
+  ComprehensionClause,
+  CueFile,
+  Declaration,
+  Expr,
+  FieldSelector,
+  ListComprehension,
+  Selector,
+  SliceSelector,
+  Span,
+} from "./ast.js";
 import { compare } from "./comparison.js";
+import { checkNames } from "./comprehension.js";
 import { concreteOperand } from "./concrete.js";
 import { sameAlternative } from "./equivalence.js";
 import { evaluate } from "./evaluate.js";
@@ -49,6 +60,7 @@ interface Scope {
   readonly names: ReadonlySet<string>;
   readonly hasEmbeddings: boolean;
   readonly fields: Map<string, FieldValue>;
+  readonly locals?: ReadonlyMap<string, () => Choice>;
   readonly dynamic?: {
     readonly pending: readonly DynamicFieldDecl[];
     readonly ordered: readonly (FieldDecl | DynamicFieldDecl)[];
@@ -135,9 +147,10 @@ class Analyzer {
   // CUE treats closing a recursively closed reference or a disjunction differently.
   private readonly structOperands = new WeakSet<Choice>();
   private readonly shallowClosed = new WeakSet<Choice>();
-  private readonly active = new Set<Binding | Expr>();
-  private readonly listItems = new WeakMap<Expr, Choice>();
-  private readonly scopes = new WeakMap<StructExpr, Scope>();
+  private readonly active = new Set<Binding | Expr | ComprehensionClause>();
+  private readonly listItems = new WeakMap<Scope, WeakMap<Expr, Choice>>();
+  private readonly scopes = new WeakMap<Scope, WeakMap<StructExpr, Scope>>();
+  private readonly checkedComprehensions = new WeakSet<Expr>();
   private readonly patterns = new WeakMap<Scope, Patterns>();
   private readonly definitions = new Map<string, Choice>();
   private readonly defDecls: Map<string, DefDecl[]>;
@@ -180,7 +193,7 @@ class Analyzer {
     };
   }
 
-  private resolve<T>(binding: Binding | Expr, name: string, span: Span, get: () => T): T {
+  private resolve<T>(binding: Binding | Expr | ComprehensionClause, name: string, span: Span, get: () => T): T {
     if (this.active.has(binding)) {
       fail("cycle", `Cyclic CUE reference ${name}`, span);
     }
@@ -470,7 +483,7 @@ class Analyzer {
   private literalOperand(
     expr: Expr,
     scope: Scope,
-    role: "index" | "arithmetic operand" | "bound" | "interpolation operand" | "regex operand",
+    role: "index" | "arithmetic operand" | "bound" | "interpolation operand" | "regex operand" | "comprehension guard",
   ): Constraint | undefined {
     const value = this.operandValue(expr, scope);
     const candidates = operandBranches(value);
@@ -548,14 +561,20 @@ class Analyzer {
   }
 
   private listItem(expr: Expr, closed: boolean, scope: Scope): Choice {
-    const cached = this.listItems.get(expr);
+    let items = this.listItems.get(scope);
+    if (!items) {
+      items = new WeakMap();
+      this.listItems.set(scope, items);
+    }
+
+    const cached = items.get(expr);
     if (cached) {
       return cached;
     }
 
     return this.resolve(expr, "list item", expr.span, () => {
       const result = this.expr(expr, closed, scope);
-      this.listItems.set(expr, result);
+      items.set(expr, result);
 
       return result;
     });
@@ -577,20 +596,26 @@ class Analyzer {
   }
 
   private structScope(expr: StructExpr, parent: Scope, closed: boolean, owner?: Binding): Scope {
-    const existing = this.scopes.get(expr);
+    let scopes = this.scopes.get(parent);
+    if (!scopes) {
+      scopes = new WeakMap();
+      this.scopes.set(parent, scopes);
+    }
+
+    const existing = scopes.get(expr);
     if (existing) {
       return existing;
     }
 
     const scope = fieldScope(expr.declarations, closed, parent, owner);
-    this.scopes.set(expr, scope);
+    scopes.set(expr, scope);
     return scope;
   }
 
   private findLexicalScope(start: Scope, name: string, span: Span): Scope | undefined {
     for (let scope: Scope | undefined = start; scope; scope = scope.parent) {
       this.budget.consume(span);
-      if (scope.names.has(name)) {
+      if (scope.names.has(name) || scope.locals?.has(name) === true) {
         return scope;
       }
     }
@@ -898,6 +923,16 @@ class Analyzer {
       field = this.definitionSelection(name, span, present(selectors));
     } else {
       const origin = this.lexicalScope(scope, name, span);
+      const local = origin.locals?.get(name);
+      if (local) {
+        const selected = this.select({ presence: "regular", value: local() }, selectors ?? [], 0);
+        if (selected.presence !== "regular" || selected.references !== undefined) {
+          fail("unsupported", "A CUE comprehension binding must select a regular value", span);
+        }
+
+        return selected.value;
+      }
+
       packageField = origin === this.root;
       field = this.fieldSelection(origin, name, span, selectors ?? [], 0);
     }
@@ -984,7 +1019,19 @@ class Analyzer {
 
       fields.set(name, this.field(scope, name, first.span));
     }
-    return { kind: "struct", fields, pattern: undefined, ...patterns, closed: false, sources: [span] };
+    const authoredFieldOrder = declarations.every(
+      (declaration) => declaration.kind !== "embedding" && declaration.kind !== "dynamicField",
+    );
+
+    return {
+      kind: "struct",
+      fields,
+      pattern: undefined,
+      ...patterns,
+      closed: false,
+      sources: [span],
+      ...(authoredFieldOrder ? { authoredFieldOrder: true } : {}),
+    };
   }
 
   private *conjuncts(expressions: readonly Expr[]): Generator<Expr> {
@@ -1354,6 +1401,102 @@ class Analyzer {
     return result;
   }
 
+  private iterationSource(expr: Expr, scope: Scope): Choice {
+    if (expr.kind === "reference" && expr.selectors === undefined && !expr.name.startsWith("#")) {
+      const origin = this.lexicalScope(scope, expr.name, expr.span);
+      if (origin !== this.root && origin.locals?.has(expr.name) !== true) {
+        const field = this.field(origin, expr.name, expr.span);
+        if (field.presence === "regular" && field.references === undefined && this.fixedProjection(field.value)) {
+          return field.value;
+        }
+
+        fail("unsupported", "A local CUE comprehension source must be fixed before iteration", expr.span);
+      }
+    }
+
+    return this.operandValue(expr, scope);
+  }
+
+  private comprehension(node: ListComprehension, scope: Scope, closed: boolean, output: Choice[], index = 0): boolean {
+    const clause = node.clauses[index];
+    this.budget.consume(clause?.span ?? node.body.span);
+    if (!clause) {
+      output.push(this.expr(node.body, closed, scope));
+      return true;
+    }
+
+    return this.resolve(clause, "comprehension clause", clause.span, () => {
+      if (clause.kind === "if") {
+        const guard = this.literalOperand(clause.condition, scope, "comprehension guard");
+        if (typeof guard?.literal !== "boolean") {
+          return false;
+        }
+
+        return !guard.literal || this.comprehension(node, scope, closed, output, index + 1);
+      }
+
+      if (clause.kind === "let") {
+        let value: Choice | undefined;
+        const locals = new Map([[clause.name, () => (value ??= this.expr(clause.value, closed, scope))]]);
+        return this.comprehension(node, { ...fieldScope([], closed, scope), locals }, closed, output, index + 1);
+      }
+
+      const candidates = operandBranches(this.iterationSource(clause.source, scope));
+      const source = candidates[0];
+      if (candidates.length > 1 || (source?.kind === "scalar" && !("literal" in source))) {
+        fail("unsupported", "A CUE comprehension source requires one resolved list or struct", clause.source.span);
+      }
+
+      if (!source || source.kind === "scalar") {
+        return false;
+      }
+
+      const emit = (key: string | number, value: Choice) => {
+        this.budget.consume(clause.span);
+        const locals = new Map<string, () => Choice>();
+        if (clause.key !== undefined && clause.key !== "_") {
+          const literal = choice({
+            kind: "scalar",
+            type: typeof key === "number" ? "int" : "string",
+            literal: key,
+            sources: [clause.span],
+          });
+          locals.set(clause.key, () => literal);
+        }
+
+        if (clause.name !== "_") {
+          locals.set(clause.name, () => value);
+        }
+
+        return this.comprehension(node, { ...fieldScope([], closed, scope), locals }, closed, output, index + 1);
+      };
+      if (source.kind === "list") {
+        return source.prefix.every((value, position) => emit(position, value));
+      }
+
+      if (source.authoredFieldOrder !== true) {
+        fail("unsupported", "CUE struct iteration requires a directly authored field order", clause.source.span);
+      }
+
+      for (const [key, field] of source.fields) {
+        this.budget.consume(clause.span, 1 + Math.ceil(key.length / 32));
+        if (field.presence === "optional") {
+          continue;
+        }
+
+        if (field.references !== undefined) {
+          fail("unsupported", "A CUE comprehension field requires deferred resolution", clause.source.span);
+        }
+
+        if (field.presence === "required" || !emit(key, field.value)) {
+          return false;
+        }
+      }
+
+      return true;
+    });
+  }
+
   private expr(expr: Expr, closed: boolean, scope: Scope, owner?: Binding, allowStructReference = false): Choice {
     this.budget.consume(expr.span);
     const sources = [expr.span];
@@ -1459,7 +1602,7 @@ class Analyzer {
           selectors,
           0,
           "inline",
-          expr.value.kind === "list",
+          expr.value.kind === "list" || expr.value.kind === "comprehensionList",
         );
         if (field.presence !== "regular" || field.references !== undefined) {
           fail("unsupported", "A CUE selection must resolve to a regular value", expr.span);
@@ -1473,6 +1616,33 @@ class Analyzer {
         );
       case "close":
         return this.closeStruct(expr, closed, scope, owner);
+      case "comprehensionList": {
+        if (!this.checkedComprehensions.has(expr)) {
+          checkNames(
+            expr,
+            (name, span) =>
+              name.startsWith("#") ? this.defDecls.has(name) : this.findLexicalScope(scope, name, span) !== undefined,
+            this.budget,
+          );
+          this.checkedComprehensions.add(expr);
+        }
+
+        const prefix: Choice[] = [];
+        for (const item of expr.prefix) {
+          if (item.kind !== "comprehension") {
+            prefix.push(this.listItem(item, closed, scope));
+          } else if (!this.comprehension(item, scope, closed, prefix)) {
+            return { branches: [], sources };
+          }
+        }
+
+        return choice({
+          kind: "list",
+          sources,
+          prefix,
+          rest: expr.rest ? this.expr(expr.rest, closed, scope) : undefined,
+        });
+      }
       case "list":
         return choice({
           kind: "list",

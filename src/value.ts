@@ -67,6 +67,7 @@ export interface Struct extends Located {
   readonly labelRules?: readonly LabelRule[];
   readonly labelClosures?: readonly LabelClosure[];
   readonly closed: boolean;
+  readonly authoredFieldOrder?: true;
 }
 
 export interface List extends Located {

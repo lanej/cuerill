@@ -4,11 +4,14 @@ import type {
   ArithmeticTerm,
   Bound,
   ComparisonTerm,
+  ComprehensionClause,
   CueFile,
   Declaration,
   Expr,
   IntegerOperator,
   LabelPattern,
+  ListComprehension,
+  ListItem,
   Presence,
   Selector,
   Span,
@@ -27,7 +30,7 @@ interface Token {
 const identifier = /^[A-Za-z][A-Za-z_0-9]*$/;
 const definition = /^#[A-Za-z_][A-Za-z_0-9]*$/;
 const lexeme =
-  /[ \t\r\n]+|\/\/[^\r\n]*|_\|_|#[A-Za-z_][A-Za-z_0-9]*|[A-Za-z_][A-Za-z_0-9]*|(?:0(?:[xX][0-9a-fA-F_]*|[bo][\d_]*)|(?:\d[\d_]*(?:\.(?!\.)[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?[\d_]+|[KMGTP]i?)?)|\.\.\.|&&|\|\||==|=~|!~|!=|>=|<=|<-|[{}[\]():,!?&|<>*+./-]/gy;
+  /[ \t\r\n]+|\/\/[^\r\n]*|_\|_|#[A-Za-z_][A-Za-z_0-9]*|[A-Za-z_][A-Za-z_0-9]*|(?:0(?:[xX][0-9a-fA-F_]*|[bo][\d_]*)|(?:\d[\d_]*(?:\.(?!\.)[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?[\d_]+|[KMGTP]i?)?)|\.\.\.|&&|\|\||==|=~|!~|!=|>=|<=|<-|[{}[\]():,!?&|<>=*+./-]/gy;
 
 function tokenize(source: string, file: string): Token[] {
   let cursor = 0;
@@ -534,22 +537,8 @@ class Parser {
         const declarations = this.declarations("}");
         return { kind: "struct", declarations, span: this.span(span) };
       }
-      case "[": {
-        const prefix: Expr[] = [];
-        let rest: Expr | undefined;
-        while (this.peek().text !== "]") {
-          if (this.accept("...")) {
-            rest = this.expression();
-            this.accept(",");
-            break;
-          }
-
-          prefix.push(this.expression());
-          this.separator("]");
-        }
-        this.expect("]");
-        return { kind: "list", prefix, rest, span: this.span(span) };
-      }
+      case "[":
+        return this.list(span);
       case "(": {
         const value = this.expression();
         this.sameLine(")");
@@ -644,6 +633,193 @@ class Parser {
         fail("unsupported", `Unsupported CUE expression ${text}`, span);
     }
   }
+  private list(span: Span): Expr {
+    const prefix: Expr[] = [];
+    let generated: ListItem[] | undefined;
+    let rest: Expr | undefined;
+    while (this.peek().text !== "]") {
+      if (this.accept("...")) {
+        rest = this.expression();
+        this.accept(",");
+        break;
+      }
+
+      const text = this.peek().text;
+      if (text === "for" || text === "if") {
+        (generated ??= [...prefix]).push(this.comprehension());
+      } else {
+        (generated ?? prefix).push(this.expression());
+      }
+
+      this.separator("]");
+    }
+
+    this.expect("]");
+    const range = this.span(span);
+
+    return generated
+      ? { kind: "comprehensionList", prefix: generated, rest, span: range }
+      : { kind: "list", prefix, rest, span: range };
+  }
+
+  private comprehensionBinding(): string {
+    const token = this.take();
+    const { text } = token;
+    if (
+      (text !== "_" && !identifier.test(text)) ||
+      [
+        "if",
+        "for",
+        "in",
+        "let",
+        "else",
+        "true",
+        "false",
+        "null",
+        "package",
+        "import",
+        "int",
+        "float",
+        "number",
+        "string",
+        "bool",
+        "close",
+        "div",
+        "mod",
+        "quo",
+        "rem",
+      ].includes(text)
+    ) {
+      fail("unsupported", "Unsupported CUE comprehension binding", token.span);
+    }
+
+    return text;
+  }
+
+  private comprehension(): ListComprehension {
+    const span = this.peek().span;
+    if (++this.depth > limits.depth) {
+      fail("limit", "CUE comprehension nesting limit exceeded", span);
+    }
+
+    const clauses: ComprehensionClause[] = [];
+    while (this.peek().text !== "{") {
+      const token = this.take();
+      switch (token.text) {
+        case "for": {
+          this.sameLine("comprehension binding");
+          const first = this.comprehensionBinding();
+          const hasKey = this.accept(",");
+          const name = hasKey ? this.comprehensionBinding() : first;
+          this.sameLine("in");
+          this.expect("in");
+          this.sameLine("comprehension source");
+          const source = this.expression();
+          clauses.push({ kind: "for", key: hasKey ? first : undefined, name, source, span: this.span(token.span) });
+          break;
+        }
+        case "if": {
+          this.sameLine("comprehension guard");
+          const condition = this.expression();
+          clauses.push({ kind: "if", condition, span: this.span(token.span) });
+          break;
+        }
+        case "let": {
+          this.sameLine("comprehension binding");
+          const name = this.comprehensionBinding();
+          this.sameLine("=");
+          this.expect("=");
+          const value = this.expression();
+          clauses.push({ kind: "let", name, value, span: this.span(token.span) });
+          break;
+        }
+        default:
+          fail("syntax", "Expected a CUE comprehension clause or body", token.span);
+      }
+
+      if (clauses.length > limits.depth) {
+        fail("limit", "CUE comprehension clause limit exceeded", token.span);
+      }
+
+      this.accept(",");
+    }
+
+    const body = this.comprehensionBody(this.expect("{").span);
+    if (this.peek().text === "else") {
+      fail("unsupported", "CUE comprehension else clauses are unsupported", this.peek().span);
+    }
+
+    this.depth--;
+    return { kind: "comprehension", clauses, body, span: this.span(span) };
+  }
+
+  private comprehensionBody(span: Span): Expr {
+    const declarations: Declaration[] = [];
+    const embeddings: Expr[] = [];
+    while (this.peek().text !== "}") {
+      if (this.isComprehensionField()) {
+        declarations.push(this.declaration());
+      } else {
+        const token = this.peek();
+        if (token.text === "let" || token.text === "for" || token.text === "if") {
+          fail("unsupported", "Body-local declarations and struct comprehensions are unsupported", token.span);
+        }
+
+        embeddings.push(this.expression());
+      }
+
+      this.separator("}");
+    }
+
+    this.expect("}");
+    const range = this.span(span);
+    if (embeddings.length === 0) {
+      return { kind: "struct", declarations, span: range };
+    }
+
+    if (declarations.length > 0) {
+      fail("unsupported", "Mixing fields and embedded expressions in a CUE comprehension body is unsupported", range);
+    }
+
+    return embeddings.length === 1 ? present(embeddings[0]) : { kind: "and", values: embeddings, span: range };
+  }
+
+  private isComprehensionField(): boolean {
+    const first = this.peek().text;
+    if (first === "[" || first === "(") {
+      let depth = 0;
+      for (let offset = 0; ; offset++) {
+        const token = this.peek(offset);
+        switch (token.text) {
+          case "[":
+          case "(":
+          case "{":
+            depth++;
+            break;
+          case "]":
+          case ")":
+          case "}":
+            if (--depth === 0) {
+              return [":", "!", "?"].includes(this.peek(offset + 1).text);
+            }
+
+            break;
+          case "":
+            return false;
+          default:
+            break;
+        }
+      }
+    }
+
+    const token = this.peek();
+
+    return (
+      (identifier.test(first) || definition.test(first) || token.value !== undefined || token.parts !== undefined) &&
+      [":", "!", "?"].includes(this.peek(1).text)
+    );
+  }
+
   private integerOperation(op: IntegerOperator, span: Span): Expr {
     if (this.peek().span.line !== span.line || !this.accept("(")) {
       return { kind: "reference", name: op, span };
