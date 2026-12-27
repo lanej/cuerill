@@ -9,10 +9,10 @@ interface Token {
 const identifier = /^[A-Za-z][A-Za-z_0-9]*$/;
 const definition = /^#[A-Za-z_][A-Za-z_0-9]*$/;
 const lexeme =
-  /[ \t\r\n]+|\/\/[^\r\n]*|"(?:[^"\\\r\n]|\\.)*"|#[A-Za-z_][A-Za-z_0-9]*|[A-Za-z_][A-Za-z_0-9]*|-?(?:\d+(?:\.(?!\.)\d*)?|\.\d+)(?:[eE][+-]?\d+)?|\.\.\.|=~|!~|!=|>=|<=|<-|[{}[\]():,!?&|<>*.]/gy;
+  /[ \t\r\n]+|\/\/[^\r\n]*|"(?:[^"\\\r\n]|\\.)*"|#[A-Za-z_][A-Za-z_0-9]*|[A-Za-z_][A-Za-z_0-9]*|-?(?:\d[\d_]*(?:\.(?!\.)[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?[\d_]+)?|\.\.\.|=~|!~|!=|>=|<=|<-|[{}[\]():,!?&|<>*.]/gy;
 
-const integerLiteral = /^-?(0|[1-9]\d*)$/;
-const decimalLiteral = /^-?(?:\d+\.\d*|\.\d+)$/;
+const integerLiteral = /^-?(?:0|[1-9](?:_?\d)*)$/;
+const decimalLiteral = /^-?(?:(?!0_)\d(?:_?\d)*(?:\.(?:_?\d(?:_?\d)*)?)?|\.\d(?:_?\d)*)(?:[eE][+-]?_?\d(?:_?\d)*)?$/;
 
 function decimalKey(text: string): string {
   const parts = text.toLowerCase().split("e");
@@ -139,25 +139,34 @@ class Parser {
     return value;
   }
 
-  private numeric(token: Token, decimal: boolean): number {
-    if (!decimal && !integerLiteral.test(token.text)) {
-      fail("unsupported", "Expected a base-10 integer or fixed-point decimal literal", token.span);
+  private numeric(token: Token): { value: number; decimal: boolean } {
+    if (token.text.length > 512) {
+      fail("limit", "CUE numeric literal exceeds 512 source characters", token.span);
     }
 
-    if (decimal && token.text.length > 512) {
-      fail("limit", "CUE decimal exceeds 512 source characters", token.span);
+    const decimal = /[.eE]/.test(token.text);
+    if (!(decimal ? decimalLiteral : integerLiteral).test(token.text)) {
+      fail("unsupported", "Expected a base-10 numeric literal", token.span);
     }
 
-    const value = Number(token.text);
+    const spelling = token.text.replaceAll("_", "");
+    if (decimal) {
+      const exponent = Number(spelling.split(/[eE]/)[1] ?? 0);
+      if (exponent < -2147483648 || exponent > 2147483647) {
+        fail("unsupported", "CUE exponent exceeds the supported range", token.span);
+      }
+    }
+
+    const value = Number(spelling);
     if (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value))) {
       fail("unsupported", "Numeric literal exceeds the supported JavaScript range", token.span);
     }
 
-    if (decimal && decimalKey(token.text) !== decimalKey(String(value))) {
+    if (decimal && decimalKey(spelling) !== decimalKey(String(value))) {
       fail("unsupported", "CUE decimal cannot round-trip through a JavaScript number", token.span);
     }
 
-    return value === 0 ? 0 : value;
+    return { value: value === 0 ? 0 : value, decimal };
   }
 
   file(): CueFile {
@@ -349,8 +358,7 @@ class Parser {
       case "<=":
       case ">":
       case ">=": {
-        const bound = this.take();
-        const value = this.numeric(bound, decimalLiteral.test(bound.text));
+        const { value } = this.numeric(this.take());
         return { kind: "bound", op: text satisfies Bound, value, span: this.span(span) };
       }
       default:
@@ -363,9 +371,9 @@ class Parser {
         }
 
         if (/^-?(?:\d|\.\d)/.test(text)) {
-          const decimal = decimalLiteral.test(text);
+          const { value, decimal } = this.numeric(token);
 
-          return { kind: "literal", value: this.numeric(token, decimal), span, ...(decimal ? { decimal: true } : {}) };
+          return { kind: "literal", value, span, ...(decimal ? { decimal: true } : {}) };
         }
 
         fail("unsupported", `Unsupported CUE expression ${text}`, span);

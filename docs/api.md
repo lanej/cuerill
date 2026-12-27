@@ -25,7 +25,7 @@ Completion accepts finite numbers with safe integral values, well-formed strings
 
 ## Numbers
 
-Fixed-point decimal literals such as `.25`, `1.0`, and `1.` retain CUE’s float kind during evaluation and unification. Bounds such as `>=.25` can constrain both integers and floats. A decimal must represent the same value after conversion to a JavaScript number and back to decimal text. Numeric literals outside the safe integer range or available decimal precision fail explicitly. Exponent syntax and digit separators remain outside the supported subset.
+Decimal literals such as `.25`, `1.0`, `1.`, and `2e-3` retain CUE’s float kind during evaluation and unification. Bounds such as `>=.25` can constrain both integers and floats. A decimal must represent the same value after conversion to a JavaScript number and back to decimal text. Numeric literals outside the safe integer range or available decimal precision fail explicitly. An exponent makes a source literal a CUE float even without a decimal point. Base-10 digits can use CUE digit separators, as in `1_000` and `1.2e-1_0`. Numeric suffixes and non-decimal bases remain outside the supported subset.
 
 For JavaScript input, `compile()` and `complete()` treat integral numbers as CUE integers and fractional numbers as CUE floats. JavaScript cannot retain the spelling distinction between `1` and `1.0`. Evaluation returns JavaScript numbers, and canonical JSON uses JavaScript numeric serialization. TypeScript declarations represent numeric values with `number` or numeric literal types, with CUE float kind and bounds listed as runtime constraints.
 

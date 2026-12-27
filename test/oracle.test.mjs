@@ -112,6 +112,8 @@ test('external data completion against official CUE export with a JSON data file
     ['{rate!: float & >=.5 & <2.}', { rate: 1.25 }],
     ['{rate!: float & >=.5 & <2.}', { rate: 1 }],
     ['{rate!: 1.0}', { rate: 1 }],
+    ['{rate: *125e-3 | (number & >=1e-1 & <75e-2)}', {}],
+    ['{rate: *125e-3 | (number & >=1e-1 & <75e-2)}', { rate: 0.75 }],
     ['{values!: {[string]: {n: *2 | int}}}', { values: { first: {}, other: { n: 3 } } }],
     ['{kind: "a", a: *1 | int} | {kind: "b", b: *2 | int}', { kind: 'b' }],
     ['*{kind: "a", a: *1 | int} | {kind: "b", b: *2 | int}', {}],
@@ -293,7 +295,7 @@ test('decimal literals and bounds agree with official CUE evaluation', () => {
 });
 
 test('decimal validators agree with CUE at numeric boundary values', () => {
-  for (const constraint of ['>=.1 & <.75', '>-1.5 & <=.5', 'int & >.5 & <2.5', 'float & >=.5', '1.0', '0.10']) {
+  for (const constraint of ['>=.1 & <.75', '>-1.5 & <=.5', 'int & >.5 & <2.5', '>=1e-1 & <75e-2', 'float & >=.5', '1.0', '0.10']) {
     const schema = '#N: ' + constraint;
     const validator = load(schema).compile('#N');
     for (const input of [-1.5, -1, -0.5, 0, 0.09999999999999999, 0.1, 0.10000000000000002, 0.5, 0.75, 1, 1.25, 2, 2.5]) {
@@ -316,6 +318,33 @@ test('decimals beyond the supported round-trip boundary fail explicitly', () => 
     error instanceof CueError && error.diagnostic.code === 'limit');
   assert.notEqual(reference('x: <-.5').status, 0);
   assert.throws(() => load('x: <-.5'), CueError);
-  assert.throws(() => load('x: 1.25e1'), error =>
-    error instanceof CueError && error.diagnostic.code === 'unsupported');
+});
+
+test('base-10 exponents and digit separators agree with official CUE', () => {
+  const expressions = [
+    '1.25e1', '1E+2', '-1e-2', '1.e2', '.1e2', '01_2e0', '1e+_2',
+    '1_000', '1._5', '1.0_0', '1e1_2', '5e-324', '0e2147483647',
+    'float & 1e0', 'int & 1e0', '1 | 1e0',
+    '1.0 & 10e-1', '0.1 & 1e-1', '*1e-2 | number',
+    'int & >5e-1 & <15e-1 & 1', '>=1e0 & 1', '1.5 & <1e0',
+  ];
+  for (const expr of expressions) {
+    const source = 'x: ' + expr;
+    const official = reference(source);
+    const app = load(source);
+    assert.equal(app.evaluate().ok, official.status === 0, source + '\n' + official.stderr);
+    if (official.status === 0) assert.deepEqual(JSON.parse(app.exportJson()), JSON.parse(official.stdout), source);
+  }
+
+  for (const expr of ['0_1e0', '1_e2', '1__0', '1.0_', '1e2_', '._5', '0e2147483648']) {
+    const source = 'x: ' + expr;
+    assert.notEqual(reference(source).status, 0, source);
+    assert.throws(() => load(source), CueError, source);
+  }
+
+  for (const expr of ['1e-324', '1.0000000000000001e0', '9.007199254740992e15']) {
+    const source = 'x: ' + expr;
+    assert.equal(reference(source).status, 0, source);
+    assert.throws(() => load(source), error => error instanceof CueError && error.diagnostic.code === 'unsupported', source);
+  }
 });

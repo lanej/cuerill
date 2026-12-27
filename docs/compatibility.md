@@ -5,7 +5,7 @@ Reference oracle v0.17.0. Supported syntax is exercised against the upstream CUE
 | Area | Supported in 0.1.0-rc.1 | Explicit exclusions and boundaries |
 | --- | --- | --- |
 | Files and packages | Anonymous single file, named package, composition of files with the same name, top-level selection | Imports, registries, package discovery, build tags, modules and tool commands |
-| Literals | JSON-escaped quoted strings, booleans, null, safe base-10 integers and fixed-point decimals whose value round-trips through a JavaScript number | Scientific notation and digit separators in CUE source, arbitrary precision, bytes, raw/multiline strings, interpolation |
+| Literals | JSON-escaped quoted strings, booleans, null, safe base-10 integers and base-10 floating-point literals including exponent notation, and digit separators. Decimal values must round-trip through a JavaScript number | Numeric suffixes, non-decimal bases, arbitrary precision, bytes, raw/multiline strings, interpolation |
 | Types and constraints | `_`, `string`, `bool`, `number`, `int`, `float`, integer and decimal bounds, narrow RE2 matching | Literal bottom syntax, comparisons as general expressions, arithmetic, builtins, string ordering |
 | Numeric data | Finite JavaScript numbers, with safe range enforced for integral values | Lossless CUE arbitrary precision and distinguishing spelling such as `1.0` from `1` after external JSON decoding |
 | Regex | Character classes, selected RE2 escapes, fixed repeats, literal braces for leading-zero counts, narrow anchored single-variable repeats, the segmented ASCII identifier form from the prototype | Arbitrary RE2 syntax and execution, backreferences, lookarounds, alternation, Unicode properties, arbitrary repeated groups |
