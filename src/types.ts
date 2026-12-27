@@ -18,6 +18,67 @@ export interface TypeOutput {
   readonly runtimeOnly: readonly string[];
 }
 
+// ECMAScript module keywords and TypeScript names forbidden for type aliases.
+const reservedTypeNames = new Set([
+  "any",
+  "as",
+  "await",
+  "bigint",
+  "boolean",
+  "break",
+  "case",
+  "catch",
+  "class",
+  "const",
+  "continue",
+  "debugger",
+  "default",
+  "delete",
+  "do",
+  "else",
+  "enum",
+  "export",
+  "extends",
+  "false",
+  "finally",
+  "for",
+  "function",
+  "if",
+  "implements",
+  "import",
+  "in",
+  "instanceof",
+  "interface",
+  "let",
+  "never",
+  "new",
+  "null",
+  "number",
+  "object",
+  "package",
+  "private",
+  "protected",
+  "public",
+  "return",
+  "static",
+  "string",
+  "super",
+  "switch",
+  "symbol",
+  "this",
+  "throw",
+  "true",
+  "try",
+  "typeof",
+  "undefined",
+  "unknown",
+  "var",
+  "void",
+  "while",
+  "with",
+  "yield",
+]);
+
 // TypeScript includes these Object members in ordinary object types.
 const inheritedObjectKeys = new Set([
   "constructor",
@@ -147,7 +208,7 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
             parts.push("[key: string]: unknown");
           }
 
-          return parts.length > 0 ? `{ ${parts.join("; ")} }` : "Record<string, never>";
+          return parts.length > 0 ? `{ ${parts.join("; ")} }` : "{ [key: string]: never }";
         }
         case "list": {
           const prefix = atom.prefix.map((item) => render(item, depth + 1));
@@ -164,18 +225,23 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
     return type;
   }
 
+  // CUE selection names cannot contain $, so reserved names get a collision-free prefix.
+  const aliases = selections.map((selection) => ({
+    ...selection,
+    name: reservedTypeNames.has(selection.name) ? `$${selection.name}` : selection.name,
+  }));
   const names = new Set<string>();
-  for (const { name, span } of selections) {
+  for (const { name, span } of aliases) {
     if (names.has(name)) {
-      fail("unsupported", `Duplicate generated type Cue_${name}`, span);
+      fail("unsupported", `Duplicate generated type ${name}`, span);
     }
 
     names.add(name);
   }
 
   const declarations: string[] = [];
-  for (const { name, span, prepare } of [...selections].sort((a, b) => compare(a.name, b.name))) {
-    const prefix = `export type Cue_${name} = `;
+  for (const { name, span, prepare } of aliases.sort((a, b) => compare(a.name, b.name))) {
+    const prefix = `export type ${name} = `;
     outputLength += prefix.length + 2;
     if (outputLength > limits.source) {
       fail("limit", "Type generation output limit exceeded", span);
