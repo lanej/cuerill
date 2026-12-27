@@ -20,6 +20,7 @@ interface Token {
   readonly span: Span;
   readonly endLine: number;
   readonly value?: string;
+  readonly parts?: readonly (string | readonly Token[])[];
 }
 
 const identifier = /^[A-Za-z][A-Za-z_0-9]*$/;
@@ -28,53 +29,98 @@ const lexeme =
   /[ \t\r\n]+|\/\/[^\r\n]*|_\|_|#[A-Za-z_][A-Za-z_0-9]*|[A-Za-z_][A-Za-z_0-9]*|(?:0(?:[xX][0-9a-fA-F_]*|[bo][\d_]*)|(?:\d[\d_]*(?:\.(?!\.)[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?[\d_]+|[KMGTP]i?)?)|\.\.\.|=~|!~|!=|>=|<=|<-|[{}[\]():,!?&|<>*+./-]/gy;
 
 function tokenize(source: string, file: string): Token[] {
-  const tokens: Token[] = [];
-  let offset = 0;
+  let cursor = 0;
   let line = 1;
   let column = 1;
+  let count = 0;
   if (source.length > limits.source) {
     fail("limit", "CUE source is too large", { file, start: 0, end: 0, line, column });
   }
 
-  while (offset < source.length) {
-    const start = { file, start: offset, end: offset + 1, line, column };
-    const literal = source[offset] === '"' || source[offset] === "#" ? scanString(source, start) : undefined;
-    lexeme.lastIndex = offset;
-    const match = literal ? undefined : lexeme.exec(source);
-    if (!literal && !match) {
-      fail("unsupported", `Unsupported CUE token ${JSON.stringify(source[offset])}`, start);
-    }
-
-    const end = literal?.end ?? lexeme.lastIndex;
-    const span = { ...start, end };
-    const text = literal ? source.slice(offset, end) : present(match?.[0]);
-    for (const char of text) {
-      if (char === "\n") {
+  function location(offset: number): Span {
+    while (cursor < offset) {
+      if (source[cursor++] === "\n") {
         line++;
         column = 1;
       } else {
-        column += char.length;
+        column++;
       }
     }
-    if (!/^[ \t\r\n]/.test(text) && !text.startsWith("//")) {
-      tokens.push({ text, span, endLine: line, ...(literal ? { value: literal.value } : {}) });
-    }
 
-    if (tokens.length > limits.tokens) {
-      fail("limit", "Too many CUE tokens", span);
-    }
-
-    offset = end;
+    return { file, start: offset, end: offset, line, column };
   }
-  tokens.push({ text: "", endLine: line, span: { file, start: offset, end: offset, line, column } });
-  return tokens;
+
+  function read(start: number, depth: number, opening?: Span): { end: number; tokens: Token[] } {
+    if (depth > limits.depth) {
+      fail("limit", "CUE string interpolation nesting limit exceeded", present(opening));
+    }
+
+    const tokens: Token[] = [];
+    let offset = start;
+    let parentheses = 0;
+    while (offset < source.length) {
+      const point = location(offset);
+      const literal =
+        source[offset] === '"' || source[offset] === "#"
+          ? scanString(source, point, (marker, expressionStart) => read(expressionStart, depth + 1, location(marker)))
+          : undefined;
+      lexeme.lastIndex = offset;
+      const match = literal ? undefined : lexeme.exec(source);
+      if (!literal && !match) {
+        fail("unsupported", `Unsupported CUE token ${JSON.stringify(source[offset])}`, { ...point, end: offset + 1 });
+      }
+
+      const end = literal?.end ?? lexeme.lastIndex;
+      const span = { ...point, end };
+      const parts = literal && "parts" in literal ? literal.parts : undefined;
+      const text = match?.[0] ?? (parts ? '"' : source.slice(offset, end));
+      const endLine = location(end).line;
+      if (opening && text === ")") {
+        if (parentheses === 0) {
+          tokens.push({ text: "", endLine, span: point });
+          return { end, tokens };
+        }
+
+        parentheses--;
+      } else if (text === "(") {
+        parentheses++;
+      }
+
+      if (!/^[ \t\r\n]/.test(text) && !text.startsWith("//")) {
+        if (++count > limits.tokens) {
+          fail("limit", "Too many CUE tokens", span);
+        }
+
+        tokens.push({
+          text,
+          span,
+          endLine,
+          ...(literal && "value" in literal ? { value: literal.value } : {}),
+          ...(parts ? { parts } : {}),
+        });
+      }
+
+      offset = end;
+    }
+
+    if (opening) {
+      fail("syntax", "Unterminated CUE string interpolation", opening);
+    }
+
+    tokens.push({ text: "", endLine: line, span: location(offset) });
+    return { end: offset, tokens };
+  }
+
+  return read(0, 0).tokens;
 }
 
 class Parser {
   private index = 0;
-  private depth = 0;
 
-  constructor(private readonly tokens: readonly Token[]) {}
+  constructor(
+    private readonly tokens: readonly Token[],
+    private depth = 0,
+  ) {}
 
   private peek(ahead = 0): Token {
     return this.tokens[this.index + ahead] ?? present(this.tokens.at(-1));
@@ -119,7 +165,29 @@ class Parser {
     return { ...start, end: this.tokens[this.index - 1]?.span.end ?? start.end };
   }
 
+  private interpolation(token: Token): Expr {
+    const parts = present(token.parts).map((part) => {
+      if (typeof part === "string") {
+        return part;
+      }
+
+      const parser = new Parser(part, this.depth);
+      const expression = parser.expression();
+      if (parser.peek().text !== "") {
+        fail("syntax", "Expected the end of CUE string interpolation", parser.peek().span);
+      }
+
+      return expression;
+    });
+
+    return { kind: "interpolation", parts, span: token.span };
+  }
+
   private string(token: Token): string {
+    if (token.parts) {
+      fail("unsupported", "Expected a static CUE string at this position", token.span);
+    }
+
     return token.value ?? fail("syntax", "Expected a quoted string", token.span);
   }
 
@@ -186,6 +254,14 @@ class Parser {
       const label = this.expression();
       this.sameLine(")");
       this.expect(")");
+      const presence = this.fieldPresence();
+      const value = this.expression();
+
+      return { kind: "dynamicField", label, presence, value, span: this.span(span) };
+    }
+
+    if (token.parts) {
+      const label = this.interpolation(token);
       const presence = this.fieldPresence();
       const value = this.expression();
 
@@ -292,9 +368,20 @@ class Parser {
     const operand = this.unary();
     this.depth--;
     if (operand.kind === "literal" && typeof operand.value === "number") {
-      const value = text === "-" && operand.value !== 0 ? -operand.value : operand.value;
+      if (text === "+" || operand.value === 0) {
+        return { ...operand, span: this.span(span) };
+      }
 
-      return { ...operand, value, span: this.span(span) };
+      const numberText = operand.numberText;
+
+      return {
+        ...operand,
+        value: -operand.value,
+        span: this.span(span),
+        ...(numberText === undefined
+          ? {}
+          : { numberText: numberText.startsWith("-") ? numberText.slice(1) : "-" + numberText }),
+      };
     }
 
     return { kind: "sign", op: text, value: operand, span: this.span(span) };
@@ -479,7 +566,8 @@ class Parser {
       case "false":
         return { kind: "literal", value: text === "true", span };
       case "=~": {
-        const pattern = this.string(this.take());
+        const token = this.take();
+        const pattern = token.parts ? this.interpolation(token) : this.string(token);
         return { kind: "regex", pattern, span: this.span(span) };
       }
       case "<":
@@ -501,14 +589,18 @@ class Parser {
           return { kind: "reference", name: text, span };
         }
 
+        if (token.parts) {
+          return this.interpolation(token);
+        }
+
         if (token.value !== undefined) {
           return { kind: "literal", value: token.value, span };
         }
 
         if (/^(?:\d|\.\d)/.test(text)) {
-          const { value, decimal } = parseNumeric(text, span);
+          const { value, numberText } = parseNumeric(text, span);
 
-          return { kind: "literal", value, span, ...(decimal ? { decimal: true } : {}) };
+          return { kind: "literal", value, span, ...(numberText === undefined ? {} : { decimal: true, numberText }) };
         }
 
         fail("unsupported", `Unsupported CUE expression ${text}`, span);

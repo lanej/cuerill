@@ -42,7 +42,8 @@ export interface ArithmeticTerm extends Located {
 
 export type Expr = Located &
   (
-    | { readonly kind: "literal"; readonly value: Scalar; readonly decimal?: true }
+    | { readonly kind: "literal"; readonly value: Scalar; readonly decimal?: true; readonly numberText?: string }
+    | { readonly kind: "interpolation"; readonly parts: readonly (string | Expr)[] }
     | { readonly kind: "primitive"; readonly type: Primitive }
     | { readonly kind: "bottom" }
     | { readonly kind: "reference"; readonly name: string; readonly selectors?: readonly Selector[] }
@@ -56,7 +57,7 @@ export type Expr = Located &
         readonly right: Expr;
       }
     | { readonly kind: "sign"; readonly op: "+" | "-"; readonly value: Expr }
-    | { readonly kind: "regex"; readonly pattern: string }
+    | { readonly kind: "regex"; readonly pattern: string | Expr }
     | { readonly kind: "and" | "or"; readonly values: readonly Expr[] }
     | { readonly kind: "default"; readonly value: Expr }
     | { readonly kind: "close"; readonly value: Expr }

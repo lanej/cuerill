@@ -639,11 +639,19 @@ test('multiline strings retain UTF-16 spans and use the closing line for separat
     error.diagnostic.sources[0].line === 3 && error.diagnostic.sources[0].column === 7);
 });
 
-test('string parsing rejects interpolation explicitly and bounds delimiter handling', () => {
-  for (const text of [String.raw`x: "\(1)"`, String.raw`x: #"\#(1)"#`]) {
-    assert.throws(() => parse(text), error => error instanceof CueError &&
-      error.diagnostic.code === 'unsupported' && /interpolation/.test(error.message));
+test('string parsing preserves interpolation spans and bounds delimiter handling', () => {
+  for (const text of [String.raw`x: "a\(1)b"`, String.raw`x: #"a\#(1)b"#`]) {
+    const expression = parse(text).declarations[0].value;
+    assert.equal(expression.kind, 'interpolation');
+    const [before, operand, after] = expression.parts;
+    assert.equal(before, 'a');
+    assert.equal(after, 'b');
+    assert.equal(operand.kind, 'literal');
+    assert.equal(operand.value, 1);
+    assert.equal(text.slice(operand.span.start, operand.span.end), '1');
+    assert.equal(text.slice(expression.span.start, expression.span.end), text.slice(3));
   }
+
   for (const text of [String.raw`x: '\xFF'`, String.raw`x: #"\##n"#`]) {
     assert.throws(() => parse(text), CueError);
   }

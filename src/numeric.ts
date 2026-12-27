@@ -19,16 +19,16 @@ export function decimalKey(text: string): string {
   return digits.length === 0 ? "0" : (text.startsWith("-") ? "-" : "") + digits + ":" + String(scale);
 }
 
-function integer(value: bigint, span: Span): { value: number; decimal: false } {
+function integer(value: bigint, span: Span): { value: number; numberText?: string } {
   const number = Number(value);
   if (!Number.isSafeInteger(number)) {
     fail("unsupported", "Numeric literal exceeds the supported JavaScript range", span);
   }
 
-  return { value: number, decimal: false };
+  return { value: number };
 }
 
-export function parseNumeric(text: string, span: Span): { value: number; decimal: boolean } {
+export function parseNumeric(text: string, span: Span): { value: number; numberText?: string } {
   if (text.length > 512) {
     fail("limit", "CUE numeric literal exceeds 512 source characters", span);
   }
@@ -86,5 +86,48 @@ export function parseNumeric(text: string, span: Span): { value: number; decimal
     fail("unsupported", "CUE decimal cannot round-trip through a JavaScript number", span);
   }
 
-  return { value: value === 0 ? 0 : value, decimal };
+  return {
+    value: value === 0 ? 0 : value,
+    ...(decimal ? { numberText: decimalText(spelling) } : {}),
+  };
+}
+
+export function decimalScale(spelling: string): number {
+  const [mantissa, exponent] = spelling.toLowerCase().split("e");
+  const digits = present(mantissa);
+  const dot = digits.indexOf(".");
+
+  return (dot < 0 ? 0 : digits.length - dot - 1) - Number(exponent ?? 0);
+}
+
+function decimalText(spelling: string): string {
+  const mantissa = present(spelling.split(/[eE]/)[0]);
+  const coefficient = mantissa.replace(".", "").replace(/^-?0*/, "");
+  const scale = decimalScale(spelling);
+  const exponent = Number(spelling.split(/[eE]/)[1] ?? 0);
+  // CUE leaves zero at exponent zero when its decimal parser exceeds the exponent range.
+  if (coefficient === "" && (Math.abs(exponent) > 100_000 || Math.abs(scale) > 100_000)) {
+    return "0";
+  }
+
+  return formatDecimal(coefficient === "" ? "0" : coefficient, scale);
+}
+
+export function formatDecimal(coefficient: string, scale: number): string {
+  const adjusted = coefficient.length - scale - 1;
+  if (scale >= 0 && (adjusted >= -6 || (coefficient === "0" && scale <= 2000))) {
+    if (scale === 0) {
+      return coefficient;
+    }
+
+    const point = coefficient.length - scale;
+    if (point <= 0) {
+      return "0." + "0".repeat(-point) + coefficient;
+    }
+
+    return coefficient.slice(0, point) + "." + coefficient.slice(point);
+  }
+
+  const fraction = coefficient.length === 1 ? "" : "." + coefficient.slice(1);
+  return present(coefficient[0]) + fraction + "E" + (adjusted >= 0 ? "+" : "") + String(adjusted);
 }

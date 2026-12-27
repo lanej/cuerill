@@ -30,6 +30,8 @@ console.log(declaration, runtimeOnly);
 
 Use `app.complete(name, input)` when configuration arrives as a JavaScript object. For example, `app.complete('#Service', { host: 'localhost' })` resolves the schema's `port` default and returns an evaluation result with the completed object. [Completion contract](docs/api.md)
 
+Use `String.raw` for TypeScript template strings that contain CUE interpolation, such as ``load(String.raw`app: "worker-\(1)"`)``. The CUE expression resolves to `"worker-1"`.
+
 The configuration evaluator resolves defaults and emits concrete data. Compiled validators check the supplied shape in place and require concrete values for regular and required fields. They leave input identity and serialization untouched. Compile once per schema and reuse the result across inputs.
 
 ```sh

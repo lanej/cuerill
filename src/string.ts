@@ -1,4 +1,4 @@
-import { fail, wellFormed } from "./ast.js";
+import { fail, present, wellFormed } from "./ast.js";
 import type { Span } from "./ast.js";
 
 interface QuotedString {
@@ -37,10 +37,6 @@ function readEscape(source: string, index: number, span: Span): QuotedString {
     return { end, value: String.fromCodePoint(point) };
   }
 
-  if (escaped === "(") {
-    fail("unsupported", "CUE string interpolation is unsupported", span);
-  }
-
   if (escaped === "\r" || escaped === "\n") {
     fail("unsupported", "CUE string line continuations are unsupported", span);
   }
@@ -77,12 +73,8 @@ function unescape(body: string, marker: string, stripCR: boolean, span: Span): s
   return value;
 }
 
-function multilineBody(source: string, start: number, lineStart: number, end: number, span: Span): string {
-  const indent = source.slice(lineStart, end);
-  const lines = source.slice(start, Math.max(start, lineStart - 1)).split("\n");
-  if (lineStart === start) {
-    return "";
-  }
+function multilineBody(body: string, indent: string, span: Span): string {
+  const lines = body.split("\n");
 
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index] ?? "";
@@ -100,7 +92,11 @@ function multilineBody(source: string, start: number, lineStart: number, end: nu
 }
 
 /** Scan a double-quoted CUE string, including hash delimiters and multiline strings. */
-export function scanString(source: string, span: Span): QuotedString | undefined {
+export function scanString<T>(
+  source: string,
+  span: Span,
+  interpolation: (marker: number, start: number) => { readonly end: number; readonly tokens: T },
+): QuotedString | { readonly end: number; readonly parts: readonly (string | T)[] } | undefined {
   let quote = span.start;
   while (source[quote] === "#") {
     quote++;
@@ -126,6 +122,9 @@ export function scanString(source: string, span: Span): QuotedString | undefined
     start = newline + 1;
   }
 
+  const fragments: string[] = [];
+  const expressions: T[] = [];
+  let fragmentStart = start;
   let lineStart = start;
   let indentation = true;
   for (let offset = start; offset < source.length; offset++) {
@@ -133,12 +132,31 @@ export function scanString(source: string, span: Span): QuotedString | undefined
     if ((!multiline || indentation) && char === '"' && source.startsWith(delimiter, offset)) {
       const end = offset + delimiter.length;
       const location = { ...span, end };
-      const body = multiline ? multilineBody(source, start, lineStart, offset, location) : source.slice(start, offset);
-      if (!wellFormed(body) || body.includes("\0") || body.includes("\ufeff")) {
+      const bodyEnd = multiline ? Math.max(start, lineStart - 1) : offset;
+      fragments.push(source.slice(fragmentStart, bodyEnd));
+      if (fragments.some((part) => !wellFormed(part) || part.includes("\0") || part.includes("\ufeff"))) {
         fail("syntax", "Invalid Unicode character in CUE string", location);
       }
 
-      return { end, value: unescape(body, marker, hashes !== "" || body.includes("\\"), location) };
+      // Dedent the literal as a whole, ignoring line breaks inside embedded expressions.
+      const raw = fragments.join("\0");
+      const body = multiline ? multilineBody(raw, source.slice(lineStart, offset), location) : raw;
+      const complexTail = (text: string) => hashes !== "" || /["\\\ufffd]/.test(text);
+      if (expressions.length === 0) {
+        return { end, value: unescape(body, marker, complexTail(body), location) };
+      }
+
+      const parts: (string | T)[] = [];
+      for (const [index, part] of body.split("\0").entries()) {
+        if (index > 0) {
+          parts.push(present(expressions[index - 1]));
+        }
+
+        // The marker forces CUE to decode the preceding fragment even when its text is plain.
+        parts.push(unescape(part, marker, index < expressions.length || complexTail(part), location));
+      }
+
+      return { end, parts };
     }
 
     if (char === "\n") {
@@ -157,7 +175,15 @@ export function scanString(source: string, span: Span): QuotedString | undefined
 
     if (char === "\\" && source.startsWith(marker, offset)) {
       const index = offset + marker.length;
-      offset = readEscape(source, index, { ...span, end: Math.min(index + 1, source.length) }).end - 1;
+      if (source[index] === "(") {
+        fragments.push(source.slice(fragmentStart, offset));
+        const expression = interpolation(offset, index + 1);
+        expressions.push(expression.tokens);
+        fragmentStart = expression.end;
+        offset = expression.end - 1;
+      } else {
+        offset = readEscape(source, index, { ...span, end: Math.min(index + 1, source.length) }).end - 1;
+      }
     }
   }
 

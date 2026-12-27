@@ -1,4 +1,4 @@
-import { calculate, calculateInteger, exactNumber, negate, roundTrip } from "./arithmetic.js";
+import { arithmeticText, calculate, calculateInteger, exactNumber, negate, roundTrip } from "./arithmetic.js";
 import type { ExactNumber } from "./arithmetic.js";
 import { fail, limits, present } from "./ast.js";
 import type { CueFile, Declaration, Expr, FieldSelector, Selector, SliceSelector, Span } from "./ast.js";
@@ -466,7 +466,7 @@ class Analyzer {
   private literalOperand(
     expr: Expr,
     scope: Scope,
-    role: "index" | "arithmetic operand" | "bound",
+    role: "index" | "arithmetic operand" | "bound" | "interpolation operand" | "regex operand",
   ): Constraint | undefined {
     const value = this.operandValue(expr, scope);
     const candidates = this.selectionDefaults(value) ? present(value.defaults) : value.branches;
@@ -486,7 +486,11 @@ class Analyzer {
         first.kind === "scalar" &&
         "literal" in first &&
         candidates.every(
-          (branch) => branch.kind === "scalar" && branch.type === first.type && branch.literal === first.literal,
+          (branch) =>
+            branch.kind === "scalar" &&
+            branch.type === first.type &&
+            branch.literal === first.literal &&
+            (role !== "interpolation operand" || branch.numberText === first.numberText),
         )
       )
     ) {
@@ -499,6 +503,14 @@ class Analyzer {
 
     if (!("literal" in first)) {
       fail("unsupported", `A CUE ${role} must resolve to a single concrete value`, expr.span);
+    }
+
+    if (
+      role === "arithmetic operand" &&
+      typeof first.literal === "number" &&
+      candidates.some((candidate) => candidate.kind === "scalar" && candidate.numberText !== first.numberText)
+    ) {
+      return { ...first, numberText: null };
     }
 
     return first;
@@ -1210,7 +1222,7 @@ class Analyzer {
     if (expr.kind !== "arithmetic") {
       const literal = this.literalOperand(expr, scope, "arithmetic operand");
       if (typeof literal?.literal === "number") {
-        return exactNumber(literal.literal, literal.type === "float");
+        return exactNumber(literal.literal, literal.type === "float", literal.numberText);
       }
 
       return typeof literal?.literal === "string" ? literal.literal : undefined;
@@ -1239,6 +1251,48 @@ class Analyzer {
     return left;
   }
 
+  private interpolate(expr: Extract<Expr, { kind: "interpolation" }>, scope: Scope): Choice {
+    const sources = [expr.span];
+    const parts: string[] = [];
+    let bottom = false;
+    let length = 0;
+    for (const part of expr.parts) {
+      let text: string;
+      if (typeof part === "string") {
+        text = part;
+      } else {
+        const operand = this.literalOperand(part, scope, "interpolation operand");
+        const value = operand?.literal;
+        if (!operand || value === undefined || value === null) {
+          bottom = true;
+          sources.push(part.span);
+          continue;
+        }
+
+        if (
+          typeof value === "number" &&
+          (operand.numberText === null || (operand.type === "float" && operand.numberText === undefined))
+        ) {
+          fail("unsupported", "CUE interpolation cannot preserve the operand's numeric spelling", part.span);
+        }
+
+        text = typeof value === "number" ? (operand.numberText ?? String(value)) : String(value);
+      }
+
+      this.budget.consume(expr.span, 1 + Math.ceil(text.length / 32));
+      length += text.length;
+      if (length > limits.string) {
+        fail("limit", "CUE interpolation exceeds the string limit", expr.span);
+      }
+
+      parts.push(text);
+    }
+
+    return bottom
+      ? { branches: [], sources }
+      : choice({ kind: "scalar", type: "string", literal: parts.join(""), sources });
+  }
+
   private expr(expr: Expr, closed: boolean, scope: Scope, owner?: Binding, allowStructReference = false): Choice {
     this.budget.consume(expr.span);
     const sources = [expr.span];
@@ -1254,8 +1308,16 @@ class Analyzer {
           type = "string";
         }
 
-        return choice({ kind: "scalar", type, literal: value, sources });
+        return choice({
+          kind: "scalar",
+          type,
+          literal: value,
+          sources,
+          ...(expr.numberText === undefined ? {} : { numberText: expr.numberText }),
+        });
       }
+      case "interpolation":
+        return this.interpolate(expr, scope);
       case "bottom":
         return { branches: [], sources };
       case "primitive":
@@ -1281,15 +1343,27 @@ class Analyzer {
           return choice({ kind: "scalar", type: "string", literal: value, sources });
         }
 
+        const literal = roundTrip(value, expr.span);
+        const numberText = arithmeticText(value);
+
         return choice({
           kind: "scalar",
           type: value.float ? "float" : "int",
-          literal: roundTrip(value, expr.span),
+          literal,
           sources,
+          ...(value.float || numberText !== String(literal) ? { numberText } : {}),
         });
       }
-      case "regex":
-        return choice({ kind: "scalar", type: "string", regex: [compileRegex(expr.pattern, expr.span)], sources });
+      case "regex": {
+        const pattern =
+          typeof expr.pattern === "string"
+            ? expr.pattern
+            : this.literalOperand(expr.pattern, scope, "regex operand")?.literal;
+
+        return typeof pattern === "string"
+          ? choice({ kind: "scalar", type: "string", regex: [compileRegex(pattern, expr.span)], sources })
+          : { branches: [], sources };
+      }
       case "reference":
         return this.reference(expr, scope, allowStructReference);
       case "selection": {
