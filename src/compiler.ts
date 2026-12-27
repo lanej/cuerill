@@ -1,14 +1,20 @@
 // The specialized check and tagged dispatch originate in Crux PR #245.
 // See NOTICE for attribution.
-import { fail, limits, wellFormed } from './ast.js';
-import type { Diagnostic, Path } from './ast.js';
-import { acceptsScalar, isNumber } from './value.js';
-import type { Atom, Choice, Struct } from './value.js';
+import { fail, limits, wellFormed, present } from "./ast.js";
+import type { Diagnostic, Path } from "./ast.js";
+import { acceptsScalar, isNumber } from "./value.js";
+import type { Atom, Choice } from "./value.js";
 
-interface Fuel { remaining: number; text: number }
+interface Fuel {
+  remaining: number;
+  text: number;
+}
 type Check = (input: unknown, fuel: Fuel, depth: number) => boolean;
 type Explain = (input: unknown, fuel: Fuel, path: Path) => Diagnostic | undefined;
-interface Compiled { readonly check: Check; readonly explain: Explain }
+interface Compiled {
+  readonly check: Check;
+  readonly explain: Explain;
+}
 
 export interface Validator {
   /** Boolean shape check of a JSON-compatible data tree. */
@@ -18,7 +24,10 @@ export interface Validator {
 }
 
 function record(input: unknown): input is Record<string, unknown> {
-  if (input === null || typeof input !== 'object' || Array.isArray(input)) return false;
+  if (input === null || typeof input !== "object" || Array.isArray(input)) {
+    return false;
+  }
+
   const prototype: unknown = Object.getPrototypeOf(input);
   return prototype === Object.prototype || prototype === null;
 }
@@ -33,33 +42,70 @@ function string(input: string, fuel: Fuel): boolean {
 }
 
 function json(input: unknown, fuel: Fuel, depth: number): boolean {
-  if (!spend(fuel, depth)) return false;
-  if (input === null || typeof input === 'boolean' || isNumber(input)) return true;
-  if (typeof input === 'string') return string(input, fuel);
-  if (Array.isArray(input)) {
-    for (let i = 0; i < input.length; i++) if (!Object.hasOwn(input, i) || !json(input[i], fuel, depth + 1)) return false;
+  if (!spend(fuel, depth)) {
+    return false;
+  }
+
+  if (input === null || typeof input === "boolean" || isNumber(input)) {
     return true;
   }
-  if (!record(input)) return false;
-  for (const key in input) if (Object.hasOwn(input, key) && (!string(key, fuel) || !json(input[key], fuel, depth + 1))) return false;
+
+  if (typeof input === "string") {
+    return string(input, fuel);
+  }
+
+  if (Array.isArray(input)) {
+    for (let i = 0; i < input.length; i++) {
+      if (!Object.hasOwn(input, i) || !json(input[i], fuel, depth + 1)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  if (!record(input)) {
+    return false;
+  }
+
+  for (const key in input) {
+    if (Object.hasOwn(input, key) && (!string(key, fuel) || !json(input[key], fuel, depth + 1))) {
+      return false;
+    }
+  }
   return true;
 }
 
 export function dispatchKey(values: readonly Atom[]): string | undefined {
   const first = values[0];
-  if (first?.kind !== 'struct') return undefined;
+  if (first?.kind !== "struct") {
+    return undefined;
+  }
+
   for (const [key, field] of first.fields) {
-    if (field.presence === 'optional') continue;
+    if (field.presence === "optional") {
+      continue;
+    }
+
     const seen = new Set<string>();
     for (const value of values) {
-      const candidate = value.kind === 'struct' ? value.fields.get(key) : undefined;
+      const candidate = value.kind === "struct" ? value.fields.get(key) : undefined;
       const options = candidate?.value.branches;
       const atom = options?.[0];
-      if (candidate?.presence === 'optional' || options?.length !== 1 || atom?.kind !== 'scalar'
-        || typeof atom.literal !== 'string' || seen.has(atom.literal)) break;
+      if (
+        candidate?.presence === "optional" ||
+        options?.length !== 1 ||
+        atom?.kind !== "scalar" ||
+        typeof atom.literal !== "string" ||
+        seen.has(atom.literal)
+      ) {
+        break;
+      }
+
       seen.add(atom.literal);
     }
-    if (seen.size === values.length) return key;
+    if (seen.size === values.length) {
+      return key;
+    }
   }
   return undefined;
 }
@@ -69,9 +115,15 @@ class Compiler {
   private remaining: number = limits.work;
 
   choice(value: Choice, depth: number): Compiled {
-    if (--this.remaining < 0 || depth > limits.depth) fail('limit', 'CUE compiler work limit exceeded', value.sources[0]!);
+    if (--this.remaining < 0 || depth > limits.depth) {
+      fail("limit", "CUE compiler work limit exceeded", present(value.sources[0]));
+    }
+
     const cached = this.cache.get(value);
-    if (cached) return cached;
+    if (cached) {
+      return cached;
+    }
+
     const result = this.alternatives(value, depth);
     this.cache.set(value, result);
     return result;
@@ -82,37 +134,70 @@ class Compiler {
     if (!first) {
       return {
         check: () => false,
-        explain: (_input, _fuel, path) => ({ code: 'conflict', message: 'Incompatible CUE constraints', path, sources: value.sources }),
+        explain: (_input, _fuel, path) => ({
+          code: "conflict",
+          message: "Incompatible CUE constraints",
+          path,
+          sources: value.sources,
+        }),
       };
     }
-    if (value.branches.length === 1) return this.atom(first, depth);
-    const alternatives = value.branches.map(atom => this.atom(atom, depth));
+
+    if (value.branches.length === 1) {
+      return this.atom(first, depth);
+    }
+
+    const alternatives = value.branches.map((atom) => this.atom(atom, depth));
     const key = dispatchKey(value.branches);
     if (key !== undefined) {
       const dispatch = new Map<unknown, Compiled>();
       for (const [i, atom] of value.branches.entries()) {
-        const literal = ((atom as Struct).fields.get(key)?.value.branches[0] as Extract<Atom, { kind: 'scalar' }>).literal;
-        dispatch.set(literal, alternatives[i]!);
+        const tag = atom.kind === "struct" ? atom.fields.get(key)?.value.branches[0] : undefined;
+        if (tag?.kind !== "scalar" || typeof tag.literal !== "string") {
+          throw Error("Invalid CUE disjunction tag");
+        }
+
+        dispatch.set(tag.literal, present(alternatives[i]));
       }
-      const select = (input: unknown) => record(input) && Object.hasOwn(input, key) ? dispatch.get(input[key]) : undefined;
+      const select = (input: unknown) =>
+        record(input) && Object.hasOwn(input, key) ? dispatch.get(input[key]) : undefined;
+
       return {
         check: (input, fuel, level) => select(input)?.check(input, fuel, level) ?? false,
         explain: (input, fuel, path) => {
           const branch = select(input);
-          if (branch) return branch.explain(input, fuel, path);
-          return { code: 'type', message: 'Missing or unknown disjunction tag', path: [...path, key], sources: value.sources };
+          if (branch) {
+            return branch.explain(input, fuel, path);
+          }
+
+          return {
+            code: "type",
+            message: "Missing or unknown disjunction tag",
+            path: [...path, key],
+            sources: value.sources,
+          };
         },
       };
     }
+
     return {
-      check: (input, fuel, level) => spend(fuel, level) && alternatives.some(member => member.check(input, fuel, level)),
+      check: (input, fuel, level) =>
+        spend(fuel, level) && alternatives.some((member) => member.check(input, fuel, level)),
       explain: (input, fuel, path) => {
-        if (!spend(fuel, path.length)) return { code: 'limit', message: 'Validation work limit exceeded', path, sources: value.sources };
+        if (!spend(fuel, path.length)) {
+          return { code: "limit", message: "Validation work limit exceeded", path, sources: value.sources };
+        }
+
         let best: Diagnostic | undefined;
         for (const member of alternatives) {
           const error = member.explain(input, fuel, path);
-          if (!error || error.code === 'limit') return error;
-          if (!best || error.path.length > best.path.length) best = error;
+          if (!error || error.code === "limit") {
+            return error;
+          }
+
+          if (!best || error.path.length > best.path.length) {
+            best = error;
+          }
         }
         return best;
       },
@@ -120,84 +205,148 @@ class Compiler {
   }
 
   private atom(atom: Atom, depth: number): Compiled {
-    const failure = (path: Path, code: Diagnostic['code'] = 'type', message = 'Value does not satisfy the CUE constraint'): Diagnostic =>
-      ({ code, message, path, sources: atom.sources });
+    const failure = (
+      path: Path,
+      code: Diagnostic["code"] = "type",
+      message = "Value does not satisfy the CUE constraint",
+    ): Diagnostic => ({ code, message, path, sources: atom.sources });
     switch (atom.kind) {
-      case 'scalar': {
-        const matches = atom.type === 'any'
-          ? json
-          : (input: unknown, _fuel: Fuel, _depth: number) =>
-              (typeof input !== 'string' || string(input, _fuel)) && acceptsScalar(input, atom);
+      case "scalar": {
+        const matches: Check =
+          atom.type === "any"
+            ? json
+            : (input: unknown, fuel: Fuel) =>
+                (typeof input !== "string" || string(input, fuel)) && acceptsScalar(input, atom);
+
         return {
           check: (input, fuel, level) => spend(fuel, level) && matches(input, fuel, level),
           explain: (input, fuel, path) => {
-            if (!spend(fuel, path.length)) return failure(path, 'limit', 'Validation work limit exceeded');
+            if (!spend(fuel, path.length)) {
+              return failure(path, "limit", "Validation work limit exceeded");
+            }
+
             return matches(input, fuel, path.length) ? undefined : failure(path);
           },
         };
       }
-      case 'list': {
-        const prefix = atom.prefix.map(item => this.choice(item, depth + 1));
+      case "list": {
+        const prefix = atom.prefix.map((item) => this.choice(item, depth + 1));
         const rest = atom.rest && this.choice(atom.rest, depth + 1);
         const list = (input: unknown): input is unknown[] =>
-          Array.isArray(input) && input.length >= prefix.length && (rest !== undefined || input.length === prefix.length);
+          Array.isArray(input) &&
+          input.length >= prefix.length &&
+          (rest !== undefined || input.length === prefix.length);
+
         return {
           check: (input, fuel, level) => {
-            if (!spend(fuel, level) || !list(input)) return false;
+            if (!spend(fuel, level) || !list(input)) {
+              return false;
+            }
+
             for (let i = 0; i < input.length; i++) {
               const child = prefix[i] ?? rest;
-              if (!child || !Object.hasOwn(input, i) || !child.check(input[i], fuel, level + 1)) return false;
+              if (!child || !Object.hasOwn(input, i) || !child.check(input[i], fuel, level + 1)) {
+                return false;
+              }
             }
             return true;
           },
           explain: (input, fuel, path) => {
-            if (!spend(fuel, path.length)) return failure(path, 'limit', 'Validation work limit exceeded');
-            if (!list(input)) return failure(path, 'type', 'Expected a list with the declared length');
+            if (!spend(fuel, path.length)) {
+              return failure(path, "limit", "Validation work limit exceeded");
+            }
+
+            if (!list(input)) {
+              return failure(path, "type", "Expected a list with the declared length");
+            }
+
             for (let i = 0; i < input.length; i++) {
               const at = [...path, i];
-              if (!Object.hasOwn(input, i)) return failure(at, 'required', 'Sparse lists are unsupported');
+              if (!Object.hasOwn(input, i)) {
+                return failure(at, "required", "Sparse lists are unsupported");
+              }
+
               const error = (prefix[i] ?? rest)?.explain(input[i], fuel, at);
-              if (error) return error;
+              if (error) {
+                return error;
+              }
             }
             return undefined;
           },
         };
       }
-      case 'struct': {
+      case "struct": {
         const fields = new Map([...atom.fields].map(([key, field]) => [key, this.choice(field.value, depth + 1)]));
-        const required = [...atom.fields].filter(([, field]) => field.presence !== 'optional').map(([key]) => key);
+        const required = [...atom.fields].filter(([, field]) => field.presence !== "optional").map(([key]) => key);
         const pattern = atom.pattern && this.choice(atom.pattern, depth + 1);
+
         return {
           check: (input, fuel, level) => {
-            if (!spend(fuel, level) || !record(input)) return false;
-            for (const key of required) if (!Object.prototype.propertyIsEnumerable.call(input, key)) return false;
+            if (!spend(fuel, level) || !record(input)) {
+              return false;
+            }
+
+            for (const key of required) {
+              if (!Object.prototype.propertyIsEnumerable.call(input, key)) {
+                return false;
+              }
+            }
             for (const key in input) {
-              if (!Object.hasOwn(input, key)) continue;
+              if (!Object.hasOwn(input, key)) {
+                continue;
+              }
+
               const named = fields.get(key);
               const field = named ?? pattern;
-              if (!named && !string(key, fuel)) return false;
-              if (field ? !field.check(input[key], fuel, level + 1) : atom.closed || !json(input[key], fuel, level + 1)) return false;
+              if (!named && !string(key, fuel)) {
+                return false;
+              }
+
+              if (
+                field ? !field.check(input[key], fuel, level + 1) : atom.closed || !json(input[key], fuel, level + 1)
+              ) {
+                return false;
+              }
             }
             return true;
           },
           explain: (input, fuel, path) => {
-            if (!spend(fuel, path.length)) return failure(path, 'limit', 'Validation work limit exceeded');
-            if (!record(input)) return failure(path, 'type', 'Expected a JSON object');
+            if (!spend(fuel, path.length)) {
+              return failure(path, "limit", "Validation work limit exceeded");
+            }
+
+            if (!record(input)) {
+              return failure(path, "type", "Expected a JSON object");
+            }
+
             for (const key of required) {
               if (!Object.prototype.propertyIsEnumerable.call(input, key)) {
-                return { code: 'required', message: 'Missing required field', path: [...path, key], sources: atom.fields.get(key)!.value.sources };
+                return {
+                  code: "required",
+                  message: "Missing required field",
+                  path: [...path, key],
+                  sources: present(atom.fields.get(key)).value.sources,
+                };
               }
             }
             for (const key of Object.keys(input)) {
               const at = [...path, key];
               const named = fields.get(key);
               const field = named ?? pattern;
-              if (!named && !string(key, fuel)) return failure(at, 'field', 'Unsupported field name');
+              if (!named && !string(key, fuel)) {
+                return failure(at, "field", "Unsupported field name");
+              }
+
               if (field) {
                 const error = field.explain(input[key], fuel, at);
-                if (error) return error;
-              } else if (atom.closed) return failure(at, 'field', 'Field is outside the closed struct');
-              else if (!json(input[key], fuel, at.length)) return failure(at, 'type', 'Expected a bounded JSON value');
+                if (error) {
+                  return error;
+                }
+              } else if (atom.closed) {
+                return failure(at, "field", "Field is outside the closed struct");
+              } else if (!json(input[key], fuel, at.length)) {
+                return failure(at, "type", "Expected a bounded JSON value");
+              }
             }
             return undefined;
           },
@@ -210,13 +359,23 @@ class Compiler {
 export function compile(value: Choice): Validator {
   const compiled = new Compiler().choice(value, 0);
   const check = (input: unknown) => compiled.check(input, { remaining: limits.work, text: limits.source * 8 }, 0);
+
   return {
     check,
     validate(input) {
-      if (check(input)) return { ok: true };
-      return { ok: false, error: compiled.explain(input, { remaining: limits.work, text: limits.source * 8 }, []) ?? {
-        code: 'limit', message: 'Validation work limit exceeded', path: [], sources: value.sources,
-      } };
+      if (check(input)) {
+        return { ok: true };
+      }
+
+      return {
+        ok: false,
+        error: compiled.explain(input, { remaining: limits.work, text: limits.source * 8 }, []) ?? {
+          code: "limit",
+          message: "Validation work limit exceeded",
+          path: [],
+          sources: value.sources,
+        },
+      };
     },
   };
 }

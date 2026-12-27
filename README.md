@@ -39,6 +39,8 @@ bun examples/service.mjs
 bun pm pack --dry-run
 ```
 
+Bun 1.5 consumers can compile the library or a generated standalone validator into a native executable with `bun compile`. The package includes a typed `aot` export alongside its portable JavaScript.
+
 The development and CI oracle is CUE v0.17.0. Review builds use the normal npm tarball format and can be installed from the PR release artifact. Registry publication is a separate release step.
 
 - [API and host integration](docs/api.md)

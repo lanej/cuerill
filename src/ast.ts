@@ -9,30 +9,40 @@ export interface Span {
 }
 
 export type Scalar = string | number | boolean | null;
-export type Primitive = 'string' | 'number' | 'int' | 'bool' | '_';
-export type Bound = '<' | '<=' | '>' | '>=';
-export type Presence = 'regular' | 'required' | 'optional';
+export type Primitive = "string" | "number" | "int" | "bool" | "_";
+export type Bound = "<" | "<=" | ">" | ">=";
+export type Presence = "regular" | "required" | "optional";
 
-interface Located { readonly span: Span }
+interface Located {
+  readonly span: Span;
+}
 
-export type Expr = Located & (
-  | { readonly kind: 'literal'; readonly value: Scalar }
-  | { readonly kind: 'primitive'; readonly type: Primitive }
-  | { readonly kind: 'reference'; readonly name: string }
-  | { readonly kind: 'bound'; readonly op: Bound; readonly value: number }
-  | { readonly kind: 'regex'; readonly pattern: string }
-  | { readonly kind: 'and' | 'or'; readonly values: readonly Expr[] }
-  | { readonly kind: 'default'; readonly value: Expr }
-  | { readonly kind: 'struct'; readonly declarations: readonly Declaration[] }
-  | { readonly kind: 'list'; readonly prefix: readonly Expr[]; readonly rest: Expr | undefined }
-);
+export type Expr = Located &
+  (
+    | { readonly kind: "literal"; readonly value: Scalar }
+    | { readonly kind: "primitive"; readonly type: Primitive }
+    | { readonly kind: "reference"; readonly name: string }
+    | { readonly kind: "bound"; readonly op: Bound; readonly value: number }
+    | { readonly kind: "regex"; readonly pattern: string }
+    | { readonly kind: "and" | "or"; readonly values: readonly Expr[] }
+    | { readonly kind: "default"; readonly value: Expr }
+    | { readonly kind: "struct"; readonly declarations: readonly Declaration[] }
+    | { readonly kind: "list"; readonly prefix: readonly Expr[]; readonly rest: Expr | undefined }
+  );
 
-export type Declaration = Located & (
-  | { readonly kind: 'field'; readonly name: string; readonly presence: Presence; readonly quoted: boolean; readonly value: Expr }
-  | { readonly kind: 'definition'; readonly name: string; readonly value: Expr }
-  | { readonly kind: 'embedding'; readonly name: string; readonly value: Expr }
-  | { readonly kind: 'pattern'; readonly value: Expr }
-);
+export type Declaration = Located &
+  (
+    | {
+        readonly kind: "field";
+        readonly name: string;
+        readonly presence: Presence;
+        readonly quoted: boolean;
+        readonly value: Expr;
+      }
+    | { readonly kind: "definition"; readonly name: string; readonly value: Expr }
+    | { readonly kind: "embedding"; readonly name: string; readonly value: Expr }
+    | { readonly kind: "pattern"; readonly value: Expr }
+  );
 
 export interface CueFile extends Located {
   readonly packageName: string | undefined;
@@ -40,7 +50,17 @@ export interface CueFile extends Located {
 }
 
 export type Path = readonly (string | number)[];
-export type ErrorCode = 'syntax' | 'unsupported' | 'reference' | 'cycle' | 'limit' | 'conflict' | 'incomplete' | 'required' | 'field' | 'type';
+export type ErrorCode =
+  | "syntax"
+  | "unsupported"
+  | "reference"
+  | "cycle"
+  | "limit"
+  | "conflict"
+  | "incomplete"
+  | "required"
+  | "field"
+  | "type";
 
 export interface Diagnostic {
   readonly code: ErrorCode;
@@ -52,8 +72,12 @@ export interface Diagnostic {
 export class CueError extends Error {
   constructor(readonly diagnostic: Diagnostic) {
     const span = diagnostic.sources[0];
-    super(span ? `${span.file}:${span.line}:${span.column}: ${diagnostic.message}` : diagnostic.message);
-    this.name = 'CueError';
+    super(
+      span
+        ? `${span.file}:${span.line.toString()}:${span.column.toString()}: ${diagnostic.message}`
+        : diagnostic.message,
+    );
+    this.name = "CueError";
   }
 }
 
@@ -73,4 +97,13 @@ export const limits = {
 
 export function wellFormed(value: string): boolean {
   return !/[\uD800-\uDFFF]/u.test(value);
+}
+
+/** Read an element guaranteed by the internal model. */
+export function present<T>(value: T | undefined): T {
+  if (value === undefined) {
+    throw Error("Invalid internal CUE model");
+  }
+
+  return value;
 }

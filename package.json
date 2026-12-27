@@ -8,6 +8,7 @@
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
+      "aot": "./dist/index.aot.ts",
       "default": "./dist/index.js"
     }
   },
@@ -18,20 +19,29 @@
     "NOTICE"
   ],
   "scripts": {
-    "build": "tsc",
+    "build": "tsc --noEmit && bun build src/index.ts --target=node --dts --outdir=dist",
     "test": "bun run build && bun test test/library.test.mjs",
     "test:oracle": "bun run build && bun test test/oracle.test.mjs",
     "bench": "bun run build && bun bench/run.mjs",
-    "prepack": "bun run build"
+    "prepack": "bun run build",
+    "bench:aot": "bun run build && bun bench/bun-aot.mjs"
   },
   "engines": {
     "node": ">=20"
   },
   "devDependencies": {
-    "ajv": "8.17.1",
+    "ajv": "8.20.0",
     "fast-check": "4.5.3",
     "typescript": "5.9.3",
-    "zod": "4.3.6"
+    "zod": "4.6.7"
   },
-  "packageManager": "bun@1.4.5"
+  "packageManager": "bun@1.5.0",
+  "compilerOptions": {
+    "strict": true,
+    "exactOptionalPropertyTypes": true,
+    "noUncheckedIndexedAccess": true,
+    "lib": [
+      "es2022"
+    ]
+  }
 }

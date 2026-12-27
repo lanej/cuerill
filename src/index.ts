@@ -1,18 +1,18 @@
-import { analyze } from './analyze.js';
-import { fail, limits } from './ast.js';
-import { compile } from './compiler.js';
-import { emitValidator } from './emit.js';
-import { evaluate, exportJson } from './evaluate.js';
-import { parse } from './parser.js';
-import { generate } from './types.js';
-import type { Choice } from './value.js';
+import { analyze } from "./analyze.js";
+import { fail, limits, present } from "./ast.js";
+import { compile } from "./compiler.js";
+import { emitValidator } from "./emit.js";
+import { evaluate, exportJson } from "./evaluate.js";
+import { parse } from "./parser.js";
+import { generate } from "./types.js";
+import type { Choice } from "./value.js";
 
-export { CueError } from './ast.js';
-export type { CueFile, Declaration, Diagnostic, Expr, Path, Span } from './ast.js';
-export type { Validator } from './compiler.js';
-export type { Evaluation, Json } from './evaluate.js';
-export { parse } from './parser.js';
-export type { TypeOutput } from './types.js';
+export { CueError } from "./ast.js";
+export type { CueFile, Declaration, Diagnostic, Expr, Path, Span } from "./ast.js";
+export type { Validator } from "./compiler.js";
+export type { Evaluation, Json } from "./evaluate.js";
+export { parse } from "./parser.js";
+export type { TypeOutput } from "./types.js";
 
 export interface Source {
   readonly file: string;
@@ -23,19 +23,31 @@ export interface Source {
  * Hosts supply text and source names. This function performs no I/O.
  */
 export function load(source: string | readonly Source[]) {
-  const inputs = typeof source === 'string' ? [{ file: '<input>', text: source }] : source;
+  const inputs = typeof source === "string" ? [{ file: "<input>", text: source }] : source;
   if (inputs.length > limits.files || inputs.reduce((size, input) => size + input.text.length, 0) > limits.source) {
-    throw new RangeError('CUE package input exceeds the source limit');
+    throw new RangeError("CUE package input exceeds the source limit");
   }
-  const files = inputs.map(input => parse(input.text, input.file));
+
+  const files = inputs.map((input) => parse(input.text, input.file));
   const program = analyze(files);
   const select = (name?: string): Choice => {
-    if (name === undefined) return program.root;
+    if (name === undefined) {
+      return program.root;
+    }
+
     const field = program.fields.get(name);
-    const value = name.startsWith('#') ? program.definitions.get(name) : field?.presence === 'regular' ? field.value : undefined;
-    if (!value) fail('reference', `Unknown CUE selection ${name}`, program.root.sources[0]!);
+    let value = program.definitions.get(name);
+    if (!name.startsWith("#") && field?.presence === "regular") {
+      value = field.value;
+    }
+
+    if (!value) {
+      fail("reference", `Unknown CUE selection ${name}`, present(program.root.sources[0]));
+    }
+
     return value;
   };
+
   return {
     /** Project concrete fields and resolve defaults. Omit optional fields. */
     evaluate: (name?: string) => evaluate(select(name)),
@@ -49,9 +61,10 @@ export function load(source: string | readonly Source[]) {
     types: (name: string) => {
       const value = select(name);
       if (!/^#?[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
-        fail('unsupported', 'Type generation requires an identifier selection', value.sources[0]!);
+        fail("unsupported", "Type generation requires an identifier selection", present(value.sources[0]));
       }
-      return generate(value, name.replace(/^#/, ''));
+
+      return generate(value, name.replace(/^#/, ""));
     },
   };
 }

@@ -1,9 +1,21 @@
-import { fail, limits } from './ast.js';
-import type { Choice } from './value.js';
+import { fail, limits, present } from "./ast.js";
+import type { Choice } from "./value.js";
 
 export interface TypeOutput {
   readonly declaration: string;
   readonly runtimeOnly: readonly string[];
+}
+
+function compare(a: string, b: string): number {
+  if (a < b) {
+    return -1;
+  }
+
+  if (a > b) {
+    return 1;
+  }
+
+  return 0;
 }
 
 export function generate(value: Choice, name: string): TypeOutput {
@@ -13,40 +25,77 @@ export function generate(value: Choice, name: string): TypeOutput {
 
   function render(choice: Choice, depth: number): string {
     if (--remaining < 0 || depth > limits.depth || outputLength > limits.source) {
-      fail('limit', 'Type generation work limit exceeded', choice.sources[0]!);
+      fail("limit", "Type generation work limit exceeded", present(choice.sources[0]));
     }
-    if (choice.defaults) runtimeOnly.add('default selection');
-    const types = choice.branches.map(atom => {
+
+    if (choice.defaults) {
+      runtimeOnly.add("default selection");
+    }
+
+    const types = choice.branches.map((atom) => {
       switch (atom.kind) {
-        case 'scalar':
-          if ('literal' in atom) return JSON.stringify(atom.literal);
-          if (atom.regex) runtimeOnly.add('regular expressions');
-          if (atom.lower || atom.upper) runtimeOnly.add('numeric bounds');
-          if (atom.type === 'int') runtimeOnly.add('integer and safe range');
-          if (atom.type === 'int' || atom.type === 'number') return 'number';
-          if (atom.type === 'any') return 'unknown';
-          if (atom.type === 'bool') return 'boolean';
+        case "scalar":
+          if ("literal" in atom) {
+            return JSON.stringify(atom.literal);
+          }
+
+          if (atom.regex) {
+            runtimeOnly.add("regular expressions");
+          }
+
+          if (atom.lower || atom.upper) {
+            runtimeOnly.add("numeric bounds");
+          }
+
+          if (atom.type === "int") {
+            runtimeOnly.add("integer and safe range");
+          }
+
+          if (atom.type === "int" || atom.type === "number") {
+            return "number";
+          }
+
+          if (atom.type === "any") {
+            return "unknown";
+          }
+
+          if (atom.type === "bool") {
+            return "boolean";
+          }
+
           return atom.type;
-        case 'struct': {
-          if (atom.closed) runtimeOnly.add('exact object keys');
-          if (atom.pattern) return `{ [key: string]: ${render(atom.pattern, depth + 1)} }`;
-          const fields = [...atom.fields].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+        case "struct": {
+          if (atom.closed) {
+            runtimeOnly.add("exact object keys");
+          }
+
+          if (atom.pattern) {
+            return `{ [key: string]: ${render(atom.pattern, depth + 1)} }`;
+          }
+
+          const fields = [...atom.fields].sort(([a], [b]) => compare(a, b));
           const parts: string[] = [];
           for (const [key, field] of fields) {
             const type = render(field.value, depth + 1);
-            parts.push(`${JSON.stringify(key)}${field.presence === 'optional' ? '?' : ''}: ${type}`);
+            parts.push(`${JSON.stringify(key)}${field.presence === "optional" ? "?" : ""}: ${type}`);
           }
-          if (!atom.closed) parts.push('[key: string]: unknown');
-          return parts.length ? `{ ${parts.join('; ')} }` : 'Record<string, never>';
+          if (!atom.closed) {
+            parts.push("[key: string]: unknown");
+          }
+
+          return parts.length > 0 ? `{ ${parts.join("; ")} }` : "Record<string, never>";
         }
-        case 'list': {
-          const prefix = atom.prefix.map(item => render(item, depth + 1));
-          if (atom.rest) prefix.push(`...(${render(atom.rest, depth + 1)})[]`);
-          return `[${prefix.join(', ')}]`;
+        case "list": {
+          const prefix = atom.prefix.map((item) => render(item, depth + 1));
+          if (atom.rest) {
+            prefix.push(`...(${render(atom.rest, depth + 1)})[]`);
+          }
+
+          return `[${prefix.join(", ")}]`;
         }
       }
     });
-    const type = [...new Set(types)].sort().join(' | ') || 'never';
+    const type = types.length > 0 ? [...new Set(types)].sort().join(" | ") : "never";
     outputLength += type.length;
     return type;
   }

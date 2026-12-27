@@ -40,3 +40,15 @@ Median milliseconds per operation, seven batches. Source parsing, cold compile, 
 | Cuerill load and materialize data-only CUE | 0.0358 | 0.787 | 2.70 |
 
 At 641 records, schema compile took 0.0059 ms and standalone emission took 0.0076 ms. Standalone validation was about 20% faster than closures on that input. Compared with Zod, standalone validation saved about 19% of warm time. The warm Ajv target remains open. The CLI and FFI results demonstrate end-to-end overhead for those entrypoints. Use the Crux integration benchmark for the authored schema and corpus.
+
+## Bun native AOT
+
+Run `bun run bench:aot` with Bun 1.5 or later. All three paths validate the same 641-record input with the same Cuerill-generated module, including positive and negative smoke checks. Startup includes one full validation and warm timing starts after 200 validations. [Bun native AOT documentation](https://bun.com/docs/compiler/aot)
+
+| Mode | Startup and one check (ms) | Warm check (ms) | Worker RSS (MB) |
+| --- | ---: | ---: | ---: |
+| Bun source | 6.05 | 0.0275 | 31.1 |
+| Bun executable with bytecode | 6.71 | 0.0301 | 30.8 |
+| Bun native AOT executable | 5.90 | 0.0284 | 22.6 |
+
+Bun 1.5.0 on macOS arm64. Native AOT used about 27% less worker RSS than source execution in this run. Warm throughput was similar. The native executable was 54 MB on disk and took 68 ms to build. These measurements support the memory case for native AOT on this workload.
