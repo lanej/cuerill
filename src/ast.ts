@@ -1,0 +1,128 @@
+export interface Span {
+  readonly file: string;
+  /** UTF-16 offsets, zero based and end exclusive. */
+  readonly start: number;
+  readonly end: number;
+  /** One-based start coordinates. */
+  readonly line: number;
+  readonly column: number;
+}
+
+export type Scalar = string | number | boolean | null;
+export type Primitive = "string" | "number" | "int" | "bool" | "_";
+export type Bound = "<" | "<=" | ">" | ">=";
+export type Presence = "regular" | "required" | "optional";
+
+interface Located {
+  readonly span: Span;
+}
+
+export interface FieldSelector extends Located {
+  readonly name: string;
+}
+
+export type Expr = Located &
+  (
+    | { readonly kind: "literal"; readonly value: Scalar }
+    | { readonly kind: "primitive"; readonly type: Primitive }
+    | { readonly kind: "reference"; readonly name: string; readonly selectors?: readonly FieldSelector[] }
+    | { readonly kind: "bound"; readonly op: Bound; readonly value: number }
+    | { readonly kind: "regex"; readonly pattern: string }
+    | { readonly kind: "and" | "or"; readonly values: readonly Expr[] }
+    | { readonly kind: "default"; readonly value: Expr }
+    | { readonly kind: "struct"; readonly declarations: readonly Declaration[] }
+    | { readonly kind: "list"; readonly prefix: readonly Expr[]; readonly rest: Expr | undefined }
+  );
+
+export type Declaration = Located &
+  (
+    | {
+        readonly kind: "field";
+        readonly name: string;
+        readonly presence: Presence;
+        readonly quoted: boolean;
+        readonly value: Expr;
+      }
+    | { readonly kind: "definition"; readonly name: string; readonly value: Expr }
+    | { readonly kind: "embedding"; readonly name: string; readonly value: Expr }
+    | { readonly kind: "pattern"; readonly value: Expr }
+  );
+
+export interface CueFile extends Located {
+  readonly packageName: string | undefined;
+  readonly declarations: readonly Declaration[];
+}
+
+export type Path = readonly (string | number)[];
+export type ErrorCode =
+  | "syntax"
+  | "unsupported"
+  | "reference"
+  | "cycle"
+  | "limit"
+  | "conflict"
+  | "incomplete"
+  | "required"
+  | "field"
+  | "type";
+
+export interface Diagnostic {
+  readonly code: ErrorCode;
+  readonly message: string;
+  readonly path: Path;
+  readonly sources: readonly Span[];
+}
+
+export class CueError extends Error {
+  constructor(readonly diagnostic: Diagnostic) {
+    const span = diagnostic.sources[0];
+    super(
+      span
+        ? `${span.file}:${span.line.toString()}:${span.column.toString()}: ${diagnostic.message}`
+        : diagnostic.message,
+    );
+    this.name = "CueError";
+  }
+}
+
+export function fail(code: ErrorCode, message: string, source: Span): never {
+  throw new CueError({ code, message, sources: [source], path: [] });
+}
+
+export const limits = {
+  files: 64,
+  source: 1_000_000,
+  tokens: 100_000,
+  depth: 96,
+  alternatives: 128,
+  work: 250_000,
+  string: 1_000_000,
+} as const;
+
+const hasNativeWellFormed = typeof String.prototype.isWellFormed === "function";
+
+export function wellFormed(value: string): boolean {
+  if (hasNativeWellFormed) {
+    return value.isWellFormed();
+  }
+
+  for (let index = 0; index < value.length; index++) {
+    const unit = value.charCodeAt(index);
+    if (unit >= 0xd800 && unit <= 0xdfff) {
+      const next = value.charCodeAt(++index);
+      if (unit >= 0xdc00 || !(next >= 0xdc00 && next <= 0xdfff)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/** Read an element guaranteed by the internal model. */
+export function present<T>(value: T | undefined): T {
+  if (value === undefined) {
+    throw Error("Invalid internal CUE model");
+  }
+
+  return value;
+}

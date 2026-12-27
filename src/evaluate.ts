@@ -1,0 +1,218 @@
+import { CueError, limits, present } from "./ast.js";
+import type { Diagnostic, ErrorCode, Path, Scalar, Span } from "./ast.js";
+import { resolveDeferred } from "./deferred.js";
+import type { Atom, Choice, Limit } from "./value.js";
+
+export type Json = Scalar | Json[] | { [key: string]: Json };
+
+export function issue(code: ErrorCode, message: string, path: Path, sources: readonly Span[]): CueError {
+  return new CueError({ code, message, path, sources });
+}
+
+function encode(value: Json): string {
+  if (Array.isArray(value)) {
+    return "[" + value.map(encode).join(",") + "]";
+  }
+
+  if (value !== null && typeof value === "object") {
+    return (
+      "{" +
+      Object.keys(value)
+        .sort()
+        .map((key) => JSON.stringify(key) + ":" + encode(present(value[key])))
+        .join(",") +
+      "}"
+    );
+  }
+
+  return JSON.stringify(value);
+}
+
+function sameLimit(left: Limit | undefined, right: Limit | undefined): boolean {
+  return left === right || (left !== undefined && right?.value === left.value && right.inclusive === left.inclusive);
+}
+
+class Exporter {
+  private remaining: number = limits.work;
+  private characters = 0;
+
+  fromChoice(value: Choice, path: Path): Json {
+    if (--this.remaining < 0 || path.length > limits.depth) {
+      throw issue("limit", "CUE export work limit exceeded", path, value.sources);
+    }
+
+    if (value.branches.length === 0) {
+      throw issue("conflict", "Incompatible CUE constraints", path, value.sources);
+    }
+
+    if (value.unresolvedDefaults === true && value.branches.length > 1) {
+      throw issue(
+        "unsupported",
+        "Nested defaults on the right of an unresolved conjunction require branch-local evaluation",
+        path,
+        value.sources,
+      );
+    }
+
+    const candidates = value.defaults && value.defaults.length > 0 ? value.defaults : value.branches;
+    if (candidates.length === 1) {
+      return this.fromAtom(present(candidates[0]), path);
+    }
+    // Even when one candidate is concrete, another incomplete candidate can
+    // still take precedence in CUE. Do not pick the first candidate that exports.
+
+    const exported = candidates.map((candidate) => this.fromAtom(candidate, path));
+    const first = present(exported[0]);
+    const canonical = encode(first);
+    if (exported.every((candidate) => encode(candidate) === canonical)) {
+      const firstAtom = present(candidates[0]);
+      if (candidates.every((candidate) => this.sameAtom(firstAtom, candidate, path))) {
+        return first;
+      }
+
+      throw issue(
+        "unsupported",
+        "Cannot establish equivalence of disjunctions with the same exported value",
+        path,
+        value.sources,
+      );
+    }
+
+    throw issue("incomplete", "Disjunction does not resolve to a single concrete value", path, value.sources);
+  }
+
+  private sameChoice(left: Choice, right: Choice, path: Path): boolean {
+    return (
+      left === right ||
+      (left.branches.length === right.branches.length &&
+        left.unresolvedDefaults === right.unresolvedDefaults &&
+        left.branches.every((atom, index) => {
+          const other = present(right.branches[index]);
+
+          return (
+            (left.defaults?.includes(atom) ?? false) === (right.defaults?.includes(other) ?? false) &&
+            this.sameAtom(atom, other, path)
+          );
+        }))
+    );
+  }
+
+  private sameAtom(left: Atom, right: Atom, path: Path): boolean {
+    if (--this.remaining < 0 || path.length > limits.depth) {
+      throw issue("limit", "CUE export work limit exceeded", path, left.sources);
+    }
+
+    if (left === right) {
+      return true;
+    }
+
+    if (left.kind === "scalar" && right.kind === "scalar") {
+      if ("literal" in left || "literal" in right) {
+        return left.literal === right.literal;
+      }
+
+      return (
+        left.type === right.type &&
+        sameLimit(left.lower, right.lower) &&
+        sameLimit(left.upper, right.upper) &&
+        left.regex?.length === right.regex?.length &&
+        (left.regex?.every((regex, index) => regex.expression.source === right.regex?.[index]?.expression.source) ??
+          true)
+      );
+    }
+
+    // Optional fields and unresolved nested choices can distinguish otherwise
+    // identical JSON projections. Pattern and tail constraints describe additions.
+    if (left.kind === "struct" && right.kind === "struct") {
+      if (left.closed !== right.closed || left.fields.size !== right.fields.size) {
+        return false;
+      }
+
+      for (const [key, field] of left.fields) {
+        const other = right.fields.get(key);
+        if (
+          other?.presence !== field.presence ||
+          field.references?.length !== other.references?.length ||
+          !(field.references?.every((ref, index) => ref.name === other.references?.[index]?.name) ?? true) ||
+          !this.sameChoice(field.value, other.value, [...path, key])
+        ) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    if (left.kind === "list" && right.kind === "list") {
+      return (
+        (left.rest === undefined) === (right.rest === undefined) &&
+        left.prefix.length === right.prefix.length &&
+        left.prefix.every((item, index) => this.sameChoice(item, present(right.prefix[index]), [...path, index]))
+      );
+    }
+
+    return false;
+  }
+
+  private fromAtom(atom: Atom, path: Path): Json {
+    switch (atom.kind) {
+      case "scalar":
+        if ("literal" in atom) {
+          if (typeof atom.literal === "string") {
+            this.characters += atom.literal.length;
+          }
+
+          if (this.characters > limits.source) {
+            throw issue("limit", "CUE export text limit exceeded", path, atom.sources);
+          }
+
+          return atom.literal;
+        }
+
+        throw issue("incomplete", "Cannot export an unconstrained value", path, atom.sources);
+      case "list":
+        return atom.prefix.map((item, index) => this.fromChoice(item, [...path, index]));
+      case "struct": {
+        const entries: [string, Json][] = [];
+        for (const [key, field] of atom.fields) {
+          if (field.presence === "optional") {
+            continue;
+          }
+
+          if (field.presence === "required") {
+            throw issue("required", "Required field has no value", [...path, key], field.value.sources);
+          }
+
+          this.characters += key.length;
+          if (this.characters > limits.source) {
+            throw issue("limit", "CUE export text limit exceeded", path, atom.sources);
+          }
+
+          entries.push([key, this.fromChoice(field.value, [...path, key])]);
+        }
+        const object: { [key: string]: Json } = Object.fromEntries(entries);
+        Object.setPrototypeOf(object, null);
+        return object;
+      }
+    }
+  }
+}
+
+export type Evaluation =
+  | { readonly ok: true; readonly value: Json }
+  | { readonly ok: false; readonly error: Diagnostic };
+
+export function evaluate(value: Choice, deferred = false): Evaluation {
+  try {
+    return { ok: true, value: new Exporter().fromChoice(deferred ? resolveDeferred(value) : value, []) };
+  } catch (error) {
+    if (error instanceof CueError) {
+      return { ok: false, error: error.diagnostic };
+    }
+
+    throw error;
+  }
+}
+
+export function exportJson(value: Choice, deferred = false): string {
+  return encode(new Exporter().fromChoice(deferred ? resolveDeferred(value) : value, []));
+}
