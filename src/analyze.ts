@@ -288,7 +288,7 @@ class Analyzer {
       case "and": {
         const conjuncts = this.conjuncts(expr.values);
         const first = conjuncts.next();
-        if (first.done) {
+        if (first.done === true) {
           return fail("syntax", "Expected a CUE conjunct", expr.span);
         }
 
