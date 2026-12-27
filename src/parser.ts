@@ -28,6 +28,7 @@ interface Token {
   readonly parts?: readonly (string | readonly Token[])[];
 }
 
+const builtinAliases = { __len: "len", __and: "and", __or: "or" } as const;
 const identifier = /^[A-Za-z][A-Za-z_0-9]*$/;
 const definition = /^#[A-Za-z_][A-Za-z_0-9]*$/;
 const lexeme =
@@ -597,6 +598,38 @@ class Parser {
       case "quo":
       case "rem":
         return this.integerOperation(text, span);
+      case "len":
+      case "and":
+      case "or":
+      case "__len":
+      case "__and":
+      case "__or": {
+        const predeclared = text.startsWith("__");
+        if (this.peek().span.line !== token.endLine || !this.accept("(")) {
+          if (predeclared) {
+            fail("unsupported", "Bare CUE builtin values are unsupported", span);
+          }
+
+          return { kind: "reference", name: text, span };
+        }
+
+        const args: Expr[] = [];
+        while (this.peek().text !== ")") {
+          args.push(this.expression());
+          this.separator(")");
+        }
+
+        this.expect(")");
+        const name = text === "len" || text === "and" || text === "or" ? text : builtinAliases[text];
+
+        return {
+          kind: "builtin",
+          name,
+          arguments: args,
+          ...(predeclared ? { predeclared: true } : {}),
+          span: this.span(span),
+        };
+      }
       case "close": {
         if (this.peek().span.line !== span.line || !this.accept("(")) {
           return { kind: "reference", name: text, span };

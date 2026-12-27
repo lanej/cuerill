@@ -129,6 +129,17 @@ export function checkNames(expr: Expr, known: KnownName, budget: Budget, allowDe
 
       checkNames(expr.value, known, budget);
       return;
+    case "builtin":
+      if (expr.predeclared !== true) {
+        // A file import can shadow a builtin and count as a lexical use.
+        known(expr.name, expr.span);
+      }
+
+      for (const argument of expr.arguments) {
+        checkNames(argument, known, budget);
+      }
+
+      return;
     case "not":
     case "sign":
     case "close":

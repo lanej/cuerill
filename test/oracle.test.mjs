@@ -2751,3 +2751,208 @@ test('ordinary imports distinguish direct close(), definition aliases and contai
     rmSync(fixture.directory, { recursive: true, force: true });
   }
 });
+
+test('core builtins match CUE for sizes, list folds, defaults and bottom', () => {
+  const cases = [
+    'len("Héllo🙂")', 'len("e\\u0301")', 'len("")',
+    'len([int, string])', 'len([1,...int])', 'len([...int])', 'len([_|_])', 'len({x:_|_})',
+    'len({x:1,x:int,y?:int,z!:string,[=~"^q"]:int})', 'len(*"a" | "long")',
+    'len("abc" | "xyz")', 'len("abc" | "xyz") | 42', 'len(string) | 42', 'len(int) | 42',
+    'len(*[1,...int] | [1,2])', 'len([for i in [1,2] {i}])',
+    'and([]) & 5', 'and([1,2]) | 5', 'and([int,>=1]) & 3', 'and([1,...int])', 'and([...int]) & 1',
+    'and([_|_,1]) | 5', 'and(*[1] | [2])', 'and([1] | [1])', 'and([1] | [2]) | 5',
+    'and([*1|int, int])', 'and([*1|int, *2|int])', 'and([{a:1},{b:2}])',
+    'and([close({a:1}),{b:2}]) | 5',
+    'or([]) | 5', 'or([1])', 'or([1,2]) & 2', 'or([_|_,1])', 'or([1,...int])',
+    'or([*1|2, 3])', 'or([*1|2, *1|3])', 'or([*1|2, *2|3])',
+    'or([*1|int, 2]) & 5', 'or([*{a:1}|{a:2},{b:3}])',
+    'or([{x:1&2},{a:3}])', 'or([1] | [2]) | 42', 'or(*[1] | [2])', 'or(1) | 5',
+    'or([for i in [1,2] {i}]) & 2',
+    '__len("🙂")', '__and([1])', '__or([1])', 'len() | 5', 'or([],[]) | 5',
+    'close(and([{a:1}])) | 9', 'close(and([{a:1},{b:2}])) | 9',
+    'close(and([{a:1}]) & {b:2})',
+    'close(or([_|_,{a:1}]))', 'close(or([{a:1},{a:1}]))',
+    'close(or([*{a:1}|{a:2}]))', 'close(or([{a:1},{a:2}])) | 9',
+    'len(and([[1]])) | 9', 'or(and([[1]])) | 9', 'and(and([[1]])) | 9',
+    'and([[1]])[0] | 9', 'and([{a:1}]).a | 9', 'and([[1,2]])[:] | 9',
+    'and([1])+1 | 9', '!and([false]) | 9', '1==and([1]) | 9',
+    'true&&and([true]) | 9', '>=and([1])&2 | 9',
+    String.raw`"\(and([1]))" | 9`, '[1,2][and([0])] | 9',
+    '[if and([true]) {1}] | 9', '[for v in and([[1]]) {v}] | 9',
+    'len(and([[1]]) & [1])', 'len([and([[1]])][0])', 'or([[1]])[0]',
+    'len(or([[1]]) | [1])', 'len([or([[1]])] | [[1]])',
+  ].map((expression) => 'x: ' + expression).concat([
+    'v:[1,...int], x:len(v), v:[1,2]',
+    'v:{a:1}, x:len(v), v:{b:2}',
+    'v: [int,>=1], x: and(v) & 3',
+    'v: [1,2], x: or(v) & 2',
+    'x:{s:{a:1}, count:len(s)} & {s:{b:2}}',
+    'x:{s:[1,...int], count:len(s)} & {s:[1,2]}',
+    'x:{s:[1,2], count:len(s), doubled: count*2}',
+    'x:{s:"aé", count:len(s)}',
+    'len: 3, x:len("a") | 5',
+    'and: 3, x:and([1]) | 5',
+    'or: 3, x:__or([1])',
+    'a:and([{a:1}]), x:close(a)',
+    'a:and([[1]]), x:len(a)',
+    '#D:{a:1}, x:{if true {and([#D])}}',
+    '#D:close({n:{a:1}}), x:{if true {and([#D])}} & {n:{b:2}}',
+    '#D:close({n:{a:1}}), x:{if true {or([#D])}} & {n:{b:2}}',
+  ]);
+  for (const source of cases) {
+    const official = reference(source, ['export', '-e', 'x', '-']);
+    const result = load(source).evaluate('x');
+    assert.equal(result.ok, official.status === 0, source + '\n' + official.stderr);
+    if (result.ok) assert.deepEqual(JSON.parse(JSON.stringify(result.value)), JSON.parse(official.stdout), source);
+  }
+});
+
+test('direct sibling lengths resolve through completion and compile for fixed sizes', async () => {
+  const cases = [
+    [
+      '#Config: {data: [1,...int], count: len(data), count: len(data)}',
+      [[{}, true], [{ data: [1,2,3] }, true], [{ data: [1,2,3], count: 3 }, true], [{ data: [1,2], count: 1 }, false]],
+      false,
+    ],
+    [
+      '#Config: {data: {[string]: string}, count: len(data)}',
+      [[{ data: { k: 'v', other: 'x' } }, true], [{ data: { k: 'v' }, count: 0 }, false]],
+      false,
+    ],
+    [
+      '#Config: {data!: string, count: len(data)}',
+      [[{ data: 'é🙂' }, true], [{ data: 'é🙂', count: 2 }, false]],
+      false,
+    ],
+    [
+      '#Config: {data!: [int, string], count: len(data)}',
+      [[{ data: [1,'é'] }, true], [{ data: [1,'é'], count: 2 }, true], [{ data: [1,'é'], count: 1 }, false]],
+      true,
+    ],
+    [
+      '#Config: {data: {name: string}, count: len(data)}',
+      [[{ data: { name: 'a' } }, true], [{ data: { name: 'a' }, count: 1 }, true], [{ data: { name: 'a' }, count: 0 }, false]],
+      true,
+    ],
+  ];
+  const directory = mkdtempSync(join(tmpdir(), 'cuerill-length-oracle-'));
+  const schemaPath = join(directory, 'schema.cue');
+  const dataPath = join(directory, 'input.json');
+  const { default: Ajv2020 } = await import('ajv/dist/2020.js');
+  const ajv = new Ajv2020({ strict: true, ownProperties: true, strictTuples: false });
+  try {
+    for (const [schema, inputs, compilable] of cases) {
+      writeFileSync(schemaPath, schema);
+      const program = load([{ file: 'schema.cue', text: schema }]);
+      if (!compilable) {
+        assert.throws(() => program.compile('#Config'), (error) =>
+          error.diagnostic.code === 'unsupported' || error.diagnostic.code === 'incomplete', schema);
+      }
+      const validator = compilable ? program.compile('#Config') : undefined;
+      const json = compilable ? ajv.compile(program.jsonSchema('#Config')) : undefined;
+      for (const [input, expected] of inputs) {
+        writeFileSync(dataPath, JSON.stringify(input));
+        const official = reference(undefined, ['export', '-d', '#Config', schemaPath, dataPath]);
+        const label = schema + '\n' + JSON.stringify(input) + '\n' + official.stderr;
+        assert.equal(official.status === 0, expected, label);
+        const result = program.complete('#Config', input);
+        assert.equal(result.ok, expected, label);
+        if (result.ok) {
+          assert.deepEqual(JSON.parse(JSON.stringify(result.value)), JSON.parse(official.stdout), label);
+          if (validator) assert.equal(validator.check(result.value), true, label);
+          if (json) assert.equal(json(result.value), true, label);
+        } else if (validator) {
+          assert.equal(validator.check(input), false, label);
+        }
+      }
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('list folds project the same reusable runtime and TypeScript contracts', () => {
+  const schema = `
+#Switch: and([{kind!: or(["ready", "off"])}, {count!: and([int, >=1, <=3])}])
+`;
+  const program = load(schema);
+  const validator = program.compile('#Switch');
+  for (const input of [
+    { kind: 'ready', count: 1 }, { kind: 'off', count: 3 },
+    { kind: 'unknown', count: 1 }, { kind: 'ready', count: 4 },
+    { kind: 'ready', count: 2.25 }, { kind: 'ready', count: 2, extra: true },
+  ]) {
+    const label = JSON.stringify(input);
+    const official = reference(schema + '\nx: #Switch & ' + label, ['export', '-e', 'x', '-']);
+    assert.equal(validator.check(input), official.status === 0, label + '\n' + official.stderr);
+  }
+  assert.match(program.types('#Switch').declaration, /"kind": "off" \| "ready"/);
+  assert.equal(program.jsonSchema('#Switch').properties.count.maximum, 3);
+});
+
+test('nested live builtin calls requiring reevaluation fail explicitly', () => {
+  for (const source of [
+    'x: {s: [1,...int], count: len(s)+1} & {s:[1,2]}',
+    'x: {s: [int], answer: or(s)} & {s:[2]}',
+    'x: {s: {a:1}, n!:len(s)} & {s:{b:2}, n:2}',
+  ]) {
+    const official = reference(source, ['export', '-e', 'x', '-']);
+    assert.equal(official.status, 0, source + '\n' + official.stderr);
+    assert.throws(() => load(source), (error) => error.diagnostic.code === 'unsupported', source);
+  }
+});
+
+test('qualified live length sources remain outside direct sibling completion', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'cuerill-qualified-length-'));
+  const schemaPath = join(directory, 'schema.cue');
+  const dataPath = join(directory, 'input.json');
+  try {
+    writeFileSync(dataPath, '{"items": [1,2]}');
+    for (const source of [
+      'x: {items: [...int], count: len(x.items)}',
+      'x: {key: "items", items: [...int], count: len(x[key])}',
+    ]) {
+      writeFileSync(schemaPath, source);
+      const official = reference(undefined, ['export', '-d', 'x', schemaPath, dataPath]);
+      assert.equal(official.status, 0, source + '\n' + official.stderr);
+      assert.equal(JSON.parse(official.stdout).count, 0, source);
+      assert.throws(() => load(source), (error) => error instanceof CueError && error.diagnostic.code === 'unsupported', source);
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('folds requiring additional materialization remain explicit across aliases and slices', () => {
+  for (const source of [
+    'x: and(or([[1,"x"]])) | 99',
+    'x: and(or([[1,"x"]])[:]) | 99',
+    'x: and(or([[1,"x"]]) & [..._]) | 99',
+    'x: and([or([[1,"x"]])][0]) | 99',
+    'a: or([[1,"x"]]), x: and(a) | 99',
+    'x: and(or([{a:[1,"x"]}]).a) | 99',
+    'x: and(or([[[1,"x"]]])[0]) | 99',
+    'x:and([1,"x"] | or([[1,"x"]])) | 99',
+    'x:and(*[1,"x"] | or([[1,"x"]])) | 99',
+    'x:and(*[1,"x"] | [[]]) | 99',
+    'x:and(([1,"x"] | [[]]) & [1,"x"]) | 99',
+    'x: and([1])==_|_ | 99',
+  ]) {
+    const official = reference(source, ['export', '-e', 'x', '-']);
+    assert.notEqual(official.status, 0, source);
+    assert.throws(() => load(source), (error) => error instanceof CueError && error.diagnostic.code === 'unsupported', source);
+  }
+
+  for (const expression of [
+    'and([1,"x"]) | 99',
+    'and(or([[1,2]])) | 99',
+    'and(or([[1,>2]])) | 99',
+    'and(or([[1,_|_,"x"]])) | 99',
+    'and(or([[{k:1},{k:"x"}]])) | 99',
+  ]) {
+    const source = 'x: ' + expression;
+    const official = reference(source, ['export', '-e', 'x', '-']);
+    assert.equal(official.status, 0, source + '\n' + official.stderr);
+    assert.deepEqual(JSON.parse(load(source).exportJson('x')), JSON.parse(official.stdout), source);
+  }
+});

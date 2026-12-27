@@ -100,6 +100,12 @@ Bracket selection reads a struct field by concrete string or a present list elem
 
 List slices use half-open bounds such as `items[1:3]`. Omitted bounds start at zero or end after the last present element. A slice produces a fixed-length list. A live open list needs an explicit end within its known prefix. A root definition can slice a literal list directly. When using that slice as a field in a closed schema, combine it with an explicit list constraint such as `#Window & [..._]`. Slice-only fields that require deferred closure fail explicitly.
 
+## Core built-ins
+
+Use `len(value)` to count UTF-8 bytes in a string, present elements in a list, or regular fields in a struct. The specified prefix determines the current size of an open list. Optional and required field constraints only contribute to a struct’s length once a field has a value. An assignment using a bare sibling reference such as `#Config: {items!: [...int], count: len(items)}` computes `count` after `complete()` supplies `items`. Compile and type generation require the length to be fixed by the schema, such as with a fixed-length list.
+
+Use `and([a, b])` to unify the present elements of a list, and `or([a, b])` to combine them as alternatives. Empty `and` yields top and empty `or` yields bottom. Both preserve supported CUE defaults and accept list comprehensions. CUE v0.17 can treat a direct `and()` result as incomplete in a concrete operand position. Binding it to a field can make it usable. Qualified live length sources, deferred lengths in unresolved structural alternatives, mixed-kind fold conflicts that need reevaluation, and first-class builtin values remain outside this subset.
+
 ## Arithmetic
 
 Concrete operands can use unary signs, numeric `+`, `-`, `*`, and `/`, integer `div`, `mod`, `quo`, and `rem`, and string concatenation with `+`. Use parentheses for calculated numeric bounds such as `>= (base * 2)`. Arithmetic keeps CUE's integer and float kinds and rejects numbers that would require rounding. Ordinary fields that need later input to resolve an operand are unsupported.

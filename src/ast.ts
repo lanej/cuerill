@@ -11,6 +11,7 @@ export interface Span {
 export type Scalar = string | number | boolean | null;
 export type Primitive = "string" | "number" | "int" | "float" | "bool" | "_";
 export type ArithmeticOperator = "+" | "-" | "*" | "/";
+export type BuiltinName = "len" | "and" | "or";
 export type IntegerOperator = "div" | "mod" | "quo" | "rem";
 export type Bound = "<" | "<=" | ">" | ">=";
 export type ComparisonOperator = Bound | "==" | "!=" | "=~" | "!~";
@@ -87,6 +88,12 @@ export type Expr = Located &
     | { readonly kind: "and" | "or" | "embeddingGroup"; readonly values: readonly Expr[] }
     | { readonly kind: "default"; readonly value: Expr }
     | { readonly kind: "close"; readonly value: Expr }
+    | {
+        readonly kind: "builtin";
+        readonly name: BuiltinName;
+        readonly arguments: readonly Expr[];
+        readonly predeclared?: true;
+      }
     | { readonly kind: "struct"; readonly declarations: readonly Declaration[] }
     | { readonly kind: "list"; readonly prefix: readonly Expr[]; readonly rest: Expr | undefined }
     | { readonly kind: "comprehensionList"; readonly prefix: readonly ListItem[]; readonly rest: Expr | undefined }
