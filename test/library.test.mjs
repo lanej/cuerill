@@ -21,7 +21,7 @@ const registry = String.raw`
 #Document: {records!: [...#Record], tags?: {[string]: #ID}}
 `;
 
-test('trial compiler behavior and source-addressed errors', () => {
+test('compiled validation and source-addressed errors', () => {
   const schema = load([{ file: 'registry.cue', text: registry }]);
   const validate = schema.compile('#Document');
   const content = {

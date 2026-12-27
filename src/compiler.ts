@@ -1,4 +1,3 @@
-// The specialized check and tagged dispatch originate in Crux PR #245.
 // See NOTICE for attribution.
 import { fail, limits, wellFormed, present } from "./ast.js";
 import type { Diagnostic, Path } from "./ast.js";

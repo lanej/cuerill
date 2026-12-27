@@ -1,10 +1,8 @@
 Cuerill
 Copyright 2026 Josh Lane and contributors
 
-The validator specialization and tagged-disjunction dispatch derive from
-Josh Lane's Crux CUE trial, parcel-coordination PR #245, commit
-9b8d9020a755d39ef0b2a2bbfcd3728f714336c8:
-https://github.com/lanej/parcel-coordination/pull/245
+Validator specialization and tagged-disjunction dispatch adapt prior
+TypeScript work by Josh Lane.
 
 The upstream default conformance fixture is adapted from The CUE Authors'
 Apache-2.0-licensed CUE test suite:

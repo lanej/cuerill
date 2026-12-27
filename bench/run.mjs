@@ -34,8 +34,6 @@ const zod = () => z.strictObject({
 const ajv = new Ajv();
 const cue = process.env.CUE_BIN;
 const rust = process.env.RSCUE_BIN;
-const crux = process.env.CRUX_CUE_ENTRY
-  ? await import(pathToFileURL(process.env.CRUX_CUE_ENTRY).href) : undefined;
 const cueTs = process.env.CUE_TS_DIST;
 const deserializer = cueTs
   ? await import(pathToFileURL(join(cueTs, 'deserializer.js')).href) : undefined;
@@ -160,13 +158,6 @@ try {
       const exportConfig = () => command(rust, ['export', '-e', 'out', 'config.cue'], directory);
       expectData(JSON.parse(exportConfig()), datum);
       measure('rscue CLI load and export JSON', exportConfig, 1);
-    }
-
-    if (crux) {
-      const native = () => crux.evaluateCue(schema, { path: '#Fleet', input: dataText, cache: true });
-      expectData(native(), datum);
-      measure('Crux FFI cached unify and materialize', native, 1);
-      measure('Crux FFI fresh unify and materialize', () => crux.evaluateCue(schema, { path: '#Fleet', input: dataText }), 1);
     }
 
     if (deserializer && parser && lexer) {

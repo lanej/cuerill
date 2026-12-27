@@ -2,7 +2,7 @@
 
 Cuerill embeds a bounded subset of CUE in TypeScript applications. Use one CUE source to assemble configuration, define data contracts, generate TypeScript types, and validate JSON-compatible values. The strict TypeScript runtime has zero dependencies and runs in Node.js, Bun, and browser bundles.
 
-This release candidate covers the CUE forms used in Crux's knowledge and lender-policy trial. Check the [compatibility matrix](docs/compatibility.md) before adopting it. Use official CUE as the language oracle.
+This release candidate implements a bounded subset of CUE for configuration, validation, and type generation. Check the [compatibility matrix](docs/compatibility.md) before adopting it. Use official CUE as the language oracle.
 
 ## Quick start
 
