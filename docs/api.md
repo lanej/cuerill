@@ -40,6 +40,12 @@ For JavaScript input, `compile()` and `complete()` treat integral numbers as CUE
 
 Hash delimiters keep ordinary backslashes literal. For example, `#"C:\logs\app"#` preserves both backslashes, and `#"first\#nsecond"#` contains a newline because its escape uses the matching hash. Triple-quoted strings remove the indentation of the closing delimiter from each nonempty line. They can also use hash delimiters.
 
+## Explicit bottom
+
+Use `_|_` for an impossible value. An optional field such as `secret?: _|_` may be omitted and rejects every supplied value. It projects to `"secret"?: never` in TypeScript and a false JSON Schema property. Fields whose names match inherited Object members, such as `constructor`, retain their own-property restriction at runtime because TypeScript includes the inherited member in ordinary object types. Impossible alternatives are removed from disjunctions.
+
+A definition with incompatible constraints is retained as a schema. Selecting that definition cannot produce a concrete value. Package export without a selection reports a conflict if any definition is impossible. An independent named selection can still evaluate. An impossible schema rejects all inputs and an explicit bottom alias projects to TypeScript `never`.
+
 ## Local field references
 
 Bare references look for an unquoted field in the nearest enclosing struct, then continue toward the package scope. Forward references are allowed. Static selectors such as `local.options.port`, `local."http-port"`, and `#Defaults.port` can traverse unambiguous regular structs. Ordinary lookups require a concrete scalar in the analyzed schema. A direct assignment such as `copy: source` inside a struct can defer a sibling scalar lookup until conjunctions and external data have been combined. A selector such as `copyOf: settings.port` can also defer a lookup from inside `settings`.

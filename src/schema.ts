@@ -1,5 +1,6 @@
 import { fail, limits, present } from "./ast.js";
 import type { Json } from "./evaluate.js";
+import { Budget, viable } from "./value.js";
 import type { Atom, Choice } from "./value.js";
 
 type Schema = boolean | { [key: string]: Json };
@@ -10,13 +11,13 @@ const stringSchema = { type: "string", ...unicode };
 
 /** Project the external JSON shape validator, not CUE's completion semantics. */
 export function generateSchema(value: Choice): { [key: string]: Json } {
-  let remaining: number = limits.work;
+  const budget = new Budget();
   let size = 0;
 
   function spend(amount: number, depth: number): void {
-    remaining--;
+    budget.remaining--;
     size += amount;
-    if (remaining < 0 || depth > limits.depth || size > limits.source) {
+    if (budget.remaining < 0 || depth > limits.depth || size > limits.source) {
       fail("limit", "JSON Schema generation limit exceeded", present(value.sources[0]));
     }
   }
@@ -98,9 +99,15 @@ export function generateSchema(value: Choice): { [key: string]: Json } {
         let additionalProperties: Schema = input.closed ? false : jsonValue;
         if (input.pattern) additionalProperties = choice(input.pattern, depth + 1);
 
+        // Some validators skip __proto__ inside properties. Check the name
+        // directly when CUE forbids that own field.
+        const prototype = input.fields.get("__proto__");
+        const forbiddenPrototype =
+          prototype !== undefined && !prototype.value.branches.some((branch) => viable(branch, budget, depth + 1));
+
         return {
           type: "object",
-          propertyNames: stringSchema,
+          propertyNames: forbiddenPrototype ? { allOf: [stringSchema, { not: { const: "__proto__" } }] } : stringSchema,
           properties,
           ...(required.length > 0 ? { required } : {}),
           additionalProperties,

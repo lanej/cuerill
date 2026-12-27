@@ -1,6 +1,6 @@
 import { CueError, limits, present } from "./ast.js";
 import type { ErrorCode, Path, Span } from "./ast.js";
-import { Budget, meet } from "./value.js";
+import { Budget, meet, viable } from "./value.js";
 import type { Atom, Choice, FieldValue, Struct } from "./value.js";
 
 function reject(code: ErrorCode, message: string, path: Path, sources: readonly Span[]): never {
@@ -10,6 +10,7 @@ function reject(code: ErrorCode, message: string, path: Path, sources: readonly 
 class DeferredFields {
   private readonly budget = new Budget();
   private readonly cache = new WeakMap<Choice, Choice>();
+  private readonly viability = new WeakMap<Atom, boolean>();
 
   constructor(private readonly requireConcrete: boolean) {}
 
@@ -23,6 +24,16 @@ class DeferredFields {
     const cached = this.cache.get(value);
     if (cached) {
       return cached;
+    }
+
+    if (
+      this.requireConcrete &&
+      value.branches.length > 0 &&
+      !value.branches.some((branch) => viable(branch, this.budget, depth, this.viability))
+    ) {
+      const bottom: Choice = { branches: [], sources: value.sources };
+      this.cache.set(value, bottom);
+      return bottom;
     }
 
     const branches = value.branches.map((atom) => this.atom(atom, path, depth));
@@ -107,7 +118,7 @@ class DeferredFields {
         }
 
         const source = binding.branches[0];
-        if (this.requireConcrete && (binding.branches.length !== 1 || source === undefined || !("literal" in source))) {
+        if (this.requireConcrete && source && (binding.branches.length !== 1 || !("literal" in source))) {
           return reject(
             "unsupported",
             "Deferred sibling references need a concrete source for compilation or type generation",

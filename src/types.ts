@@ -1,5 +1,6 @@
 import { fail, limits, present } from "./ast.js";
 import type { Span } from "./ast.js";
+import { Budget, viable } from "./value.js";
 import type { Choice } from "./value.js";
 
 export interface TypeOptions {
@@ -104,11 +105,11 @@ function compare(a: string, b: string): number {
 
 export function generate(selections: readonly TypeSelection[], options?: TypeOptions): TypeOutput {
   const runtimeOnly = new Set<string>();
-  let remaining: number = limits.work;
+  const budget = new Budget();
   let outputLength = 0;
 
   function consume(choice: Choice, depth: number): void {
-    if (--remaining < 0 || depth > limits.depth || outputLength > limits.source) {
+    if (--budget.remaining < 0 || depth > limits.depth || outputLength > limits.source) {
       fail("limit", "Type generation work limit exceeded", present(choice.sources[0]));
     }
   }
@@ -193,6 +194,15 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
               outputLength += forbidden.length;
               consume(choice, depth);
               parts.push(forbidden);
+              continue;
+            }
+
+            if (
+              field.presence === "optional" &&
+              inheritedObjectKeys.has(key) &&
+              !field.value.branches.some((branch) => viable(branch, budget, depth + 1))
+            ) {
+              runtimeOnly.add("forbidden own Object members");
               continue;
             }
 

@@ -1,4 +1,4 @@
-import { CueError, fail, limits, present } from "./ast.js";
+import { fail, limits, present } from "./ast.js";
 import type { Bound, Presence, Scalar, Span } from "./ast.js";
 import type { RegexConstraint } from "./regex.js";
 
@@ -67,10 +67,6 @@ export class Budget {
 
 export function choice(atom: Atom): Choice {
   return { branches: [atom], sources: atom.sources };
-}
-
-export function conflict(value: Choice): never {
-  throw new CueError({ code: "conflict", message: "Incompatible CUE constraints", path: [], sources: value.sources });
 }
 
 export function isNumber(value: unknown): value is number {
@@ -342,26 +338,35 @@ function meetAtom(a: Atom, b: Atom, budget: Budget, depth: number): Atom | undef
   return undefined;
 }
 
-export function viable(atom: Atom, budget: Budget, depth = 0): boolean {
+export function viable(atom: Atom, budget: Budget, depth = 0, memo?: WeakMap<Atom, boolean>): boolean {
   const span = present(atom.sources[0]);
   budget.consume(span);
   if (depth > limits.depth) {
     fail("limit", "CUE value nesting limit exceeded", span);
   }
 
+  const known = memo?.get(atom);
+  if (known !== undefined) {
+    return known;
+  }
+
+  let possible = true;
   if (atom.kind === "struct") {
     for (const field of atom.fields.values()) {
-      if (field.presence !== "optional" && !field.value.branches.some((branch) => viable(branch, budget, depth + 1))) {
-        return false;
+      if (
+        field.presence !== "optional" &&
+        !field.value.branches.some((branch) => viable(branch, budget, depth + 1, memo))
+      ) {
+        possible = false;
+        break;
       }
     }
+  } else if (atom.kind === "list") {
+    possible = atom.prefix.every((item) => item.branches.some((branch) => viable(branch, budget, depth + 1, memo)));
   }
 
-  if (atom.kind === "list") {
-    return atom.prefix.every((item) => item.branches.some((branch) => viable(branch, budget, depth + 1)));
-  }
-
-  return true;
+  memo?.set(atom, possible);
+  return possible;
 }
 
 export function meet(a: Choice, b: Choice, budget: Budget, depth = 0): Choice {

@@ -99,7 +99,6 @@ test('unsupported syntax and bounded hostile inputs fail explicitly', () => {
     '#Node: {child?: #Node}',
     'x: y\ny: x',
     '#Root: #Missing',
-    '#Invalid: 1 & 2\nconfig: 3',
     '"a": 0\nb: a',
     'int: 0\nb: int',
     '#Root: {field?: int, [string]: string}',
@@ -127,7 +126,7 @@ test('unsupported syntax and bounded hostile inputs fail explicitly', () => {
 
 test('unification laws on bounded mixed scalar, disjunction, struct and list constraints', () => {
   const constraint = fc.constantFrom(
-    '_', 'int', 'number', 'string', '>=0', '<10', '0', '1', '"a"', '(0|1|2)',
+    '_', '_|_', 'int', 'number', 'string', '>=0', '<10', '0', '1', '"a"', '(0|1|2)',
     '{n?:int}', '{n:1}', '{p?:string}', '[...int]', '[1, ...int]', '[1,2]',
   );
   const data = [0, 1, 2, 'a', 9, 10, null, {}, { n: 1 }, { n: 2 }, { p: 'a' }, [], [1], [1, 2], [2, 1]];
@@ -657,4 +656,89 @@ test('string parsing rejects interpolation explicitly and bounds delimiter handl
   assert.throws(() => parse(text.slice(0, -1)), CueError);
   assert.throws(() => parse('x: ' + '#'.repeat(1_000_001)), error =>
     error instanceof CueError && error.diagnostic.code === 'limit');
+});
+
+test('bottom has source provenance and projects to validators, never, and a false schema', () => {
+  const source = '#Impossible: _|_\nconfig: #Impossible | 1';
+  const file = 'bottom.cue';
+  const parsed = parse(source, file);
+  const bottom = parsed.declarations[0].value;
+  assert.equal(bottom.kind, 'bottom');
+  assert.equal(source.slice(bottom.span.start, bottom.span.end), '_|_');
+
+  const program = load([{ file, text: source }]);
+  assert.deepEqual(program.evaluate('config'), { ok: true, value: 1 });
+  assert.equal(program.evaluate().error.code, 'conflict');
+  assert.deepEqual(program.evaluate('#Impossible').error.sources, [bottom.span]);
+  const validator = program.compile('#Impossible');
+  assert.equal(validator.check(null), false);
+  assert.equal(validator.validate(null).error.code, 'conflict');
+  assert.deepEqual(validator.validate(null).error.sources, [bottom.span]);
+  assert.equal(program.complete('#Impossible', null).ok, false);
+  assert.equal(program.types('#Impossible').declaration, 'export type Impossible = never;\n');
+  assert.deepEqual(program.jsonSchema('#Impossible').allOf, [false]);
+
+  const derived = load('#Impossible: 1 & 2\nconfig: 3');
+  assert.equal(derived.evaluate().error.code, 'conflict');
+  assert.equal(derived.evaluate('config').value, 3);
+  assert.equal(derived.compile('#Impossible').check(1), false);
+});
+
+test('explicitly forbidden optional fields project to optional never', () => {
+  const program = load('#Shape: {kind: "other", blocked?: _|_} | {kind: "known", blocked!: int}');
+  const { declaration } = program.types('#Shape');
+  assert.match(declaration, /"blocked"\?: never/);
+  assert.deepEqual(typeDiagnostics(declaration + `
+const other: Shape = { kind: "other" };
+const known: Shape = { kind: "known", blocked: 1 };
+function read(input: Shape): number | undefined { return input.blocked; }
+// @ts-expect-error the other branch forbids blocked
+const invalid: Shape = { kind: "other", blocked: 1 };
+// @ts-expect-error exact optional properties reject explicit undefined
+const undefinedValue: Shape = { kind: "other", blocked: undefined };
+`), []);
+});
+
+test('forbidden Object member names remain runtime-only for TypeScript', () => {
+  const program = load('#Shape: {"constructor"?: {bad: _|_}, "toString"?: [_|_], name!: string}');
+  const types = program.types('#Shape');
+  assert.ok(types.runtimeOnly.includes('forbidden own Object members'));
+  assert.deepEqual(typeDiagnostics(types.declaration + '\nconst value: Shape = { name: "test" };'), []);
+  const validator = program.compile('#Shape');
+  assert.equal(validator.check({ name: 'test' }), true);
+  assert.equal(validator.check({ name: 'test', constructor: null }), false);
+  assert.equal(validator.check({ name: 'test', toString: 'value' }), false);
+});
+
+test('bottom projections do not require unresolved sibling data in impossible shapes', () => {
+  const program = load(`
+#Alias: {base: _|_, copy: base}
+#Deferred: {base: int, copy: base, impossible: _|_}
+#Shape: {id!: int, forbidden?: #Deferred}
+config: 1
+`);
+  for (const name of ['#Alias', '#Deferred']) {
+    const validator = program.compile(name);
+    assert.equal(validator.check({}), false);
+    assert.equal(validator.validate({}).error.code, 'conflict');
+    assert.equal(program.complete(name, {}).ok, false);
+    assert.deepEqual(program.jsonSchema(name).allOf, [false]);
+  }
+
+  const validator = program.compile('#Shape');
+  assert.equal(validator.check({ id: 1 }), true);
+  assert.equal(validator.check({ id: 1, forbidden: { base: 1, copy: 1 } }), false);
+  assert.match(program.types('#Shape').declaration, /"forbidden"\?: never/);
+  assert.equal(program.evaluate('config').value, 1);
+});
+
+test('deferred preparation shares viability checks across nested choices', () => {
+  const depth = 60;
+  const values = Array(5_000).fill(1);
+  const source = '#Deferred: {base: int, copy: base}\nconfig: ' +
+    '{a:'.repeat(depth) + JSON.stringify(values) + '}'.repeat(depth);
+  let input = values;
+  for (let index = 0; index < depth; index++) input = { a: input };
+
+  assert.equal(load(source).compile('config').check(input), true);
 });

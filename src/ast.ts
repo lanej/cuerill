@@ -25,6 +25,7 @@ export type Expr = Located &
   (
     | { readonly kind: "literal"; readonly value: Scalar; readonly decimal?: true }
     | { readonly kind: "primitive"; readonly type: Primitive }
+    | { readonly kind: "bottom" }
     | { readonly kind: "reference"; readonly name: string; readonly selectors?: readonly FieldSelector[] }
     | { readonly kind: "bound"; readonly op: Bound; readonly value: number }
     | { readonly kind: "regex"; readonly pattern: string }
