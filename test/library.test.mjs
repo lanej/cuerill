@@ -322,3 +322,13 @@ test('completion rejects non-JSON data and bounds traversal without invoking acc
     if (path) assert.deepEqual(result.error.path, path);
   }
 });
+
+test('completion bounds comparisons through omitted optional fields', () => {
+  const chain = name => Array.from({ length: 100 }, (_, i) =>
+    `#${name}${i}: {next?: ${i === 0 ? 'int' : '#' + name + (i - 1)}}`).join('\n');
+  const app = load(chain('A') + '\n' + chain('B') + '\n#Config: #A99 | #B99');
+  const result = app.complete('#Config', {});
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, 'limit');
+  assert.ok(result.error.path.every(part => part === 'next'));
+});

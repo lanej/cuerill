@@ -97,7 +97,7 @@ class Exporter {
   }
 
   private sameAtom(left: Atom, right: Atom, path: Path): boolean {
-    if (--this.remaining < 0) {
+    if (--this.remaining < 0 || path.length > limits.depth) {
       throw issue("limit", "CUE export work limit exceeded", path, left.sources);
     }
 
