@@ -1,6 +1,7 @@
 import { fail, present } from "./ast.js";
 import type { ArithmeticOperator, IntegerOperator, Span } from "./ast.js";
 import { decimalKey, decimalScale, formatDecimal } from "./numeric.js";
+import type { Budget } from "./value.js";
 
 export interface ExactNumber {
   readonly coefficient: bigint;
@@ -25,6 +26,20 @@ export function exactNumber(value: number, float: boolean, numberText: string | 
     ...exact,
     display: { scale: displayScale, negativeZero: value === 0 && numberText?.startsWith("-") === true },
   };
+}
+
+export function chargeArithmetic(
+  left: ExactNumber,
+  right: ExactNumber,
+  division: boolean,
+  span: Span,
+  budget: Budget,
+): void {
+  const leftDigits = left.coefficient.toString().length + Math.max(-left.scale, 0);
+  const rightDigits = right.coefficient.toString().length + Math.max(-right.scale, 0);
+  const width = leftDigits + rightDigits + Math.abs(left.scale - right.scale);
+  const divisorWork = division ? Math.ceil((leftDigits * rightDigits) / 64) : 0;
+  budget.consume(span, Math.ceil(width / 16) + divisorWork);
 }
 
 export function negate(value: ExactNumber): ExactNumber {

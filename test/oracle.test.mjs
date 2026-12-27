@@ -3212,7 +3212,7 @@ test('list calls respect file-local aliases and reject unsupported use or excess
   );
 
   for (const expression of [
-    'l.UniqueItems', 'l.UniqueItems()', 'l.Sum([1, 2])',
+    'l.UniqueItems', 'l.UniqueItems()', 'l.MatchN(1, int)',
     'l.UniqueItems([int, int])', 'l.Contains([int, 1],1)', 'l.Take(and([[1,2]]),1)',
     'l.SortStrings([and(["a"]), "b"])',
   ]) {
@@ -3416,4 +3416,109 @@ import l "list"
   assert.deepEqual(JSON.parse(JSON.stringify(resolved.value)), JSON.parse(chosen.stdout));
   assert.equal(program.compile('#S').check(explicit), true);
   assert.equal(program.compile('#S').check({ a: [1], x: 1 }), false);
+});
+
+test('numeric list reducers agree with CUE on kinds, boundaries and spelling', () => {
+  const expressions = [
+    'l.Sum([])', 'l.Product([])', 'l.Avg([]) | 9', 'l.Min([]) | 9', 'l.Max([]) | 9',
+    'l.Sum([1,...int])', 'l.Sum([1,int]) | 9', 'l.Sum([1,"x"]) | 9', 'l.Sum([_|_]) | 9',
+    'l.Sum([*1|2,3])', 'l.Sum([1|2,3]) | 9', 'l.Sum([1,2.0]) & int',
+    'l.Sum([1,2.0]) & float', 'l.Product([1,2.0]) & int', 'l.Product([1,2.0]) & float',
+    'l.Avg([1.00,3]) & int', 'l.Avg([1,3]) & float', 'l.Avg([1,4])', 'l.Avg([-1,1])',
+    'l.Min([1.0,1]) & int', 'l.Max([1.0,1]) & float', 'l.Max([2.00e2,1]) & int',
+    'l.Min([-8.25,-8.20,5,...number]) & float',
+    'l.Sum([9007199254740991,1,-1])', 'l.Product([9007199254740991,9007199254740991,0])',
+    'l.Avg([9007199254740991,9007199254740991])', 'l.Sum([0.1,0.2,-0.3])', 'l.Product([0,-1.0])',
+    String.raw`"\(l.Min([0.10,0.1]))"`, String.raw`"\(l.Min([0.1,0.10]))"`,
+    String.raw`"\(l.Min([2.0e-8]))"`, String.raw`"\(l.Max([.9,0.900]))"`,
+    String.raw`"\(l.Sum([.10,.20]))"`, String.raw`"\(l.Sum([1.00,2.0]))"`,
+    String.raw`"\(l.Product([2.50,1.00]))"`, String.raw`"\(l.Product([0,-1.0]))"`,
+    String.raw`"\(l.Avg([1.00,3.50]))"`, String.raw`"\(l.Avg([1,3]))"`,
+  ];
+  for (const expression of expressions) {
+    const source = 'import l "list"\nx: ' + expression;
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    const actual = load(source).evaluate('x');
+    assert.equal(actual.ok, oracle.status === 0, source + '\n' + oracle.stderr);
+    if (actual.ok) assert.equal(JSON.stringify(actual.value), JSON.stringify(JSON.parse(oracle.stdout)), source);
+  }
+});
+
+test('list.Range agrees with CUE on exact steps, direction, result kinds and exclusive limits', () => {
+  const expressions = [
+    'l.Range(0,5,2)', 'l.Range(5,0,-2)', 'l.Range(-4,0,2)', 'l.Range(-2,-5,-.75)',
+    'l.Range(0,5,-1) | 9', 'l.Range(5,0,1) | 9', 'l.Range(0,0,1)', 'l.Range(0,0,-1)',
+    'l.Range(0,0,0) | 9', 'l.Range(0,1,0.0) | 9',
+    'l.Range(0.1,0.35,0.1)', 'l.Range(0.1,0.3,0.1)', 'l.Range(0,0.3,0.1)',
+    'l.Range(0,2,0.5) & [int,float,int,float]', 'l.Range(0,3,1.0) & [...int]',
+    'l.Range(0.0,3,1) & [...float]', 'l.Range(0,3.0,1) & [...int]',
+    'l.Range(9007199254740990,9007199254740991,10)', 'l.Range(0,2,1|2) | 9',
+    'l.Range(0,2,*1|2)', 'l.Range(0,2,int) | 9', 'l.Range(0,2,1,2) | 9',
+    String.raw`"\(l.Range(0.00,2,0.5)[0])"`, String.raw`"\(l.Range(0,2,0.50)[1])"`,
+    String.raw`"\(l.Range(0,2,0.50)[2])"`, String.raw`"\(l.Range(1.0,1.01,0.0010)[1])"`,
+  ];
+  for (const expression of expressions) {
+    const source = 'import l "list"\nx: ' + expression;
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    const actual = load(source).evaluate('x');
+    assert.equal(actual.ok, oracle.status === 0, source + '\n' + oracle.stderr);
+    if (actual.ok) assert.deepEqual(JSON.parse(JSON.stringify(actual.value)), JSON.parse(oracle.stdout), source);
+  }
+});
+
+test('numeric list results feed bounds, tuple contracts and external data', async () => {
+  const source = `
+import l "list"
+#Record: {
+  series!: l.Range(0, 2, .50)
+  threshold!: >=l.Avg([2, 4])
+  total: l.Sum([.10,.20])
+}
+`;
+  const program = load([{ file: 'numeric-list.cue', text: source }]);
+  const compiled = program.compile('#Record');
+  const { default: Ajv2020 } = await import('ajv/dist/2020.js');
+  const projected = new Ajv2020({ strict: true, ownProperties: true }).compile(program.jsonSchema('#Record'));
+  for (const input of [
+    { series: [0, 0.5, 1, 1.5], threshold: 3 },
+    { series: [0, 0.5, 1, 1.5], threshold: 3.01 },
+    { series: [0, 0.5, 1.5], threshold: 3 },
+    { series: [0, 0.5, 1, 1.5], threshold: 2.99 },
+    { series: [0, 0.5, 1, 1.5], threshold: 3, total: 0.31 },
+  ]) {
+    const oracle = reference(source + '\nx: #Record & ' + JSON.stringify(input), ['export', '-e', 'x', '-']);
+    const actual = program.complete('#Record', input);
+    const candidate = { total: 0.3, ...input };
+    assert.equal(actual.ok, oracle.status === 0, JSON.stringify(input) + '\n' + oracle.stderr);
+    assert.equal(compiled.check(candidate), actual.ok);
+    assert.equal(compiled.validate(candidate).ok, actual.ok);
+    assert.equal(projected(candidate), actual.ok);
+    if (actual.ok) assert.deepEqual(JSON.parse(JSON.stringify(actual.value)), JSON.parse(oracle.stdout));
+  }
+  assert.match(program.types('#Record').declaration, /"series": \[0, 0.5, 1, 1.5\]/);
+});
+
+test('numeric list operations reject rounding and bound range expansion', () => {
+  for (const expression of [
+    'l.Avg([1,2,2])',
+    'l.Sum([9007199254740991,1])',
+    'l.Product([0.00000000000000000000000000000001,9007199254740991,9007199254740991,9007])',
+    'l.Range(0.1,1,1e-40)',
+  ]) {
+    const source = 'import l "list"\nx: ' + expression;
+    if (!expression.startsWith('l.Range')) {
+      const oracle = reference(source, ['export', '-e', 'x', '-']);
+      assert.equal(oracle.status, 0, source + '\n' + oracle.stderr);
+    }
+    assert.throws(
+      () => load(source),
+      (error) => error instanceof CueError && ['limit', 'unsupported'].includes(error.diagnostic.code),
+      expression,
+    );
+  }
+
+  assert.throws(
+    () => load('import "list"\nx: list.Range(0, 9007199254740991, 1)'),
+    (error) => error instanceof CueError && error.diagnostic.code === 'limit',
+  );
 });

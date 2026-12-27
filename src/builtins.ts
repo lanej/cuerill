@@ -4,15 +4,31 @@ import { sameAlternative } from "./equivalence.js";
 import { choice, joinSources, presentOperandBranches } from "./value.js";
 import type { Atom, Budget, Choice } from "./value.js";
 
-export function builtinOperand(value: Choice, budget: Budget, span: Span): Atom | undefined {
+export function builtinOperand(
+  value: Choice,
+  budget: Budget,
+  span: Span,
+  preserveNumericSpelling = false,
+): Atom | undefined {
   const candidates = presentOperandBranches(value, () => {
     budget.consume(span);
   });
   const first = candidates[0];
 
-  return first && candidates.every((candidate) => sameAlternative(first, candidate, budget, span, "constraints"))
-    ? first
-    : undefined;
+  if (!first || !candidates.every((candidate) => sameAlternative(first, candidate, budget, span, "constraints"))) {
+    return undefined;
+  }
+
+  if (
+    preserveNumericSpelling &&
+    first.kind === "scalar" &&
+    typeof first.literal === "number" &&
+    candidates.some((candidate) => candidate.kind === "scalar" && candidate.numberText !== first.numberText)
+  ) {
+    return { ...first, numberText: null };
+  }
+
+  return first;
 }
 
 export function utf8Length(text: string, budget: Budget, span: Span): number {

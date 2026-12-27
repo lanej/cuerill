@@ -1,4 +1,12 @@
-import { arithmeticText, calculate, calculateInteger, exactNumber, negate, roundTrip } from "./arithmetic.js";
+import {
+  arithmeticText,
+  calculate,
+  calculateInteger,
+  chargeArithmetic,
+  exactNumber,
+  negate,
+  roundTrip,
+} from "./arithmetic.js";
 import type { ExactNumber } from "./arithmetic.js";
 import { fail, limits, present } from "./ast.js";
 import type {
@@ -2049,14 +2057,6 @@ class Analyzer {
     return result;
   }
 
-  private chargeArithmetic(left: ExactNumber, right: ExactNumber, division: boolean, span: Span): void {
-    const leftDigits = left.coefficient.toString().length + Math.max(-left.scale, 0);
-    const rightDigits = right.coefficient.toString().length + Math.max(-right.scale, 0);
-    const width = leftDigits + rightDigits + Math.abs(left.scale - right.scale);
-    const divisorWork = division ? Math.ceil((leftDigits * rightDigits) / 64) : 0;
-    this.budget.consume(span, Math.ceil(width / 16) + divisorWork);
-  }
-
   private arithmeticValue(expr: Expr, scope: Scope): ArithmeticValue | undefined {
     if (expr.kind === "sign") {
       this.budget.consume(expr.span);
@@ -2080,7 +2080,7 @@ class Analyzer {
         return undefined;
       }
 
-      this.chargeArithmetic(left, right, true, expr.span);
+      chargeArithmetic(left, right, true, expr.span, this.budget);
 
       return calculateInteger(expr.op, left, right, expr.span);
     }
@@ -2099,7 +2099,7 @@ class Analyzer {
       this.budget.consume(span);
       const right = this.arithmeticValue(value, scope);
       if (typeof left === "object" && typeof right === "object") {
-        this.chargeArithmetic(left, right, op === "/", span);
+        chargeArithmetic(left, right, op === "/", span, this.budget);
         left = calculate(op, left, right, span);
       } else if (op === "+" && typeof left === "string" && typeof right === "string") {
         const length = left.length + right.length;
@@ -2442,7 +2442,7 @@ class Analyzer {
     if (binding.standard === "list") {
       const values = expr.arguments.map((argument) => {
         this.checkListCallOperand(argument);
-        return builtinOperand(this.operandValue(argument, scope), this.budget, argument.span);
+        return builtinOperand(this.operandValue(argument, scope), this.budget, argument.span, member.name === "Range");
       });
       const result = callList(member.name, values, span, this.budget);
       return result.branches[0]?.kind === "list" ? this.markFoldMaterialization(result) : result;
