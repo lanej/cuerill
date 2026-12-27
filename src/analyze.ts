@@ -1,5 +1,6 @@
 import { fail, limits, present } from "./ast.js";
 import type { CueFile, Declaration, Expr, FieldSelector, Span } from "./ast.js";
+import { evaluate } from "./evaluate.js";
 import { compileLabelPattern, labelPatternSource, labelSteps, literalLabels, testLabel } from "./label.js";
 import { compileRegex } from "./regex.js";
 import {
@@ -16,6 +17,7 @@ import {
 import type { Atom, Choice, FieldValue, LabelRule, SiblingReference, Struct } from "./value.js";
 
 type FieldDecl = Extract<Declaration, { kind: "field" }>;
+type DynamicFieldDecl = Extract<Declaration, { kind: "dynamicField" }>;
 type PatternDecl = Extract<Declaration, { kind: "pattern" }>;
 type DefDecl = Extract<Declaration, { kind: "definition" | "embedding" }>;
 type StructExpr = Extract<Expr, { kind: "struct" }>;
@@ -31,6 +33,12 @@ interface Scope {
   readonly names: ReadonlySet<string>;
   readonly hasEmbeddings: boolean;
   readonly fields: Map<string, FieldValue>;
+  readonly dynamic?: {
+    readonly pending: readonly DynamicFieldDecl[];
+    readonly ordered: readonly (FieldDecl | DynamicFieldDecl)[];
+    reads: Set<string> | undefined;
+    materialized: boolean;
+  };
 }
 
 interface Patterns {
@@ -65,8 +73,29 @@ function declarationsByName<T extends { readonly name: string }>(declarations: r
   return grouped;
 }
 
+function namedField(declaration: DynamicFieldDecl, name: string): FieldDecl {
+  const { presence, value, span } = declaration;
+
+  return { kind: "field", name, quoted: true, presence, value, span };
+}
+
 function fieldScope(declarations: readonly Declaration[], closed: boolean, parent?: Scope, owner?: Binding): Scope {
-  const fields = declarations.filter((declaration) => declaration.kind === "field");
+  const ordered: (FieldDecl | DynamicFieldDecl)[] = [];
+  const pending: DynamicFieldDecl[] = [];
+  for (const declaration of declarations) {
+    if (declaration.kind === "field") {
+      ordered.push(declaration);
+    } else if (declaration.kind === "dynamicField") {
+      const { label } = declaration;
+      if (label.kind === "literal" && typeof label.value === "string") {
+        ordered.push(namedField(declaration, label.value));
+      } else {
+        ordered.push(declaration);
+        pending.push(declaration);
+      }
+    }
+  }
+  const fields = ordered.filter((field) => field.kind === "field");
 
   return {
     parent,
@@ -77,6 +106,7 @@ function fieldScope(declarations: readonly Declaration[], closed: boolean, paren
     names: new Set(fields.filter((field) => !field.quoted).map((field) => field.name)),
     hasEmbeddings: declarations.some((declaration) => declaration.kind === "embedding"),
     fields: new Map(),
+    ...(pending.length > 0 ? { dynamic: { pending, ordered, reads: undefined, materialized: false } } : {}),
   };
 }
 
@@ -106,6 +136,7 @@ class Analyzer {
   }
 
   model(): ProgramModel {
+    this.materializeLabels(this.root);
     let invalidDefinition: Choice | undefined;
     for (const [name, declarations] of this.defDecls) {
       const value = this.definition(name, present(declarations[0]).span);
@@ -213,7 +244,93 @@ class Analyzer {
     return labelConstraint(name, patterns?.pattern, patterns?.labelRules, this.budget, 0);
   }
 
+  private dynamicName(declaration: DynamicFieldDecl, scope: Scope): string {
+    const { label } = declaration;
+    const value = this.expr(label, scope.closed, scope);
+    for (const branch of value.branches) {
+      if (branch.kind !== "scalar") {
+        fail("unsupported", "A dynamic label must resolve to a concrete string", label.span);
+      }
+
+      const size = typeof branch.literal === "string" ? branch.literal.length : 0;
+      this.budget.consume(label.span, 1 + Math.ceil(size / 32));
+    }
+
+    const result = evaluate(value);
+    if (!result.ok && result.error.code === "limit") {
+      fail("limit", result.error.message, label.span);
+    }
+
+    if (!result.ok || typeof result.value !== "string") {
+      fail("unsupported", "A dynamic label must resolve to a concrete string", label.span);
+    }
+
+    return result.value;
+  }
+
+  private redundantLabelWrite(scope: Scope, name: string, declaration: DynamicFieldDecl): boolean {
+    const field = scope.fields.get(name);
+    const current = field?.value.branches[0];
+    const value = declaration.value;
+
+    return (
+      field?.presence === "regular" &&
+      field.references === undefined &&
+      field.value.branches.length === 1 &&
+      current?.kind === "scalar" &&
+      typeof current.literal === "string" &&
+      value.kind === "literal" &&
+      value.value === current.literal
+    );
+  }
+
+  private materializeLabels(scope: Scope): void {
+    const { dynamic } = scope;
+    if (!dynamic || dynamic.materialized || dynamic.reads) {
+      return;
+    }
+
+    const span = present(dynamic.pending[0]).label.span;
+    this.resolve(dynamic.pending, "dynamic labels", span, () => {
+      const reads = new Set<string>();
+      const names = new Map<DynamicFieldDecl, string>();
+      dynamic.reads = reads;
+      try {
+        for (const declaration of dynamic.pending) {
+          names.set(declaration, this.dynamicName(declaration, scope));
+        }
+
+        const affected = new Set<string>();
+        for (const [declaration, name] of names) {
+          if (reads.has(name) && !this.redundantLabelWrite(scope, name, declaration)) {
+            fail("unsupported", "A dynamic label cannot change a field used to resolve labels", declaration.label.span);
+          }
+
+          affected.add(name);
+        }
+
+        // Materializing labels never adds a lexical binding. Preserve group
+        // identity for unaffected fields and source order within merged fields.
+        const groups = declarationsByName(
+          dynamic.ordered.map((field) =>
+            field.kind === "field" ? field : namedField(field, present(names.get(field))),
+          ),
+        );
+        for (const name of affected) {
+          scope.groups.set(name, present(groups.get(name)));
+          scope.fields.delete(name);
+        }
+
+        dynamic.materialized = true;
+      } finally {
+        dynamic.reads = undefined;
+      }
+    });
+  }
+
   private field(scope: Scope, name: string, span: Span): FieldValue {
+    this.materializeLabels(scope);
+    scope.dynamic?.reads?.add(name);
     const cached = scope.fields.get(name);
     if (cached) {
       return cached;
@@ -221,6 +338,10 @@ class Analyzer {
 
     const declarations = scope.groups.get(name);
     if (!declarations) {
+      if (scope.dynamic?.reads) {
+        fail("unsupported", "A dynamic label depends on a field whose label is unresolved", span);
+      }
+
       fail("reference", `Unknown CUE field ${name}`, span);
     }
 
@@ -326,12 +447,13 @@ class Analyzer {
 
     // Resolve a declared child before evaluating unrelated siblings.
     const scope = this.structScope(expr, parent, closed, owner);
+    this.materializeLabels(scope);
     if (scope.groups.has(label.name)) {
       this.budget.consume(label.span);
       return scope;
     }
 
-    if (!scope.hasEmbeddings) {
+    if (!scope.hasEmbeddings && !scope.dynamic?.reads) {
       fail("reference", `Unknown CUE field ${label.name}`, label.span);
     }
 
@@ -350,6 +472,7 @@ class Analyzer {
     let label = { name, span };
     let index = start;
     for (; index < selectors.length; index++) {
+      this.materializeLabels(scope);
       const group = scope.groups.get(label.name);
       if (!group || scope.fields.has(label.name) || scope.patterns.length > 0) {
         break;
@@ -368,6 +491,7 @@ class Analyzer {
         break;
       }
 
+      scope.dynamic?.reads?.add(label.name);
       pending.push({ binding: group, parent: scope, name: label.name, span: next.span });
       scope = child;
       label = next;
@@ -505,6 +629,11 @@ class Analyzer {
   }
 
   private struct(declarations: readonly Declaration[], scope: Scope, span: Span): Struct {
+    if (scope.dynamic?.reads) {
+      fail("unsupported", "A dynamic label cannot read its containing struct before its labels resolve", span);
+    }
+
+    this.materializeLabels(scope);
     const fields = new Map<string, FieldValue>();
     const patterns = this.pattern(scope);
     for (const declaration of declarations) {
