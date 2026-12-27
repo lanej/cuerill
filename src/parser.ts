@@ -1,5 +1,6 @@
 import { fail, limits, wellFormed, present } from "./ast.js";
 import type { Bound, CueFile, Declaration, Expr, FieldSelector, Presence, Span } from "./ast.js";
+import { parseNumeric } from "./numeric.js";
 
 interface Token {
   readonly text: string;
@@ -9,22 +10,7 @@ interface Token {
 const identifier = /^[A-Za-z][A-Za-z_0-9]*$/;
 const definition = /^#[A-Za-z_][A-Za-z_0-9]*$/;
 const lexeme =
-  /[ \t\r\n]+|\/\/[^\r\n]*|"(?:[^"\\\r\n]|\\.)*"|#[A-Za-z_][A-Za-z_0-9]*|[A-Za-z_][A-Za-z_0-9]*|-?(?:\d[\d_]*(?:\.(?!\.)[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?[\d_]+)?|\.\.\.|=~|!~|!=|>=|<=|<-|[{}[\]():,!?&|<>*.]/gy;
-
-const integerLiteral = /^-?(?:0|[1-9](?:_?\d)*)$/;
-const decimalLiteral = /^-?(?:(?!0_)\d(?:_?\d)*(?:\.(?:_?\d(?:_?\d)*)?)?|\.\d(?:_?\d)*)(?:[eE][+-]?_?\d(?:_?\d)*)?$/;
-
-function decimalKey(text: string): string {
-  const parts = text.toLowerCase().split("e");
-  const mantissa = present(parts[0]);
-  const point = mantissa.indexOf(".");
-  const coefficient = mantissa.replace(".", "").replace(/^-?0*/, "");
-  const digits = coefficient.replace(/0+$/, "");
-  const scale =
-    (point < 0 ? 0 : mantissa.length - point - 1) - Number(parts[1] ?? 0) + digits.length - coefficient.length;
-
-  return digits.length === 0 ? "0" : (text.startsWith("-") ? "-" : "") + digits + ":" + String(scale);
-}
+  /[ \t\r\n]+|\/\/[^\r\n]*|"(?:[^"\\\r\n]|\\.)*"|#[A-Za-z_][A-Za-z_0-9]*|[A-Za-z_][A-Za-z_0-9]*|-?(?:0(?:[xX][0-9a-fA-F_]*|[bo][\d_]*)|(?:\d[\d_]*(?:\.(?!\.)[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?[\d_]+|[KMGTP]i?)?)|\.\.\.|=~|!~|!=|>=|<=|<-|[{}[\]():,!?&|<>*.]/gy;
 
 function tokenize(source: string, file: string): Token[] {
   const tokens: Token[] = [];
@@ -137,36 +123,6 @@ class Parser {
     }
 
     return value;
-  }
-
-  private numeric(token: Token): { value: number; decimal: boolean } {
-    if (token.text.length > 512) {
-      fail("limit", "CUE numeric literal exceeds 512 source characters", token.span);
-    }
-
-    const decimal = /[.eE]/.test(token.text);
-    if (!(decimal ? decimalLiteral : integerLiteral).test(token.text)) {
-      fail("unsupported", "Expected a base-10 numeric literal", token.span);
-    }
-
-    const spelling = token.text.replaceAll("_", "");
-    if (decimal) {
-      const exponent = Number(spelling.split(/[eE]/)[1] ?? 0);
-      if (exponent < -2147483648 || exponent > 2147483647) {
-        fail("unsupported", "CUE exponent exceeds the supported range", token.span);
-      }
-    }
-
-    const value = Number(spelling);
-    if (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value))) {
-      fail("unsupported", "Numeric literal exceeds the supported JavaScript range", token.span);
-    }
-
-    if (decimal && decimalKey(spelling) !== decimalKey(String(value))) {
-      fail("unsupported", "CUE decimal cannot round-trip through a JavaScript number", token.span);
-    }
-
-    return { value: value === 0 ? 0 : value, decimal };
   }
 
   file(): CueFile {
@@ -358,7 +314,8 @@ class Parser {
       case "<=":
       case ">":
       case ">=": {
-        const { value } = this.numeric(this.take());
+        const number = this.take();
+        const { value } = parseNumeric(number.text, number.span);
         return { kind: "bound", op: text satisfies Bound, value, span: this.span(span) };
       }
       default:
@@ -371,7 +328,7 @@ class Parser {
         }
 
         if (/^-?(?:\d|\.\d)/.test(text)) {
-          const { value, decimal } = this.numeric(token);
+          const { value, decimal } = parseNumeric(text, span);
 
           return { kind: "literal", value, span, ...(decimal ? { decimal: true } : {}) };
         }
