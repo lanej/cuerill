@@ -3,6 +3,7 @@ import type {
   ArithmeticOperator,
   ArithmeticTerm,
   Bound,
+  ComparisonTerm,
   CueFile,
   Declaration,
   Expr,
@@ -26,7 +27,7 @@ interface Token {
 const identifier = /^[A-Za-z][A-Za-z_0-9]*$/;
 const definition = /^#[A-Za-z_][A-Za-z_0-9]*$/;
 const lexeme =
-  /[ \t\r\n]+|\/\/[^\r\n]*|_\|_|#[A-Za-z_][A-Za-z_0-9]*|[A-Za-z_][A-Za-z_0-9]*|(?:0(?:[xX][0-9a-fA-F_]*|[bo][\d_]*)|(?:\d[\d_]*(?:\.(?!\.)[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?[\d_]+|[KMGTP]i?)?)|\.\.\.|=~|!~|!=|>=|<=|<-|[{}[\]():,!?&|<>*+./-]/gy;
+  /[ \t\r\n]+|\/\/[^\r\n]*|_\|_|#[A-Za-z_][A-Za-z_0-9]*|[A-Za-z_][A-Za-z_0-9]*|(?:0(?:[xX][0-9a-fA-F_]*|[bo][\d_]*)|(?:\d[\d_]*(?:\.(?!\.)[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?[\d_]+|[KMGTP]i?)?)|\.\.\.|==|=~|!~|!=|>=|<=|<-|[{}[\]():,!?&|<>*+./-]/gy;
 
 function tokenize(source: string, file: string): Token[] {
   let cursor = 0;
@@ -317,9 +318,7 @@ class Parser {
       fail("limit", "CUE syntax nesting limit exceeded", this.peek().span);
     }
 
-    const expression = this.sequence("or", "|", () =>
-      this.sequence("and", "&", () => this.arithmetic("+", "-", () => this.arithmetic("*", "/", () => this.unary()))),
-    );
+    const expression = this.sequence("or", "|", () => this.sequence("and", "&", () => this.comparison()));
     this.depth--;
     return expression;
   }
@@ -335,6 +334,33 @@ class Parser {
       values.push(read());
     }
     return values.length === 1 ? first : { kind, values, span: this.span(first.span) };
+  }
+
+  private comparison(): Expr {
+    const read = () => this.arithmetic("+", "-", () => this.arithmetic("*", "/", () => this.unary()));
+    const first = read();
+    let terms: ComparisonTerm[] | undefined;
+    while (this.peek().span.line === this.tokens[this.index - 1]?.endLine) {
+      const { text, span } = this.peek();
+      switch (text) {
+        case "==":
+        case "!=":
+        case "<":
+        case "<=":
+        case ">":
+        case ">=":
+        case "=~":
+        case "!~":
+          this.take();
+          (terms ??= []).push({ op: text, value: read(), span });
+          continue;
+        default:
+          break;
+      }
+      break;
+    }
+
+    return terms ? { kind: "comparison", first, terms, span: this.span(first.span) } : first;
   }
 
   private arithmetic(firstOperator: ArithmeticOperator, secondOperator: ArithmeticOperator, read: () => Expr): Expr {

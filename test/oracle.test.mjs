@@ -1607,3 +1607,86 @@ test('interpolation retains embedded source spans and bounds recursion and outpu
   assert.throws(() => load('n: "' + long + '"\n' + String.raw`x: "\(n)\(n)\(n)"`),
     (error) => error.diagnostic.code === 'limit' && /interpolation exceeds the string limit/.test(error.message));
 });
+
+test('concrete comparisons agree with official CUE on precedence, numeric kinds, and UTF-8 order', () => {
+  const cases = [
+    'n: *3 | int\nx: n == 3.0\ny: 2 + 3 * 4 >= 14 == true\nz: true & 1 + 2 == 3',
+    'x: [1 < 2, 2 <= 2, 3 > 2.99, 0.0 == 0, 1 != "1", null == null, false != null]',
+    'x: ["\uE000" < "😀", "😀" > "\uFFFF", "é" != "e\u0301", "ß" < "é", "ab" >= "a", "abc" <= "abc"]',
+    String.raw`p: "^a+b$"
+x: ["aaab" =~ p, "aaaa" !~ p, "a" =~ "^\("a")$", "a{001}" =~ "^a{001}$"]`,
+    'x: 1\ny: x < 2\nz: "comparison-\\(x == 1)"',
+    'x: [1 == _|_, (2 & 3) == _|_, _|_ == _|_, _|_ != false]',
+  ];
+  for (const source of cases) {
+    const official = reference(source);
+    assert.equal(official.status, 0, source + '\n' + official.stderr);
+    assert.deepEqual(JSON.parse(load(source).exportJson()), JSON.parse(official.stdout), source);
+  }
+});
+
+test('composite equality agrees with CUE on field presence, defaults, and numeric kinds', () => {
+  const cases = [
+    '#Left: {b: [1, ...int], a: *"yes" | string, optional?: bool}\nx: #Left == {a: "yes", b: [1]}',
+    'left: {"__proto__": "plain", b: true}\nx: left == {b: true, "__proto__": "plain"}',
+    'x: [{a: 1} == {a: 1.0}, [1] != [1.0], [1, 2] != [1], {a: 1} != {b: 1}, [] != {}, null != {}]',
+    'x: [{a?: _|_} == {}, {[string]: int} == {}, [1, ...int] == [1, ...string]]',
+    'x: {a!: 1, a: 1} == {a: 1}',
+  ];
+  for (const source of cases) {
+    const official = reference(source);
+    assert.equal(official.status, 0, source + '\n' + official.stderr);
+    assert.deepEqual(JSON.parse(load(source).exportJson()), JSON.parse(official.stdout), source);
+  }
+});
+
+test('concrete comparison results constrain compiled validators and completed default fields', () => {
+  const schema = '#Output: {ready!: (1 + 2 == 3), pass: *("rill" =~ "^rill$") | bool}';
+  const program = load(schema);
+  const input = { ready: true };
+  const official = reference(schema + '\nx: #Output & {ready: true}', ['export', '-e', 'x', '-']);
+  assert.equal(official.status, 0, official.stderr);
+  const result = program.complete('#Output', input);
+  assert.equal(result.ok, true);
+  assert.deepEqual({ ...result.value }, JSON.parse(official.stdout));
+  const validate = program.compile('#Output');
+  assert.equal(validate.check(result.value), true);
+  assert.equal(validate.check({ ...result.value, ready: false }), false);
+  assert.match(program.types('#Output').declaration, /"ready": true/);
+  assert.equal(program.jsonSchema('#Output').properties.ready.const, true);
+});
+
+test('comparisons distinguish definite conflicts from operands that require later data', () => {
+  for (const source of [
+    'x: 1 < "a"',
+    'x: 1 < 2 < 3',
+    'x: 1 =~ "a"',
+    'x: [1 & 2] == [1]',
+    'x: (1 & 2) == (3 & 4)',
+  ]) {
+    assert.notEqual(reference(source).status, 0, source);
+    const result = load(source).evaluate();
+    assert.equal(result.ok, false, source);
+    assert.equal(result.error.code, 'conflict', source);
+    const fallback = source.replace('x: ', 'x: (') + ') | true';
+    const official = reference(fallback);
+    assert.equal(official.status, 0, official.stderr);
+    assert.deepEqual(JSON.parse(load(fallback).exportJson()), JSON.parse(official.stdout), fallback);
+  }
+
+  for (const source of [
+    'x: int == 1',
+    'x: {} == {required!: bool}',
+    'x: null == [int]',
+    'x: (1 | 2) == 1',
+    'x: int == _|_',
+  ]) {
+    assert.notEqual(reference(source).status, 0, source);
+    assert.throws(() => load(source), (error) => error instanceof CueError && error.diagnostic.code === 'unsupported', source);
+  }
+
+  const late = '#State: {ready: bool, label: ready == true}\nx: #State & {ready: true}';
+  assert.equal(reference(late).status, 0);
+  assert.throws(() => load(late), (error) => error instanceof CueError && error.diagnostic.code === 'unsupported');
+  assert.throws(() => load('x: "abc" =~ "(a|b)c"'), (error) => error.diagnostic.code === 'unsupported');
+});
