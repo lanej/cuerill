@@ -1,5 +1,5 @@
 import { fail, limits, wellFormed, present } from "./ast.js";
-import type { Bound, CueFile, Declaration, Expr, Presence, Span } from "./ast.js";
+import type { Bound, CueFile, Declaration, Expr, FieldSelector, Presence, Span } from "./ast.js";
 
 interface Token {
   readonly text: string;
@@ -9,7 +9,7 @@ interface Token {
 const identifier = /^[A-Za-z][A-Za-z_0-9]*$/;
 const definition = /^#[A-Za-z_][A-Za-z_0-9]*$/;
 const lexeme =
-  /[ \t\r\n]+|\/\/[^\r\n]*|"(?:[^"\\\r\n]|\\.)*"|#[A-Za-z_][A-Za-z_0-9]*|[A-Za-z_][A-Za-z_0-9]*|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|\.\.\.|=~|!~|!=|>=|<=|[{}[\]():,!?&|<>*]/gy;
+  /[ \t\r\n]+|\/\/[^\r\n]*|"(?:[^"\\\r\n]|\\.)*"|#[A-Za-z_][A-Za-z_0-9]*|[A-Za-z_][A-Za-z_0-9]*|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|\.\.\.|=~|!~|!=|>=|<=|[{}[\]():,!?&|<>*.]/gy;
 
 function tokenize(source: string, file: string): Token[] {
   const tokens: Token[] = [];
@@ -248,6 +248,26 @@ class Parser {
     return values.length === 1 ? first : { kind, values, span: this.span(first.span) };
   }
 
+  private reference(name: string, span: Span): Expr {
+    const selectors: FieldSelector[] = [];
+    while (this.peek().span.line === this.tokens[this.index - 1]?.span.line && this.accept(".")) {
+      const label = this.take();
+      if (!identifier.test(label.text) && !label.text.startsWith('"')) {
+        fail("unsupported", "A CUE field selector must use a static label", label.span);
+      }
+
+      if (selectors.length >= limits.depth) {
+        fail("limit", "CUE selector depth limit exceeded", label.span);
+      }
+
+      selectors.push({ name: label.text.startsWith('"') ? this.string(label) : label.text, span: label.span });
+    }
+
+    return selectors.length > 0
+      ? { kind: "reference", name, selectors, span: this.span(span) }
+      : { kind: "reference", name, span };
+  }
+
   private primary(): Expr {
     const token = this.take();
     const { text, span } = token;
@@ -310,7 +330,7 @@ class Parser {
       }
       default:
         if (identifier.test(text) || definition.test(text)) {
-          return { kind: "reference", name: text, span };
+          return this.reference(text, span);
         }
 
         if (text.startsWith('"')) {

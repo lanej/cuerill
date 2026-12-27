@@ -8,7 +8,7 @@ import { generate } from "./types.js";
 import type { Choice } from "./value.js";
 
 export { CueError } from "./ast.js";
-export type { CueFile, Declaration, Diagnostic, Expr, Path, Span } from "./ast.js";
+export type { CueFile, Declaration, Diagnostic, Expr, FieldSelector, Path, Span } from "./ast.js";
 export type { Validator } from "./compiler.js";
 export type { Evaluation, Json } from "./evaluate.js";
 export { parse } from "./parser.js";

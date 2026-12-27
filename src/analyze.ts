@@ -1,11 +1,22 @@
 import { fail, limits, present } from "./ast.js";
-import type { CueFile, Declaration, Expr, Span } from "./ast.js";
+import type { CueFile, Declaration, Expr, FieldSelector, Span } from "./ast.js";
 import { compileRegex } from "./regex.js";
 import { bound, Budget, choice, conflict, meet, viable, withPresence } from "./value.js";
 import type { Atom, Choice, FieldValue, Struct } from "./value.js";
 
 type FieldDecl = Extract<Declaration, { kind: "field" }>;
 type DefDecl = Extract<Declaration, { kind: "definition" | "embedding" }>;
+type StructExpr = Extract<Expr, { kind: "struct" }>;
+type Reference = Extract<Expr, { kind: "reference" }>;
+
+interface Scope {
+  readonly parent: Scope | undefined;
+  readonly closed: boolean;
+  readonly groups: Map<string, FieldDecl[]>;
+  readonly names: ReadonlySet<string>;
+  readonly hasEmbeddings: boolean;
+  readonly fields: Map<string, FieldValue>;
+}
 
 export interface ProgramModel {
   readonly root: Choice;
@@ -26,21 +37,34 @@ function declarationsByName<T extends { readonly name: string }>(declarations: r
   return grouped;
 }
 
+function fieldScope(declarations: readonly Declaration[], closed: boolean, parent?: Scope): Scope {
+  const fields = declarations.filter((declaration) => declaration.kind === "field");
+
+  return {
+    parent,
+    closed,
+    groups: declarationsByName(fields),
+    names: new Set(fields.filter((field) => !field.quoted).map((field) => field.name)),
+    hasEmbeddings: declarations.some((declaration) => declaration.kind === "embedding"),
+    fields: new Map(),
+  };
+}
+
 class Analyzer {
   private readonly budget = new Budget();
   private readonly closed = new Map<Choice, Choice>();
-  private readonly active = new Set<string>();
+  private readonly active = new Set<readonly Declaration[]>();
+  private readonly scopes = new WeakMap<StructExpr, Scope>();
   private readonly definitions = new Map<string, Choice>();
-  private readonly fields = new Map<string, FieldValue>();
   private readonly defDecls: Map<string, DefDecl[]>;
-  private readonly rootDecls: Map<string, FieldDecl[]>;
+  private readonly root: Scope;
 
   constructor(
     private readonly declarations: readonly Declaration[],
     private readonly span: Span,
   ) {
     this.defDecls = declarationsByName(declarations.filter((d) => d.kind === "definition"));
-    this.rootDecls = declarationsByName(declarations.filter((d) => d.kind === "field"));
+    this.root = fieldScope(declarations, false);
   }
 
   model(): ProgramModel {
@@ -50,15 +74,12 @@ class Analyzer {
         conflict(value);
       }
     }
-    for (const [name, declarations] of this.rootDecls) {
-      this.field(name, present(declarations[0]).span);
-    }
-    const root = this.struct(this.declarations, false, true, this.span);
+    const root = this.struct(this.declarations, this.root, this.span);
     return { root: choice(root), fields: root.fields, definitions: this.definitions };
   }
 
-  private resolve<T>(name: string, span: Span, get: () => T): T {
-    if (this.active.has(name)) {
+  private resolve<T>(binding: readonly Declaration[], name: string, span: Span, get: () => T): T {
+    if (this.active.has(binding)) {
       fail("cycle", `Cyclic CUE reference ${name}`, span);
     }
 
@@ -66,10 +87,12 @@ class Analyzer {
       fail("limit", "CUE reference depth limit exceeded", span);
     }
 
-    this.active.add(name);
-    const value = get();
-    this.active.delete(name);
-    return value;
+    this.active.add(binding);
+    try {
+      return get();
+    } finally {
+      this.active.delete(binding);
+    }
   }
 
   private definition(name: string, span: Span): Choice {
@@ -83,10 +106,10 @@ class Analyzer {
       fail("reference", `Unknown CUE definition ${name}`, span);
     }
 
-    return this.resolve(name, span, () => {
-      let result = this.expr(present(declarations[0]).value, true, false);
+    return this.resolve(declarations, name, span, () => {
+      let result = this.expr(present(declarations[0]).value, true, this.root);
       for (const declaration of declarations.slice(1)) {
-        result = meet(result, this.expr(declaration.value, true, false), this.budget);
+        result = meet(result, this.expr(declaration.value, true, this.root), this.budget);
       }
       result = this.close(result, 0);
       this.definitions.set(name, result);
@@ -94,40 +117,175 @@ class Analyzer {
     });
   }
 
-  private field(name: string, span: Span): FieldValue {
-    const cached = this.fields.get(name);
+  private field(scope: Scope, name: string, span: Span): FieldValue {
+    const cached = scope.fields.get(name);
     if (cached) {
       return cached;
     }
 
-    const declarations = this.rootDecls.get(name);
+    const declarations = scope.groups.get(name);
     if (!declarations) {
       fail("reference", `Unknown CUE field ${name}`, span);
     }
 
-    return this.resolve(name, span, () => {
-      const result = this.combineFields(declarations, false, true);
-      this.fields.set(name, result);
+    return this.resolve(declarations, name, span, () => {
+      const first = present(declarations[0]);
+      let presence = first.presence;
+      let value = this.expr(first.value, scope.closed, scope);
+      for (const declaration of declarations.slice(1)) {
+        presence = withPresence(presence, declaration.presence);
+        value = meet(value, this.expr(declaration.value, scope.closed, scope), this.budget);
+      }
+      const result = { presence, value };
+      scope.fields.set(name, result);
       return result;
     });
   }
 
-  private combineFields(fields: readonly FieldDecl[], closed: boolean, root: boolean): FieldValue {
-    const first = present(fields[0]);
-    let presence = first.presence;
-    let value = this.expr(first.value, closed, root);
-    for (const field of fields.slice(1)) {
-      presence = withPresence(presence, field.presence);
-      value = meet(value, this.expr(field.value, closed, root), this.budget);
+  private structScope(expr: StructExpr, parent: Scope, closed: boolean): Scope {
+    const existing = this.scopes.get(expr);
+    if (existing) {
+      return existing;
     }
-    return { value, presence };
+
+    const scope = fieldScope(expr.declarations, closed, parent);
+    this.scopes.set(expr, scope);
+    return scope;
   }
 
-  private struct(declarations: readonly Declaration[], closed: boolean, root: boolean, span: Span): Struct {
+  private lexicalScope(start: Scope, name: string, span: Span): Scope {
+    for (let scope: Scope | undefined = start; scope; scope = scope.parent) {
+      this.budget.consume(span);
+      if (scope.names.has(name)) {
+        return scope;
+      }
+    }
+
+    return fail("reference", `Unknown CUE field ${name}`, span);
+  }
+
+  private declaredChild(
+    expr: Expr | undefined,
+    parent: Scope,
+    closed: boolean,
+    label: FieldSelector,
+  ): Scope | undefined {
+    if (expr?.kind !== "struct") {
+      return undefined;
+    }
+
+    // Resolve a declared child before evaluating unrelated siblings.
+    const scope = this.structScope(expr, parent, closed);
+    if (scope.groups.has(label.name)) {
+      this.budget.consume(label.span);
+      return scope;
+    }
+
+    if (!scope.hasEmbeddings) {
+      fail("reference", `Unknown CUE field ${label.name}`, label.span);
+    }
+
+    return undefined;
+  }
+
+  private fieldSelection(
+    owner: Scope,
+    name: string,
+    span: Span,
+    selectors: readonly FieldSelector[],
+    start: number,
+  ): FieldValue {
+    let scope = owner;
+    let label = { name, span };
+    let index = start;
+    for (; index < selectors.length; index++) {
+      const group = scope.groups.get(label.name);
+      const declaration = group?.length === 1 ? group[0] : undefined;
+      const next = present(selectors[index]);
+      const child = this.declaredChild(
+        declaration?.presence === "regular" ? declaration.value : undefined,
+        scope,
+        scope.closed,
+        next,
+      );
+      if (!child) {
+        break;
+      }
+
+      scope = child;
+      label = next;
+    }
+
+    const binding = scope.groups.get(label.name);
+    if (index < selectors.length && binding && this.active.has(binding)) {
+      fail("unsupported", "Selecting from a CUE field still being unified is unsupported", label.span);
+    }
+
+    return this.select(this.field(scope, label.name, label.span), selectors, index);
+  }
+
+  private select(initial: FieldValue, selectors: readonly FieldSelector[], start: number): FieldValue {
+    let field = initial;
+    for (let index = start; index < selectors.length; index++) {
+      const { name, span } = present(selectors[index]);
+      this.budget.consume(span);
+      const atom = field.value.branches[0];
+      if (field.presence !== "regular" || field.value.branches.length !== 1 || atom?.kind !== "struct") {
+        fail("unsupported", "A CUE field selector requires an unambiguous regular struct", span);
+      }
+
+      const next = atom.fields.get(name);
+      if (!next) {
+        fail("reference", `Unknown CUE field ${name}`, span);
+      }
+
+      field = next;
+    }
+    return field;
+  }
+
+  private reference(expr: Reference, scope: Scope): Choice {
+    const { name, span, selectors } = expr;
+    if (name.startsWith("#") && selectors === undefined) {
+      return this.definition(name, span);
+    }
+
+    let field: FieldValue;
+    if (name.startsWith("#")) {
+      const group = this.defDecls.get(name);
+      const declaration = group?.length === 1 ? group[0] : undefined;
+      const path = present(selectors);
+      const first = present(path[0]);
+      const scope = this.declaredChild(declaration?.value, this.root, true, first);
+      if (!scope && group && this.active.has(group)) {
+        fail("unsupported", "Selecting from a CUE definition still being unified is unsupported", span);
+      }
+
+      field = scope
+        ? this.fieldSelection(scope, first.name, first.span, path, 1)
+        : this.select({ presence: "regular", value: this.definition(name, span) }, path, 0);
+    } else {
+      field = this.fieldSelection(this.lexicalScope(scope, name, span), name, span, selectors ?? [], 0);
+    }
+
+    const atom = field.value.branches[0];
+    if (
+      field.presence !== "regular" ||
+      field.value.branches.length !== 1 ||
+      atom?.kind !== "scalar" ||
+      !("literal" in atom)
+    ) {
+      fail("unsupported", "A CUE field reference must resolve to a concrete regular scalar", span);
+    }
+
+    return field.value;
+  }
+
+  private struct(declarations: readonly Declaration[], scope: Scope, span: Span): Struct {
     const fields = new Map<string, FieldValue>();
     let pattern: Choice | undefined;
     for (const declaration of declarations) {
-      if (declaration.kind === "definition" && !root) {
+      if (declaration.kind === "definition" && scope.parent !== undefined) {
         fail("unsupported", "Nested definitions are unsupported", declaration.span);
       }
 
@@ -136,11 +294,11 @@ class Analyzer {
           fail("unsupported", "Only a standalone [string] pattern is supported", declaration.span);
         }
 
-        pattern = this.expr(declaration.value, closed, false);
+        pattern = this.expr(declaration.value, scope.closed, scope);
       }
 
       if (declaration.kind === "embedding") {
-        if (root || !closed) {
+        if (scope.parent === undefined || !scope.closed) {
           fail("unsupported", "Embedding requires a closed struct definition", declaration.span);
         }
 
@@ -160,14 +318,13 @@ class Analyzer {
       }
     }
 
-    const groups = root ? this.rootDecls : declarationsByName(declarations.filter((d) => d.kind === "field"));
-    for (const [name, group] of groups) {
+    for (const [name, group] of scope.groups) {
       const first = present(group[0]);
       if (fields.has(name)) {
         fail("unsupported", "Overlapping embedded fields are unsupported", first.span);
       }
 
-      fields.set(name, root ? this.field(name, first.span) : this.combineFields(group, closed, false));
+      fields.set(name, this.field(scope, name, first.span));
     }
     return { kind: "struct", fields, pattern, closed: false, sources: [span] };
   }
@@ -225,7 +382,7 @@ class Analyzer {
     return result;
   }
 
-  private expr(expr: Expr, closed: boolean, root: boolean): Choice {
+  private expr(expr: Expr, closed: boolean, scope: Scope): Choice {
     this.budget.consume(expr.span);
     const sources = [expr.span];
     switch (expr.kind) {
@@ -248,40 +405,16 @@ class Analyzer {
         return choice(bound(expr.op, expr.value, expr.span));
       case "regex":
         return choice({ kind: "scalar", type: "string", regex: [compileRegex(expr.pattern, expr.span)], sources });
-      case "reference": {
-        if (expr.name.startsWith("#")) {
-          return this.definition(expr.name, expr.span);
-        }
-
-        if (!root) {
-          fail("unsupported", "Ordinary references are supported only between package fields", expr.span);
-        }
-
-        if (this.rootDecls.get(expr.name)?.some((field) => !field.quoted) !== true) {
-          fail("reference", `Unknown CUE field ${expr.name}`, expr.span);
-        }
-
-        const field = this.field(expr.name, expr.span);
-        const atom = field.value.branches[0];
-        if (
-          field.presence !== "regular" ||
-          field.value.branches.length !== 1 ||
-          atom?.kind !== "scalar" ||
-          !("literal" in atom)
-        ) {
-          fail("unsupported", "An ordinary reference must resolve to a concrete scalar field", expr.span);
-        }
-
-        return field.value;
-      }
+      case "reference":
+        return this.reference(expr, scope);
       case "struct":
-        return choice(this.struct(expr.declarations, closed, false, expr.span));
+        return choice(this.struct(expr.declarations, this.structScope(expr, scope, closed), expr.span));
       case "list":
         return choice({
           kind: "list",
           sources,
-          prefix: expr.prefix.map((item) => this.expr(item, closed, false)),
-          rest: expr.rest ? this.expr(expr.rest, closed, false) : undefined,
+          prefix: expr.prefix.map((item) => this.expr(item, closed, scope)),
+          rest: expr.rest ? this.expr(expr.rest, closed, scope) : undefined,
         });
       case "default":
         return fail("unsupported", "Default markers must be immediate disjunction alternatives", expr.span);
@@ -292,9 +425,9 @@ class Analyzer {
           return fail("syntax", "Expected a CUE conjunct", expr.span);
         }
 
-        let result = this.expr(first.value, closed, root);
+        let result = this.expr(first.value, closed, scope);
         for (const operand of conjuncts) {
-          result = meet(result, this.expr(operand, closed, root), this.budget);
+          result = meet(result, this.expr(operand, closed, scope), this.budget);
         }
         return result;
       }
@@ -306,7 +439,7 @@ class Analyzer {
         let unresolved = false;
         for (const operand of expr.values) {
           const marked = operand.kind === "default";
-          const value = this.expr(marked ? operand.value : operand, closed, root);
+          const value = this.expr(marked ? operand.value : operand, closed, scope);
           const surviving = value.branches.filter((atom) => viable(atom, this.budget));
           branches.push(...surviving);
           const inherited = value.branches.length > 1 ? value.defaults : undefined;

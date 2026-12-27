@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { load } from 'cuerill';
+import { CueError, load } from 'cuerill';
 
 const cue = process.env.CUE_BIN ?? 'cue';
 function reference(source, args = ['export', '-']) {
@@ -135,5 +135,59 @@ test('external data completion against official CUE export with a JSON data file
     }
   } finally {
     rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('local references and static selectors agree with official CUE export', () => {
+  const valid = [
+    'x: {copy: port, port: 8080}',
+    'x: {a: 1, inner: {echo: a}, separate: {a: 2, echo: a}}',
+    'a: 1\nx: {a: 2, inner: {echo: a}}\ny: {echo: a}',
+    'x: {a: int, a: 8, copy: a}',
+    'limit: 5\nx: {a: limit, list: [{echo: a}, limit]}',
+    'a: 9\nx: {"a": 1, b: a, c: x."a"}',
+    'x: {a: 1, "a": 1, b: a}',
+    'x: {copy: inner."long-key", inner: {"long-key": 1}}',
+    'x: {inner: {v: 1}, b: inner.\nv}',
+    'x: {inner: {child: {v: 1}}, b: inner.child.v}',
+    'x: {a: 1, b: x.a}',
+    'x: {l: {a: r.b, c: 2}, r: {b: l.c}}',
+    '#Defaults: {port: 80}\nx: {port: #Defaults.port}',
+    '#Defaults: {port: 80, alias: #Defaults.port}\nx: #Defaults',
+    'a: 7\nx: {a: 1}\nx: {b: a}',
+    'x: {inner: {a: 1}} & {inner: {other: 2}}\ny: x.inner.other',
+    '#Base: {port: 80}\n#Schema: {#Base, extra: 1}\nx: #Schema.port',
+  ];
+  for (const source of valid) {
+    const official = reference(source);
+    assert.equal(official.status, 0, source + '\n' + official.stderr);
+    assert.deepEqual(JSON.parse(load(source).exportJson()), JSON.parse(official.stdout), source);
+  }
+
+  const invalid = [
+    ['x: {"a": 1, b: a}', 'reference'],
+    ['x: {a: 1} & {b: a}', 'reference'],
+    ['x: {a: 1}\nx: {b: a}', 'reference'],
+    ['x: {inner: {}, b: inner.unknown}', 'reference'],
+    ['x: {a: 1, b: x.unknown}', 'reference'],
+    ['x: {a?: 1, b: a}', 'unsupported'],
+    ['x: {a!: 1, b: a}', 'unsupported'],
+    ['x: {a: b, b: a}', 'cycle'],
+    ['x: {a: x.a}', 'cycle'],
+  ];
+  for (const [source, expected] of invalid) {
+    assert.notEqual(reference(source).status, 0, source);
+    assert.throws(() => load(source), error => error instanceof CueError && error.diagnostic.code === expected, source);
+  }
+});
+
+test('references that need further unification remain outside the supported subset', () => {
+  for (const source of [
+    'x: {base: *7 | int, echo: base}',
+    'x: {base: int, echo: base} & {base: 7}',
+    'x: {b: x.a}\nx: {a: 7}',
+  ]) {
+    assert.equal(reference(source).status, 0, source);
+    assert.throws(() => load(source), error => error instanceof CueError && error.diagnostic.code === 'unsupported', source);
   }
 });

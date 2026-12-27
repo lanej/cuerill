@@ -332,3 +332,35 @@ test('completion bounds comparisons through omitted optional fields', () => {
   assert.equal(result.error.code, 'limit');
   assert.ok(result.error.path.every(part => part === 'next'));
 });
+
+test('static selectors retain label spans and concrete references work through completion', () => {
+  const source = '#Config: {host!: string, options: {"http-port": 8080}, port: options."http-port"}';
+  const ast = parse(source);
+  const ref = ast.declarations[0].value.declarations[2].value;
+  assert.equal(ref.kind, 'reference');
+  assert.equal(ref.name, 'options');
+  const [selector] = ref.selectors;
+  assert.equal(selector.name, 'http-port');
+  assert.equal(source.slice(selector.span.start, selector.span.end), '"http-port"');
+
+  const app = load(source);
+  const result = app.complete('#Config', { host: 'localhost' });
+  assert.equal(result.ok, true);
+  assert.equal(result.value.port, 8080);
+  assert.equal(app.compile('#Config').check(result.value), true);
+  assert.equal(app.complete('#Config', { host: 'localhost', port: 9000 }).error.code, 'conflict');
+  assert.match(app.types('#Config').declaration, /"port": 8080/);
+
+  const layered = load([
+    { file: 'config.cue', text: 'package demo\nout: {port: config.port}' },
+    { file: 'defaults.cue', text: 'package demo\nconfig: {port: 8080}' },
+  ]);
+  assert.equal(layered.exportJson('out'), '{"port":8080}');
+});
+
+test('local field reference depth and selector length are bounded', () => {
+  const chain = Array.from({ length: 100 }, (_, i) => `f${i}: ${i === 99 ? '1' : 'f' + (i + 1)}`).join(', ');
+  for (const source of [`x: {${chain}}`, 'x: root' + '.a'.repeat(97)]) {
+    assert.throws(() => load(source), error => error instanceof CueError && error.diagnostic.code === 'limit');
+  }
+});

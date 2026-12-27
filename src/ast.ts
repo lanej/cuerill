@@ -17,11 +17,15 @@ interface Located {
   readonly span: Span;
 }
 
+export interface FieldSelector extends Located {
+  readonly name: string;
+}
+
 export type Expr = Located &
   (
     | { readonly kind: "literal"; readonly value: Scalar }
     | { readonly kind: "primitive"; readonly type: Primitive }
-    | { readonly kind: "reference"; readonly name: string }
+    | { readonly kind: "reference"; readonly name: string; readonly selectors?: readonly FieldSelector[] }
     | { readonly kind: "bound"; readonly op: Bound; readonly value: number }
     | { readonly kind: "regex"; readonly pattern: string }
     | { readonly kind: "and" | "or"; readonly values: readonly Expr[] }

@@ -23,6 +23,19 @@ Completion treats supplied object fields as concrete data. A missing regular fie
 
 Completion accepts finite numbers with safe integral values, well-formed strings, booleans, null, dense arrays, and plain objects with enumerable string-keyed data properties. It rejects accessors and cycles. Data diagnostics use a synthetic `<data>` source and an input path. Unification conflicts can be reported at the selected schema root. As with evaluation and compile, unknown selections throw `CueError`.
 
+## Local field references
+
+Bare references look for an unquoted field in the nearest enclosing struct, then continue toward the package scope. Forward references are allowed. Static selectors such as `local.options.port`, `local."http-port"`, and `#Defaults.port` can traverse unambiguous regular structs. The selected value must be a concrete scalar in the analyzed schema. A field supplied only later by `complete()` cannot serve as a reference target. Recursive references and unresolved selections fail explicitly.
+
+```cue
+service: {
+    settings: {"http-port": 8080}
+    port: settings."http-port"
+    health: {port: service.port}
+    metrics: {target: port}
+}
+```
+
 ## Limits
 
 The default limits are 64 source files, 1,000,000 UTF-16 code units per package, 100,000 tokens per file, 96 levels of syntax and semantic nesting, 128 alternatives per disjunction or conjunction product, and 250,000 work units per semantic operation. Compiled validators bound traversal, including depth, total work and string input. Completion bounds input by depth, work, and an aggregate limit of 1,000,000 UTF-16 code units for keys and strings. The caller controls file discovery, JSON decoding and I/O budgets. Limits can reject configurations within the supported grammar.
