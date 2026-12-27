@@ -8,6 +8,7 @@ import type { ListLength } from "./list-length.js";
 import type { RegexConstraint } from "./regex.js";
 import { matchesStringTests, stringTestsWork } from "./string-tests.js";
 import type { StringTest } from "./string-tests.js";
+import { authoredStringOrder, permanentStringConflict } from "./string-list-order.js";
 import { authoredUniqueness, keyStability } from "./unique-items.js";
 
 interface Located {
@@ -91,6 +92,7 @@ export interface List extends Located {
   readonly rest: Choice | undefined;
   readonly lengthBounds?: ListLength;
   readonly uniqueItems?: true;
+  readonly sortedStrings?: true;
   readonly sliceOrigin?: { readonly span: Span; readonly writtenList: boolean };
 }
 
@@ -460,12 +462,8 @@ function listMeet(
       return undefined;
     }
 
-    const item = meet(left, right, budget, depth + 1, patternContext);
-    if (item.branches.length === 0) {
-      return undefined;
-    }
-
-    prefix.push(item);
+    // Element conflicts retain the list shape for operations such as len().
+    prefix.push(meet(left, right, budget, depth + 1, patternContext));
   }
   const rest = a.rest && b.rest ? meet(a.rest, b.rest, budget, depth + 1, patternContext) : undefined;
   // A list conjunct supplies explicit list structure. Two slice-only
@@ -481,6 +479,7 @@ function listMeet(
     sources,
     ...(bounds ? { lengthBounds: bounds } : {}),
     ...(a.uniqueItems || b.uniqueItems ? { uniqueItems: true } : {}),
+    ...(a.sortedStrings || b.sortedStrings ? { sortedStrings: true } : {}),
     ...(sliceOrigin ? { sliceOrigin } : {}),
   };
 }
@@ -549,6 +548,14 @@ export function viable(atom: Atom, budget: Budget, depth = 0, memo?: WeakMap<Ato
           atom.lengthBounds.withoutShape === true ||
           atom.prefix.length <= atom.lengthBounds.maximum) &&
       atom.prefix.every((item) => item.branches.some((branch) => viable(branch, budget, depth + 1, memo)));
+    if (possible && atom.sortedStrings === true) {
+      const result = authoredStringOrder(atom, (units) => {
+        budget.consume(span, units);
+        return true;
+      });
+      possible = !permanentStringConflict(atom, result);
+    }
+
     if (possible && atom.uniqueItems === true) {
       const result = authoredUniqueness(atom, (units) => {
         budget.consume(span, units);

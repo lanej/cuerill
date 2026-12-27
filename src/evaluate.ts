@@ -2,6 +2,7 @@ import { CueError, limits, present } from "./ast.js";
 import type { Diagnostic, ErrorCode, Path, Scalar, Span } from "./ast.js";
 import { resolveDeferred } from "./deferred.js";
 import { sameListLength, violatesPresentListLength } from "./list-length.js";
+import { authoredStringOrder } from "./string-list-order.js";
 import { sameStringTests } from "./string-tests.js";
 import { authoredUniqueness } from "./unique-items.js";
 import { presentOperandBranches } from "./value.js";
@@ -195,6 +196,7 @@ class Exporter {
         (left.rest === undefined) === (right.rest === undefined) &&
         sameListLength(left.lengthBounds, right.lengthBounds) &&
         left.uniqueItems === right.uniqueItems &&
+        left.sortedStrings === right.sortedStrings &&
         left.prefix.length === right.prefix.length &&
         left.prefix.every((item, index) => this.sameChoice(item, present(right.prefix[index]), [...path, index]))
       );
@@ -226,6 +228,30 @@ class Exporter {
 
         if (violatesPresentListLength(atom)) {
           throw issue("conflict", "List length does not satisfy its CUE bounds", path, atom.sources);
+        }
+
+        if (atom.sortedStrings === true) {
+          const order = authoredStringOrder(atom, (units) => (this.remaining -= units) >= 0);
+          if (order.kind === "limit") {
+            throw issue("limit", "CUE string ordering work limit exceeded", path, atom.sources);
+          }
+
+          if (order.kind === "descending") {
+            throw issue("conflict", "List strings must be sorted", [...path, order.index], atom.sources);
+          }
+
+          if (order.kind === "type") {
+            throw issue("type", "Expected a string in the sorted list", [...path, order.index], atom.sources);
+          }
+
+          if (order.kind === "incomplete") {
+            throw issue(
+              "incomplete",
+              "Sorted list items must resolve to strings",
+              [...path, order.index],
+              atom.sources,
+            );
+          }
         }
 
         if (atom.uniqueItems === true) {

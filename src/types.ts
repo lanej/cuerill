@@ -1,6 +1,12 @@
 import { listLengthRange } from "./list-length.js";
 import { fail, limits, present } from "./ast.js";
 import type { Span } from "./ast.js";
+import {
+  authoredStringOrder,
+  fixedStringOrder,
+  permanentStringConflict,
+  sortedListElements,
+} from "./string-list-order.js";
 import { Budget, viable } from "./value.js";
 import type { Choice } from "./value.js";
 
@@ -237,11 +243,23 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
             runtimeOnly.add("list length bounds");
           }
 
+          if (atom.sortedStrings === true) {
+            const span = present(atom.sources[0]);
+            const order = authoredStringOrder(atom, (units) => {
+              budget.consume(span, units);
+              return true;
+            });
+            if (permanentStringConflict(atom, order)) return "never";
+
+            if (maximum > 1 && !fixedStringOrder(atom)) runtimeOnly.add("sorted string items");
+          }
+
           if (atom.uniqueItems === true) runtimeOnly.add("unique list items");
 
-          const prefix = atom.prefix.map((item) => render(item, depth + 1));
-          if (atom.rest) {
-            prefix.push(`...(${render(atom.rest, depth + 1)})[]`);
+          const elements = atom.sortedStrings === true ? sortedListElements(atom, budget) : atom;
+          const prefix = elements.prefix.map((item) => render(item, depth + 1));
+          if (elements.rest) {
+            prefix.push(`...(${render(elements.rest, depth + 1)})[]`);
           }
 
           return `[${prefix.join(", ")}]`;

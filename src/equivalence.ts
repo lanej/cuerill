@@ -157,6 +157,7 @@ export function sameAlternative(
       (mode === "declaredFields" || left.sliceOrigin === right.sliceOrigin) &&
       sameListLength(left.lengthBounds, right.lengthBounds) &&
       left.uniqueItems === right.uniqueItems &&
+      left.sortedStrings === right.sortedStrings &&
       left.prefix.length === right.prefix.length &&
       matchingTail &&
       left.prefix.every((item, index) => sameChild(item, present(right.prefix[index])))
