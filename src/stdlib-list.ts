@@ -1,11 +1,12 @@
-import { fail, limits, present } from "./ast.js";
+import { fail, limits } from "./ast.js";
 import type { Span } from "./ast.js";
 import { builtinOperand } from "./builtins.js";
 import { equal, stringOrder } from "./comparison.js";
 import { concreteOperand } from "./concrete.js";
 import type { Concrete } from "./concrete.js";
-import { conflictsAtPresentLength, violatesPresentListLength } from "./list-length.js";
+import { conflictsAtPresentListConstraints, violatesPresentListConstraints } from "./list-constraints.js";
 import { numericListRange, reduceNumericList } from "./stdlib-list-numeric.js";
+import { authoredUniqueness } from "./unique-items.js";
 import { choice, joinSources, viable } from "./value.js";
 import type { Atom, Budget, Choice, Constraint, List } from "./value.js";
 
@@ -28,7 +29,9 @@ function flatten(
     const selected = builtinOperand(item, budget, span);
     if (remaining !== 0 && selected?.kind === "list" && selected.lengthBounds?.withoutShape !== true) {
       if (
-        violatesPresentListLength(selected) ||
+        violatesPresentListConstraints(selected, (units) => {
+          budget.consume(span, units);
+        }) ||
         !flatten(selected.prefix, remaining < 0 ? remaining : remaining - 1, output, budget, span, depth + 1)
       ) {
         return false;
@@ -48,16 +51,6 @@ function concreteItems(list: List, budget: Budget, span: Span): Concrete[] {
 
     return value;
   });
-}
-
-function allDistinct(items: readonly Concrete[], budget: Budget, span: Span): boolean {
-  for (const [index, item] of items.entries()) {
-    for (let earlier = 0; earlier < index; earlier++) {
-      if (equal(present(items[earlier]), item, budget, span, true)) return false;
-    }
-  }
-
-  return true;
 }
 
 type StringLiteral = Constraint & { readonly literal: string };
@@ -97,7 +90,7 @@ const arities = new Map<string, number>([
   ["UniqueItems", 1],
 ]);
 
-const unsupportedValidators = new Set(["Contains", "IsSortedStrings", "UniqueItems"]);
+const unsupportedValidators = new Set(["Contains", "IsSortedStrings"]);
 
 export function callList(name: string, args: readonly (Atom | undefined)[], span: Span, budget: Budget): Choice {
   const arity = arities.get(name);
@@ -117,6 +110,17 @@ export function callList(name: string, args: readonly (Atom | undefined)[], span
   const boolean = (literal: boolean) => choice({ kind: "scalar", type: "bool", literal, sources });
   const list = (prefix: readonly Choice[]) => choice({ kind: "list", prefix, rest: undefined, sources });
   const first = args[0];
+  if (name === "UniqueItems" && args.length === 0) {
+    return choice({
+      kind: "list",
+      prefix: [],
+      rest: choice({ kind: "scalar", type: "any", sources }),
+      lengthBounds: { minimum: 0, maximum: Infinity, withoutShape: true },
+      uniqueItems: true,
+      sources,
+    });
+  }
+
   if (name === "Range") {
     return args.length === arity ? (numericListRange(args, sources, span, budget) ?? bottom) : bottom;
   }
@@ -142,18 +146,20 @@ export function callList(name: string, args: readonly (Atom | undefined)[], span
     args.length !== arity ||
     first?.kind !== "list" ||
     first.lengthBounds?.withoutShape === true ||
-    violatesPresentListLength(first) ||
+    violatesPresentListConstraints(first, (units) => {
+      budget.consume(span, units);
+    }) ||
     !viable(first, budget, 0, new WeakMap())
   ) {
     return bottom;
   }
 
   if (
-    conflictsAtPresentLength(first, () => {
-      budget.consume(span);
+    conflictsAtPresentListConstraints(first, (units) => {
+      budget.consume(span, units);
     })
   ) {
-    fail("unsupported", "A CUE list call with an invalid nested list bound requires deferred evaluation", span);
+    fail("unsupported", "A CUE list call with an invalid nested list constraint requires deferred evaluation", span);
   }
 
   // These builtins enumerate the list's present entries and discard its open tail.
@@ -252,8 +258,19 @@ export function callList(name: string, args: readonly (Atom | undefined)[], span
         : bottom;
     }
 
-    case "UniqueItems":
-      return boolean(prefix.length < 2 || allDistinct(concreteItems(first, budget, span), budget, span));
+    case "UniqueItems": {
+      const result = authoredUniqueness(first, (units) => {
+        budget.consume(span, units);
+        return true;
+      });
+      if (result.kind === "limit") fail("limit", "CUE uniqueness work limit exceeded", span);
+
+      if (result.kind === "unknown") {
+        fail("unsupported", "Cannot establish uniqueness of the authored list items", span);
+      }
+
+      return boolean(result.kind === "unique");
+    }
     default:
       return bottom;
   }

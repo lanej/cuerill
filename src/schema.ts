@@ -233,6 +233,7 @@ export function generateSchema(value: Choice): { [key: string]: Json } {
         return {
           type: "array",
           minItems: minimum,
+          ...(input.uniqueItems === true ? { uniqueItems: true } : {}),
           ...(input.rest !== undefined && Number.isFinite(maximum) ? { maxItems: maximum } : {}),
           ...(input.prefix.length > 0 ? { prefixItems: input.prefix.map((item) => choice(item, depth + 1)) } : {}),
           items: input.rest ? choice(input.rest, depth + 1) : false,

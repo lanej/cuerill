@@ -3212,8 +3212,7 @@ test('list calls respect file-local aliases and reject unsupported use or excess
   );
 
   for (const expression of [
-    'l.UniqueItems', 'l.UniqueItems()', 'l.MatchN(1, int)',
-    'l.UniqueItems([int, int])', 'l.Contains([int, 1],1)', 'l.Take(and([[1,2]]),1)',
+    'l.MatchN(1, int)', 'l.UniqueItems([<1, <1])', 'l.Contains([int, 1],1)', 'l.Take(and([[1,2]]),1)',
     'l.SortStrings([and(["a"]), "b"])',
   ]) {
     assert.throws(
@@ -3225,7 +3224,6 @@ test('list calls respect file-local aliases and reject unsupported use or excess
 
   for (const expression of [
     'l.Repeat([1,2],9007199254740991)',
-    'l.UniqueItems([for i, x in l.Repeat([0],1000) {i}])',
   ]) {
     assert.throws(
       () => load('import l "list"\nx: ' + expression),
@@ -3521,4 +3519,161 @@ test('numeric list operations reject rounding and bound range expansion', () => 
     () => load('import "list"\nx: list.Range(0, 9007199254740991, 1)'),
     (error) => error instanceof CueError && error.diagnostic.code === 'limit',
   );
+});
+
+test('UniqueItems constraints agree with CUE on authored values, choices and later conjuncts', () => {
+  const expressions = [
+    'l.UniqueItems', 'l.UniqueItems()', 'l.UniqueItems & []', 'l.UniqueItems() & [1]',
+    'l["UniqueItems"] & [1,2]', 'l."UniqueItems" & [1,2]',
+    'l.UniqueItems & [1,1]', 'l.UniqueItems & [null,null]', 'l.UniqueItems & ["1",1,true]',
+    'l.UniqueItems & [1,1.0]', 'l.UniqueItems & [1,1.0,1.00]',
+    'l.UniqueItems & [{a:1,b:2},{b:2,a:1}]', 'l.UniqueItems & [{a:1},{a:1.0}]',
+    'l.UniqueItems & [{a:1,b?:int},{a:1}]', 'l.UniqueItems & [{a:1,b!:int},{a:1}]',
+    'l.UniqueItems & [[1,...int],[1,...string]]', 'l.UniqueItems & [l.UniqueItems & [1],[1]]',
+    'l.UniqueItems & [l.MinItems(1)&[1],[1]]', 'l.UniqueItems & [[1,2],[2,1]]',
+    '(l.UniqueItems & [int,int]) | 9', '(l.UniqueItems & [int,string]) | 9',
+    '(l.UniqueItems & [1|2,1|2]) | 9', '(l.UniqueItems & [1|2,2|1]) | 9',
+    '*(l.UniqueItems & [{a:int},{a:int}]) | 9', '*(l.UniqueItems & [{a:1,b!:int},{a:1,b!:int}]) | 9', '*(l.UniqueItems & [*1|2,1]) | 9',
+    '(*(l.UniqueItems & [1,1,...int]) | *9) | 99',
+    '[[l.UniqueItems & [1,1,...int]]] | 9', '[[l.UniqueItems & [int,int]]] | 9',
+    '[[l.UniqueItems & [[1],[1]]]] | 9', '{a:{b:l.UniqueItems & [[1],[1]]}} | 9',
+    '[[l.UniqueItems & [*1|2,1]]] | 9', '{a:{b:l.UniqueItems & [*1|2,1]}} | 9',
+    '[[[l.UniqueItems & [1,*1|2]]]] | 9', '[[[l.UniqueItems & [*1|2,*1|2]]]] | 9',
+    '[[[l.UniqueItems & [close({a:1}),close({a:1})]]]] | 9',
+    '[[[l.UniqueItems & [{a:1},close({a:1})]]]] | 9',
+    '[[[l.UniqueItems & [close({a:1}),{a:1}]]]] | 9',
+    '[[[l.UniqueItems & [close({a:[1]}),close({a:[1]})]]]] | 9',
+    '(l.UniqueItems & [1,1,...int]) | 9', '(l.UniqueItems & [int,int] | 9) & [1,2]',
+    '(l.UniqueItems & [*1|2,1]) & [2,1]',
+    'l.UniqueItems & [[1,...int],[1,...int]] & [[1,2],[1,3]]',
+    'l.UniqueItems & [{a:1},{a:1}] & [{a:1,b:2},{a:1,c:3}]',
+    'l.UniqueItems & l.MinItems(2) & [...int] & [1,2]',
+    'len(l.UniqueItems) | 9', 'len(l.UniqueItems & [1,1])', '(l.UniqueItems & [1,1])[0]',
+    '(l.UniqueItems & [1,1]) == _|_', 'l.Reverse(l.UniqueItems & [1,1]) | 9',
+    'l.UniqueItems([int,int])', 'l.UniqueItems([int,string])', 'l.UniqueItems([1|2,1|2])',
+    'l.UniqueItems([1,1|1])', 'l.UniqueItems([1|2|1,1|2])', 'l.UniqueItems([1.0|1.00,1.0])',
+    'l.UniqueItems([int|int,int])', 'l.UniqueItems([{a:1|1},{a:1}])',
+    'l.UniqueItems([*1|*1,1])', 'l.UniqueItems([1|1.0,1|1.0|1])',
+    '[[[l.UniqueItems & [1,*1|1]]]] | 9',
+  ];
+  for (const expression of expressions) {
+    const source = 'import l "list"\nx: ' + expression;
+    const official = reference(source, ['export', '-e', 'x', '-']);
+    const actual = load(source).evaluate('x');
+    assert.equal(actual.ok, official.status === 0, source + '\n' + official.stderr);
+    if (actual.ok) assert.deepEqual(JSON.parse(JSON.stringify(actual.value)), JSON.parse(official.stdout), source);
+  }
+});
+
+test('UniqueItems agrees across completion, compiled checks and JSON Schema', async () => {
+  const source = `
+import "list"
+#Record: {
+  items!: list.UniqueItems & list.MinItems(1) & [..._]
+  tags: list.UniqueItems() & (*[] | [...string])
+}
+`;
+  const program = load([{ file: 'unique.cue', text: source }]);
+  const compiled = program.compile('#Record');
+  const { default: Ajv2020 } = await import('ajv/dist/2020.js');
+  const jsonSchema = program.jsonSchema('#Record');
+  const projected = new Ajv2020({ strict: true, ownProperties: true }).compile(jsonSchema);
+  for (const items of [
+    [], [0], [1,1], [1,1.5], ['1',1], [null,false], [null,null],
+    [[1,2],[2,1]], [[1,2],[1,2]], [{a:1,b:[2]},{b:[2],a:1}], [{a:[1]},{a:[2]}],
+    ['[]',[]], ['int:1:1',1], [{'a:0':[]},{a:'0:[]'}],
+  ]) {
+    const input = { items };
+    const oracle = reference(source + '\nx: #Record & ' + JSON.stringify(input), ['export', '-e', 'x', '-']);
+    const result = program.complete('#Record', input);
+    const candidate = { tags: [], ...input };
+    const label = JSON.stringify(input) + '\n' + oracle.stderr;
+    assert.equal(result.ok, oracle.status === 0, label);
+    assert.equal(compiled.check(candidate), result.ok, label);
+    assert.equal(compiled.validate(candidate).ok, result.ok, label);
+    assert.equal(projected(candidate), result.ok, label);
+    if (result.ok) assert.deepEqual(JSON.parse(JSON.stringify(result.value)), JSON.parse(oracle.stdout), label);
+  }
+
+  assert.equal(jsonSchema.properties.items.uniqueItems, true);
+  assert.ok(program.types('#Record').runtimeOnly.includes('unique list items'));
+  const invalid = compiled.validate({ items: [{id: 2},{id: 2}], tags: [] });
+  assert.equal(invalid.ok, false);
+  assert.deepEqual(invalid.error.path, ['items', 1]);
+  assert.ok(invalid.error.sources.some(({ file, line }) => file === 'unique.cue' && line === 4));
+});
+
+test('UniqueItems bounds key work and avoids pairwise work on concrete arrays', () => {
+  const schema = load('import "list"\n#Only: list.UniqueItems\n#Either: (list.UniqueItems & [..._]) | [..._]');
+  const validator = schema.compile('#Only');
+  const values = Array.from({ length: 12000 }, (_, i) => i);
+  assert.equal(validator.check(values), true);
+  assert.equal(validator.validate(values).ok, true);
+  assert.equal(validator.check([...values, 0]), false);
+  assert.equal(validator.validate([...values, 0]).ok, false);
+  const nested = [1];
+  nested[Symbol.iterator] = () => { throw new Error('unexpected data iterator'); };
+  assert.equal(validator.check([nested, [2]]), true);
+  assert.equal(validator.validate([nested, [2]]).ok, true);
+
+  const text = 'a'.repeat(250000);
+  const large = [text, 'b'];
+  const either = schema.compile('#Either');
+  assert.equal(either.check(large), false);
+  const exhausted = either.validate(large);
+  assert.equal(exhausted.ok, false);
+  assert.equal(exhausted.error.code, 'limit');
+  assert.equal(schema.complete('#Only', large).error.code, 'limit');
+});
+
+test('a disjunctive uniqueness check needing shared definition closure fails explicitly', () => {
+  const source = `
+import l "list"
+#T: {a:l.UniqueItems & [{q:1},{q:1}], x:1} | {a:[{q:1},{q:1}], x:2}
+`;
+  const directory = mkdtempSync(join(tmpdir(), 'cuerill-unique-closure-'));
+  try {
+    const schemaPath = join(directory, 'schema.cue');
+    const dataPath = join(directory, 'data.json');
+    const input = { a: [{q:1}, {q:1,r:2}], x: 1 };
+    writeFileSync(schemaPath, source);
+    writeFileSync(dataPath, JSON.stringify(input));
+    const oracle = reference(undefined, ['export', '-d', '#T', schemaPath, dataPath]);
+    assert.equal(oracle.status, 0, oracle.stderr);
+    assert.deepEqual(JSON.parse(oracle.stdout), input);
+    assert.throws(() => load(source), (error) =>
+      error instanceof CueError && error.diagnostic.code === 'unsupported' && /shared closure/.test(error.message));
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('list validators preserve source element closure on external objects', () => {
+  const source = `
+import "list"
+#Item: {q: int}
+#Open: {items: list.UniqueItems & [...{q: int}]}
+#OpenLength: {items: list.MinItems(1) & [...{q: int}]}
+#Defined: {items: list.UniqueItems & [...#Item]}
+#Closed: {items: list.UniqueItems & [...close({q: int})]}
+#Plain: {items: [...{q: int}]}
+`;
+  const directory = mkdtempSync(join(tmpdir(), 'cuerill-unique-elements-'));
+  const program = load(source);
+  try {
+    const schemaPath = join(directory, 'schema.cue');
+    const dataPath = join(directory, 'data.json');
+    const input = { items: [{q: 1}, {q: 1, extra: 2}] };
+    writeFileSync(schemaPath, source);
+    writeFileSync(dataPath, JSON.stringify(input));
+    for (const name of ['#Open', '#OpenLength', '#Defined', '#Closed', '#Plain']) {
+      const oracle = reference(undefined, ['export', '-d', name, schemaPath, dataPath]);
+      const completed = program.complete(name, input);
+      assert.equal(completed.ok, oracle.status === 0, name + '\n' + oracle.stderr);
+      assert.equal(program.compile(name).check(input), completed.ok, name);
+      if (completed.ok) assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), JSON.parse(oracle.stdout));
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });

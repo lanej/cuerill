@@ -3,6 +3,7 @@ import type { Diagnostic, ErrorCode, Path, Scalar, Span } from "./ast.js";
 import { resolveDeferred } from "./deferred.js";
 import { sameListLength, violatesPresentListLength } from "./list-length.js";
 import { sameStringTests } from "./string-tests.js";
+import { authoredUniqueness } from "./unique-items.js";
 import { presentOperandBranches } from "./value.js";
 import type { Atom, Choice, Limit } from "./value.js";
 
@@ -73,8 +74,9 @@ class Exporter {
       throw issue("unsupported", message, path, value.sources);
     }
 
-    const candidates = presentOperandBranches(value, () => {
-      if (--this.remaining < 0) throw issue("limit", "CUE export work limit exceeded", path, value.sources);
+    const candidates = presentOperandBranches(value, (units = 1) => {
+      this.remaining -= units;
+      if (this.remaining < 0) throw issue("limit", "CUE export work limit exceeded", path, value.sources);
     });
     if (candidates.length === 0) {
       throw issue("conflict", "No CUE alternative satisfies its list length bounds", path, value.sources);
@@ -192,6 +194,7 @@ class Exporter {
       return (
         (left.rest === undefined) === (right.rest === undefined) &&
         sameListLength(left.lengthBounds, right.lengthBounds) &&
+        left.uniqueItems === right.uniqueItems &&
         left.prefix.length === right.prefix.length &&
         left.prefix.every((item, index) => this.sameChoice(item, present(right.prefix[index]), [...path, index]))
       );
@@ -216,16 +219,38 @@ class Exporter {
         }
 
         throw issue("incomplete", "Cannot export an unconstrained value", path, atom.sources);
-      case "list":
+      case "list": {
         if (atom.lengthBounds?.withoutShape === true) {
-          throw issue("incomplete", "A list length constraint needs a list value", path, atom.sources);
+          throw issue("incomplete", "A list constraint needs a list value", path, atom.sources);
         }
 
         if (violatesPresentListLength(atom)) {
           throw issue("conflict", "List length does not satisfy its CUE bounds", path, atom.sources);
         }
 
+        if (atom.uniqueItems === true) {
+          const result = authoredUniqueness(atom, (units) => (this.remaining -= units) >= 0);
+          if (result.kind === "duplicate") {
+            throw issue("conflict", "List items must be unique", [...path, result.index], atom.sources);
+          }
+
+          if (result.kind === "limit") {
+            throw issue("limit", "CUE uniqueness work limit exceeded", path, atom.sources);
+          }
+
+          if (result.kind === "unknown") {
+            try {
+              atom.prefix.forEach((item, index) => this.fromChoice(item, [...path, index]));
+            } catch (error) {
+              if (!(error instanceof CueError) || error.diagnostic.code !== "incomplete") throw error;
+            }
+
+            throw issue("unsupported", "Cannot establish uniqueness of the authored list items", path, atom.sources);
+          }
+        }
+
         return atom.prefix.map((item, index) => this.fromChoice(item, [...path, index]));
+      }
       case "struct": {
         const entries: [string, Json][] = [];
         for (const [key, field] of atom.fields) {

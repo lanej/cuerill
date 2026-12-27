@@ -2,11 +2,13 @@ import { fail, limits, present } from "./ast.js";
 import type { Bound, Presence, Scalar, Span } from "./ast.js";
 import { labelSteps, testLabel } from "./label.js";
 import type { LabelMatcher } from "./label.js";
-import { conflictsAtPresentLength, intersectListLength, violatesPresentListLength } from "./list-length.js";
+import { conflictsAtPresentListConstraints } from "./list-constraints.js";
+import { intersectListLength, violatesPresentListLength } from "./list-length.js";
 import type { ListLength } from "./list-length.js";
 import type { RegexConstraint } from "./regex.js";
 import { matchesStringTests, stringTestsWork } from "./string-tests.js";
 import type { StringTest } from "./string-tests.js";
+import { authoredUniqueness, keyStability } from "./unique-items.js";
 
 interface Located {
   readonly sources: readonly Span[];
@@ -88,6 +90,7 @@ export interface List extends Located {
   readonly prefix: readonly Choice[];
   readonly rest: Choice | undefined;
   readonly lengthBounds?: ListLength;
+  readonly uniqueItems?: true;
   readonly sliceOrigin?: { readonly span: Span; readonly writtenList: boolean };
 }
 
@@ -118,14 +121,14 @@ export function operandBranches(value: Choice): readonly Atom[] {
     : value.branches;
 }
 
-export function presentOperandBranches(value: Choice, spend: () => void): readonly Atom[] {
+export function presentOperandBranches(value: Choice, spend: (units?: number) => void): readonly Atom[] {
   if (value.branches.length < 2) return operandBranches(value);
 
   const candidates = operandBranches(value);
-  const preferred = candidates.filter((atom) => !conflictsAtPresentLength(atom, spend));
+  const preferred = candidates.filter((atom) => !conflictsAtPresentListConstraints(atom, spend));
   if (preferred.length > 0 || candidates === value.branches) return preferred;
 
-  return value.branches.filter((atom) => !conflictsAtPresentLength(atom, spend));
+  return value.branches.filter((atom) => !conflictsAtPresentListConstraints(atom, spend));
 }
 
 export function isNumber(value: unknown): value is number {
@@ -477,6 +480,7 @@ function listMeet(
     rest,
     sources,
     ...(bounds ? { lengthBounds: bounds } : {}),
+    ...(a.uniqueItems || b.uniqueItems ? { uniqueItems: true } : {}),
     ...(sliceOrigin ? { sliceOrigin } : {}),
   };
 }
@@ -545,6 +549,13 @@ export function viable(atom: Atom, budget: Budget, depth = 0, memo?: WeakMap<Ato
           atom.lengthBounds.withoutShape === true ||
           atom.prefix.length <= atom.lengthBounds.maximum) &&
       atom.prefix.every((item) => item.branches.some((branch) => viable(branch, budget, depth + 1, memo)));
+    if (possible && atom.uniqueItems === true) {
+      const result = authoredUniqueness(atom, (units) => {
+        budget.consume(span, units);
+        return true;
+      });
+      possible = result.kind !== "duplicate" || result.stability !== keyStability.fixedScalar;
+    }
   }
 
   memo?.set(atom, possible);
@@ -610,8 +621,8 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPatter
       const branch = a.defaults || b.defaults || pending ? { ...result } : result;
       if (pending) {
         if (
-          conflictsAtPresentLength(branch, () => {
-            budget.consume(span);
+          conflictsAtPresentListConstraints(branch, (units) => {
+            budget.consume(span, units);
           })
         ) {
           (pendingListDefaults ??= []).push(branch);

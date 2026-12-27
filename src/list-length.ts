@@ -1,4 +1,4 @@
-import type { Atom, Choice, List } from "./value.js";
+import type { List } from "./value.js";
 
 export interface ListLength {
   readonly minimum: number;
@@ -52,31 +52,4 @@ export function violatesPresentListLength(list: List): boolean {
     length.withoutShape !== true &&
     (list.prefix.length < length.minimum || list.prefix.length > length.maximum)
   );
-}
-
-/** At an output boundary, CUE can discard an alternative with an invalid present list or direct child. */
-export function conflictsAtPresentLength(atom: Atom, spend: () => void): boolean {
-  spend();
-  const conflicts = (child: Choice) => {
-    spend();
-
-    return (
-      child.branches.length > 0 &&
-      child.branches.every((item) => {
-        spend();
-        return item.kind === "list" && violatesPresentListLength(item);
-      })
-    );
-  };
-
-  if (atom.kind === "list") return violatesPresentListLength(atom) || atom.prefix.some(conflicts);
-
-  if (atom.kind === "struct") {
-    for (const field of atom.fields.values()) {
-      spend();
-      if (field.presence !== "optional" && conflicts(field.value)) return true;
-    }
-  }
-
-  return false;
 }

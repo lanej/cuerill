@@ -237,6 +237,8 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
             runtimeOnly.add("list length bounds");
           }
 
+          if (atom.uniqueItems === true) runtimeOnly.add("unique list items");
+
           const prefix = atom.prefix.map((item) => render(item, depth + 1));
           if (atom.rest) {
             prefix.push(`...(${render(atom.rest, depth + 1)})[]`);
