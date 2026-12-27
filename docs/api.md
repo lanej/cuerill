@@ -36,6 +36,10 @@ For JavaScript input, `compile()` and `complete()` treat integral numbers as CUE
 
 `close({ settings: { mode: string } })` allows only `settings` at the outer boundary. The nested `settings` struct can still accept additional fields. Use `close()` on a nested struct to close that boundary explicitly. A surrounding recursive definition can also close nested fields. The [compatibility matrix](compatibility.md) describes the supported argument forms.
 
+## Quoted strings
+
+Hash delimiters keep ordinary backslashes literal. For example, `#"C:\logs\app"#` preserves both backslashes, and `#"first\#nsecond"#` contains a newline because its escape uses the matching hash. Triple-quoted strings remove the indentation of the closing delimiter from each nonempty line. They can also use hash delimiters.
+
 ## Local field references
 
 Bare references look for an unquoted field in the nearest enclosing struct, then continue toward the package scope. Forward references are allowed. Static selectors such as `local.options.port`, `local."http-port"`, and `#Defaults.port` can traverse unambiguous regular structs. Ordinary lookups require a concrete scalar in the analyzed schema. A direct assignment such as `copy: source` inside a struct can defer a sibling scalar lookup until conjunctions and external data have been combined. A selector such as `copyOf: settings.port` can also defer a lookup from inside `settings`.
