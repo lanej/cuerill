@@ -946,3 +946,16 @@ test('comparison parsing retains operator spans and analysis bounds repeated ope
   assert.throws(() => load(`text: "${long}"\n${comparisons}`), (error) =>
     error instanceof CueError && error.diagnostic.code === 'limit');
 });
+
+test('logical tokens and negation preserve precedence, source spans and nesting limits', () => {
+  const source = 'x: !false || true && 1 < 2';
+  const result = parse(source, 'logic.cue').declarations[0].value;
+  assert.equal(result.kind, 'logicalOr');
+  const [left, right] = result.values;
+  assert.equal(left.kind, 'not');
+  assert.equal(source.slice(left.span.start, left.span.end), '!false');
+  assert.equal(right.kind, 'logicalAnd');
+  assert.equal(right.values[1].kind, 'comparison');
+  assert.throws(() => parse('x: ' + '!'.repeat(100) + 'true'), (error) =>
+    error instanceof CueError && error.diagnostic.code === 'limit');
+});

@@ -1,0 +1,74 @@
+import { fail, limits, present } from "./ast.js";
+import type { Scalar, Span } from "./ast.js";
+import { operandBranches } from "./value.js";
+import type { Budget, Choice, Constraint } from "./value.js";
+
+export type Concrete =
+  | (Constraint & { readonly literal: Scalar })
+  | { readonly kind: "list"; readonly items: readonly Concrete[] }
+  | { readonly kind: "struct"; readonly fields: ReadonlyMap<string, Concrete> };
+
+export function concreteOperand(value: Choice, budget: Budget, span: Span, depth = 0): Concrete | undefined {
+  budget.consume(span);
+  if (depth > limits.depth) {
+    fail("limit", "CUE operand nesting limit exceeded", span);
+  }
+
+  const branches = operandBranches(value);
+  const atom = branches[0];
+  if (!atom) {
+    return undefined;
+  }
+
+  if (atom.kind === "scalar" && "literal" in atom) {
+    for (const branch of branches) {
+      const textUnits = branch.kind === "scalar" && typeof branch.literal === "string" ? branch.literal.length : 0;
+      budget.consume(span, 1 + Math.ceil(textUnits / 32));
+      if (branch.kind !== "scalar" || branch.type !== atom.type || branch.literal !== atom.literal) {
+        fail("unsupported", "A CUE operand must resolve to a single concrete value", span);
+      }
+    }
+
+    return { ...atom, literal: atom.literal };
+  }
+
+  if (branches.length > 1 || atom.kind === "scalar") {
+    fail("unsupported", "A CUE operand must resolve to a single concrete value", span);
+  }
+
+  if (atom.kind === "list") {
+    const items: Concrete[] = [];
+    for (const item of atom.prefix) {
+      const entry = concreteOperand(item, budget, present(item.sources[0]), depth + 1);
+      if (!entry) {
+        return undefined;
+      }
+
+      items.push(entry);
+    }
+
+    return { kind: "list", items };
+  }
+
+  const fields = new Map<string, Concrete>();
+  for (const [label, field] of atom.fields) {
+    budget.consume(span, 1 + Math.ceil(label.length / 32));
+    if (field.presence === "optional") {
+      continue;
+    }
+
+    const fieldSpan = present(field.value.sources[0]);
+    if (field.presence === "required" || field.references !== undefined) {
+      fail("unsupported", "A CUE operand requires all regular field values", fieldSpan);
+    }
+
+    const entry = concreteOperand(field.value, budget, fieldSpan, depth + 1);
+    if (!entry) {
+      return undefined;
+    }
+
+    fields.set(label, entry);
+  }
+
+  return { kind: "struct", fields };
+}
