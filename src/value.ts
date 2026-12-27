@@ -1,5 +1,6 @@
 import { CueError, fail, limits, present } from "./ast.js";
 import type { Bound, Presence, Scalar, Span } from "./ast.js";
+import type { RegexConstraint } from "./regex.js";
 
 interface Located {
   readonly sources: readonly Span[];
@@ -17,7 +18,7 @@ export interface Constraint extends Located {
   readonly literal?: Scalar;
   readonly lower?: Limit;
   readonly upper?: Limit;
-  readonly regex?: readonly RegExp[];
+  readonly regex?: readonly RegexConstraint[];
 }
 
 export interface Limit {
@@ -118,7 +119,7 @@ export function acceptsScalar(value: unknown, scalar: Constraint): boolean {
     }
   }
 
-  return !scalar.regex || (typeof value === "string" && scalar.regex.every((regex) => regex.test(value)));
+  return !scalar.regex || (typeof value === "string" && scalar.regex.every((regex) => regex.expression.test(value)));
 }
 
 export function bound(op: Bound, value: number, span: Span): Constraint {

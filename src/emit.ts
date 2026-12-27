@@ -10,11 +10,23 @@ const array = Array.isArray;
 const proto = Object.getPrototypeOf;
 const integer = Number.isSafeInteger;
 const number = x => typeof x === 'number' && Number.isFinite(x) && (!Number.isInteger(x) || integer(x));
-const string = (x, f) => typeof x === 'string' && x.length <= ${String(limits.string)}
-  && (f[1] -= x.length) >= 0 && !/[\uD800-\uDFFF]/u.test(x);
+const hasNativeWellFormed = typeof String.prototype.isWellFormed === 'function';
+function wellFormed(value) {
+  if (hasNativeWellFormed) return value.isWellFormed();
+  for (let index = 0; index < value.length; index++) {
+    const unit = value.charCodeAt(index);
+    if (unit >= 0xd800 && unit <= 0xdfff) {
+      const next = value.charCodeAt(++index);
+      if (unit >= 0xdc00 || !(next >= 0xdc00 && next <= 0xdfff)) return false;
+    }
+  }
+  return true;
+}
+const spendText = (x, f) => x.length <= ${String(limits.string)} && (f.text -= x.length) >= 0;
+const string = (x, f) => typeof x === 'string' && spendText(x, f) && wellFormed(x);
 const object = x => x !== null && typeof x === 'object' && !array(x)
   && (proto(x) === Object.prototype || proto(x) === null);
-const step = (f, d) => --f[0] >= 0 && d <= ${String(limits.depth)};
+const step = (f, d) => --f.remaining >= 0 && d <= ${String(limits.depth)};
 function json(x, f, d) {
   if (!step(f, d)) return false;
   if (x === null || typeof x === 'boolean' || number(x) || string(x, f)) return true;
@@ -54,6 +66,13 @@ class Emitter {
       fail("limit", "Code generation limit exceeded", present(node.sources[0]));
     }
 
+    // A singleton choice contributes no runtime checks of its own.
+    if ("branches" in node && node.branches.length === 1) {
+      const target = this.function(present(node.branches[0]), depth);
+      this.names.set(node, target);
+      return target;
+    }
+
     const body = "branches" in node ? this.choice(node, depth) : this.atom(node, depth);
     this.add(`function ${name}(x, f, d) {\n${body}\n}`, node);
     return name;
@@ -61,9 +80,8 @@ class Emitter {
 
   private choice(value: Choice, depth: number): string {
     const alternatives = value.branches.map((branch) => this.function(branch, depth));
-    const first = alternatives[0];
-    if (alternatives.length < 2) {
-      return first !== undefined ? `return ${first}(x, f, d);` : "return false;";
+    if (alternatives.length === 0) {
+      return "return false;";
     }
 
     const tag = dispatchKey(value.branches);
@@ -95,6 +113,10 @@ default: return false;
   private atom(atom: Atom, depth: number): string {
     switch (atom.kind) {
       case "scalar": {
+        if (atom.type === "string" && typeof atom.literal === "string") {
+          return `return step(f, d) && typeof x === 'string' && spendText(x, f) && x === ${JSON.stringify(atom.literal)};`;
+        }
+
         const conditions: string[] = ["step(f, d)"];
         const primitive = {
           any: "json(x, f, d)",
@@ -104,7 +126,8 @@ default: return false;
           int: "integer(x)",
           string: "string(x, f)",
         };
-        conditions.push(primitive[atom.type]);
+        const ascii = atom.type === "string" && atom.regex?.some((regex) => regex.asciiOnly) === true;
+        conditions.push(ascii ? 'typeof x === "string" && spendText(x, f)' : primitive[atom.type]);
         if ("literal" in atom) {
           conditions.push(`x === ${JSON.stringify(atom.literal)}`);
         }
@@ -119,7 +142,7 @@ default: return false;
 
         for (const regex of atom.regex ?? []) {
           const name = "r" + this.statements.length.toString();
-          this.add(`const ${name} = /${regex.source}/u;`, atom);
+          this.add(`const ${name} = /${regex.expression.source}/u;`, atom);
           conditions.push(`${name}.test(x)`);
         }
         return "return " + conditions.join(" && ") + ";";
@@ -192,7 +215,7 @@ return true;`;
     return (
       helper +
       this.statements.join("\n") +
-      `\nexport function check(input) { return ${check}(input, [${String(limits.work)}, ${String(limits.source * 8)}], 0); }\n`
+      `\nexport function check(input) { return ${check}(input, { remaining: ${String(limits.work)}, text: ${String(limits.source * 8)} }, 0); }\n`
     );
   }
 }

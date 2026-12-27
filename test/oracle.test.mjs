@@ -52,7 +52,7 @@ test('differential shape validation across generated boundary data', () => {
 #Fleet: {items!: [...#Element]}
 `;
   const check = load(schema).compile('#Fleet').check;
-  for (const id of ['abc', 'abc.x-2', 'abc\n', 'É', '1bad', '', 'a..b']) {
+  for (const id of ['abc', 'abc.x-2', 'abc\n', 'abc\r', 'abc\r\n', 'abc\u2028', 'abc\u2029', 'É', '1bad', '', 'a..b']) {
     for (const count of [-1, 0, 2.5, 4, 5]) {
       const input = { items: [{ id, count, tags: ['x'] }] };
       const [integer, decimal] = String(count).split('.');

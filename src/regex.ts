@@ -8,9 +8,24 @@ const atom = String.raw`(?:\[(?:${inClass})+\]|${escape}|[^.[\]\\+*?(){}|^$\r\n]
 const term = new RegExp(String.raw`(${atom})([+*?]|\{[0-9]{1,3}\})?`, "uy");
 const domainNamePattern = String.raw`^[a-z][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)*$`;
 
-export function compileRegex(pattern: string, span: Span): RegExp {
+export interface RegexConstraint {
+  readonly expression: RegExp;
+  /** Every match consumes the whole input and consists solely of ASCII. */
+  readonly asciiOnly: boolean;
+}
+
+function asciiAtom(token: string): boolean {
+  if (token.startsWith("[")) {
+    return !token.startsWith("[^") && !token.includes("\\") && /^[ -~]+$/.test(token);
+  }
+
+  return token === "\\d" || /^[ -~]$/.test(token);
+}
+
+export function compileRegex(pattern: string, span: Span): RegexConstraint {
   const anchored = pattern.startsWith("^") && pattern.endsWith("$");
   const body = anchored ? pattern.slice(1, -1) : pattern;
+  let asciiOnly = anchored;
   if (pattern.length > 512) {
     fail("limit", "CUE regex exceeds 512 code units", span);
   }
@@ -26,6 +41,7 @@ export function compileRegex(pattern: string, span: Span): RegExp {
         fail("unsupported", "Unsupported RE2 expression", span);
       }
 
+      asciiOnly &&= asciiAtom(present(match[1]));
       offset = term.lastIndex;
       count++;
       if (match[2] !== undefined && !match[2].startsWith("{")) {
@@ -38,12 +54,12 @@ export function compileRegex(pattern: string, span: Span): RegExp {
   }
 
   try {
-    // Go's $ matches only the end of text, unlike JavaScript's $.
+    // With multiline mode disabled, RE2 and JavaScript anchor $ to the end of input.
     const translated = pattern.replace(
       /\\(x\{([0-9A-Fa-f]+)\}|.)/gu,
       (raw: string, _escape: string, cp: string | undefined) => (cp !== undefined ? "\\u{" + cp + "}" : raw),
     );
-    return new RegExp(anchored ? translated.slice(0, -1) + "(?![\\s\\S])" : translated, "u");
+    return { expression: new RegExp(translated, "u"), asciiOnly };
   } catch {
     fail("unsupported", "Invalid or unsupported RE2 expression", span);
   }

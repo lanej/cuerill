@@ -95,8 +95,23 @@ export const limits = {
   string: 1_000_000,
 } as const;
 
+const hasNativeWellFormed = typeof String.prototype.isWellFormed === "function";
+
 export function wellFormed(value: string): boolean {
-  return !/[\uD800-\uDFFF]/u.test(value);
+  if (hasNativeWellFormed) {
+    return value.isWellFormed();
+  }
+
+  for (let index = 0; index < value.length; index++) {
+    const unit = value.charCodeAt(index);
+    if (unit >= 0xd800 && unit <= 0xdfff) {
+      const next = value.charCodeAt(++index);
+      if (unit >= 0xdc00 || !(next >= 0xdc00 && next <= 0xdfff)) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 /** Read an element guaranteed by the internal model. */

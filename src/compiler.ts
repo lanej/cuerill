@@ -3,11 +3,12 @@
 import { fail, limits, wellFormed, present } from "./ast.js";
 import type { Diagnostic, Path } from "./ast.js";
 import { acceptsScalar, isNumber } from "./value.js";
-import type { Atom, Choice } from "./value.js";
+import type { Atom, Choice, Constraint } from "./value.js";
 
 interface Fuel {
   remaining: number;
   text: number;
+  tryingAlternatives: boolean;
 }
 type Check = (input: unknown, fuel: Fuel, depth: number) => boolean;
 type Explain = (input: unknown, fuel: Fuel, path: Path) => Diagnostic | undefined;
@@ -36,9 +37,40 @@ function spend(fuel: Fuel, depth: number): boolean {
   return --fuel.remaining >= 0 && depth <= limits.depth;
 }
 
-function string(input: string, fuel: Fuel): boolean {
+function spendText(input: string, fuel: Fuel): boolean {
   fuel.text -= input.length;
-  return input.length <= limits.string && fuel.text >= 0 && wellFormed(input);
+  return input.length <= limits.string && fuel.text >= 0;
+}
+
+function string(input: string, fuel: Fuel): boolean {
+  return spendText(input, fuel) && wellFormed(input);
+}
+
+function matchScalar(atom: Constraint): Check {
+  if (atom.type === "any") {
+    return json;
+  }
+
+  if (atom.type === "string") {
+    const { literal, regex } = atom;
+    if (typeof literal === "string") {
+      // Analysis already checked a concrete literal against its refinements.
+      return (input, fuel) => typeof input === "string" && spendText(input, fuel) && input === literal;
+    }
+
+    const first = regex?.[0];
+    if (regex?.length === 1 && first) {
+      const checkText = first.asciiOnly ? spendText : string;
+      const expression = first.expression;
+      return (input, fuel) => typeof input === "string" && checkText(input, fuel) && expression.test(input);
+    }
+
+    if (!regex) {
+      return (input, fuel) => typeof input === "string" && string(input, fuel);
+    }
+  }
+
+  return (input, fuel) => (typeof input !== "string" || string(input, fuel)) && acceptsScalar(input, atom);
 }
 
 function json(input: unknown, fuel: Fuel, depth: number): boolean {
@@ -181,8 +213,19 @@ class Compiler {
     }
 
     return {
-      check: (input, fuel, level) =>
-        spend(fuel, level) && alternatives.some((member) => member.check(input, fuel, level)),
+      check: (input, fuel, level) => {
+        if (!spend(fuel, level)) {
+          return false;
+        }
+
+        const outer = fuel.tryingAlternatives;
+        fuel.tryingAlternatives = true;
+        try {
+          return alternatives.some((member) => member.check(input, fuel, level));
+        } finally {
+          fuel.tryingAlternatives = outer;
+        }
+      },
       explain: (input, fuel, path) => {
         if (!spend(fuel, path.length)) {
           return { code: "limit", message: "Validation work limit exceeded", path, sources: value.sources };
@@ -212,11 +255,7 @@ class Compiler {
     ): Diagnostic => ({ code, message, path, sources: atom.sources });
     switch (atom.kind) {
       case "scalar": {
-        const matches: Check =
-          atom.type === "any"
-            ? json
-            : (input: unknown, fuel: Fuel) =>
-                (typeof input !== "string" || string(input, fuel)) && acceptsScalar(input, atom);
+        const matches = matchScalar(atom);
 
         return {
           check: (input, fuel, level) => spend(fuel, level) && matches(input, fuel, level),
@@ -276,8 +315,13 @@ class Compiler {
         };
       }
       case "struct": {
-        const fields = new Map([...atom.fields].map(([key, field]) => [key, this.choice(field.value, depth + 1)]));
-        const required = [...atom.fields].filter(([, field]) => field.presence !== "optional").map(([key]) => key);
+        const fields = new Map(
+          [...atom.fields].map(([key, field]) => [
+            key,
+            { ...this.choice(field.value, depth + 1), required: field.presence !== "optional" },
+          ]),
+        );
+        const required = [...fields].filter(([, field]) => field.required).map(([key]) => key);
         const pattern = atom.pattern && this.choice(atom.pattern, depth + 1);
 
         return {
@@ -286,17 +330,26 @@ class Compiler {
               return false;
             }
 
-            for (const key of required) {
-              if (!Object.prototype.propertyIsEnumerable.call(input, key)) {
-                return false;
+            // A missing required field must leave the child budget available to the next branch.
+            if (fuel.tryingAlternatives) {
+              for (const key of required) {
+                if (!Object.prototype.propertyIsEnumerable.call(input, key)) {
+                  return false;
+                }
               }
             }
+
+            let missing = required.length;
             for (const key in input) {
               if (!Object.hasOwn(input, key)) {
                 continue;
               }
 
               const named = fields.get(key);
+              if (named?.required === true) {
+                missing--;
+              }
+
               const field = named ?? pattern;
               if (!named && !string(key, fuel)) {
                 return false;
@@ -308,7 +361,7 @@ class Compiler {
                 return false;
               }
             }
-            return true;
+            return missing === 0;
           },
           explain: (input, fuel, path) => {
             if (!spend(fuel, path.length)) {
@@ -358,7 +411,8 @@ class Compiler {
 
 export function compile(value: Choice): Validator {
   const compiled = new Compiler().choice(value, 0);
-  const check = (input: unknown) => compiled.check(input, { remaining: limits.work, text: limits.source * 8 }, 0);
+  const budget = (): Fuel => ({ remaining: limits.work, text: limits.source * 8, tryingAlternatives: false });
+  const check = (input: unknown) => compiled.check(input, budget(), 0);
 
   return {
     check,
@@ -369,7 +423,7 @@ export function compile(value: Choice): Validator {
 
       return {
         ok: false,
-        error: compiled.explain(input, { remaining: limits.work, text: limits.source * 8 }, []) ?? {
+        error: compiled.explain(input, budget(), []) ?? {
           code: "limit",
           message: "Validation work limit exceeded",
           path: [],

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
 import fc from 'fast-check';
 import { compileCueValidator, CueError, load, parse } from 'cuerill';
 
@@ -168,4 +169,87 @@ test('standalone ahead-of-time validator agrees with the portable compiler', asy
     { records: [{ kind: 'unexpected' }] },
     { records: [{ kind: 'survey', points: [1] }] },
   ]) assert.equal(emitted.check(datum), compiled.check(datum), JSON.stringify(datum));
+});
+
+test('native and fallback Unicode checks preserve literal, anchored, and general string constraints', async () => {
+  const schema = load(String.raw`
+#Text: string
+#Literal: "😀" & =~"[^ ]"
+#ASCII: =~"^[a-z]+$"
+#Digits: =~"^\\d{2}$"
+#Negated: =~"^[^ ]+$"
+`);
+  const cases = [
+    ['#Text', '😀', true],
+    ['#Text', '\ud800', false],
+    ['#Text', '\udc00', false],
+    ['#Text', '😀\ud800x', false],
+    ['#Text', '\udc00😀', false],
+    ['#Literal', '😀', true],
+    ['#Literal', '\ud83d', false],
+    ['#ASCII', 'abc', true],
+    ['#ASCII', 'abc\udc00', false],
+    ['#ASCII', 'abc\n', false],
+    ['#ASCII', 'abc\r\n', false],
+    ['#ASCII', 'abc\u2028', false],
+    ['#ASCII', 'abc\u2029', false],
+    ['#Digits', '42', true],
+    ['#Digits', '42\ud800', false],
+    ['#Negated', '😀', true],
+    ['#Negated', '😀\ud800', false],
+  ];
+  const checks = new Map();
+  for (const [name] of cases) {
+    if (checks.has(name)) continue;
+    const source = schema.emitValidator(name);
+    const { check } = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
+    const portable = runInNewContext(
+      'delete String.prototype.isWellFormed;\n' + source.replace(/^export function /m, 'function ') + '\ncheck;',
+    );
+    checks.set(name, [schema.compile(name).check, check, portable]);
+  }
+  for (const [name, value, expected] of cases) {
+    for (const check of checks.get(name)) {
+      assert.equal(check(value), expected, name + ' ' + JSON.stringify(value));
+    }
+  }
+});
+
+test('ASCII-only checks still enforce both string length limits', async () => {
+  const schema = load('#Batch: [...=~"^[a-z]+$"]');
+  const source = schema.emitValidator('#Batch');
+  const emitted = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
+  const text = 'a'.repeat(1_000_000);
+  for (const check of [schema.compile('#Batch').check, emitted.check]) {
+    assert.equal(check(Array(8).fill(text)), true);
+    assert.equal(check(Array(9).fill(text)), false);
+    assert.equal(check([text + 'a']), false);
+  }
+});
+
+test('struct checks preserve required fields and text budget across disjunctions', async () => {
+  const schema = load(`
+#Record: {items!: [...string], tag!: bool} | {items!: [...string]}
+#Tagged: {kind!: "record", record!: #Record} | {kind!: "empty"}
+#Direct: {items!: string, tag!: bool}
+`);
+  const emittedCheck = async name => {
+    const source = schema.emitValidator(name);
+    return (await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'))).check;
+  };
+  const record = { items: Array(5).fill('x'.repeat(1_000_000)) };
+  const value = { kind: 'record', record };
+  for (const check of [schema.compile('#Tagged').check, await emittedCheck('#Tagged')]) {
+    // The missing tag in the first record alternative must not consume five million text units.
+    assert.equal(check(value), true);
+    assert.equal(check({ kind: 'record', record: { items: Array(9).fill(record.items[0]) } }), false);
+  }
+
+  const direct = schema.compile('#Direct');
+  const hidden = Object.defineProperty({ items: 'ok' }, 'tag', { value: true });
+  for (const check of [direct.check, await emittedCheck('#Direct')]) {
+    assert.equal(check({ items: 'ok', tag: true }), true);
+    assert.equal(check(hidden), false);
+  }
+  assert.deepEqual(direct.validate(hidden).error.path, ['tag']);
 });
