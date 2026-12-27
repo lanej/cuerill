@@ -348,3 +348,25 @@ test('base-10 exponents and digit separators agree with official CUE', () => {
     assert.throws(() => load(source), error => error instanceof CueError && error.diagnostic.code === 'unsupported', source);
   }
 });
+
+test('closed unions projected to TypeScript still agree with CUE validation', () => {
+  const schema = '#Entry: {kind: "observation", supersedes?: string} | {kind: "alias", target!: string}';
+  const program = load(schema);
+  const { declaration } = program.types('#Entry', { normalizeUnions: true });
+  assert.match(declaration, /supersedes"\?: never/);
+  const validator = program.compile('#Entry');
+  for (const [input, expected] of [
+    [{ kind: 'observation' }, true],
+    [{ kind: 'observation', supersedes: 'old' }, true],
+    [{ kind: 'alias', target: 'new' }, true],
+    [{ kind: 'alias' }, false],
+    [{ kind: 'alias', target: 'new', supersedes: 'old' }, false],
+    [{ kind: 'observation', target: 'new' }, false],
+  ]) {
+    const data = JSON.stringify(input);
+    const official = reference(schema + '\nresult: #Entry & ' + data, ['export', '-e', 'result', '-']);
+    assert.equal(official.status === 0, expected, data + '\n' + official.stderr);
+    assert.equal(validator.check(input), expected, data);
+    assert.equal(validator.validate(input).ok, expected, data);
+  }
+});

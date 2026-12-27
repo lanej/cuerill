@@ -1,10 +1,33 @@
 import { fail, limits, present } from "./ast.js";
+import type { Span } from "./ast.js";
 import type { Choice } from "./value.js";
+
+export interface TypeOptions {
+  /** Add optional never properties to closed variants that forbid a known union key. */
+  readonly normalizeUnions?: boolean;
+}
+
+interface TypeSelection {
+  readonly name: string;
+  readonly span: Span;
+  readonly prepare: () => Choice;
+}
 
 export interface TypeOutput {
   readonly declaration: string;
   readonly runtimeOnly: readonly string[];
 }
+
+// TypeScript includes these Object members in ordinary object types.
+const inheritedObjectKeys = new Set([
+  "constructor",
+  "hasOwnProperty",
+  "isPrototypeOf",
+  "propertyIsEnumerable",
+  "toLocaleString",
+  "toString",
+  "valueOf",
+]);
 
 function compare(a: string, b: string): number {
   if (a < b) {
@@ -18,16 +41,39 @@ function compare(a: string, b: string): number {
   return 0;
 }
 
-export function generate(value: Choice, name: string): TypeOutput {
+export function generate(selections: readonly TypeSelection[], options?: TypeOptions): TypeOutput {
   const runtimeOnly = new Set<string>();
   let remaining: number = limits.work;
   let outputLength = 0;
 
-  function render(choice: Choice, depth: number): string {
+  function consume(choice: Choice, depth: number): void {
     if (--remaining < 0 || depth > limits.depth || outputLength > limits.source) {
       fail("limit", "Type generation work limit exceeded", present(choice.sources[0]));
     }
+  }
 
+  function unionFields(choice: Choice, depth: number): ReadonlySet<string> | undefined {
+    if (options?.normalizeUnions !== true || choice.branches.length < 2) {
+      return undefined;
+    }
+
+    const names = new Set<string>();
+    for (const atom of choice.branches) {
+      if (atom.kind !== "struct" || !atom.closed || atom.pattern) {
+        return undefined;
+      }
+
+      for (const key of atom.fields.keys()) {
+        consume(choice, depth);
+        names.add(key);
+      }
+    }
+    return names;
+  }
+
+  function render(choice: Choice, depth: number): string {
+    consume(choice, depth);
+    const names = unionFields(choice, depth);
     if (choice.defaults) {
       runtimeOnly.add("default selection");
     }
@@ -73,9 +119,22 @@ export function generate(value: Choice, name: string): TypeOutput {
             runtimeOnly.add("exact object keys");
           }
 
-          const fields = [...atom.fields].sort(([a], [b]) => compare(a, b));
+          const fields = [...(names ?? atom.fields.keys())].sort(compare);
           const parts: string[] = [];
-          for (const [key, field] of fields) {
+          for (const key of fields) {
+            const field = atom.fields.get(key);
+            if (!field) {
+              if (inheritedObjectKeys.has(key)) {
+                continue;
+              }
+
+              const forbidden = `${JSON.stringify(key)}?: never`;
+              outputLength += forbidden.length;
+              consume(choice, depth);
+              parts.push(forbidden);
+              continue;
+            }
+
             const type = render(field.value, depth + 1);
             parts.push(`${JSON.stringify(key)}${field.presence === "optional" ? "?" : ""}: ${type}`);
           }
@@ -105,6 +164,29 @@ export function generate(value: Choice, name: string): TypeOutput {
     return type;
   }
 
-  const declaration = `export type Cue_${name} = ${render(value, 0)};\n`;
-  return { declaration, runtimeOnly: [...runtimeOnly].sort() };
+  const names = new Set<string>();
+  for (const { name, span } of selections) {
+    if (names.has(name)) {
+      fail("unsupported", `Duplicate generated type Cue_${name}`, span);
+    }
+
+    names.add(name);
+  }
+
+  const declarations: string[] = [];
+  for (const { name, span, prepare } of [...selections].sort((a, b) => compare(a.name, b.name))) {
+    const prefix = `export type Cue_${name} = `;
+    outputLength += prefix.length + 2;
+    if (outputLength > limits.source) {
+      fail("limit", "Type generation output limit exceeded", span);
+    }
+
+    const type = render(prepare(), 0);
+    if (outputLength > limits.source) {
+      fail("limit", "Type generation output limit exceeded", span);
+    }
+
+    declarations.push(`${prefix}${type};\n`);
+  }
+  return { declaration: declarations.join(""), runtimeOnly: [...runtimeOnly].sort() };
 }
