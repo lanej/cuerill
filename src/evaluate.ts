@@ -1,5 +1,6 @@
 import { CueError, limits, present } from "./ast.js";
 import type { Diagnostic, ErrorCode, Path, Scalar, Span } from "./ast.js";
+import { resolveDeferred } from "./deferred.js";
 import type { Atom, Choice, Limit } from "./value.js";
 
 export type Json = Scalar | Json[] | { [key: string]: Json };
@@ -129,7 +130,12 @@ class Exporter {
 
       for (const [key, field] of left.fields) {
         const other = right.fields.get(key);
-        if (other?.presence !== field.presence || !this.sameChoice(field.value, other.value, [...path, key])) {
+        if (
+          other?.presence !== field.presence ||
+          field.references?.length !== other.references?.length ||
+          !(field.references?.every((ref, index) => ref.name === other.references?.[index]?.name) ?? true) ||
+          !this.sameChoice(field.value, other.value, [...path, key])
+        ) {
           return false;
         }
       }
@@ -195,9 +201,9 @@ export type Evaluation =
   | { readonly ok: true; readonly value: Json }
   | { readonly ok: false; readonly error: Diagnostic };
 
-export function evaluate(value: Choice): Evaluation {
+export function evaluate(value: Choice, deferred = false): Evaluation {
   try {
-    return { ok: true, value: new Exporter().fromChoice(value, []) };
+    return { ok: true, value: new Exporter().fromChoice(deferred ? resolveDeferred(value) : value, []) };
   } catch (error) {
     if (error instanceof CueError) {
       return { ok: false, error: error.diagnostic };
@@ -207,6 +213,6 @@ export function evaluate(value: Choice): Evaluation {
   }
 }
 
-export function exportJson(value: Choice): string {
-  return encode(new Exporter().fromChoice(value, []));
+export function exportJson(value: Choice, deferred = false): string {
+  return encode(new Exporter().fromChoice(deferred ? resolveDeferred(value) : value, []));
 }

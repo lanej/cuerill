@@ -364,3 +364,32 @@ test('local field reference depth and selector length are bounded', () => {
     assert.throws(() => load(source), error => error instanceof CueError && error.diagnostic.code === 'limit');
   }
 });
+
+test('completion resolves deferred sibling fields independently on each call', () => {
+  const schema = load('#Config: {input!: int, output: input, echo: output}');
+  for (const input of [1, 4]) {
+    const result = schema.complete('#Config', { input });
+    assert.equal(result.ok, true);
+    assert.equal(result.value.output, input);
+    assert.equal(result.value.echo, input);
+  }
+  const conflict = schema.complete('#Config', { input: 1, output: 2 });
+  assert.equal(conflict.error.code, 'conflict');
+  assert.deepEqual(conflict.error.path, ['output']);
+  assert.throws(() => schema.compile('#Config'), error =>
+    error instanceof CueError && error.diagnostic.code === 'incomplete');
+  assert.throws(() => schema.types('#Config'), CueError);
+
+  const authored = load('#Config: {input: int, output: input} & {input: 3}');
+  assert.equal(authored.compile('#Config').check({ input: 3, output: 3 }), true);
+  assert.equal(authored.compile('#Config').check({ input: 3, output: 4 }), false);
+  assert.match(authored.types('#Config').declaration, /"output": 3/);
+});
+
+test('deferred preparation bounds nested map patterns without a concrete input path', () => {
+  const maps = Array.from({ length: 100 }, (_, i) =>
+    `#Map${i}: {[string]: ${i === 0 ? 'int' : '#Map' + (i - 1)}}`).join('\n');
+  const app = load(maps + '\n#Config: {source: int, copy: source}');
+  assert.throws(() => app.compile('#Map99'), error =>
+    error instanceof CueError && error.diagnostic.code === 'limit' && /deferred reference nesting/.test(error.message));
+});

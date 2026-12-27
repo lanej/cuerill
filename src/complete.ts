@@ -107,10 +107,10 @@ class DataReader {
   }
 }
 
-export function complete(schema: Choice, input: unknown): Evaluation {
+export function complete(schema: Choice, input: unknown, deferred = false): Evaluation {
   try {
     const data = new DataReader().read(input, []);
-    return evaluate(meet(schema, data, new Budget()));
+    return evaluate(meet(schema, data, new Budget()), deferred);
   } catch (error) {
     if (error instanceof CueError) {
       return { ok: false, error: error.diagnostic };

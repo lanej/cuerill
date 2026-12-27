@@ -25,7 +25,9 @@ Completion accepts finite numbers with safe integral values, well-formed strings
 
 ## Local field references
 
-Bare references look for an unquoted field in the nearest enclosing struct, then continue toward the package scope. Forward references are allowed. Static selectors such as `local.options.port`, `local."http-port"`, and `#Defaults.port` can traverse unambiguous regular structs. The selected value must be a concrete scalar in the analyzed schema. A field supplied only later by `complete()` cannot serve as a reference target. Recursive references and unresolved selections fail explicitly.
+Bare references look for an unquoted field in the nearest enclosing struct, then continue toward the package scope. Forward references are allowed. Static selectors such as `local.options.port`, `local."http-port"`, and `#Defaults.port` can traverse unambiguous regular structs. Ordinary lookups require a concrete scalar in the analyzed schema. A direct assignment such as `copy: source` inside a struct can defer a sibling scalar lookup until conjunctions and external data have been combined. A selector such as `copyOf: settings.port` can also defer a lookup from inside `settings`.
+
+For example, `load('#Config: {input!: int, output: input}').complete('#Config', { input: 4 })` produces an object with `input` and `output` both set to `4`. A constraint on the receiving field cannot supply the source. Evaluation and completion report missing or conflicting references. Compiling or generating types requires deferred sources to resolve to concrete scalars without external input. Definition-qualified references still require a concrete source in the original definition. More complex unresolved expressions, disjunctions of structs containing deferred references, and general recursion remain outside this slice.
 
 ```cue
 service: {

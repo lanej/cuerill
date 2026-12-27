@@ -29,9 +29,15 @@ export interface Limit {
   readonly inclusive: boolean;
 }
 
+export interface SiblingReference {
+  readonly name: string;
+  readonly span: Span;
+}
+
 export interface FieldValue {
   readonly presence: Presence;
   readonly value: Choice;
+  readonly references?: readonly SiblingReference[];
 }
 
 export interface Struct extends Located {
@@ -242,7 +248,11 @@ function structMeet(a: Struct, b: Struct, sources: readonly Span[], budget: Budg
       return undefined;
     }
 
-    fields.set(key, { presence, value });
+    const references =
+      left?.references && right?.references
+        ? [...left.references, ...right.references]
+        : (left?.references ?? right?.references);
+    fields.set(key, { presence, value, ...(references ? { references } : {}) });
   }
   let pattern: Choice | undefined;
   if (a.pattern && b.pattern) {

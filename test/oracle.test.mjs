@@ -112,6 +112,15 @@ test('external data completion against official CUE export with a JSON data file
     ['{kind: "a", a: *1 | int} | {kind: "b", b: *2 | int}', {}],
     ['{a: 1} | {a: 1, b?: 2}', { a: 1 }],
     ['{a: 1, b?: 2} | {a: 1, b?: 2}', { a: 1 }],
+    ['{source!: int, alias: source}', { source: 5 }],
+    ['{source!: int, alias: source}', { source: 5, alias: 6 }],
+    ['{source!: int, alias: source}', { alias: 6 }],
+    ['{source: int, alias: source, next: alias}', { source: 5 }],
+    ['{source: *1 | int, alias: source}', { alias: 6 }],
+    ['{source?: int, alias: source}', { source: 6 }],
+    ['{source?: int, alias: source}', {}],
+    ['{nested!: {source!: int, alias: source}}', { nested: { source: 4 } }],
+    ['{items!: [...{source!: int, alias: source}]}', { items: [{ source: 3 }, { source: 4 }] }],
     ['{x: {a: 1, b?: 2}} | {x: {a: 1, b?: 3}}', { x: {} }],
     ['{a: *1 | 2} | {a: 1}', {}],
     ['{a: []} | {a: [...int]}', {}],
@@ -169,9 +178,6 @@ test('local references and static selectors agree with official CUE export', () 
     ['x: {a: 1} & {b: a}', 'reference'],
     ['x: {a: 1}\nx: {b: a}', 'reference'],
     ['x: {inner: {}, b: inner.unknown}', 'reference'],
-    ['x: {a: 1, b: x.unknown}', 'reference'],
-    ['x: {a?: 1, b: a}', 'unsupported'],
-    ['x: {a!: 1, b: a}', 'unsupported'],
     ['x: {a: b, b: a}', 'cycle'],
     ['x: {a: x.a}', 'cycle'],
   ];
@@ -181,13 +187,49 @@ test('local references and static selectors agree with official CUE export', () 
   }
 });
 
-test('references that need further unification remain outside the supported subset', () => {
+test('deferred sibling references agree with official CUE after authored unification', () => {
+  const cases = [
+    'x: {base: int, copy: base} & {base: 7}',
+    'x: {base: int, copy: base, echo: copy} & {base: 7}',
+    'x: {base: int, copy: base} & {copy: 7}',
+    'x: {base: int, copy: base} & {base: 7, copy: 8}',
+    'x: {base: *3 | int, copy: base} & {copy: 7}',
+    'x: {base: *3 | int, copy: base} & {base: 7}',
+    'x: {base?: int, copy: base} & {base: 7}',
+    'x: {base!: int, copy: base} & {base: 7}',
+    'x: {base?: int, copy: base}',
+    'x: {base!: int, copy: base}',
+    'x: {copy: x.base}\nx: {base: 7}',
+    'x: {copy: x.base}',
+    'x: {settings: {copy: settings.port}} & {settings: {port: 7}}',
+    '#Settings: {settings: {port: 7}}\n#Settings: {settings: {copy: settings.port}}\nx: #Settings',
+    'x: {a: x.b} & {b: x.a}',
+    'x: {items: [...{source!: int, copy: source}]}',
+    'x: {nested?: {source!: int, copy: source}}',
+  ];
+  for (const source of cases) {
+    const official = reference(source);
+    const result = load(source).evaluate();
+    assert.equal(result.ok, official.status === 0, source + '\n' + official.stderr + JSON.stringify(result));
+    if (result.ok) assert.deepEqual(JSON.parse(JSON.stringify(result.value)), JSON.parse(official.stdout), source);
+  }
+});
+
+test('deferred references outside a single direct sibling remain unsupported', () => {
   for (const source of [
-    'x: {base: *7 | int, echo: base}',
-    'x: {base: int, echo: base} & {base: 7}',
-    'x: {b: x.a}\nx: {a: 7}',
+    'x: {base: int, nested: {copy: base}} & {base: 7}',
+    'x: {base: int, copy: base & >0} & {base: 7}',
   ]) {
     assert.equal(reference(source).status, 0, source);
     assert.throws(() => load(source), error => error instanceof CueError && error.diagnostic.code === 'unsupported', source);
   }
+});
+
+test('definition-qualified references do not read the narrowed instance', () => {
+  const source = '#Base: {base: int, copy: #Base.base}\n#Higher: #Base & {base: 1}\nx: #Higher';
+  const official = reference(source);
+  assert.notEqual(official.status, 0);
+  assert.match(official.stderr, /copy: incomplete value int/);
+  assert.throws(() => load(source), error =>
+    error instanceof CueError && error.diagnostic.code === 'unsupported');
 });
