@@ -18,7 +18,8 @@ import type { LabelMatcher } from "./label.js";
 import { satisfiesOrder, stringOrder, stringOrderWork } from "./ordering.js";
 import { listLengthRange, satisfiesListLength } from "./list-length.js";
 import { dataStringOrder } from "./string-list-order.js";
-import { arithmeticCallArgument, concreteScalarArguments, isNestedScalarCall, resolveScalarArguments, resolveScalarInvocation, visitScalarCallSources } from "./scalar-call.js";
+import { readJsonText } from "./call-argument.js";
+import { arithmeticCallArgument, concreteScalarArguments, isNestedScalarCall, resolveScalarArgument, resolveScalarArguments, resolveScalarInvocation, visitScalarCallSources } from "./scalar-call.js";
 import type { NestedScalarCall, ScalarArgumentReaders, ScalarCallArgument } from "./scalar-call.js";
 import { runStringValidator } from "./stdlib-strings.js";
 import { regexConstraintsWork, regexWork, testRegex } from "./regex.js";
@@ -29,6 +30,8 @@ import { evaluateExternal } from "./evaluate.js";
 import { changesFieldName, isHiddenFieldKey, memberName } from "./field-name.js";
 import { hasCapturedDefinitions, validateCapturedDefinitions } from "./deferred.js";
 import type { CaptureFrame } from "./deferred.js";
+import { decodeJson, jsonDocumentValue } from "./json-document.js";
+import { validFinal } from "./final-validation.js";
 import { matchesList } from "./list-match.js";
 import {
   acceptsScalar,
@@ -39,6 +42,7 @@ import {
   isBoundReference,
   isComputationReference,
   isNumber,
+  meet,
   recursiveBody,
   stringBoundsWork,
 } from "./value.js";
@@ -623,7 +627,10 @@ function compiledScalarArguments(
   budget: Budget,
 ): ScalarArgumentReaders {
   const readers: ScalarArgumentReaders = {
-    read: (source) => scalarCallValue(read(source)),
+    read: (source, kind) => {
+      const value = read(source);
+      return kind === "jsonText" ? readJsonText(value, source.span) : scalarCallValue(value);
+    },
     arithmetic: (expression, kind) => {
       const result = runArithmetic(
         expression.steps, (source) => scalarArithmeticOperand(read(source)), budget,
@@ -765,6 +772,23 @@ function checkFieldComputation(
       }
 
       return { code: "conflict", message: "List length does not satisfy its CUE bounds" };
+    } else if (reference.operation === "jsonDecode") {
+      const { plan: { argument, stream }, span } = reference;
+      const text = resolveScalarArgument(argument, "jsonText", budget, compiledScalarArguments(read, budget), false);
+      if (typeof text !== "string") return { code: "type", message: "CUE JSON decoding needs a string or UTF-8 bytes" };
+
+      const decoded = decodeJson(text, stream, span, budget, (document) =>
+        jsonDocumentValue(document, budget, level + 1, { required: true, closed: reference.closed === true }),
+      );
+      if (decoded.branches.length > 0) {
+        const data = new DataReader(budget, level + 1, (size) => {
+          fuel.text -= size;
+          return fuel.text >= 0;
+        }).read(actual, []);
+        if (validFinal(meet(decoded, data, budget, level + 1), budget, level + 1)) return undefined;
+      }
+
+      return { code: "conflict", message: "Value does not unify with the decoded CUE JSON" };
     } else if (reference.operation === "scalarCall") {
       const { call, validator, arguments: operands } = reference.plan;
       if (call === undefined) fail("unsupported", "A fixed CUE string constraint must be resolved before compilation", reference.span);
@@ -1575,6 +1599,8 @@ class Compiler {
               else this.registerReferenceScopes(operand);
             } else if (reference.operation === "scalarCall") {
               this.registerScalarCallScopes(reference.plan.arguments, reference.span);
+            } else if (reference.operation === "jsonDecode") {
+              this.registerScalarCallScopes([reference.plan.argument], reference.span);
             } else if (reference.operation === "predicate") {
               mapPredicateOperands(
                 reference.plan,

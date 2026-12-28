@@ -1,4 +1,6 @@
 import { fail, present } from "./ast.js";
+import type { Scalar, Span } from "./ast.js";
+import { CueBytes } from "./bytes.js";
 import type { Atom, OperandReference } from "./value.js";
 
 export function readTextArgument(atom: Atom | undefined): string | undefined {
@@ -15,7 +17,7 @@ export function readIntegerArgument(atom: Atom | undefined): number | undefined 
   return typeof atom.literal === "number" ? atom.literal : undefined;
 }
 
-export type CallArgumentKind = "string" | "int" | "exactInt";
+export type CallArgumentKind = "string" | "int" | "exactInt" | "jsonText";
 
 export const invalidCallArgument = Symbol("invalid CUE call argument kind");
 export const pendingCallArgument = Symbol("incomplete CUE call argument");
@@ -32,6 +34,15 @@ type CallArgumentState =
 
 export type CallArgument = CallArgumentState | OperandReference;
 
+export function readJsonText(value: Scalar | undefined, span: Span): string | undefined {
+  if (!(value instanceof CueBytes)) return typeof value === "string" ? value : undefined;
+
+  const text = value.toText();
+  if (CueBytes.fromText(text).data !== value.data) fail("unsupported", "CUE JSON decoding needs UTF-8 bytes", span);
+
+  return text;
+}
+
 export function readCallArgument(
   kind: CallArgumentKind,
   argument: Atom | undefined,
@@ -39,6 +50,10 @@ export function readCallArgument(
   if (kind === "string") return readTextArgument(argument);
 
   if (kind === "int") return readIntegerArgument(argument);
+
+  if (kind === "jsonText") {
+    return argument?.kind === "scalar" ? readJsonText(argument.literal, present(argument.sources[0])) : undefined;
+  }
 
   if (argument?.kind !== "scalar" || argument.type !== "int") return undefined;
 
@@ -50,6 +65,12 @@ export function classifyCallArgument(kind: CallArgumentKind, argument: Atom): Ca
   if (argument.kind !== "scalar") return invalidCallArgument;
 
   if (argument.literal === undefined) {
+    if (kind === "jsonText") {
+      return argument.type === "any" || argument.type === "string" || argument.type === "bytes"
+        ? pendingCallArgument
+        : invalidCallArgument;
+    }
+
     const type = kind === "exactInt" ? "int" : kind;
 
     return argument.type === "any" || argument.type === type || (type === "int" && argument.type === "number")

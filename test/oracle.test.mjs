@@ -13136,3 +13136,188 @@ test('JSON Final defers an unrenderable value after an incomplete interpolation 
     }
   }
 });
+
+test('live JSON decoding agrees in authored evaluation, completion and compiled validation', () => {
+  const cases = [
+    ['', 'raw!:string,decoded:json.Unmarshal(raw)', [
+      {raw: '{"retries":3,"options":{"enabled":true}}'},
+      {raw: '{"a":1}', decoded: {}},
+      {raw: '{"a":1}', decoded: {a: 1, extra: true}},
+      {raw: '{"a":{"x":1}}', decoded: {a: {x: 1, y: 2}}},
+      {raw: '{"a":1}', decoded: {a: 2}},
+      {raw: '[1,2]', decoded: [1, 2, 3]},
+      {raw: 'null'}, {raw: 'true'}, {raw: '0.25'}, {raw: '"text"'},
+      {raw: '{"a":1,"a":2}'}, {raw: '{"a":1,"a":1}'}, {raw: '{"a":1.0,"a":1}'},
+      {raw: '{"e\\u0301":1,"é":2}'}, {raw: '{"e\\u0301":1,"é":1}'},
+      {raw: '{"a":'}, {raw: '1 2'}, {},
+    ]],
+    ['#Payload:{retries!:int,mode?:"safe" | "fast"}\n', 'raw!:string,decoded:json.Unmarshal(raw) & #Payload', [
+      {raw: '{"retries":3}'}, {raw: '{"mode":"safe"}', decoded: {retries: 3}},
+      {raw: '{"retries":"3"}'}, {raw: '{"retries":3,"mode":"invalid"}'},
+      {raw: '{"retries":3,"extra":true}'}, {raw: '{"retries":3}', decoded: {mode: 'fast'}},
+    ]],
+    ['', 'key!:string, source!:{[string]:string}, node:{let Value=json.Unmarshal(source[key]),decoded:Value}', [
+      {key: 'p', source: {p: '{"active":true}'}},
+      {key: 'p', source: {p: 'broken'}},
+      {key: 'p', source: {q: '{"active":true}'}},
+    ]],
+    ['', 'raw: *" 3 "|string,decoded:json.UnmarshalStream(strings.TrimSpace(raw))', [
+      {}, {raw: '1\n{"v":[2,false]}\nnull'}, {raw: ' '}, {raw: '[1]\ninvalid'},
+      {raw: '1\n2', decoded: [1, 2]}, {raw: '1\n2', decoded: [1, 2, 3]},
+    ]],
+    ['', 'raw!:string,decoded:json.UnmarshalStream(raw) & [...int]', [
+      {raw: '1\n2'}, {raw: '1\ntrue'}, {raw: ''}, {raw: '1\n2', decoded: [1, 3]},
+    ]],
+  ];
+  for (const [definitions, fields, inputs] of cases) {
+    const schema = 'import ("encoding/json"' + (fields.includes('strings.') ? '\n"strings"' : '') + ')\n' +
+      definitions + '#Rule:{' + fields + '}';
+    const model = load(schema);
+    const compiled = model.compile('#Rule');
+    assert.ok(model.types('#Rule').runtimeOnly.includes('decoded JSON unification'));
+    assert.throws(() => model.jsonSchema('#Rule'), error => error.diagnostic?.code === 'unsupported');
+    for (const input of inputs) {
+      const source = schema + '\nx:#Rule & ' + JSON.stringify(input);
+      const official = reference(source, ['export', '-e', 'x', '-']);
+      const valid = official.status === 0;
+      const evaluated = load(source).evaluate('x');
+      const completed = model.complete('#Rule', input);
+      assert.equal(evaluated.ok, valid, source + '\n' + JSON.stringify(evaluated) + '\n' + official.stderr);
+      assert.equal(completed.ok, valid, source + '\n' + JSON.stringify(completed) + '\n' + official.stderr);
+      const concrete = valid ? JSON.parse(official.stdout) : input;
+      if (valid) {
+        assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), concrete, source);
+        assert.deepEqual(JSON.parse(JSON.stringify(evaluated.value)), concrete, source);
+      }
+      assert.equal(compiled.check(concrete), valid, source + '\n' + JSON.stringify(compiled.validate(concrete)));
+      assert.equal(compiled.validate(concrete).ok, valid, source);
+    }
+  }
+});
+
+test('live JSON decoding preserves authored precision and defers incomplete inputs in JSON Final', () => {
+  const schema = 'import "encoding/json"\n#Rule:{raw!:string,decoded:json.Unmarshal(raw)}';
+  for (const data of ['9223372036854775807', '0.3333333333333333333333333333333333']) {
+    const source = schema + '\nx:#Rule & {raw:' + JSON.stringify(data) + '}';
+    const official = reference(source, ['export', '-e', 'x.decoded', '-']);
+    assert.equal(official.status, 0, source + '\n' + official.stderr);
+    assert.equal(load(source).exportJson('x'), '{"decoded":' + official.stdout.trim() + ',"raw":' + JSON.stringify(data) + '}', source);
+  }
+
+  for (const fn of ['Unmarshal', 'UnmarshalStream']) {
+    for (const named of [true, false]) {
+      const rule = '{raw:string,decoded:json.' + fn + '(raw)}';
+      const schema = 'import "encoding/json"\n' + (named ? '#Rule:' + rule + '\n' : '');
+      for (const input of [
+        '{}', '{"decoded":3}', '{"raw":"wrong"}',
+        '{"raw":"1","decoded":1.0}', '{"raw":"1.0","decoded":1.0}',
+        JSON.stringify({raw: '{"a":1}', decoded: {b: 2}}),
+        JSON.stringify({raw: '{"a":1}', decoded: {}}),
+        '{"raw":"9223372036854775807","decoded":9223372036854775807}',
+      ]) {
+        const source = schema + 'x:json.Validate(' + JSON.stringify(input) + ',' + (named ? '#Rule' : rule) + ')';
+        const official = reference(source, ['export', '-e', 'x', '-']);
+        const actual = load(source).evaluate('x');
+        assert.equal(actual.ok, official.status === 0, source + '\n' + JSON.stringify(actual) + '\n' + official.stderr);
+      }
+    }
+  }
+});
+
+test('live JSON decoding rejects shared recursive closure it cannot model', () => {
+  const cases = [
+    ['raw!:string,out:json.Unmarshal(raw) & {port!:int}', {raw: '{"port":1,"extra":2}'}],
+    ['raw!:string,out:json.Unmarshal(raw),out:{port!:int}', {raw: '{"port":1,"extra":2}'}],
+    ['raw!:string,out:{port!:int},out:json.Unmarshal(raw)', {raw: '{"port":1,"extra":2}'}],
+    ['a!:string,b!:string,out:json.Unmarshal(a) & json.Unmarshal(b)', {a: '{"a":1}', b: '{"b":2}'}],
+  ];
+  for (const [fields, data] of cases) {
+    const schema = 'import "encoding/json"\n#Rule:{' + fields + '}';
+    const source = schema + '\nx:#Rule & ' + JSON.stringify(data);
+    const official = reference(source, ['export', '-e', 'x', '-']);
+    assert.equal(official.status, 0, source + '\n' + official.stderr);
+    try {
+      assert.equal(load(source).evaluate('x').error?.code, 'unsupported', source);
+    } catch (error) {
+      if (!error.diagnostic) throw error;
+
+      assert.equal(error.diagnostic.code, 'unsupported', source);
+    }
+  }
+});
+
+test('live JSON decoding checks complete output, preserves source paths, and bounds work', () => {
+  const schema = 'import "encoding/json"\n#Rule:{raw!:string,decoded:json.Unmarshal(raw)}';
+  const model = load(schema);
+  const compiled = model.compile('#Rule');
+  const raw = '{"nested":{"a":1}}';
+  assert.equal(model.complete('#Rule', {raw, decoded: {nested: {}}}).ok, true);
+  assert.equal(compiled.check({raw, decoded: {nested: {}}}), false);
+  const incorrect = compiled.validate({raw, decoded: {nested: {a: 2}}});
+  assert.equal(incorrect.error.code, 'conflict');
+  assert.deepEqual(incorrect.error.path, ['decoded']);
+  assert.ok(incorrect.error.sources.some(span => schema.slice(span.start, span.end) === 'json.Unmarshal(raw)'));
+
+  const large = '[' + '0,'.repeat(65000) + '0]';
+  assert.equal(compiled.check({raw: large, decoded: []}), false);
+  assert.equal(compiled.validate({raw: large, decoded: []}).error.code, 'limit');
+  assert.equal(model.complete('#Rule', {raw: large}).error.code, 'limit');
+});
+
+test('live JSON decoding preserves named preflight and reports pending closure boundaries', () => {
+  for (const [fields, input] of [
+    ['raw:*"{}"|string,out:json.Unmarshal(raw),selected:out.x', {raw: '{"x":1}', out: {}, selected: 1}],
+    ['raw:*"[]"|string,out:json.Unmarshal(raw),selected:out[0]', {raw: '[1]', selected: 1}],
+    ['raw:*" "|string,out:json.UnmarshalStream(raw),selected:out[0]', {raw: '1', selected: 1}],
+  ]) {
+    for (const named of [false, true]) {
+      const rule = '{' + fields + '}';
+      const source = 'import "encoding/json"\n' + (named ? '#Rule:' + rule + '\n' : '') +
+        'x:json.Validate(' + JSON.stringify(JSON.stringify(input)) + ',' + (named ? '#Rule' : rule) + ')';
+      const official = reference(source, ['export', '-e', 'x', '-']);
+      assert.equal(load(source).evaluate('x').ok, official.status === 0, source + '\n' + official.stderr);
+    }
+  }
+
+  const schema = 'import "encoding/json"\n#Shape:{x?:int}\n';
+  const cases = [
+    ['#Rule:{raw:string,out:json.Unmarshal(raw)}\n', '#Rule', {out: [{x: 1}]}, false],
+    ['#Rule:{raw:string,out:json.UnmarshalStream(raw)}\n', '#Rule', {out: {x: {y: 1}}}, false],
+    ['#Rule:{raw:string,out:json.Unmarshal(raw)}\n', '#Rule', {out: [[1]]}, false],
+    ['#Rule:{raw:string,out:json.Unmarshal(raw)}\n', '#Rule', {out: {x: [1]}}, false],
+    ['#Rule:{raw:string,out:json.Unmarshal(raw) & #Shape}\n', '#Rule', {out: {extra: 1}}, true],
+    ['', '{raw:string,out:json.Unmarshal(raw) & #Shape}', {out: {extra: 1}}, true],
+  ];
+  for (const [definition, rule, input, valid] of cases) {
+    const source = schema + definition + 'x:json.Validate(' + JSON.stringify(JSON.stringify(input)) + ',' + rule + ')';
+    assert.equal(reference(source, ['export', '-e', 'x', '-']).status === 0, valid, source);
+    assert.throws(() => load(source).evaluate('x'), error => error.diagnostic?.code === 'unsupported', source);
+  }
+
+  const selector = 'import "encoding/json"\n#Rule:{raw!:string,out:json.Unmarshal(raw),selected:out.x}';
+  const data = {raw: '{"x":1}'};
+  const source = selector + '\nx:#Rule & ' + JSON.stringify(data);
+  const official = reference(source, ['export', '-e', 'x', '-']);
+  assert.equal(official.status, 0, source + '\n' + official.stderr);
+  const model = load(selector);
+  assert.equal(model.complete('#Rule', data).value.selected, 1);
+  assert.throws(() => model.compile('#Rule'), error => error.diagnostic?.code === 'unsupported');
+});
+
+test('live JSON decoding accepts UTF-8 bytes and rejects malformed encodings explicitly', () => {
+  const schema = 'import "encoding/json"\n#Rule:{raw!:bytes,out:json.Unmarshal(raw)}';
+  const text = '{"name":"café","enabled":true}';
+  const source = schema + '\nx:#Rule & {raw:\'' + text + '\'}';
+  const official = reference(source, ['export', '-e', 'x', '-']);
+  assert.equal(official.status, 0, source + '\n' + official.stderr);
+
+  const model = load(schema);
+  const raw = new TextEncoder().encode(text);
+  const concrete = {...JSON.parse(official.stdout), raw};
+  assert.deepEqual({...load(source).evaluate('x').value.out}, concrete.out);
+  assert.deepEqual({...model.complete('#Rule', {raw}).value.out}, concrete.out);
+  assert.equal(model.compile('#Rule').check(concrete), true);
+  const invalid = new Uint8Array([34, 192, 128, 34]);
+  assert.equal(model.complete('#Rule', {raw: invalid}).error.code, 'unsupported');
+  assert.equal(model.compile('#Rule').validate({raw: invalid,out: 'x'}).error.code, 'unsupported');
+});
