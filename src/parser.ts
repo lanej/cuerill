@@ -9,7 +9,22 @@ interface Token {
 const identifier = /^[A-Za-z][A-Za-z_0-9]*$/;
 const definition = /^#[A-Za-z_][A-Za-z_0-9]*$/;
 const lexeme =
-  /[ \t\r\n]+|\/\/[^\r\n]*|"(?:[^"\\\r\n]|\\.)*"|#[A-Za-z_][A-Za-z_0-9]*|[A-Za-z_][A-Za-z_0-9]*|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|\.\.\.|=~|!~|!=|>=|<=|[{}[\]():,!?&|<>*.]/gy;
+  /[ \t\r\n]+|\/\/[^\r\n]*|"(?:[^"\\\r\n]|\\.)*"|#[A-Za-z_][A-Za-z_0-9]*|[A-Za-z_][A-Za-z_0-9]*|-?(?:\d[\d_]*(?:\.(?!\.)[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?[\d_]+)?|\.\.\.|=~|!~|!=|>=|<=|<-|[{}[\]():,!?&|<>*.]/gy;
+
+const integerLiteral = /^-?(?:0|[1-9](?:_?\d)*)$/;
+const decimalLiteral = /^-?(?:(?!0_)\d(?:_?\d)*(?:\.(?:_?\d(?:_?\d)*)?)?|\.\d(?:_?\d)*)(?:[eE][+-]?_?\d(?:_?\d)*)?$/;
+
+function decimalKey(text: string): string {
+  const parts = text.toLowerCase().split("e");
+  const mantissa = present(parts[0]);
+  const point = mantissa.indexOf(".");
+  const coefficient = mantissa.replace(".", "").replace(/^-?0*/, "");
+  const digits = coefficient.replace(/0+$/, "");
+  const scale =
+    (point < 0 ? 0 : mantissa.length - point - 1) - Number(parts[1] ?? 0) + digits.length - coefficient.length;
+
+  return digits.length === 0 ? "0" : (text.startsWith("-") ? "-" : "") + digits + ":" + String(scale);
+}
 
 function tokenize(source: string, file: string): Token[] {
   const tokens: Token[] = [];
@@ -124,17 +139,34 @@ class Parser {
     return value;
   }
 
-  private integer(token: Token): number {
-    if (!/^-?(0|[1-9]\d*)$/.test(token.text)) {
-      fail("unsupported", "Only decimal integer literals are supported", token.span);
+  private numeric(token: Token): { value: number; decimal: boolean } {
+    if (token.text.length > 512) {
+      fail("limit", "CUE numeric literal exceeds 512 source characters", token.span);
     }
 
-    const value = Number(token.text);
-    if (!Number.isSafeInteger(value)) {
-      fail("unsupported", "Integer literal exceeds the safe JavaScript range", token.span);
+    const decimal = /[.eE]/.test(token.text);
+    if (!(decimal ? decimalLiteral : integerLiteral).test(token.text)) {
+      fail("unsupported", "Expected a base-10 numeric literal", token.span);
     }
 
-    return value === 0 ? 0 : value;
+    const spelling = token.text.replaceAll("_", "");
+    if (decimal) {
+      const exponent = Number(spelling.split(/[eE]/)[1] ?? 0);
+      if (exponent < -2147483648 || exponent > 2147483647) {
+        fail("unsupported", "CUE exponent exceeds the supported range", token.span);
+      }
+    }
+
+    const value = Number(spelling);
+    if (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value))) {
+      fail("unsupported", "Numeric literal exceeds the supported JavaScript range", token.span);
+    }
+
+    if (decimal && decimalKey(spelling) !== decimalKey(String(value))) {
+      fail("unsupported", "CUE decimal cannot round-trip through a JavaScript number", token.span);
+    }
+
+    return { value: value === 0 ? 0 : value, decimal };
   }
 
   file(): CueFile {
@@ -211,7 +243,7 @@ class Parser {
       fail("unsupported", `Unsupported declaration ${text}`, span);
     }
 
-    if (!quoted && ["int", "number", "string", "bool"].includes(text)) {
+    if (!quoted && ["int", "float", "number", "string", "bool"].includes(text)) {
       fail("unsupported", "Shadowing a predeclared CUE type is unsupported", span);
     }
 
@@ -307,6 +339,7 @@ class Parser {
         return { kind: "default", value, span: this.span(span) };
       }
       case "int":
+      case "float":
       case "number":
       case "string":
       case "bool":
@@ -325,7 +358,7 @@ class Parser {
       case "<=":
       case ">":
       case ">=": {
-        const value = this.integer(this.take());
+        const { value } = this.numeric(this.take());
         return { kind: "bound", op: text satisfies Bound, value, span: this.span(span) };
       }
       default:
@@ -337,8 +370,10 @@ class Parser {
           return { kind: "literal", value: this.string(token), span };
         }
 
-        if (/^-?\d/.test(text)) {
-          return { kind: "literal", value: this.integer(token), span };
+        if (/^-?(?:\d|\.\d)/.test(text)) {
+          const { value, decimal } = this.numeric(token);
+
+          return { kind: "literal", value, span, ...(decimal ? { decimal: true } : {}) };
         }
 
         fail("unsupported", `Unsupported CUE expression ${text}`, span);

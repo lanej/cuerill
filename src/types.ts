@@ -142,6 +142,10 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
     const types = choice.branches.map((atom) => {
       switch (atom.kind) {
         case "scalar":
+          if (atom.type === "float") {
+            runtimeOnly.add("CUE float kind");
+          }
+
           if ("literal" in atom) {
             return JSON.stringify(atom.literal);
           }
@@ -158,7 +162,7 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
             runtimeOnly.add("integer and safe range");
           }
 
-          if (atom.type === "int" || atom.type === "number") {
+          if (atom.type === "int" || atom.type === "float" || atom.type === "number") {
             return "number";
           }
 

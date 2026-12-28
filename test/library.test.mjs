@@ -84,7 +84,7 @@ test('conflicts, required fields, and incompleteness are distinct', () => {
 
 test('numeric boundaries never truncate a CUE integer literal', () => {
   assert.equal(load('x: 9007199254740991').exportJson(), '{"x":9007199254740991}');
-  for (const literal of ['9007199254740992', '0.00000000000000000000001', '1e-400', '010']) {
+  for (const literal of ['9007199254740992', '1e-400', '010']) {
     assert.throws(() => load('x: ' + literal), { name: 'CueError' });
   }
   const { check } = load('#N: int').compile('#N');
@@ -485,4 +485,62 @@ test('deferred preparation bounds nested map patterns without a concrete input p
   const app = load(maps + '\n#Config: {source: int, copy: source}');
   assert.throws(() => app.compile('#Map99'), error =>
     error instanceof CueError && error.diagnostic.code === 'limit' && /deferred reference nesting/.test(error.message));
+});
+
+test('decimal syntax retains float kind, even when its JS value is integral', () => {
+  const ast = parse('x: 1.0\ny: >=.25');
+  assert.equal(ast.declarations[0].value.decimal, true);
+  assert.equal(ast.declarations[0].value.value, 1);
+  assert.equal(ast.declarations[1].value.value, 0.25);
+
+  const app = load('#D: {rate!: float & >=.25, fixed: 1.0}');
+  const types = app.types('#D');
+  assert.match(types.declaration, /"rate": number/);
+  assert.match(types.declaration, /"fixed": 1/);
+  assert.deepEqual(types.runtimeOnly, ['CUE float kind', 'exact object keys', 'numeric bounds']);
+});
+
+test('JSON Schema export matches compiled validation on decoded JSON', async () => {
+  const { default: Ajv2020 } = await import('ajv/dist/2020.js');
+  const schema = load(`
+#Record: { kind!: "item", name!: string & =~"^[a-z]+$", n!: int & >.5, rate?: float & <=0.9, pair!: [string, int], entries!: [...int], forbidden?: (string & int) } | {kind!: "map", data!: {[string]: number}}
+#Any: _
+open: { x!: int }
+#Default: *"auto" | string
+#Pattern: string & =~"[^\\\\x{20}]" & =~"^[a-z]+$"
+#Float: float & >=0.1
+#Empty: []
+`);
+  const ajv = new Ajv2020({ strict: false, ownProperties: true });
+  for (const [name, cases] of [
+    ['#Record', [
+      {kind:'item', name:'abc', n:1, pair:['a',1], entries:[]},
+      {kind:'item', name:'abc', n:1, rate:0.9, pair:['a',1], entries:[2]},
+      {kind:'item', name:'abc', n:0, pair:['a',1], entries:[]},
+      {kind:'item', name:'abc', n:1, pair:['a'], entries:[]},
+      {kind:'item', name:'abc', n:1, pair:['a',1,2], entries:[]},
+      {kind:'item', name:'abc', n:1, pair:['a',1], entries:[], forbidden:1},
+      {kind:'item', name:'ABC', n:1, pair:['a',1], entries:[]},
+      {kind:'item', name:'abc', n:1, rate:1, pair:['a',1], entries:[]},
+      {kind:'item', name:'abc', n:1, pair:['a',1], entries:[], extra:true},
+      {kind:'map', data:{a:0.25,b:1}},
+      {kind:'map', data:{a:'bad'}},
+      {kind:'map', data:{a:1e20}},
+      {kind:'map'},
+    ]],
+    ['#Any', [null, [], { nested: [true, 0.4] }, { nested: [1e20] }, '\\ud800', '😀']],
+    ['open', [{x:1, extra:0.5}, {x:1, extra:1e20}, {}, {x:1.5}]],
+    ['#Default', ['auto', 'manual', 1]],
+    ['#Pattern', ['abc', 'abc\\n', 'a b', 'A', '😀', '\\ud800']],
+    ['#Float', [0.1, 0.9, 1, 0.01, 1e20]],
+    ['#Empty', [[], [1], {}]],
+  ]) {
+    const first = schema.jsonSchema(name);
+    assert.equal(JSON.stringify(first), JSON.stringify(schema.jsonSchema(name)));
+    const check = schema.compile(name).check;
+    const validate = ajv.compile(first);
+    for (const value of cases) {
+      assert.equal(validate(value), check(value), `${name}: ${JSON.stringify(value)}`);
+    }
+  }
 });
