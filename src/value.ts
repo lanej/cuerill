@@ -361,35 +361,43 @@ function needsConditionalDefaultProof(domain: Choice): boolean {
   );
 }
 
-function activateConditionalGuards(atom: Atom, budget: Budget): Atom | undefined {
+export function conditionalGuardDefault({ domain, regular }: ConditionalGuard, budget: Budget): Constraint | undefined {
+  const span = present(domain.sources[0]);
+  budget.consume(span);
+  if (!regular) return undefined;
+
+  if (needsConditionalDefaultProof(domain)) {
+    fail("unsupported", "Competing CUE conditional guard defaults need branch-local evaluation", span);
+  }
+
+  const candidates = operandBranches(domain);
+  if (candidates === domain.branches) return undefined;
+
+  budget.consume(span, candidates.length);
+  const preferred = candidates[0];
+
+  return preferred?.kind === "scalar" &&
+    "literal" in preferred &&
+    candidates.every((candidate) => sameLiteral(candidate, preferred))
+    ? preferred
+    : undefined;
+}
+
+export function activateConditionalGuards(
+  atom: Atom,
+  budget: Budget,
+  guardValue: "selected" | "domain" = "selected",
+): Atom | undefined {
   if (atom.kind !== "struct" || atom.conditionalGuards === undefined) return atom;
 
   const { conditionalGuards, ...resolved } = atom;
   let fields: Map<string, FieldValue> | undefined;
   let pending: Map<string, ConditionalGuard> | undefined;
   for (const [name, guard] of conditionalGuards) {
-    const { domain, regular } = guard;
-    const span = present(domain.sources[0]);
-    budget.consume(span);
-    if (!regular) continue;
+    const preferred = conditionalGuardDefault(guard, budget);
+    if (preferred === undefined) continue;
 
-    if (needsConditionalDefaultProof(domain)) {
-      fail("unsupported", "Competing CUE conditional guard defaults need branch-local evaluation", span);
-    }
-
-    const candidates = operandBranches(domain);
-    if (candidates === domain.branches) continue;
-
-    budget.consume(span, candidates.length);
-    const preferred = candidates[0];
-    if (
-      preferred?.kind !== "scalar" ||
-      !("literal" in preferred) ||
-      candidates.some((candidate) => !sameLiteral(candidate, preferred))
-    ) {
-      continue;
-    }
-
+    const span = present(guard.domain.sources[0]);
     const field = atom.fields.get(name);
     if (field === undefined || !field.value.branches.some((branch) => sameLiteral(branch, preferred))) return undefined;
 
@@ -399,7 +407,9 @@ function activateConditionalGuards(atom: Atom, budget: Budget): Atom | undefined
       pending = new Map(conditionalGuards);
     }
 
-    fields.set(name, { ...field, presence: "regular", defaultedGuard: true });
+    fields.set(name, guardValue === "domain"
+      ? { ...field, presence: "regular", value: guard.domain }
+      : { ...field, presence: "regular", defaultedGuard: true });
     present(pending).delete(name);
   }
 
