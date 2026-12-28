@@ -1,3 +1,5 @@
+import { literalInterpolation, renderInterpolation } from "./interpolation.js";
+import type { InterpolationPart } from "./interpolation.js";
 import { checkLabelBinding } from "./label-binding.js";
 import { negate } from "./arithmetic.js";
 import { applyArithmetic, arithmeticOperand, arithmeticResult, runArithmetic } from "./arithmetic-plan.js";
@@ -783,31 +785,180 @@ class Analyzer {
     const previous = this.staticLengthArguments;
     this.staticLengthArguments = undefined;
     try {
-      const expr = declaration.value;
-      if (scope.parent !== undefined && (expr.kind === "and" || expr.kind === "bound")) {
-        const operand = (value: Expr) =>
-          this.fieldBound(value, scope, references) ??
-          this.fieldArithmetic(value, scope, references) ??
-          this.fieldPredicate(value, scope, references) ??
-          this.fieldLength(value, scope, references) ??
-          this.fieldAlias(value, scope, references) ??
-          this.expr(value, scope.closed, scope, owner);
-        if (expr.kind === "bound") return operand(expr);
-
-        this.budget.consume(expr.span);
-        return this.conjunction(expr.values, operand);
-      }
-
-      return (
-        this.fieldArithmetic(expr, scope, references) ??
-        this.fieldPredicate(expr, scope, references) ??
-        this.fieldLength(expr, scope, references) ??
-        this.fieldAlias(expr, scope, references, declaration.presence === "regular") ??
-        this.expr(expr, scope.closed, scope, owner)
-      );
+      const value = this.lowerFieldConstraint(declaration, scope, owner, references);
+      return this.markDerivedNumberSpelling(value, declaration.value, scope);
     } finally {
       this.staticLengthArguments = previous;
     }
+  }
+
+  private lowerFieldConstraint(
+    declaration: FieldDecl,
+    scope: Scope,
+    owner: Binding,
+    references: FieldReference[],
+  ): Choice {
+    const expr = declaration.value;
+    if (scope.parent !== undefined && (expr.kind === "and" || expr.kind === "bound")) {
+      const operand = (value: Expr) =>
+        this.fieldBound(value, scope, references) ??
+        this.fieldArithmetic(value, scope, references) ??
+        this.fieldPredicate(value, scope, references) ??
+        this.fieldInterpolation(value, scope, references) ??
+        this.fieldLength(value, scope, references) ??
+        this.fieldAlias(value, scope, references) ??
+        this.expr(value, scope.closed, scope, owner);
+      if (expr.kind === "bound") return operand(expr);
+
+      this.budget.consume(expr.span);
+      return this.conjunction(expr.values, operand);
+    }
+
+    return (
+      this.fieldArithmetic(expr, scope, references) ??
+      this.fieldPredicate(expr, scope, references) ??
+      this.fieldInterpolation(expr, scope, references) ??
+      this.fieldLength(expr, scope, references) ??
+      this.fieldAlias(expr, scope, references, declaration.presence === "regular") ??
+      this.expr(expr, scope.closed, scope, owner)
+    );
+  }
+
+  private markDerivedNumberSpelling(value: Choice, expr: Expr, scope: Scope): Choice {
+    const hasSpelling = (atom: Atom): atom is Constraint =>
+      atom.kind === "scalar" && atom.type === "float" && typeof atom.numberText === "string";
+    if (!value.branches.some(hasSpelling)) return value;
+
+    const dependency = { local: false };
+    checkNames(
+      expr,
+      (name, span) => {
+        const origin = this.findLexicalScope(scope, name, span);
+        if (origin && origin !== this.root && origin !== this.importScope && !name.startsWith("#")) {
+          dependency.local = true;
+        }
+
+        return true;
+      },
+      this.budget,
+      true,
+    );
+    if (!dependency.local) return value;
+
+    const mapped = new Map<Atom, Atom>();
+    const replace = (atom: Atom): Atom => {
+      if (!hasSpelling(atom) || atom.derivedNumberSpelling === true) return atom;
+
+      let replacement = mapped.get(atom);
+      if (!replacement) {
+        replacement = { ...atom, derivedNumberSpelling: true };
+        mapped.set(atom, replacement);
+      }
+
+      return replacement;
+    };
+
+    return {
+      ...value,
+      branches: value.branches.map(replace),
+      ...(value.defaults ? { defaults: value.defaults.map(replace) } : {}),
+      ...(value.lastMarked ? { lastMarked: value.lastMarked.map(replace) } : {}),
+      ...(value.pendingListDefaults ? { pendingListDefaults: value.pendingListDefaults.map(replace) } : {}),
+    };
+  }
+
+  private fieldInterpolation(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
+    if (expr.kind !== "interpolation" || scope.parent === undefined) return undefined;
+
+    const sources = new Map<Expr, OperandReference>();
+    const authored = new Map<OperandReference, string>();
+    const resolved = new Map<Expr, Choice>();
+    const derivedSpelling: Span[] = [];
+    for (const part of expr.parts) {
+      if (typeof part === "string" || (part.kind !== "reference" && part.kind !== "builtin")) continue;
+
+      const source = this.deferredOperand(part, scope, {
+        resolved: (value) => {
+          resolved.set(part, value);
+        },
+        preserveSpelling: (binding, text) => {
+          authored.set(binding, text);
+        },
+        derivedSpelling: () => derivedSpelling.push(part.span),
+      });
+      if (source !== undefined) sources.set(part, source);
+    }
+
+    if (sources.size === 0) return this.interpolate(expr, scope, resolved);
+
+    const unstable = derivedSpelling[0];
+    if (unstable) {
+      fail(
+        "unsupported",
+        "Deferred CUE interpolation cannot track numeric spelling through an eager expression",
+        unstable,
+      );
+    }
+
+    this.budget.consume(expr.span, expr.parts.length);
+    const plan = expr.parts.map((part): InterpolationPart => {
+      if (typeof part === "string") return part;
+
+      const source = sources.get(part);
+      if (source !== undefined) {
+        if (source.scope !== undefined) this.referencedScopes.add(source.scope);
+
+        return source;
+      }
+
+      if (
+        part.kind === "reference" &&
+        part.selectors?.some(
+          (selector) => !("name" in selector) && (!("index" in selector) || selector.index.kind !== "literal"),
+        ) === true
+      ) {
+        fail("unsupported", "A deferred CUE interpolation needs a static selector path", part.span);
+      }
+
+      const fixedLength = part.kind === "builtin" && part.name === "len" && !this.builtinShadowed(part, scope);
+      if (part.kind !== "literal" && part.kind !== "reference" && !fixedLength) {
+        checkNames(
+          part,
+          (name, span) => {
+            const origin = this.findLexicalScope(scope, name, span);
+            if (origin && origin !== this.root && origin !== this.importScope && !name.startsWith("#")) {
+              fail("unsupported", "A deferred CUE interpolation needs a direct local operand", span);
+            }
+
+            return origin !== undefined;
+          },
+          this.budget,
+        );
+      }
+
+      return literalInterpolation(
+        this.literalOperand(part, scope, "interpolation operand", resolved.get(part)),
+        part.span,
+      );
+    });
+
+    const authoredText =
+      authored.size === sources.size
+        ? renderInterpolation(
+            plan,
+            (part) => (typeof part === "object" ? authored.get(part) : part),
+            expr.span,
+            this.budget,
+          )
+        : undefined;
+    this.deferred = true;
+    references.push({
+      operation: "interpolation",
+      span: expr.span,
+      plan,
+      ...(authoredText === undefined ? {} : { authored: { text: authoredText, used: false } }),
+    });
+    return choice({ kind: "scalar", type: "string", sources: [expr.span] });
   }
 
   private lengthSource(expr: Expr, scope: Scope): LengthReference | undefined {
@@ -902,7 +1053,15 @@ class Analyzer {
     return value;
   }
 
-  private deferredOperand(expr: Expr, scope: Scope): OperandReference | undefined {
+  private deferredOperand(
+    expr: Expr,
+    scope: Scope,
+    interpolation?: {
+      readonly resolved: (value: Choice) => void;
+      readonly preserveSpelling: (source: OperandReference, text: string) => void;
+      readonly derivedSpelling: () => void;
+    },
+  ): OperandReference | undefined {
     if (expr.kind === "builtin") {
       const source = this.lengthSource(expr, scope);
       const argument = expr.arguments[0];
@@ -933,13 +1092,29 @@ class Analyzer {
     if (expr.kind !== "reference") return undefined;
 
     const direct = expr.selectors === undefined && scope.names.has(expr.name);
-    const source = direct ? { name: expr.name, span: expr.span } : this.scopedReference(expr, scope, false);
+    const source: AliasReference | undefined = direct
+      ? { name: expr.name, span: expr.span }
+      : this.scopedReference(expr, scope, false);
     if (source === undefined) return undefined;
 
     const placeholder = choice({ kind: "scalar", type: "any", sources: [expr.span] });
     const selected = this.reference(expr, scope, false, { presence: "regular", value: placeholder });
 
-    return selected === placeholder ? source : undefined;
+    if (selected === placeholder) return source;
+
+    const atom = selected.branches[0];
+    if (interpolation && atom?.kind === "scalar" && atom.type === "float" && typeof atom.numberText === "string") {
+      const indexed = source.selectors?.some((key) => typeof key === "number") === true;
+      if (atom.derivedNumberSpelling !== true && !indexed) {
+        interpolation.preserveSpelling(source, atom.numberText);
+        return source;
+      }
+
+      interpolation.derivedSpelling();
+    }
+
+    interpolation?.resolved(selected);
+    return undefined;
   }
 
   private fieldPredicate(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
@@ -1291,8 +1466,9 @@ class Analyzer {
     expr: Expr,
     scope: Scope,
     role: "index" | "arithmetic operand" | "bound" | "interpolation operand" | "regex operand" | "comprehension guard",
+    resolved?: Choice,
   ): Constraint | undefined {
-    const value = this.operandValue(expr, scope);
+    const value = resolved ?? this.operandValue(expr, scope);
     const candidates = this.presentOperands(value, expr.span);
     for (const candidate of candidates) {
       const size = candidate.kind === "scalar" && typeof candidate.literal === "string" ? candidate.literal.length : 0;
@@ -1990,6 +2166,11 @@ class Analyzer {
 
     if (late && field === late) return late.value;
 
+    if (late === undefined && field.references !== undefined && field.presence === "regular") {
+      const authored = this.authoredInterpolation(field.value, field.references);
+      if (authored !== undefined) return authored;
+    }
+
     if (field.presence === "regular" && field.references === undefined && field.value.branches.length === 0) {
       return field.value;
     }
@@ -2044,6 +2225,30 @@ class Analyzer {
     }
 
     return field.value;
+  }
+
+  private authoredInterpolation(value: Choice, references: readonly FieldReference[]): Choice | undefined {
+    const snapshots = [];
+    for (const reference of references) {
+      this.budget.consume(reference.span);
+      if (reference.operation !== "interpolation" || reference.authored === undefined) return undefined;
+
+      snapshots.push({ span: reference.span, authored: reference.authored });
+    }
+
+    if (snapshots.length === 0) return undefined;
+
+    // Eager authored consumers can use these snapshots, so later completion must preserve them.
+    for (const { span, authored } of snapshots) {
+      authored.used = true;
+      value = meet(
+        value,
+        choice({ kind: "scalar", type: "string", literal: authored.text, sources: [span] }),
+        this.budget,
+      );
+    }
+
+    return value;
   }
 
   private containsStruct(value: Choice, closedOnly: boolean, depth = 0): boolean {
@@ -2832,46 +3037,30 @@ class Analyzer {
     return left;
   }
 
-  private interpolate(expr: Extract<Expr, { kind: "interpolation" }>, scope: Scope): Choice {
+  private interpolate(
+    expr: Extract<Expr, { kind: "interpolation" }>,
+    scope: Scope,
+    resolved?: ReadonlyMap<Expr, Choice>,
+  ): Choice {
     const sources = [expr.span];
-    const parts: string[] = [];
-    let bottom = false;
-    let length = 0;
-    for (const part of expr.parts) {
-      let text: string;
-      if (typeof part === "string") {
-        text = part;
-      } else {
-        const operand = this.literalOperand(part, scope, "interpolation operand");
-        const value = operand?.literal;
-        if (!operand || value === undefined || value === null) {
-          bottom = true;
-          sources.push(part.span);
-          continue;
-        }
+    const literal = renderInterpolation(
+      expr.parts,
+      (part) => {
+        if (typeof part === "string") return part;
 
-        if (
-          typeof value === "number" &&
-          (operand.numberText === null || (operand.type === "float" && operand.numberText === undefined))
-        ) {
-          fail("unsupported", "CUE interpolation cannot preserve the operand's numeric spelling", part.span);
-        }
+        const operand = this.literalOperand(part, scope, "interpolation operand", resolved?.get(part));
+        const text = literalInterpolation(operand, part.span);
+        if (text === undefined) sources.push(part.span);
 
-        text = typeof value === "number" ? (operand.numberText ?? String(value)) : String(value);
-      }
+        return text;
+      },
+      expr.span,
+      this.budget,
+    );
 
-      this.budget.consume(expr.span, 1 + Math.ceil(text.length / 32));
-      length += text.length;
-      if (length > limits.string) {
-        fail("limit", "CUE interpolation exceeds the string limit", expr.span);
-      }
-
-      parts.push(text);
-    }
-
-    return bottom
+    return literal === undefined
       ? { branches: [], sources }
-      : choice({ kind: "scalar", type: "string", literal: parts.join(""), sources });
+      : choice({ kind: "scalar", type: "string", literal, sources });
   }
 
   private presentOperands(value: Choice, span: Span): readonly Atom[] {

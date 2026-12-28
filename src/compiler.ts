@@ -4,6 +4,7 @@ import { runArithmetic, scalarArithmeticOperand } from "./arithmetic-plan.js";
 import type { ArithmeticStep } from "./arithmetic-plan.js";
 import { CueError, fail, limits, wellFormed, present } from "./ast.js";
 import type { Diagnostic, Path, Scalar } from "./ast.js";
+import { interpolationScalar, renderInterpolation } from "./interpolation.js";
 import { arithmeticSource, scalarSource } from "./comparison.js";
 import { utf8ByteCount } from "./builtins.js";
 import { mapPredicateOperands, runPredicate } from "./predicate.js";
@@ -372,11 +373,19 @@ function checkFieldComputation(
         fail("type", "Invalid source value for CUE arithmetic", source.span);
       }
 
-      return fail("unsupported", "A deferred CUE predicate needs a scalar source", source.span);
+      return fail("unsupported", `A deferred CUE ${operation} needs a scalar source`, source.span);
     };
     if (reference.operation === "predicate") {
       const expected = runPredicate(reference.plan, read, budget);
       if (expected !== undefined && expected === actual) return undefined;
+    } else if (reference.operation === "interpolation") {
+      const expected = renderInterpolation(
+        reference.plan,
+        (part) => (typeof part === "object" ? interpolationScalar(read(part), part.span) : part),
+        reference.span,
+        budget,
+      );
+      if (expected !== undefined && actual === expected) return undefined;
     } else {
       const result = runArithmetic(
         reference.plan,
@@ -871,6 +880,12 @@ class Compiler {
           for (const reference of field.references) {
             if (reference.operation === "arithmetic") {
               this.registerArithmeticScopes(reference.plan);
+            } else if (reference.operation === "interpolation") {
+              for (const part of reference.plan) {
+                if (--this.remaining < 0) fail("limit", "CUE compiler work limit exceeded", reference.span);
+
+                if (typeof part === "object" && part.scope !== undefined) this.liveScopes.add(part.scope);
+              }
             } else if (reference.operation === "predicate") {
               mapPredicateOperands(
                 reference.plan,

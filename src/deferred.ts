@@ -1,3 +1,6 @@
+import { inputSpan } from "./data.js";
+import { interpolationScalar, literalInterpolation, renderInterpolation } from "./interpolation.js";
+import type { InterpolationPart } from "./interpolation.js";
 import { arithmeticSource, scalarSource } from "./comparison.js";
 import type { ComparisonOperand } from "./comparison.js";
 import { exactNumber } from "./arithmetic.js";
@@ -31,6 +34,7 @@ import type {
   DirectReference,
   FieldReference,
   FieldValue,
+  InterpolationReference,
   LengthReference,
   OperandReference,
   Struct,
@@ -421,6 +425,14 @@ class DeferredFields {
           continue;
         }
 
+        if (reference.operation === "interpolation") {
+          const { constraint, pending } = this.interpolation(frame, reference, path);
+          value = meet(value, constraint, this.budget, path.length);
+          if (pending) live.push(pending);
+
+          continue;
+        }
+
         const result = runArithmetic(
           reference.plan,
           (source) => this.arithmeticInput(frame, source, path),
@@ -453,6 +465,105 @@ class DeferredFields {
       value,
       ...(live.length > 0 && value.branches.length > 0 ? { references: live } : {}),
     };
+  }
+
+  private interpolation(
+    frame: StructFrame,
+    reference: InterpolationReference,
+    path: Path,
+  ): { constraint: Choice; pending?: InterpolationReference } {
+    const { span } = reference;
+    const plan = reference.plan.map((part): InterpolationPart => {
+      this.budget.consume(span);
+      return typeof part === "object" ? this.interpolationOperand(frame, part, path) : part;
+    });
+    const sources = [span];
+    if (plan.includes(undefined)) return { constraint: { branches: [], sources } };
+
+    if (plan.some((part) => typeof part === "object")) {
+      return { constraint: choice({ kind: "scalar", type: "string", sources }), pending: { ...reference, plan } };
+    }
+
+    const literal = renderInterpolation(
+      plan,
+      (part) => (typeof part === "string" ? part : undefined),
+      span,
+      this.budget,
+    );
+
+    if (reference.authored?.used === true && reference.authored.text !== literal) {
+      return reject(
+        "unsupported",
+        "Changing a CUE interpolation already read by an authored expression needs reevaluation",
+        path,
+        sources,
+      );
+    }
+
+    return {
+      constraint:
+        literal === undefined
+          ? { branches: [], sources }
+          : choice({ kind: "scalar", type: "string", literal, sources }),
+    };
+  }
+
+  private interpolationOperand(frame: StructFrame, part: OperandReference, path: Path): InterpolationPart {
+    const { span } = part;
+    if (part.operation === "length") {
+      const length = this.lengthOperand(frame, part, path);
+      return length === "live" ? part : interpolationScalar(length, span);
+    }
+
+    const source = this.source(frame, part, path, "interpolation");
+    const indexed = part.selectors?.some((key) => typeof key === "number") === true;
+    const candidates = this.requireConcrete
+      ? source.value.branches
+      : presentOperandBranches(source.value, (units) => {
+          this.budget.consume(span, units);
+        });
+    let fixed: string | undefined;
+    for (const candidate of candidates) {
+      this.budget.consume(span);
+      if (candidate.kind !== "scalar" || candidate.labelKeys !== undefined) {
+        return reject("unsupported", "A deferred CUE interpolation requires scalar operands", path, [span]);
+      }
+
+      const { literal } = candidate;
+      if (literal === undefined) continue;
+
+      if (candidate.derivedNumberSpelling === true || (indexed && candidate.numberText !== undefined)) {
+        return reject(
+          "unsupported",
+          "Deferred CUE interpolation cannot track numeric spelling through an eager expression",
+          path,
+          [span],
+        );
+      }
+
+      const text = literalInterpolation(candidate, span, candidate.sources.includes(inputSpan));
+      if (this.requireConcrete && typeof literal === "number" && text !== interpolationScalar(literal, span)) {
+        return reject("unsupported", "A compiled CUE interpolation needs stable numeric spelling", path, [span]);
+      }
+
+      this.budget.consume(span, Math.ceil((text?.length ?? 0) / 32));
+      fixed = text;
+    }
+
+    if (candidates.length === 0) return undefined;
+
+    if (
+      !source.mayBeAbsent &&
+      candidates.length === 1 &&
+      candidates[0]?.kind === "scalar" &&
+      candidates[0].literal !== undefined
+    ) {
+      return fixed;
+    }
+
+    if (this.requireConcrete) return part;
+
+    return reject("incomplete", "A deferred CUE interpolation needs a concrete scalar operand", path, [span]);
   }
 
   private predicate(
@@ -810,7 +921,7 @@ class DeferredFields {
     frame: StructFrame,
     reference: DirectReference,
     destination: Path,
-    preparePath?: "alias" | "arithmetic" | "length" | "predicate",
+    preparePath?: "alias" | "arithmetic" | "interpolation" | "length" | "predicate",
   ): Source {
     const { scope, span, name } = reference;
     let owner = frame;
@@ -829,8 +940,7 @@ class DeferredFields {
       owner = parent;
     }
 
-    const prepareSelector =
-      this.requireConcrete && (preparePath === "alias" || preparePath === "length" || preparePath === "predicate");
+    const prepareSelector = this.requireConcrete && preparePath !== undefined && preparePath !== "arithmetic";
     const acceptShape = this.requireConcrete && (preparePath !== undefined || isBoundReference(reference));
     const acceptRequired = this.requireConcrete && (scope !== undefined || reference.operation === "length");
     const available = (field: FieldValue | undefined): field is FieldValue =>

@@ -1577,7 +1577,6 @@ test('interpolation rejects invalid syntax, unresolved operands, and unsupported
     [String.raw`x: "\(1 | 2)"`, 'unsupported'],
     [String.raw`x: "\(1.00 | 1.0)"`, 'unsupported'],
     [String.raw`x: "\((1.00 & 1.0) + 1)"`, 'unsupported'],
-    [String.raw`#S: {n: int, id: "node-\(n)"}` + '\nx: #S & {n: 1}', 'unsupported'],
     [String.raw`x: {["key-\(1)"]: int, "key-1": 1}`, 'unsupported'],
     [String.raw`x: ({"key-1": true})."key-\(1)"`, 'unsupported'],
   ];
@@ -5935,5 +5934,179 @@ test('invalid repetition counts still eliminate disjunction branches', () => {
     const value = load(source).evaluate('x');
     assert.equal(value.ok, true);
     assert.equal(value.value, JSON.parse(official.stdout));
+  }
+});
+
+test('deferred interpolation agrees with CUE on lexical sources, completion, and validation', () => {
+  const cases = [
+    [String.raw`{host!: string, port!: int, url: "http://\(host):\(port)"}`, [
+      {host:'localhost',port:8080}, {host:'localhost',port:8080,url:'http://localhost:8080'},
+      {host:'localhost',port:8080,url:'http://localhost:80'},
+    ]],
+    [String.raw`{count!: number, enabled!: bool, label: "\(count):\(enabled)"}`, [
+      {count:1.25,enabled:true}, {count:-1e-7,enabled:false,label:'-1E-7:false'},
+      {count:-1e-7,enabled:false,label:'-1e-7:false'}, {count:0,enabled:false,label:'0:false'},
+    ]],
+    [String.raw`{value: *"auto" | string, label: "mode=\(value)"}`, [
+      {}, {value:'test'}, {value:'auto',label:'mode=auto'}, {value:'test',label:'mode=auto'},
+    ]],
+    [String.raw`{value?: "fixed", display?: #"value=\#(value)"#}`, [
+      {}, {display:'value=fixed'}, {value:'fixed'}, {value:'fixed',display:'value=fixed'},
+      {value:'fixed',display:'value=other'},
+    ]],
+    [String.raw`{settings!: {[string]: string}, value?: "\(settings.name)"}`, [
+      {settings:{}}, {settings:{},value:''}, {settings:{name:'é'},value:'é'}, {settings:{name:'é'},value:'e'},
+    ]],
+    [String.raw`{prefix!: string, rows!: [...{name!: string, key!: "\(prefix)-\(len(name))-\(name)"}]}`, [
+      {prefix:'id',rows:[{name:'é',key:'id-2-é'},{name:'🙂',key:'id-4-🙂'}]},
+      {prefix:'id',rows:[{name:'é',key:'id-1-é'}]}, {prefix:'id',rows:[{name:'é'}]},
+    ]],
+    [String.raw`{items: [1], suffix!: string, key: "\(len(items))-\(suffix)"}`, [
+      {suffix:'x'}, {items:[1],suffix:'x',key:'1-x'}, {items:[1],suffix:'x',key:'2-x'},
+    ]],
+    [String.raw`{items!: [...string], second?: "\(items[1])"}`, [
+      {items:[]}, {items:['first'],second:''}, {items:['first','second'],second:'second'},
+    ]],
+    [String.raw`{item!: string | int | bool | null, text?: "\(item)"}`, [
+      {item:null}, {item:null,text:'null'}, {item:true,text:'true'}, {item:123,text:'123'},
+      {item:'abcd',text:'abcd'}, {item:'abcd',text:'123'},
+    ]],
+    [String.raw`{value!: string, text: """
+      upper:
+      \(value)
+      lower
+      """}`, [
+      {value:'α'}, {value:'β',text:'upper:\nβ\nlower'}, {value:'β',text:'upper:β\nlower'},
+    ]],
+    [String.raw`{settings!: {name!: string}, name: settings.name, text: "name=\(name)"}`, [
+      {settings:{name:'abc'}}, {settings:{name:'abc'},name:'abc',text:'name=abc'},
+      {settings:{name:'abc'},name:'xyz',text:'name=xyz'},
+    ]],
+  ];
+  for (const [shape, inputs] of cases) {
+    const source = '#D: ' + shape;
+    const program = load(source);
+    const validator = program.compile('#D');
+    for (const input of inputs) {
+      const unified = source + '\nout: #D & ' + JSON.stringify(input);
+      const official = reference(unified, ['export', '-e', 'out', '-']);
+      const completed = program.complete('#D', input);
+      const authored = load(unified).evaluate('out');
+      const validated = validator.validate(input);
+      assert.equal(completed.ok, official.status === 0, unified + '\n' + official.stderr);
+      assert.equal(authored.ok, completed.ok, unified);
+      assert.equal(validator.check(input), validated.ok, unified);
+      if (!completed.ok) {
+        assert.equal(validated.ok, false, unified);
+        continue;
+      }
+
+      const expected = JSON.parse(official.stdout);
+      assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected, unified);
+      assert.deepEqual(JSON.parse(JSON.stringify(authored.value)), expected, unified);
+      assert.equal(validator.check(completed.value), true, unified);
+      if (validated.ok) assert.deepEqual(input, expected, unified);
+      else assert.notDeepEqual(input, expected, unified);
+    }
+  }
+});
+
+test('live interpolation fails explicitly when authored decimal spelling can change', () => {
+  const source = String.raw`#D: {price: *1.20 | number, text: "\(price)"}`;
+  const expected = reference(source + '\nout: #D', ['export', '-e', 'out', '-']);
+  assert.equal(expected.status, 0, expected.stderr);
+  const program = load(source);
+  assert.equal(program.complete('#D', {}).value.text, JSON.parse(expected.stdout).text);
+
+  const supplied = {price: 1.2};
+  const withData = reference(source + '\nout: #D & ' + JSON.stringify(supplied), ['export', '-e', 'out', '-']);
+  assert.equal(withData.status, 0, withData.stderr);
+  assert.equal(program.complete('#D', supplied).value.text, JSON.parse(withData.stdout).text);
+  assert.throws(() => program.compile('#D'), error =>
+    error.diagnostic?.code === 'unsupported' && /numeric spelling/.test(error.message));
+});
+
+test('a fixed lexical decimal is interpolated after external unification', () => {
+  const source = String.raw`#D: {price: 1.20, text: "\(price)"}`;
+  const program = load(source);
+  assert.throws(() => program.compile('#D'), error =>
+    error.diagnostic?.code === 'unsupported' && /numeric spelling/.test(error.message));
+
+  for (const data of [{}, {price:1.2}, {price:1.2,text:'1.20'}, {price:1.2,text:'1.2'}]) {
+    const expected = reference(source + '\nout: #D & ' + JSON.stringify(data), ['export', '-e', 'out', '-']);
+    const actual = program.complete('#D', data);
+    assert.equal(actual.ok, expected.status === 0, expected.stderr);
+    if (actual.ok) assert.equal(actual.value.text, JSON.parse(expected.stdout).text);
+  }
+});
+
+test('static consumers preserve authored interpolation and reject later respelling explicitly', () => {
+  const source = String.raw`#D: {rate: 1.20, text: "\(rate)", copy: [text], (text): "key"}`;
+  const official = reference(source + '\nout: #D', ['export', '-e', 'out', '-']);
+  assert.equal(official.status, 0, official.stderr);
+  const program = load(source);
+  const actual = program.complete('#D', {});
+  assert.equal(actual.ok, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(actual.value)), JSON.parse(official.stdout));
+
+  const changed = reference(source + '\nout: #D & {rate: 1.2}', ['export', '-e', 'out', '-']);
+  assert.equal(changed.status, 0, changed.stderr);
+  assert.notDeepEqual(JSON.parse(changed.stdout), JSON.parse(official.stdout));
+  assert.equal(program.complete('#D', {rate:1.2}).error.code, 'unsupported');
+});
+
+test('eager consumers can read conjoined authored interpolations', () => {
+  for (const fields of [String.raw`text: "\(rate)", text: "\(rate)"`, String.raw`text: "\(rate)" & "\(rate)"`]) {
+    const source = 'out: {rate:1.20, ' + fields + ', copy:[text]}';
+    const expected = reference(source, ['export', '-e', 'out', '-']);
+    assert.equal(expected.status, 0, expected.stderr);
+    const actual = load(source).evaluate('out');
+    assert.equal(actual.ok, true);
+    assert.deepEqual(JSON.parse(JSON.stringify(actual.value)), JSON.parse(expected.stdout));
+  }
+});
+
+test('static interpolation reuses operand resolution within the existing work budget', () => {
+  for (const [part, count] of [[String.raw`\(a)`, 25000], [String.raw`\(1)`, 40000]]) {
+    const source = 'x:{a:1,text:"' + part.repeat(count) + '"}';
+    const result = load(source).evaluate('x');
+    assert.equal(result.ok, true);
+    assert.equal(result.value.text.length, count);
+  }
+});
+
+test('live templates do not freeze a decimal spelling before authored unification', () => {
+  const schema = String.raw`#D: {n: 1.2, suffix!: string, display: "\(n)-\(suffix)"}`;
+  const source = schema + '\nout: #D & {n: 1.20, suffix: "x", display: "1.2-x"}';
+  const expected = reference(source, ['export', '-e', 'out', '-']);
+  assert.notEqual(expected.status, 0);
+  assert.equal(load(source).evaluate('out').ok, false);
+});
+
+test('live interpolation explicitly rejects numeric spelling lost through eager derived fields', () => {
+  for (const [fields, source, imports, operand = 'result'] of [
+    ['n: 1.20, result: n', 'n: 1.2', ''],
+    ['box: {n: 1.20}, result: box.n', 'box: {n: 1.2}', ''],
+    ['n: 1.20, result: n * 1.0', 'n: 1.2', ''],
+    ['n: 1.20, result: *n | number', 'n: 1.2', ''],
+    ['n: 1.20, result: list.Sum([n])', 'n: 1.2', 'import "list"\n'],
+    ['n: 1.20, result: [n]', 'n: 1.2', '', 'result[0]'],
+    ['n: 1.20, result: [for i in [n] {i}]', 'n: 1.2', '', 'result[0]'],
+  ]) {
+    const template = String.raw`"\(${operand})-\(suffix)"`;
+    const schema = imports + '#D: {' + fields + ', suffix!: string, text: ' + template + '}';
+    const authored = schema + '\nout: #D & {' + source + ', suffix: "x"}';
+    const expected = reference(authored, ['export', '-e', 'out', '-']);
+    assert.equal(expected.status, 0, expected.stderr);
+    let diagnostic;
+    try {
+      const result = load(authored).evaluate('out');
+      assert.equal(result.ok, false, authored);
+      diagnostic = result.error;
+    } catch (error) {
+      diagnostic = error.diagnostic;
+    }
+    assert.equal(diagnostic?.code, 'unsupported', authored);
+    assert.match(diagnostic.message, /numeric spelling/, authored);
   }
 });

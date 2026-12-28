@@ -9,7 +9,7 @@ import {
 } from "./string-list-order.js";
 import { isTimeTest } from "./string-tests.js";
 import type { TimeTest } from "./string-tests.js";
-import { Budget, invalidDefinition, isBoundReference, viable } from "./value.js";
+import { Budget, invalidDefinition, isBoundReference, isComputationReference, viable } from "./value.js";
 import type { Choice, FieldValue } from "./value.js";
 
 export interface TypeOptions {
@@ -126,7 +126,7 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
   function noteFieldReferences(field: FieldValue, depth: number): void {
     for (const reference of field.references ?? []) {
       consume(field.value, depth);
-      if (reference.operation === "arithmetic" || reference.operation === "predicate") {
+      if (isComputationReference(reference)) {
         runtimeOnly.add("computed field equality");
       }
 
