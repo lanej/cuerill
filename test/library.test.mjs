@@ -1161,3 +1161,18 @@ test('compiled timestamp checks bound work over fractional seconds', () => {
   assert.equal(failure.ok, false);
   assert.equal(failure.error.code, 'limit');
 });
+
+
+test('compiled sibling bounds share validation work across failed structural alternatives', () => {
+  const validator = load('#Limits: [...({a!: number, b!: >=a} | {a!: number, b!: <=a})]').compile('#Limits');
+  const row = {a: 2, b: 1};
+  const small = Array(500).fill(row);
+  assert.equal(validator.check(small), true);
+  assert.deepEqual(validator.validate(small), {ok: true});
+
+  const large = Array(40_000).fill(row);
+  assert.equal(validator.check(large), false);
+  const failure = validator.validate(large);
+  assert.equal(failure.ok, false);
+  assert.equal(failure.error.code, 'limit');
+});
