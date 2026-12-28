@@ -19,6 +19,7 @@ import type {
 } from "./ast.js";
 import { isNumeric, negateNumeric, parseNumeric } from "./numeric.js";
 import { normalizeFieldName, streamSafeLabelLimit } from "./field-name.js";
+import { CueBytes } from "./bytes.js";
 import { scanString } from "./string.js";
 
 interface Token {
@@ -26,6 +27,8 @@ interface Token {
   readonly span: Span;
   readonly endLine: number;
   readonly value?: string;
+  readonly bytes?: CueBytes;
+  readonly byteParts?: readonly (CueBytes | readonly Token[])[];
   readonly parts?: readonly (string | readonly Token[])[];
 }
 
@@ -88,7 +91,7 @@ function tokenize(source: string, file: string): Token[] {
     while (offset < source.length) {
       const point = location(offset);
       const literal =
-        source[offset] === '"' || source[offset] === "#"
+        source[offset] === '"' || source[offset] === "'" || source[offset] === "#"
           ? scanString(source, point, (marker, expressionStart) => read(expressionStart, depth + 1, location(marker)))
           : undefined;
       lexeme.lastIndex = offset;
@@ -123,6 +126,8 @@ function tokenize(source: string, file: string): Token[] {
           span,
           endLine,
           ...(literal && "value" in literal ? { value: literal.value } : {}),
+          ...(literal && "bytes" in literal ? { bytes: literal.bytes } : {}),
+          ...(literal && "byteParts" in literal ? { byteParts: literal.byteParts } : {}),
           ...(parts ? { parts } : {}),
         });
       }
@@ -194,22 +199,21 @@ class Parser {
   }
 
   private interpolation(token: Token): Expr {
-    const parts = present(token.parts).map((part) => {
-      if (typeof part === "string") {
-        return part;
-      }
-
-      const parser = new Parser(part, this.depth);
-      const expression = parser.expression();
-      this.hasLetDeclarations ||= parser.hasLetDeclarations;
-      if (parser.peek().text !== "") {
-        fail("syntax", "Expected the end of CUE string interpolation", parser.peek().span);
-      }
-
-      return expression;
-    });
-
+    const parts = present(token.parts).map((part) =>
+      typeof part === "string" ? part : this.interpolationExpression(part),
+    );
     return { kind: "interpolation", parts, span: token.span };
+  }
+
+  private interpolationExpression(tokens: readonly Token[]): Expr {
+    const parser = new Parser(tokens, this.depth);
+    const expression = parser.expression();
+    this.hasLetDeclarations ||= parser.hasLetDeclarations;
+    if (parser.peek().text !== "") {
+      fail("syntax", "Expected the end of CUE interpolation", parser.peek().span);
+    }
+
+    return expression;
   }
 
   private string(token: Token): string {
@@ -777,6 +781,20 @@ class Parser {
 
         if (token.value !== undefined) {
           return { kind: "literal", value: token.value, span };
+        }
+
+        if (token.bytes !== undefined) {
+          return { kind: "literal", value: token.bytes, span };
+        }
+
+        if (token.byteParts !== undefined) {
+          return {
+            kind: "byteInterpolation",
+            span,
+            parts: token.byteParts.map((part) =>
+              part instanceof CueBytes ? part : this.interpolationExpression(part),
+            ),
+          };
         }
 
         if (/^(?:\d|\.\d)/.test(text)) {

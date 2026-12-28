@@ -1,3 +1,4 @@
+import { CueBytes } from "./bytes.js";
 import { fail, present } from "./ast.js";
 import type { Span } from "./ast.js";
 
@@ -44,6 +45,7 @@ export function isNumeric(value: unknown): value is CueNumber {
 export function sameScalar(left: unknown, right: unknown): boolean {
   return (
     left === right ||
+    (left instanceof CueBytes && right instanceof CueBytes && left.data === right.data) ||
     (left instanceof ExactDecimal &&
       right instanceof ExactDecimal &&
       left.scale === right.scale &&

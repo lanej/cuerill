@@ -1,6 +1,7 @@
+import { compareByteInput, CueBytes, isByteInput } from "./bytes.js";
 // See NOTICE for attribution.
 import { authoredNumber, chargeArithmetic, exactNumber, roundTrip } from "./arithmetic.js";
-import { compareNumeric } from "./numeric.js";
+import { compareNumeric, sameScalar } from "./numeric.js";
 import { arithmeticIndexKey, runArithmetic, scalarArithmeticOperand } from "./arithmetic-plan.js";
 import type { ArithmeticStep } from "./arithmetic-plan.js";
 import { CueError, fail, limits, wellFormed, present } from "./ast.js";
@@ -20,8 +21,7 @@ import { regexConstraintsWork, regexWork } from "./regex.js";
 import { stringTestsWork } from "./string-tests.js";
 import { dataMembership, dataUniqueness } from "./list-equality.js";
 import { DataReader } from "./data.js";
-import { evaluate } from "./evaluate.js";
-import type { Evaluation } from "./evaluate.js";
+import { evaluateExternal } from "./evaluate.js";
 import { changesFieldName } from "./field-name.js";
 import { hasCapturedDefinitions, validateCapturedDefinitions } from "./deferred.js";
 import type { CaptureFrame } from "./deferred.js";
@@ -217,6 +217,34 @@ function matchScalar(atom: Constraint): ScalarCheck {
     return json;
   }
 
+  if (atom.type === "bytes") {
+    const { literal, stringLower, stringUpper } = atom;
+    if (literal instanceof CueBytes) {
+      const expected = literal.data;
+      return (input, fuel) => {
+        if (!isByteInput(input) || input.length !== expected.length || !spendBytes(input, fuel)) return false;
+
+        for (let i = 0; i < expected.length; i++) {
+          if (input[i] !== expected.charCodeAt(i)) return false;
+        }
+
+        return true;
+      };
+    }
+
+    if (stringLower === undefined && stringUpper === undefined) {
+      return (input, fuel) => isByteInput(input) && spendBytes(input, fuel);
+    }
+
+    return (input, fuel) => {
+      if (!isByteInput(input) || !spendBytes(input, fuel)) return false;
+
+      const bytes = CueBytes.from(input);
+      fuel.remaining -= stringBoundsWork(bytes.data, atom);
+      return fuel.remaining >= 0 && acceptsScalar(bytes, atom);
+    };
+  }
+
   if (atom.type === "string") {
     const { literal, regex, stringTests } = atom;
     if (typeof literal === "string") {
@@ -288,6 +316,11 @@ function matchScalar(atom: Constraint): ScalarCheck {
   return (input) => acceptsScalar(input, atom);
 }
 
+function spendBytes(input: Uint8Array, fuel: Fuel): boolean {
+  fuel.text -= input.length;
+  return input.length <= limits.string && fuel.text >= 0;
+}
+
 function canonicalInputKey(key: string, fuel: Fuel): boolean {
   if (key.length > limits.string) return false;
 
@@ -338,7 +371,7 @@ function json(input: unknown, fuel: Fuel, depth: number): boolean {
   }
 
   if (!record(input)) {
-    return false;
+    return isByteInput(input) && spendBytes(input, fuel);
   }
 
   for (const key in input) {
@@ -536,12 +569,18 @@ function fieldOperandReader(
       const size = fieldLength(value, fuel, level + 1);
       if (size === fieldWorkLimit) fail("limit", limit, source.span);
 
-      if (size === undefined) fail("type", "A CUE length source must be a string, list, or struct", source.span);
+      if (size === undefined) fail("type", "A CUE length source must be a string, bytes, list, or struct", source.span);
 
       return size;
     }
 
     if (value === null || typeof value === "boolean" || isNumber(value)) return value;
+
+    if (isByteInput(value)) {
+      if (!spendBytes(value, fuel)) fail("limit", limit, source.span);
+
+      return CueBytes.from(value);
+    }
 
     if (typeof value === "string" && string(value, fuel)) return value;
 
@@ -597,7 +636,11 @@ function checkFieldComputation(
         if (typeof result === "string" && typeof actual === "string") {
           budget.consume(reference.span, stringOrderWork(actual, result));
           if (satisfiesOrder(reference.bound, stringOrder(actual, result))) return undefined;
-        } else if (typeof result === "object" && !("input" in result) && isNumber(actual)) {
+        } else if (result instanceof CueBytes && isByteInput(actual)) {
+          budget.consume(reference.span, actual.length);
+          const bytes = CueBytes.from(actual);
+          if (satisfiesOrder(reference.bound, stringOrder(bytes.data, result.data))) return undefined;
+        } else if (typeof result === "object" && !(result instanceof CueBytes) && !("input" in result) && isNumber(actual)) {
           chargeArithmetic(exactNumber(actual, !Number.isInteger(actual), null), result, false, reference.span, budget);
           if (satisfiesOrder(reference.bound, compareNumeric(actual, authoredNumber(result)))) return undefined;
         }
@@ -607,7 +650,12 @@ function checkFieldComputation(
 
       if (typeof result === "string" && actual === result) return undefined;
 
-      if (typeof result === "object" && !("input" in result) && isNumber(actual)) {
+      if (result instanceof CueBytes && isByteInput(actual)) {
+        budget.consume(reference.span, actual.length);
+        if (sameScalar(result, CueBytes.from(actual))) return undefined;
+      }
+
+      if (typeof result === "object" && !(result instanceof CueBytes) && !("input" in result) && isNumber(actual)) {
         const expected = roundTrip(result, reference.span);
         if (actual === expected && result.float === !Number.isInteger(actual)) return undefined;
       }
@@ -628,6 +676,8 @@ function fieldLength(source: unknown, fuel: Fuel, level: number): number | typeo
     fuel.remaining -= 1 + source.length;
     return fuel.remaining < 0 ? fieldWorkLimit : utf8ByteCount(source);
   }
+
+  if (isByteInput(source)) return source.length;
 
   if (Array.isArray(source)) return source.length;
 
@@ -688,6 +738,15 @@ function matchesAliasedValue(
     }
 
     return true;
+  }
+
+  if (isByteInput(source)) {
+    if (!isByteInput(actual) || source.length !== actual.length) return false;
+
+    fuel.remaining -= Math.ceil(source.length / 32);
+    if (fuel.remaining < 0) return fieldWorkLimit;
+
+    return compareByteInput(source, actual) === 0;
   }
 
   if (source !== null && typeof source === "object") return unsupportedAlias;
@@ -768,7 +827,7 @@ function withFieldRules(
             key,
             reference,
             code: "type",
-            message: "A CUE length source must be a string, list, or struct",
+            message: "A CUE length source must be a string, bytes, list, or struct",
           } as const;
         }
 
@@ -817,6 +876,11 @@ function withFieldRules(
         if (fuel.remaining < 0) return { key, reference, code: "limit", message: limit } as const;
 
         order = stringOrder(actual, boundary);
+      } else if (reference.valueType === "bytes" && isByteInput(actual) && isByteInput(boundary)) {
+        fuel.remaining -= 1 + Math.ceil(Math.min(actual.length, boundary.length) / 32);
+        if (fuel.remaining < 0) return { key, reference, code: "limit", message: limit } as const;
+
+        order = compareByteInput(actual, boundary);
       } else if (reference.valueType === "number" && isNumber(actual) && isNumber(boundary)) {
         order = actual - boundary;
       } else {
@@ -1541,7 +1605,7 @@ function containsNonCanonicalKey(input: object): boolean {
   return visit(input, 0);
 }
 
-function normalizedInput(input: unknown, fuel: Fuel): Evaluation | undefined {
+function normalizedInput(input: unknown, fuel: Fuel): ReturnType<typeof evaluateExternal> | undefined {
   if (
     !fuel.needsNormalization &&
     !(fuel.scanLexicalInputs && input !== null && typeof input === "object" && containsNonCanonicalKey(input))
@@ -1550,7 +1614,7 @@ function normalizedInput(input: unknown, fuel: Fuel): Evaluation | undefined {
   }
 
   try {
-    return evaluate(new DataReader().read(input, []));
+    return evaluateExternal(new DataReader().read(input, []));
   } catch (error) {
     if (error instanceof CueError) return { ok: false, error: error.diagnostic };
 

@@ -1,3 +1,4 @@
+import { CueBytes } from "./bytes.js";
 import { isExtendedNumber, sameScalar } from "./numeric.js";
 import { CueError, limits, present } from "./ast.js";
 import type { ExtendedNumber } from "./numeric.js";
@@ -19,7 +20,8 @@ import {
 } from "./value.js";
 import type { Atom, Choice, Constraint, Limit, Struct } from "./value.js";
 
-export type Json = Exclude<Scalar, ExtendedNumber> | Json[] | { [key: string]: Json };
+type Data<Extra> = Exclude<Scalar, ExtendedNumber | CueBytes> | Extra | Data<Extra>[] | { [key: string]: Data<Extra> };
+export type Json = Data<never>;
 
 export function issue(code: ErrorCode, message: string, path: Path, sources: readonly Span[]): CueError {
   return new CueError({ code, message, path, sources });
@@ -62,7 +64,7 @@ const jsonProjection: ExportProjection<Json> = {
       throw issue("unsupported", "CUE number cannot be represented exactly by a JavaScript number", path, constraint.sources);
     }
 
-    return value;
+    return value instanceof CueBytes ? value.toBase64() : value;
   },
   list: (items) => items,
   struct: (entries) => {
@@ -71,6 +73,18 @@ const jsonProjection: ExportProjection<Json> = {
     return object;
   },
   signature: encodeJson,
+};
+
+const externalProjection: ExportProjection<Data<Uint8Array>> = {
+  scalar: (value, constraint, path) =>
+    value instanceof CueBytes ? value.toUint8Array() : jsonProjection.scalar(value, constraint, path),
+  list: (items) => items,
+  struct: (entries) => {
+    const object = Object.fromEntries(entries);
+    Object.setPrototypeOf(object, null);
+    return object;
+  },
+  signature: (value) => JSON.stringify(value),
 };
 
 class Exporter<T> {
@@ -274,6 +288,8 @@ class Exporter<T> {
         if ("literal" in atom) {
           if (typeof atom.literal === "string") {
             this.characters += atom.literal.length;
+          } else if (atom.literal instanceof CueBytes) {
+            this.characters += Math.ceil(atom.literal.length / 3) * 4;
           } else if (isExtendedNumber(atom.literal)) {
             this.characters += String(atom.literal).length;
           }
@@ -415,13 +431,21 @@ export function projectExport<T>(value: Choice, projection: ExportProjection<T>)
   return new Exporter(projection).fromChoice(value, []);
 }
 
-export type Evaluation =
-  | { readonly ok: true; readonly value: Json }
+export type Evaluation<T = Json> =
+  | { readonly ok: true; readonly value: T }
   | { readonly ok: false; readonly error: Diagnostic };
 
 export function evaluate(value: Choice, deferred = false): Evaluation {
+  return evaluateProjected(value, jsonProjection, deferred);
+}
+
+export function evaluateExternal(value: Choice): Evaluation<Data<Uint8Array>> {
+  return evaluateProjected(value, externalProjection, false);
+}
+
+function evaluateProjected<T>(value: Choice, projection: ExportProjection<T>, deferred: boolean): Evaluation<T> {
   try {
-    return { ok: true, value: projectExport(deferred ? resolveDeferred(value) : value, jsonProjection) };
+    return { ok: true, value: projectExport(deferred ? resolveDeferred(value) : value, projection) };
   } catch (error) {
     if (error instanceof CueError) {
       return { ok: false, error: error.diagnostic };
@@ -432,7 +456,9 @@ export function evaluate(value: Choice, deferred = false): Evaluation {
 }
 
 const canonicalProjection: ExportProjection<string> = {
-  scalar: (value) => isExtendedNumber(value) ? String(value) : JSON.stringify(value),
+  scalar: (value) => isExtendedNumber(value)
+    ? String(value)
+    : JSON.stringify(value instanceof CueBytes ? value.toBase64() : value),
   list: (items) => "[" + items.join(",") + "]",
   struct: (entries) => {
     const sorted = [...entries].sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0);

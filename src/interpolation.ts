@@ -1,3 +1,4 @@
+import { CueBytes } from "./bytes.js";
 import { fail, limits } from "./ast.js";
 import type { Scalar, Span } from "./ast.js";
 import { isNumeric, parseNumeric } from "./numeric.js";
@@ -7,6 +8,7 @@ export type InterpolationPart = string | OperandReference | undefined;
 
 export function interpolationScalar(value: Scalar | undefined, span: Span): string | undefined {
   if (value === null || value === undefined) return undefined;
+  if (value instanceof CueBytes) return value.toText();
 
   if (typeof value !== "number" || Number.isInteger(value)) return String(value);
 

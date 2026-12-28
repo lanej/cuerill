@@ -1306,6 +1306,146 @@ test('close() shares generated field closure across completion, compiled checks,
   assert.match(model.types('#Config').declaration, /"slot-b": \{ "count": 3 \| number/);
 });
 
+test('CUE bytes preserve octets through literal forms, operations, and JSON export', () => {
+  const cases = [
+    "x: ''",
+    "x: 'hello'",
+    String.raw`x: '\x00\xff\377\u00ff\U0001F604'`,
+    String.raw`x: '\uD83D\uDE04'`,
+    String.raw`x: '\'\\\/'`,
+    String.raw`x: #'literal\xff\#xff'#`,
+    "x: '''\n\ta\\xFF\n\tb\n\t'''",
+    String.raw`x: 'a\(true)\(123)\("α")\('\xff')'`,
+    String.raw`x: "\('\xe2\x82')"`,
+    String.raw`x: "\('\xef\xbb\xbf')"`,
+    "x: bytes & 'alpha'",
+    "x: 'abc' + 'α'",
+    "x: 'α' * 2",
+    "x: 2 * 'α'",
+    "x: '' * 2",
+    "x: 'a' & 'b'",
+    "x: 'a' & \"a\"",
+    "x: 'a' | \"YQ==\"",
+    "x: *'a' | \"YQ==\"",
+    "x: 'a' == \"a\"",
+    String.raw`x: 'a' == '\x61'`,
+    String.raw`x: '\xff' > '\x7f'`,
+    String.raw`x: >='\x80' & '\xff'`,
+    String.raw`x: <'\x80' & '\xff'`,
+    "x: len('α')",
+    "value: 'abc'\nx: value[1:]",
+    String.raw`x: 'α'[1:2]`,
+    "x: 'abc'[1]",
+    "x: 'abc'[1:9]",
+    "bytes: 'abc'\nx: bytes",
+    "x: {bytes:'a',copy:bytes}",
+    "import \"list\"\nx:['a','b'] & list.UniqueItems",
+    "import \"list\"\nx:['a','a'] & list.UniqueItems",
+    String.raw`import "encoding/json"
+x: json.Marshal({data:'\xff'})
+`,
+  ];
+  for (const source of cases) {
+    const expected = reference(source, ['export', '-e', 'x', '-']);
+    let actual;
+    try {
+      actual = JSON.parse(load(source).exportJson('x'));
+    } catch (error) {
+      assert.ok(error instanceof CueError, source);
+      assert.notEqual(expected.status, 0, source + '\n' + expected.stdout);
+      continue;
+    }
+    assert.equal(expected.status, 0, source + '\n' + expected.stderr);
+    assert.deepEqual(actual, JSON.parse(expected.stdout), source);
+  }
+
+  for (const source of [String.raw`x:'\400'`, String.raw`x:'\12'`, String.raw`x:'\uD800'`, String.raw`x:'\"'`]) {
+    assert.notEqual(reference(source).status, 0, source);
+    assert.throws(() => load(source), error => error.diagnostic?.code === 'syntax', source);
+  }
+});
+
+test('compiled byte constraints distinguish Uint8Array data from base64 strings', () => {
+  const bytes = (...values) => Uint8Array.of(...values);
+  const emit = (value) => {
+    if (value instanceof Uint8Array) {
+      return "'" + Array.from(value, (byte) => '\\x' + byte.toString(16).padStart(2, '0')).join('') + "'";
+    }
+
+    if (Array.isArray(value)) return '[' + value.map(emit).join(',') + ']';
+
+    if (value !== null && typeof value === 'object') {
+      return '{' + Object.entries(value).map(([key, field]) => JSON.stringify(key) + ':' + emit(field)).join(',') + '}';
+    }
+
+    return JSON.stringify(value);
+  };
+  const cases = [
+    ['bytes', [bytes(), bytes(97), 'YQ==', [97], {0:97}]],
+    ["bytes & '\\x00\\xff'", [bytes(0,255), bytes(0,254), 'AP8=']],
+    ["bytes & >='\\x80' & <'\\xff'", [bytes(127), bytes(128), bytes(254), bytes(255), bytes(128,0)]],
+    ["{a!:bytes,b!:>=a}", [{a:bytes(128),b:bytes(255)}, {a:bytes(128),b:bytes(127)}, {a:bytes(128),b:'gA=='}]],
+    ["{a!:bytes,b!:>=(a+'b')}", [{a:bytes(97),b:bytes(97,98)}, {a:bytes(97),b:bytes(97,97)}]],
+    ["{a!:bytes,total:a+a,count:len(a),copy:a,matched:a=='a'}", [
+      {a:bytes(97),total:bytes(97,97),count:1,copy:bytes(97),matched:true},
+      {a:bytes(97),total:bytes(97,96),count:1,copy:bytes(97),matched:true},
+      {a:bytes(97),total:bytes(97,97),count:1,copy:bytes(98),matched:true},
+      {a:bytes(98),total:bytes(98,98),count:1,copy:bytes(98),matched:false},
+    ]],
+    ["{a!:bytes,n!:int,total:a*n}", [
+      {a:bytes(97),n:2,total:bytes(97,97)}, {a:bytes(97),n:2,total:bytes(97,98)}, {a:bytes(97),n:0,total:bytes()},
+    ]],
+    ["{values!:[...bytes] & list.Contains('a') & list.UniqueItems}", [
+      {values:[bytes(97),bytes(98)]}, {values:[bytes(97),bytes(97)]}, {values:[bytes(98)]}, {values:['YQ==']},
+    ]],
+    ["{packet!:bytes, \"é\"!:bytes}", [{packet:bytes(255),['e\u0301']:bytes(128)}]],
+    ["{kind!: 'a', a!:int} | {kind!: 'b', b!:int}", [
+      {kind:bytes(97),a:1}, {kind:bytes(98),b:2}, {kind:bytes(97),b:2}, {kind:'YQ==',a:1},
+    ]],
+  ];
+  for (const [shape, inputs] of cases) {
+    const source = (shape.includes('list.') ? 'import "list"\n' : '') + '#D:' + shape;
+    const model = load(source);
+    const validator = model.compile('#D');
+    for (const input of inputs) {
+      const authored = source + '\nx:#D & ' + emit(input);
+      const expected = reference(authored, ['export', '-e', 'x', '-']);
+      const valid = expected.status === 0;
+      const result = model.complete('#D', input);
+      assert.equal(result.ok, valid, authored + '\n' + expected.stderr);
+      assert.equal(validator.check(input), valid, authored);
+      assert.equal(validator.validate(input).ok, valid, authored);
+      if (result.ok) assert.deepEqual(JSON.parse(JSON.stringify(result.value)), JSON.parse(expected.stdout), authored);
+    }
+  }
+
+  const model = load("#D:{packet!:bytes & 'a'}");
+  assert.match(model.types('#D').declaration, /"packet": Uint8Array/);
+  assert.ok(model.types('#D').runtimeOnly.includes('byte literal'));
+  assert.throws(() => model.jsonSchema('#D'), error => error.diagnostic?.code === 'unsupported');
+
+  const excessive = new Uint8Array(1_000_001);
+  assert.equal(model.compile('#D').check({packet:excessive}), false);
+  assert.equal(model.complete('#D', {packet:excessive}).error.code, 'limit');
+  assert.throws(() => load("x: 'a' * 1000001"), error => error.diagnostic?.code === 'limit');
+});
+
+test('JSON text validators keep byte values distinct from their encoded strings', () => {
+  const schema = 'import "encoding/json"\n#Byte:{packet!:bytes}\n#String:{packet!:string}';
+  for (const [definition, valid] of [['#Byte', false], ['#String', true]]) {
+    const source = schema + '\nx: json.Validate(' + JSON.stringify('{"packet":"YQ=="}') + ', ' + definition + ')';
+    const expected = reference(source, ['export', '-e', 'x', '-']);
+    assert.equal(expected.status === 0, valid, source + '\n' + expected.stderr);
+    assert.equal(load(source).evaluate('x').ok, valid, source);
+  }
+
+  const wrapped = schema + '\n#D:{payload!:json.Validate(#Byte)}';
+  const model = load(wrapped);
+  const input = {payload:'{"packet":"YQ=="}'};
+  assert.equal(model.compile('#D').check(input), false);
+  assert.equal(model.complete('#D', input).ok, false);
+});
+
 test('raw and multiline strings agree with official CUE on escapes, indentation and composition', () => {
   const cases = [
     String.raw`x: #"first "quoted" \(literal) \#n \#U0001F604"#`,

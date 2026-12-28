@@ -1,3 +1,4 @@
+import { CueBytes } from "./bytes.js";
 import { isNumeric, negateNumeric } from "./numeric.js";
 import { fail, limits, present } from "./ast.js";
 import type { Expr, Scalar } from "./ast.js";
@@ -41,7 +42,7 @@ export function conditionalDomain(expr: Expr, budget: Budget): readonly Literal[
     }
 
     const member = literal(value);
-    if (member === undefined) return false;
+    if (member === undefined || member.value instanceof CueBytes) return false;
 
     add(member);
 

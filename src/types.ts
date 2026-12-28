@@ -242,6 +242,13 @@ export function generate(
         case "scalar":
           if (atom.labelTerms !== undefined) runtimeOnly.add("field label equality");
 
+          if (atom.type === "bytes") {
+            if (atom.literal !== undefined) runtimeOnly.add("byte literal");
+            if (atom.stringLower || atom.stringUpper) runtimeOnly.add("byte ordering bounds");
+
+            return "Uint8Array";
+          }
+
           if (atom.type === "float") {
             runtimeOnly.add("CUE float kind");
           }

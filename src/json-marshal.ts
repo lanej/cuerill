@@ -1,3 +1,4 @@
+import { CueBytes } from "./bytes.js";
 import { CueError, limits, present } from "./ast.js";
 import type { Path, Span } from "./ast.js";
 import { resolveDeferred } from "./deferred.js";
@@ -164,7 +165,9 @@ export function marshalJson(
 
         text = constraint.numberText ?? String(value);
       } else {
-        text = typeof value === "string" ? quote(value) : JSON.stringify(value);
+        text = value instanceof CueBytes
+          ? quote(value.toBase64())
+          : typeof value === "string" ? quote(value) : JSON.stringify(value);
       }
 
       checkSize(text.length, path, constraint.sources);

@@ -1,3 +1,4 @@
+import { CueBytes, isByteInput } from "./bytes.js";
 import { isExtendedNumber } from "./numeric.js";
 import { fail, limits, present } from "./ast.js";
 import type { Scalar, Span } from "./ast.js";
@@ -109,8 +110,8 @@ class KeyWork {
 function authoredScalar(atom: Constraint, work: KeyWork, parts: string[], depth: number): boolean | undefined {
   if ("literal" in atom) {
     const literal = present(atom.literal);
-    const text = String(literal);
-    if ((typeof literal === "string" || isExtendedNumber(literal)) && !work.charge(1 + text.length, depth)) {
+    const text = literal instanceof CueBytes ? literal.data : String(literal);
+    if ((typeof literal === "string" || literal instanceof CueBytes || isExtendedNumber(literal)) && !work.charge(1 + text.length, depth)) {
       return undefined;
     }
 
@@ -342,6 +343,10 @@ function dataKey(value: unknown, work: KeyWork, parts: string[], depth: number):
       if (!dataKey(array[index], work, parts, depth + 1)) return false;
     }
     parts.push("]");
+  } else if (isByteInput(value)) {
+    if (!work.charge(1 + value.length, depth)) return false;
+
+    parts.push(scalarToken("bytes", CueBytes.from(value).data));
   } else if (typeof value === "object") {
     const keys: string[] = [];
     for (const key in value) {

@@ -1,3 +1,4 @@
+import { CueBytes, isByteInput } from "./bytes.js";
 import { CueError, limits, wellFormed } from "./ast.js";
 import type { ErrorCode, Path, Scalar, Span } from "./ast.js";
 import { normalizeFieldName, streamSafeLabelLimit } from "./field-name.js";
@@ -47,6 +48,15 @@ export class DataReader {
 
     if (typeof input !== "object") {
       throw issue("type", "Expected a JSON-compatible value with safe numeric precision", path, this.sources);
+    }
+
+    if (isByteInput(input)) {
+      this.text -= input.length;
+      if (input.length > limits.string || this.text < 0) {
+        throw issue("limit", "External byte data exceeds the text limit", path, this.sources);
+      }
+
+      return this.literal(CueBytes.from(input), "bytes");
     }
 
     if (this.active.has(input)) {
