@@ -7566,28 +7566,111 @@ test('label-bound strings compose from map keys and concrete text', () => {
   assert.equal(error.sources[0].file, 'labels.cue');
 });
 
-test('computed label bindings reject keys whose NFC spelling changes', () => {
-  const schema = String.raw`#D: {[K=string]: {id:"item-\(K)"}}`;
+test('quoted labels and dot selectors normalize while computed labels and string expressions preserve spelling', () => {
   const decomposed = 'e\u0301';
-  const source = schema + '\nx: #D & ' + JSON.stringify({[decomposed]:{}});
-  const official = reference(source, ['export', '-e', 'x', '-']);
+  const cases = [
+    `x: {"${decomposed}": "${decomposed}", "é": "\\u0065\\u0301"}\ny: x."${decomposed}"`,
+    `x: {"${decomposed}": {a: 1}, "é": {b: 2}}\ny: x["é"].b`,
+    `x: {"${decomposed}": 1}\ny: x["${decomposed}"]`,
+    `x: {"${decomposed}": 1, ("${decomposed}"): 2}\ny: x["${decomposed}"]`,
+    `x: {["${decomposed}"]: 2, "é": 1}`,
+    `x: {["${decomposed}"]: 2, ("${decomposed}"): 1}`,
+    `x: {[K=string]: "id-\\(K)", ("${decomposed}"): _, "é": _}`,
+    `x: "é" == "${decomposed}"`,
+  ];
+  for (const source of cases) {
+    const official = reference(source);
+    if (official.status === 0) {
+      assert.deepEqual(JSON.parse(load(source).exportJson()), JSON.parse(official.stdout), source);
+    } else {
+      assert.throws(() => load(source).exportJson(), CueError, source);
+    }
+  }
+
+  const text = '{"e\u0301":{"a":"e\u0301"},"é":{"b":2}}';
+  const source = 'import "encoding/json"\nx: json.Unmarshal(' + JSON.stringify(text) + ')';
+  const official = reference(source);
   assert.equal(official.status, 0, official.stderr);
-  assert.deepEqual(JSON.parse(official.stdout), {'é':{id:'item-é'}});
+  assert.deepEqual(JSON.parse(load(source).exportJson()), JSON.parse(official.stdout));
+});
 
-  const model = load(schema);
-  assert.equal(model.complete('#D', {[decomposed]:{}}).error.code, 'unsupported');
+test('label normalization rejects stream-safe boundary cases with a diagnostic', () => {
+  const label = 'e' + '\u0315'.repeat(31);
+  const source = 'x: {' + JSON.stringify(label) + ': 1}';
+  const official = reference(source);
+  assert.equal(official.status, 0, official.stderr);
+  assert.deepEqual(Object.keys(JSON.parse(official.stdout).x), ['e' + '\u0315'.repeat(30) + '\u034f\u0315']);
+  assert.throws(() => load(source), error =>
+    error.diagnostic?.code === 'unsupported' && /stream-safe/.test(error.message));
+
+  const model = load('#D: {[string]: int}');
   const validator = model.compile('#D');
-  const supplied = {[decomposed]:{id:'item-' + decomposed}};
-  assert.equal(validator.check(supplied), false);
-  assert.equal(validator.validate(supplied).error.code, 'unsupported');
+  for (const key of [label, 'e' + '\u0344'.repeat(9), 'e' + '\u0315\u0300'.repeat(4096)]) {
+    const input = {[key]: 1};
+    assert.equal(model.complete('#D', input).error.code, 'unsupported');
+    assert.equal(validator.check(input), false);
+    const result = validator.validate(input);
+    assert.equal(result.error.code, 'unsupported');
+    assert.deepEqual(result.error.path, [key]);
+  }
 
-  const open = String.raw`#D:{[K= =~"^é"]:{id:"item-\(K)"},...}`;
-  const invalid = {[decomposed]:{id:'wrong'}};
-  const openSource = open + '\nx: #D & ' + JSON.stringify(invalid);
-  assert.notEqual(reference(openSource, ['export', '-e', 'x', '-']).status, 0);
-  const openModel = load(open);
-  assert.equal(openModel.complete('#D', invalid).error.code, 'unsupported');
-  assert.equal(openModel.compile('#D').validate(invalid).error.code, 'unsupported');
+  const computed = 'x: {(' + JSON.stringify(label) + '): ' + JSON.stringify(label) + '}';
+  const expected = reference(computed);
+  assert.equal(expected.status, 0, expected.stderr);
+  assert.deepEqual(JSON.parse(load(computed).exportJson()), JSON.parse(expected.stdout));
+});
+
+test('external object labels normalize and unify across completion, compiled checks, and CUE JSON files', () => {
+  const decomposed = 'e\u0301';
+  const cases = [
+    [String.raw`{[K=string]: {id: "item-\(K)"}}`, {[decomposed]:{}}, true, false],
+    [String.raw`{[K=string]: {id: "item-\(K)"}}`, {[decomposed]:{id:'item-é'}}, true, true],
+    [String.raw`{[K=string]: {id: "item-\(K)"}}`, {[decomposed]:{id:'item-' + decomposed}}, false, false],
+    [String.raw`{[K= =~"^é"]: {id:"item-\(K)"}, ...}`, {[decomposed]:{id:'wrong'}}, false, false],
+    ['{"é"!: {a!: int, b!: string}}', {[decomposed]:{a:1}, é:{b:decomposed}}, true, true],
+    ['{"é"!: [{a!: int, b!: string}]}', {[decomposed]:[{a:1}], é:[{b:decomposed}]}, true, true],
+    ['{"é"!: int}', {[decomposed]:1, é:1}, true, true],
+    ['{"é"!: int}', {[decomposed]:2, é:1}, false, false],
+    ['{"é"!: "a", value!: int} | {"é"!: "b", label!: string}', {[decomposed]:'a', value:1}, true, true],
+    ['{obj!: {"é"!: int}, copy: obj."é"}', {obj:{[decomposed]:1}, copy:1}, true, true],
+    ['{nested: {copy: parent."é"}, parent!: {"é"!: int}}',
+      {nested:{copy:1}, parent:{[decomposed]:1}}, true, true],
+    ['{"é"!: {a!: int, b!: string}}', {é:{b:decomposed}, [decomposed]:{a:1}}, true, true],
+    ['{value!: _}', {value:[{[decomposed]:1, é:2}]}, false, false],
+    ['{value!: _}', {value:[{[decomposed]:decomposed}]}, true, true],
+  ];
+  const directory = mkdtempSync(join(tmpdir(), 'cuerill-label-normalization-'));
+  const schemaPath = join(directory, 'schema.cue');
+  const dataPath = join(directory, 'data.json');
+  try {
+    for (const [shape, input, completes, checks] of cases) {
+      const schema = '#D: ' + shape;
+      const text = JSON.stringify(input);
+      writeFileSync(schemaPath, schema);
+      writeFileSync(dataPath, text);
+      const official = reference('', ['export', '-d', '#D', schemaPath, dataPath]);
+      assert.equal(official.status === 0, completes, schema + '\n' + text + '\n' + official.stderr);
+      const model = load(schema);
+      const result = model.complete('#D', input);
+      const validator = model.compile('#D');
+      assert.equal(result.ok, completes, schema + '\n' + text);
+      assert.equal(validator.check(input), checks, schema + '\n' + text);
+      assert.equal(validator.validate(input).ok, checks, schema + '\n' + text);
+      if (result.ok) {
+        const expected = JSON.parse(official.stdout);
+        assert.deepEqual(JSON.parse(JSON.stringify(result.value)), expected, schema + '\n' + text);
+      }
+      assert.equal(JSON.stringify(input), text);
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+
+  const model = load([{file:'labels.cue', text:String.raw`#D: {[K=string]: {id:"item-\(K)"}}`}]);
+  const result = model.compile('#D').validate({[decomposed]:{id:'wrong'}});
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.error.path, ['é', 'id']);
+  assert.equal(result.error.sources[0].file, 'labels.cue');
 });
 
 test('JSON validation uses the same label-bound constraints', () => {
@@ -7596,7 +7679,10 @@ test('JSON validation uses the same label-bound constraints', () => {
 #Wrap: {doc!:json.Validate(#D)}`;
   const model = load(schema);
   const validator = model.compile('#Wrap');
-  for (const row of [{green:{}}, {green:{id:'api-green',route:'/green'}}, {green:{id:'api-red'}}, {green:{route:'/red'}}]) {
+  for (const row of [
+    {green:{}}, {green:{id:'api-green',route:'/green'}}, {green:{id:'api-red'}}, {green:{route:'/red'}},
+    {['e\u0301']:{id:'api-é',route:'/é'}}, {['e\u0301']:{id:'api-e\u0301',route:'/e\u0301'}},
+  ]) {
     const input = {doc:JSON.stringify(row)};
     const source = schema + '\nx:#Wrap & ' + JSON.stringify(input);
     const official = reference(source, ['export', '-e', 'x', '-']);

@@ -6,8 +6,6 @@ import type { Atom, Budget, Choice } from "./value.js";
 export type LabelPart = string | symbol;
 export type LabelTerm = symbol | readonly LabelPart[];
 
-export const nonCanonicalLabel = "A computed CUE label binding needs an NFC-normalized key";
-
 export function sameLabelTerm(left: LabelTerm, right: LabelTerm, spend: (units: number) => void): boolean {
   if (left === right) return true;
 
@@ -22,11 +20,8 @@ export function sameLabelTerm(left: LabelTerm, right: LabelTerm, spend: (units: 
   });
 }
 
-export function checkLabelBinding(value: Choice, bindings: ReadonlySet<symbol>, budget: Budget): boolean {
-  const inspection = { computed: false };
-  substituteLabel(value, bindings, undefined, budget, 0, inspection);
-
-  return inspection.computed;
+export function checkLabelBinding(value: Choice, bindings: ReadonlySet<symbol>, budget: Budget): void {
+  substituteLabel(value, bindings, undefined, budget, 0);
 }
 
 export function bindLabel(
@@ -45,13 +40,12 @@ function substituteLabel(
   key: string | undefined,
   budget: Budget,
   depth: number,
-  inspection?: { computed: boolean },
 ): Choice {
   const span = present(value.sources[0]);
   budget.consume(span, 1 + value.branches.length);
   if (depth > limits.depth) fail("limit", "CUE label binding nesting limit exceeded", span);
 
-  const child = (nested: Choice): Choice => substituteLabel(nested, bindings, key, budget, depth + 1, inspection);
+  const child = (nested: Choice): Choice => substituteLabel(nested, bindings, key, budget, depth + 1);
   const branches = value.branches.map((atom): Atom | undefined => {
     switch (atom.kind) {
       case "recursive":
@@ -81,8 +75,6 @@ function substituteLabel(
             budget.consume(span);
             if (typeof part === "symbol" && bindings.has(part)) {
               replaced = true;
-              if (inspection !== undefined) inspection.computed = true;
-
               if (key !== undefined) parts.push(key);
             } else {
               parts.push(part);

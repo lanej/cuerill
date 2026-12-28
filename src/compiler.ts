@@ -1,4 +1,3 @@
-import { nonCanonicalLabel } from "./label-binding.js";
 // See NOTICE for attribution.
 import { authoredNumber, chargeArithmetic, exactNumber, roundTrip } from "./arithmetic.js";
 import { compareNumeric } from "./numeric.js";
@@ -21,6 +20,9 @@ import { regexConstraintsWork, regexWork } from "./regex.js";
 import { stringTestsWork } from "./string-tests.js";
 import { dataMembership, dataUniqueness } from "./list-equality.js";
 import { DataReader } from "./data.js";
+import { evaluate } from "./evaluate.js";
+import type { Evaluation } from "./evaluate.js";
+import { changesFieldName } from "./field-name.js";
 import { hasCapturedDefinitions, validateCapturedDefinitions } from "./deferred.js";
 import type { CaptureFrame } from "./deferred.js";
 import { matchesList } from "./list-match.js";
@@ -52,6 +54,9 @@ interface Fuel {
   remaining: number;
   text: number;
   tryingAlternatives: boolean;
+  needsNormalization?: true;
+  scanLexicalInputs?: true;
+  normalizationWork?: number;
   scope?: LexicalFrame | undefined;
   label?: LabelFrame | undefined;
 }
@@ -283,6 +288,33 @@ function matchScalar(atom: Constraint): ScalarCheck {
   return (input) => acceptsScalar(input, atom);
 }
 
+function canonicalInputKey(key: string, fuel: Fuel): boolean {
+  if (key.length > limits.string) return false;
+
+  if (changesFieldName(key)) {
+    fuel.needsNormalization = true;
+    return false;
+  }
+
+  return true;
+}
+
+// A key later in this object can supply a missing field or unify with a field already checked.
+function rejectRecord(input: Record<string, unknown>, fuel: Fuel): false {
+  if (!fuel.needsNormalization) {
+    let remaining = fuel.normalizationWork ?? limits.work;
+    for (const key in input) {
+      if (!Object.hasOwn(input, key)) continue;
+
+      remaining -= 1 + Math.ceil(key.length / 32);
+      if (remaining < 0 || !canonicalInputKey(key, fuel)) break;
+    }
+    fuel.normalizationWork = remaining;
+  }
+
+  return false;
+}
+
 function json(input: unknown, fuel: Fuel, depth: number): boolean {
   if (!spend(fuel, depth)) {
     return false;
@@ -310,8 +342,11 @@ function json(input: unknown, fuel: Fuel, depth: number): boolean {
   }
 
   for (const key in input) {
-    if (Object.hasOwn(input, key) && (!string(key, fuel) || !json(input[key], fuel, depth + 1))) {
-      return false;
+    if (
+      Object.hasOwn(input, key) &&
+      (!string(key, fuel) || !canonicalInputKey(key, fuel) || !json(input[key], fuel, depth + 1))
+    ) {
+      return rejectRecord(input, fuel);
     }
   }
   return true;
@@ -466,8 +501,14 @@ function withCapturedDefinitions(shape: Compiled, atom: Struct): Compiled {
   };
 
   return {
-    check: (input, fuel, level) =>
-      shape.check(input, fuel, level) && verify(input, fuel, Array<number>(level).fill(0)) === undefined,
+    check: (input, fuel, level) => {
+      if (!shape.check(input, fuel, level)) return false;
+
+      if (verify(input, fuel, Array<number>(level).fill(0)) === undefined) return true;
+
+      fuel.scanLexicalInputs = true;
+      return false;
+    },
     explain: (input, fuel, path) => shape.explain(input, fuel, path) ?? verify(input, fuel, path),
   };
 }
@@ -796,8 +837,15 @@ function withFieldRules(
   };
 
   return {
-    check: (input, fuel, level) =>
-      record(input) && shape.check(input, fuel, level) && checkRules(input, fuel, level) === undefined,
+    check: (input, fuel, level) => {
+      if (!record(input) || !shape.check(input, fuel, level)) return false;
+
+      if (checkRules(input, fuel, level) === undefined) return true;
+
+      // A nested field rule can read an enclosing field before its own structural check.
+      fuel.scanLexicalInputs = true;
+      return false;
+    },
     explain: (input, fuel, path) => {
       const failure = shape.explain(input, fuel, path);
       if (failure || !record(input)) return failure;
@@ -916,7 +964,10 @@ class Compiler {
       };
 
       return {
-        check: (input, fuel, level) => select(input)?.check(input, fuel, level) ?? false,
+        check: (input, fuel, level) => {
+          const branch = select(input);
+          return branch ? branch.check(input, fuel, level) : record(input) && rejectRecord(input, fuel);
+        },
         explain: (input, fuel, path) => {
           const branch = select(input);
           if (branch) {
@@ -1001,7 +1052,7 @@ class Compiler {
       check: (input, fuel, level) => {
         const branch = select(input, fuel, level);
 
-        return typeof branch === "object" && branch.check(input, fuel, level);
+        return typeof branch === "object" ? branch.check(input, fuel, level) : record(input) && rejectRecord(input, fuel);
       },
       explain: (input, fuel, path) => {
         const branch = select(input, fuel, path.length);
@@ -1284,12 +1335,7 @@ class Compiler {
         }
 
         const pattern = atom.pattern && this.choice(atom.pattern, depth + 1);
-        const computedKeys = atom.labelRules?.some((rule) => rule.computedBinding === true) === true;
-        const canonicalKey = (key: string, fuel: Fuel) => {
-          fuel.remaining -= 1 + Math.ceil(key.length / 32);
-
-          return fuel.remaining >= 0 && key.normalize("NFC") === key;
-        };
+        const hasRawKeys = [...fields.keys()].some(changesFieldName);
         const rules = atom.labelRules?.map(({ matcher, bindings, value }) => ({
           matcher,
           bindings,
@@ -1305,7 +1351,7 @@ class Compiler {
             if (fuel.tryingAlternatives) {
               for (const key of required) {
                 if (!Object.prototype.propertyIsEnumerable.call(input, key)) {
-                  return false;
+                  return rejectRecord(input, fuel);
                 }
               }
             }
@@ -1316,41 +1362,41 @@ class Compiler {
                 continue;
               }
 
-              if (computedKeys && !canonicalKey(key, fuel)) return false;
-
               const named = fields.get(key);
+              if ((!named || hasRawKeys) && !canonicalInputKey(key, fuel)) return rejectRecord(input, fuel);
+
               if (named?.required === true) {
                 missing--;
               }
 
               const field = named ?? pattern;
               if (!named && !string(key, fuel)) {
-                return false;
+                return rejectRecord(input, fuel);
               }
 
               if (!named && rules) {
                 if (admitsLabel(atom, key, fuel, level + 1) !== true) {
-                  return false;
+                  return rejectRecord(input, fuel);
                 }
 
                 const value = input[key];
                 let constrained = pattern !== undefined;
                 for (const { matcher, bindings, shape } of rules) {
                   const matched = labelMatch(matcher, key, fuel, level + 1);
-                  if (matched === undefined) return false;
+                  if (matched === undefined) return rejectRecord(input, fuel);
 
                   if (matched) {
                     const accepted =
                       bindings === undefined
                         ? shape.check(value, fuel, level + 1)
                         : withLabel(fuel, bindings, key, () => shape.check(value, fuel, level + 1));
-                    if (!accepted) return false;
+                    if (!accepted) return rejectRecord(input, fuel);
 
                     constrained = true;
                   }
                 }
                 if (field ? !field.check(value, fuel, level + 1) : !constrained && !json(value, fuel, level + 1)) {
-                  return false;
+                  return rejectRecord(input, fuel);
                 }
 
                 continue;
@@ -1359,10 +1405,10 @@ class Compiler {
               if (
                 field ? !field.check(input[key], fuel, level + 1) : atom.closed || !json(input[key], fuel, level + 1)
               ) {
-                return false;
+                return rejectRecord(input, fuel);
               }
             }
-            return missing === 0;
+            return missing === 0 || rejectRecord(input, fuel);
           },
           explain: (input, fuel, path) => {
             if (!spend(fuel, path.length)) {
@@ -1385,12 +1431,6 @@ class Compiler {
             }
             for (const key of Object.keys(input)) {
               const at = [...path, key];
-              if (computedKeys && !canonicalKey(key, fuel)) {
-                return fuel.remaining < 0
-                  ? failure(at, "limit", "Validation work limit exceeded")
-                  : failure(at, "unsupported", nonCanonicalLabel);
-              }
-
               const named = fields.get(key);
               const field = named ?? pattern;
               if (!named && !string(key, fuel)) {
@@ -1466,6 +1506,58 @@ class Compiler {
   }
 }
 
+// Lexical rules can select fields in objects outside their own structural check.
+function containsNonCanonicalKey(input: object): boolean {
+  const visited = new WeakSet();
+  let remaining: number = limits.work;
+  function visit(value: unknown, depth: number): boolean {
+    if (--remaining < 0 || depth > limits.depth || value === null || typeof value !== "object" || visited.has(value)) {
+      return false;
+    }
+
+    visited.add(value);
+    if (Array.isArray(value)) {
+      for (let index = 0; remaining > 0 && index < value.length; index++) {
+        const child: unknown = Object.getOwnPropertyDescriptor(value, index)?.value;
+        if (visit(child, depth + 1)) return true;
+      }
+    } else if (record(value)) {
+      for (const key in value) {
+        if (!Object.hasOwn(value, key)) continue;
+
+        remaining -= 1 + Math.ceil(key.length / 32);
+        if (remaining < 0) return false;
+
+        if (key.length <= limits.string && changesFieldName(key)) return true;
+
+        const child: unknown = Object.getOwnPropertyDescriptor(value, key)?.value;
+        if (visit(child, depth + 1)) return true;
+      }
+    }
+
+    return false;
+  }
+
+  return visit(input, 0);
+}
+
+function normalizedInput(input: unknown, fuel: Fuel): Evaluation | undefined {
+  if (
+    !fuel.needsNormalization &&
+    !(fuel.scanLexicalInputs && input !== null && typeof input === "object" && containsNonCanonicalKey(input))
+  ) {
+    return undefined;
+  }
+
+  try {
+    return evaluate(new DataReader().read(input, []));
+  } catch (error) {
+    if (error instanceof CueError) return { ok: false, error: error.diagnostic };
+
+    throw error;
+  }
+}
+
 export function compile(
   value: Choice,
   prepare: (value: Choice) => Choice,
@@ -1473,16 +1565,28 @@ export function compile(
 ): Validator {
   const compiled = new Compiler(prepare, hasDefinitionCaptures).compile(value);
   const budget = (): Fuel => ({ remaining: limits.work, text: limits.source * 8, tryingAlternatives: false });
-  const check = (input: unknown) => {
-    const fuel = budget();
-    return compiled.check(input, fuel, 0) && fuel.text >= 0;
-  };
+  const check = (input: unknown, fuel: Fuel) => compiled.check(input, fuel, 0) && fuel.text >= 0;
+  const canonical = (input: unknown, fuel: Fuel) => check(input, fuel) && !fuel.needsNormalization;
 
   return {
-    check,
+    check(input) {
+      const fuel = budget();
+      if (canonical(input, fuel)) return true;
+
+      const normalized = normalizedInput(input, fuel);
+      return normalized?.ok === true && check(normalized.value, budget());
+    },
     validate(input) {
-      if (check(input)) {
-        return { ok: true };
+      const fuel = budget();
+      if (canonical(input, fuel)) return { ok: true };
+
+      const normalized = normalizedInput(input, fuel);
+      if (normalized !== undefined) {
+        if (!normalized.ok) return normalized;
+
+        if (check(normalized.value, budget())) return { ok: true };
+
+        input = normalized.value;
       }
 
       return {

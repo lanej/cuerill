@@ -6,7 +6,7 @@ import type { Bound, Presence, Scalar, Span } from "./ast.js";
 import { labelRegexWork, labelSteps, testLabel } from "./label.js";
 import { compareNumeric, ExactDecimal, isNumeric, sameScalar } from "./numeric.js";
 import type { CueNumber } from "./numeric.js";
-import { bindLabel, nonCanonicalLabel } from "./label-binding.js";
+import { bindLabel } from "./label-binding.js";
 import type { LabelTerm } from "./label-binding.js";
 import type { LabelMatcher } from "./label.js";
 import { joinLiteralDefaultClauses, resolveLiteralDefaults } from "./literal-defaults.js";
@@ -213,7 +213,6 @@ export interface FieldValue {
 export interface LabelRule {
   readonly matcher: LabelMatcher;
   readonly bindings?: ReadonlySet<symbol>;
-  readonly computedBinding?: true;
   readonly value: Choice;
 }
 
@@ -749,16 +748,8 @@ export function labelConstraint(
   }
 
   let value = pattern;
-  let checkedKey = false;
   for (const rule of rules) {
     const span = present(rule.value.sources[0]);
-    if (rule.computedBinding === true && !checkedKey) {
-      budget.consume(span, 1 + Math.ceil(key.length / 32));
-      if (key.normalize("NFC") !== key) fail("unsupported", nonCanonicalLabel, span);
-
-      checkedKey = true;
-    }
-
     if (matchesLabel(rule.matcher, key, budget, span)) {
       const selected =
         rule.bindings === undefined ? rule.value : bindLabel(rule.value, rule.bindings, key, budget, depth);
