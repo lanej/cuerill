@@ -6270,6 +6270,9 @@ test('compiled list aliases match CUE for nested lists, order and length', () =>
       {source:[]}, {source:[1,2]}, {source:[1,2],copy:[1,2]},
       {source:[1,2],copy:[2,1]}, {source:[1,2],copy:[1]}, {source:[1,2],copy:[1,2,3]},
     ]],
+    ['{source!: [...([int] | [int, int])], copy: source}', [
+      {source:[[1],[2,3]],copy:[[1],[2,3]]}, {source:[[1],[2,3]],copy:[[1],[3,2]]},
+    ]],
     ['{source!: [...[...string]], copy?: source}', [
       {source:[[],['é','🙂']]}, {source:[[],['é','🙂']],copy:[[],['é','🙂']]},
       {source:[[],['é','🙂']],copy:[[],['é','é']]},
@@ -6328,4 +6331,140 @@ test('external data cannot erase the shared-closure diagnostic from authored com
     assert.equal(result.error.code, 'unsupported', shape);
     assert.match(result.error.message, /shared closure/, shape);
   }
+});
+
+test('compiled struct aliases copy source fields and allow schema-valid destination extensions', () => {
+  const cases = [
+    ['{source!: {host!: string, tls?: bool}, copy: source}', [
+      {source:{host:'a'}}, {source:{host:'a'},copy:{host:'a',tls:true}},
+      {source:{host:'a',tls:true},copy:{host:'a'}}, {source:{host:'a',tls:true},copy:{host:'a',tls:true}},
+      {source:{host:'a'},copy:{host:'a',extra:true}}, {source:{host:'a'},copy:{host:'b'}},
+    ]],
+    ['{source!: {[string]: int}, copy: source}', [
+      {source:{x:1},copy:{x:1,y:2}}, {source:{x:1},copy:{y:2}}, {source:{x:1},copy:{x:1,y:'bad'}},
+      JSON.parse('{"source":{"__proto__":1},"copy":{"__proto__":1,"constructor":2}}'),
+      {source:{constructor:2},copy:{}},
+    ]],
+    ['{source!: {settings!: {ports!: [...int], secure?: bool}}, copy: source}', [
+      {source:{settings:{ports:[80]}},copy:{settings:{ports:[80],secure:true}}},
+      {source:{settings:{ports:[80]}},copy:{settings:{ports:[80,443]}}},
+      {source:{settings:{ports:[80,443],secure:false}},copy:{settings:{ports:[443,80],secure:false}}},
+    ]],
+    ['{source!: [...{host!: string, tls?: bool}], copy?: source}', [
+      {source:[{host:'a'}]}, {source:[{host:'a'}],copy:[{host:'a',tls:true}]},
+      {source:[{host:'a',tls:true}],copy:[{host:'a'}]}, {source:[{host:'a'}],copy:[]},
+      {source:[{host:'a'}],copy:[{host:'a'},{host:'b'}]},
+    ]],
+    ['{profiles!: {[string]: {port!: int, tls?: bool}}, copy: profiles["prod"]}', [
+      {profiles:{prod:{port:8080}}}, {profiles:{prod:{port:8080}},copy:{port:8080,tls:true}},
+      {profiles:{prod:{port:8080}},copy:{port:8081}}, {profiles:{},copy:{port:8080}},
+    ]],
+    ['{source!: {mode: *"auto" | string, note?: string}, copy: source}', [
+      {source:{}}, {source:{},copy:{mode:'manual'}}, {source:{mode:'auto'},copy:{mode:'manual'}},
+      {source:{mode:'auto'},copy:{mode:'auto',note:'log'}},
+    ]],
+  ];
+  for (const [shape, inputs] of cases) {
+    const source = '#D: ' + shape;
+    const program = load(source);
+    const validator = program.compile('#D');
+    for (const data of inputs) {
+      const authored = source + '\nout: #D & ' + JSON.stringify(data);
+      const oracle = reference(authored, ['export', '-e', 'out', '-']);
+      const completed = program.complete('#D', data);
+      const checked = validator.validate(data);
+      assert.equal(completed.ok, oracle.status === 0, authored + '\n' + oracle.stderr);
+      assert.equal(validator.check(data), checked.ok, authored);
+      if (completed.ok) {
+        const expected = JSON.parse(oracle.stdout);
+        assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected, authored);
+        const replay = source + '\nout: #D & ' + JSON.stringify(completed.value);
+        const replayOracle = reference(replay, ['export', '-e', 'out', '-']);
+        assert.equal(validator.check(completed.value), replayOracle.status === 0, replay);
+        if (checked.ok) assert.deepEqual(data, expected, authored);
+        else assert.notDeepEqual(data, expected, authored);
+      } else {
+        assert.equal(checked.ok, false, authored);
+      }
+    }
+  }
+});
+
+test('composite copies retain recursive definition closure through top-valued fields', () => {
+  for (const [source, data] of [
+    ['#D:{source!:_,copy:source}', {source:{a:1},copy:{a:1,b:2}}],
+    ['#D:{source!:{bag!:_},copy:source}', {source:{bag:{a:1}},copy:{bag:{a:1,b:2}}}],
+    ['#D:{source!:[..._],copy:source}', {source:[{a:1}],copy:[{a:1,b:2}]}],
+    ['#D:{source!:{[string]:_},copy:source}', {source:{key:{a:1}},copy:{key:{a:1,b:2}}}],
+  ]) {
+    const authored = source + '\nout: #D & ' + JSON.stringify(data);
+    const oracle = reference(authored, ['export', '-e', 'out', '-']);
+    assert.notEqual(oracle.status, 0, authored);
+    assert.equal(load(source).complete('#D', data).ok, false, authored);
+    assert.equal(load(authored).evaluate('out').ok, false, authored);
+  }
+
+  for (const source of [
+    'out:{v:{bag:_},copy:v} & {v:{bag:{a:1}},copy:{bag:{a:1,b:2}}}',
+    'out:close({v:{bag:_},copy:v}) & {v:{bag:{a:1}},copy:{bag:{a:1,b:2}}}',
+    '#S:{bag!:_}\nout:{source:#S,copy:source.bag} & {source:{bag:{a:1}},copy:{a:1,b:2}}',
+    '#S:{bag!:_}\nout:{source:#S,copy:source} & {source:{bag:{a:1}},copy:{bag:{a:1,b:2}}}',
+  ]) {
+    const oracle = reference(source, ['export', '-e', 'out', '-']);
+    assert.equal(oracle.status, 0, oracle.stderr);
+    const evaluated = load(source).evaluate('out');
+    assert.equal(evaluated.ok, true);
+    assert.deepEqual(JSON.parse(JSON.stringify(evaluated.value)), JSON.parse(oracle.stdout), source);
+  }
+});
+
+test('composite list aliases respect validators that stop inherited closure', () => {
+  const data = {source:[{a:1}],copy:[{a:1,b:2}]};
+  for (const constraint of ['list.UniqueItems()', 'list.MinItems(1)', 'list.MaxItems(3)']) {
+    for (const element of ['_', '{a!:int}']) {
+      const schema = 'import "list"\n#D:{source!: ' + constraint + ' & [...' + element + '], copy:source}';
+      const oracle = reference(schema + '\nout:#D & ' + JSON.stringify(data), ['export','-e','out','-']);
+      assert.equal(oracle.status, 0, oracle.stderr);
+      const actual = load(schema).complete('#D', data);
+      assert.equal(actual.ok, true, schema);
+      assert.deepEqual(JSON.parse(JSON.stringify(actual.value)), JSON.parse(oracle.stdout), schema);
+    }
+  }
+
+  const closed = '#D:{source!: [...{a!:int}], copy:source}';
+  const oracle = reference(closed + '\nout:#D & ' + JSON.stringify(data), ['export','-e','out','-']);
+  assert.notEqual(oracle.status, 0);
+  assert.equal(load(closed).complete('#D', data).ok, false);
+});
+
+test('compiled struct aliases explicitly reject incomplete shape proofs', () => {
+  for (const source of [
+    '#D: {source!:{bag!:_}, copy:source}',
+    '#D: {source!:{bag!:*{x!:1,y!:1}|{x!:1}}, copy:source}',
+    'out: {source:{bag:{x:int}}, copy:source}',
+  ]) {
+    const selection = source.startsWith('#D') ? '#D' : 'out';
+    assert.throws(() => load(source).compile(selection), error =>
+      error.diagnostic?.code === 'unsupported' && /fully described source shape|unambiguous nested structural/.test(error.message));
+  }
+});
+
+test('recursive closure cannot erase structural choices inside a copied map', () => {
+  const source = '#D: {source!: {[string]: {[string]: int} | {x: string}}, copy: source}';
+  const data = {source:{x:{a:1}},copy:{}};
+  const authored = source + '\nout: #D & ' + JSON.stringify(data);
+  const oracle = reference(authored, ['export','-e','out','-']);
+  assert.notEqual(oracle.status, 0, authored);
+  assert.match(oracle.stderr, /incomplete value/);
+  const result = load(source).complete('#D', data);
+  assert.equal(result.error.code, 'unsupported');
+  assert.match(result.error.message, /unambiguous nested structural/);
+
+  const narrowed = '#D: {source!: {value!: close({a!:int}) | close({b!:int})}, copy: source}';
+  const concrete = {source:{value:{a:1}},copy:{}};
+  const narrowedOracle = reference(narrowed + '\nout: #D & ' + JSON.stringify(concrete), ['export','-e','out','-']);
+  assert.equal(narrowedOracle.status, 0, narrowedOracle.stderr);
+  const completed = load(narrowed).complete('#D', concrete);
+  assert.equal(completed.ok, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), JSON.parse(narrowedOracle.stdout));
 });

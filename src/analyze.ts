@@ -50,6 +50,7 @@ import {
   choice,
   closeLabels,
   combineDefinitions,
+  inheritsListClosure,
   isBoundReference,
   isComputationReference,
   joinSources,
@@ -3016,7 +3017,7 @@ class Analyzer {
       }
 
       // A list constraint supplies its own list value and keeps inherited closure off the elements.
-      if (atom.kind === "list" && atom.lengthBounds === undefined && atom.uniqueItems !== true) {
+      if (atom.kind === "list" && inheritsListClosure(atom)) {
         const prefix = atom.prefix.map((item) => this.close(item, depth + 1));
         const rest = atom.rest && this.close(atom.rest, depth + 1);
         closed = { ...atom, prefix, rest };
@@ -3071,6 +3072,7 @@ class Analyzer {
       ...atom,
       fields,
       ...patterns,
+      recursivelyClosed: true,
       ...(definitions ? { recursivelyScopedDefinitions: new Set(definitions.keys()) } : {}),
     });
     this.context.recursiveClosure.add(result);

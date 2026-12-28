@@ -90,6 +90,7 @@ export type AliasReference = PathReference & {
   readonly packageReceiver?: true;
   readonly index?: LiveIndex;
   readonly copiesStruct?: true;
+  readonly checkStructCopy?: true;
   readonly closedDestination?: true;
 };
 export type LengthReference = PathReference & { readonly operation: "length" };
@@ -218,6 +219,7 @@ export interface Struct extends Located, NestedDefinitions {
   readonly labelClosures?: readonly LabelClosure[];
   readonly closed: boolean;
   readonly authoredFieldOrder?: true;
+  readonly recursivelyClosed?: true;
 }
 
 export interface List extends Located {
@@ -246,6 +248,10 @@ export class Budget {
       fail("limit", "CUE semantic work limit exceeded", span);
     }
   }
+}
+
+export function inheritsListClosure(list: List): boolean {
+  return list.lengthBounds === undefined && list.uniqueItems !== true;
 }
 
 export function choice(atom: Atom): Choice {
@@ -793,6 +799,7 @@ function structMeet(
     fields,
     pattern,
     closed: a.closed || b.closed,
+    ...(a.recursivelyClosed || b.recursivelyClosed ? { recursivelyClosed: true } : {}),
     sources,
     ...nested,
     ...(scopes ? { lexicalScopes: scopes } : {}),
