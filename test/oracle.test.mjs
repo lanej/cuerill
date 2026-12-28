@@ -14008,3 +14008,181 @@ test('JSON Final reports unresolved dynamic reducer indexes explicitly and resol
     }
   }
 });
+
+test('live list transformations agree in evaluation, completion and compiled validation', () => {
+  for (const [fields, inputs] of [
+    ['xs!:[...int],out:list.Reverse(xs)', [{xs:[1,2,3]}, {xs:[]}, {xs:[1,2],out:[2,1]}, {xs:[1,2],out:[1,2]}]],
+    ['xs!:[...int],out:list.Reverse(xs) & out', [{xs:[1,2]}, {xs:[1,2],out:[2,1]}, {xs:[1,2],out:[1,2]}]],
+    ['xs!:[...int],out:out & list.Reverse(xs)', [{xs:[1,2]}, {xs:[1,2],out:[2,1]}, {xs:[1,2],out:[1,2]}]],
+    ['xs!:[...[...int]],out:list.Concat(xs)', [{xs:[[1,2],[],[3]]}, {xs:[]}, {xs:[[1],[]],out:[1]}, {xs:[[1],[2]],out:[2,1]}]],
+    ['xs!:[..._],n!:int,out:list.FlattenN(xs,n)', [
+      {xs:[1,[2,[3]],4],n:1}, {xs:[1,[2,[3]],4],n:-1}, {xs:[1,[2,[3]],4],n:0},
+      {xs:[[],[1,[2]]],n:2,out:[1,2]}, {xs:[1,[2,[3]],4],n:1,out:[1,2,3,4]},
+    ]],
+    ['xs!:[...string],n!:int,out:list.Repeat(xs,n)', [
+      {xs:['α','b'],n:2}, {xs:[],n:5}, {xs:['a'],n:0}, {xs:['a'],n:-1},
+      {xs:['a'],n:2,out:['a','a']}, {xs:['a'],n:2,out:['a']},
+    ]],
+    ['n!:int,out:list.Repeat(["x","y"],n)', [{n:0}, {n:1}, {n:2,out:['x','y','x','y']}, {n:-1}]],
+    ['xs!:[...int],n:*1|int,out:list.Take(xs,n)', [
+      {xs:[1,2,3]}, {xs:[1,2],n:5}, {xs:[1,2],n:-1}, {xs:[1,2],n:0,out:[]},
+    ]],
+    ['xs!:[...int],n!:int,node:{let Tail=list.Drop(xs,n),out:Tail}', [
+      {xs:[1,2],n:1}, {xs:[1,2],n:4}, {xs:[1,2],n:0}, {xs:[1,2],n:-1},
+    ]],
+    ['xs!:[...int],n!:int,out:list.Slice(xs,n,n+1)', [
+      {xs:[1,2,3],n:1}, {xs:[1,2,3],n:3}, {xs:[1,2,3],n:-1}, {xs:[1,2,3],n:1,out:[1]},
+    ]],
+    ['xs!:[...string],out:list.SortStrings(xs),first:out[0]', [
+      {xs:['β','A','a','é','e\u0301']}, {xs:['💫','z']}, {xs:[]}, {xs:['b','a'],first:'b'},
+    ]],
+    ['table!:{[string]:[...int]},key!:string,out:list.Reverse(table[key])', [
+      {table:{p:[1,2]},key:'p'}, {table:{p:[1,2]},key:'missing'},
+    ]],
+    ['xs:[1,...int],out:list.Reverse(xs)', [{}, {xs:[1,2,3]}, {xs:[1,2,3],out:[3,2,1]}]],
+  ]) {
+    const schema = 'import "list"\n#Rule:{' + fields + '}';
+    const model = load(schema);
+    const compiled = model.compile('#Rule');
+    if (fields.startsWith('xs!:[...[...int]]')) assert.match(model.types('#Rule').declaration, /"out": \[\.\.\.\(number\)\[\]\]/);
+
+    assert.ok(model.types('#Rule').runtimeOnly.includes('computed field equality'));
+    assert.throws(() => model.jsonSchema('#Rule'), error => error.diagnostic?.code === 'unsupported');
+    for (const input of inputs) {
+      const source = schema + '\nx:#Rule & ' + JSON.stringify(input);
+      const oracle = reference(source, ['export', '-e', 'x', '-']);
+      const valid = oracle.status === 0;
+      const evalResult = load(source).evaluate('x');
+      const completed = model.complete('#Rule', input);
+      assert.equal(evalResult.ok, valid, source + '\n' + JSON.stringify(evalResult) + '\n' + oracle.stderr);
+      assert.equal(completed.ok, valid, source + '\n' + JSON.stringify(completed) + '\n' + oracle.stderr);
+      const data = valid ? JSON.parse(oracle.stdout) : input;
+      if (valid) {
+        assert.deepEqual(JSON.parse(JSON.stringify(evalResult.value)), data, source);
+        assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), data, source);
+      }
+
+      assert.equal(compiled.check(data), valid, source);
+      assert.equal(compiled.validate(data).ok, valid, source);
+    }
+  }
+});
+
+test('JSON Final distinguishes pending list transformations from concrete conflicts', () => {
+  for (const [fields, inputs] of [
+    ['xs:_,out:list.Reverse(xs)', [{}, {out: true}, {xs: [1,2],out:[2,1]}, {xs: 1}, {xs:[1,2],out:[1,2]}]],
+    ['xs:[...int] & list.MinItems(2),out:list.Reverse(xs)', [{}, {xs:[]}, {xs:[1,2],out:[2,1]}]],
+    ['xs:_,n:_,out:list.FlattenN(xs,n)', [{}, {xs:1}, {xs:1,n:1}, {xs:[1,[2]],n:1}, {xs:[1,[2]],n:'one'}]],
+    ['xs:int,n:int,out:list.FlattenN(xs,n)', [{n:1}, {xs:1,n:1}]],
+    ['xs:[[...int]&list.MinItems(2)],out:list.FlattenN(xs,1)', [
+      {}, {out:[]}, {out:[1]}, {out:[[1]]}, {out:[[1,2]]}, {xs:[[]]}, {xs:[[1,2]],out:[1,2]},
+    ]],
+    ['xs:_,n:_,out:list.Repeat(xs,n) & list.MinItems(2)', [{}, {out:[]}, {xs:[1],n:2}, {xs:[1],n:1}]],
+    ['xs:_,n:_,out:list.Take(xs,n)', [{xs:[1]},{n:1},{n:-1},{xs:[1],n:-1},{xs:[1],n:2,out:[1]}]],
+    ['xs:_,out:list.Concat(xs)', [{}, {xs:[[]]}, {xs:[[1],[2]]}, {xs:[[1],1]}]],
+    ['xs:*[]|[...string],out:list.SortStrings(xs),first:out[0]', [{}, {xs:['z','a']}, {xs:[]}]],
+    ['xs:[string,int],out:list.SortStrings(xs)', [{}, {xs:['a',1]}]],
+    ['xs:[[...int]&list.MinItems(2)],out:list.SortStrings(xs)', [{}, {xs:[[1,2]]}]],
+  ]) {
+    for (const named of [true, false]) {
+      const rule = '{' + fields + '}';
+      for (const input of inputs) {
+        const source = 'import ("encoding/json"\n"list")\n' + (named ? '#Rule:' + rule + '\n' : '') +
+          'x:json.Validate(' + JSON.stringify(JSON.stringify(input)) + ',' + (named ? '#Rule' : rule) + ')';
+        const oracle = reference(source, ['export', '-e', 'x', '-']);
+        const result = load(source).evaluate('x');
+        assert.equal(result.ok, oracle.status === 0, source + '\n' + JSON.stringify(result) + '\n' + oracle.stderr);
+      }
+    }
+  }
+});
+
+test('live list transforms bound output expansion and report copied struct closure explicitly', () => {
+  const schema = 'import "list"\n#Rule:{xs!:[...int],n!:int,out:list.Repeat(xs,n)}';
+  const model = load(schema);
+  const compiled = model.compile('#Rule');
+  const wrong = compiled.validate({xs:[1,2],n:2,out:[1,2]});
+  assert.equal(wrong.error.code, 'conflict');
+  assert.deepEqual(wrong.error.path, ['out']);
+  assert.ok(wrong.error.sources.some(span => schema.slice(span.start, span.end) === 'list.Repeat(xs,n)'));
+
+  const oversized = {xs:[1,2],n:250000};
+  assert.equal(model.complete('#Rule', oversized).error.code, 'limit');
+  assert.equal(compiled.check({...oversized,out:[]}), false);
+  assert.equal(compiled.validate({...oversized,out:[]}).error.code, 'limit');
+
+  const closure = 'import "list"\n#Rule:{xs!:[...{x!:int}],out:list.Reverse(xs)}';
+  const example = {xs:[{x:1}]};
+  const oracle = reference(closure + '\nx:#Rule & ' + JSON.stringify(example), ['export', '-e', 'x', '-']);
+  assert.equal(oracle.status, 0, oracle.stderr);
+  const shaped = load(closure);
+  assert.equal(shaped.complete('#Rule', example).error.code, 'unsupported');
+  assert.equal(shaped.compile('#Rule').validate(JSON.parse(oracle.stdout)).error.code, 'unsupported');
+});
+
+test('JSON Final reports grouped string tests on pending list transformations explicitly', () => {
+  for (const [module, fields] of [
+    ['time','xs:_,out:list.Reverse(xs) & time.Duration'],
+    ['strings','xs:_,s:string,out:list.Reverse(xs) & strings.HasPrefix(s) & =~"^z"'],
+  ]) {
+    for (const named of [true, false]) {
+      const rule = '{' + fields + '}';
+      const source = 'import ("encoding/json"\n"list"\n' + JSON.stringify(module) + ')\n' +
+        (named ? '#Rule:' + rule + '\n' : '') +
+        'x:json.Validate(' + JSON.stringify('{"out":"bad"}') + ',' + (named ? '#Rule' : rule) + ')';
+      assert.equal(reference(source, ['export', '-e', 'x', '-']).status, 0, source);
+      assert.throws(() => load(source), error => error.diagnostic?.code === 'unsupported', source);
+    }
+  }
+});
+
+test('compiled list transforms reject fractions in wildcard integer arguments', () => {
+  for (const [call, xs, out] of [
+    ['list.Take(xs,n)', [1,2], []], ['list.Drop(xs,n)', [1,2], [1,2]],
+    ['list.Slice(xs,n,1)', [1,2], [1]], ['list.Repeat(xs,n)', [1], [1]],
+    ['list.FlattenN(xs,n)', [[1]], [1]],
+  ]) {
+    const schema = 'import "list"\n#Rule:{xs!:_,n!:_,out:' + call + '}';
+    const data = {xs,n:0.5,out};
+    assert.notEqual(reference(schema + '\nx:#Rule & ' + JSON.stringify(data), ['export', '-e', 'x', '-']).status, 0);
+    const validator = load(schema).compile('#Rule');
+    assert.equal(validator.check(data), false, call);
+    assert.equal(validator.validate(data).ok, false, call);
+  }
+});
+
+test('live list transforms report supplied-value recursion explicitly', () => {
+  for (const [fields, input] of [
+    ['xs:[1],out:list.Take(xs,len(out))', {out:[1]}],
+    ['xs:[1],n:len(out),out:list.Repeat(xs,n)', {n:1,out:[1]}],
+  ]) {
+    const schema = 'import "list"\n#Rule:{' + fields + '}';
+    const source = schema + '\nx:#Rule & ' + JSON.stringify(input);
+    assert.equal(reference(source, ['export', '-e', 'x', '-']).status, 0, source);
+    let completed;
+    try {
+      completed = load(schema).complete('#Rule', input);
+    } catch (error) {
+      completed = {error: error.diagnostic};
+    }
+    assert.equal(completed.error.code, 'unsupported', source);
+    assert.throws(() => load(schema).compile('#Rule'), error => error.diagnostic?.code === 'unsupported', source);
+  }
+});
+
+test('JSON Final reports pending named list transform closure explicitly', () => {
+  for (const [fields, input] of [
+    ['xs:[[...int]&list.MinItems(2)],out:list.Concat(xs)', {out:[[1,2]]}],
+    ['xs:[string,[...int]&list.MinItems(2)],out:list.SortStrings(xs)', {out:[[1,2]]}],
+  ]) {
+    const rule = '{' + fields + '}';
+    const preamble = 'import ("encoding/json"\n"list")\n';
+    const call = 'x:json.Validate(' + JSON.stringify(JSON.stringify(input)) + ',';
+    const named = preamble + '#Rule:' + rule + '\n' + call + '#Rule)';
+    assert.notEqual(reference(named, ['export', '-e', 'x', '-']).status, 0, named);
+    assert.throws(() => load(named), error => error.diagnostic?.code === 'unsupported', named);
+    const inline = preamble + call + rule + ')';
+    const referenceInline = reference(inline, ['export', '-e', 'x', '-']);
+    assert.equal(load(inline).evaluate('x').ok, referenceInline.status === 0, inline + '\n' + referenceInline.stderr);
+  }
+});

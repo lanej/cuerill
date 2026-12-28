@@ -22,6 +22,7 @@ import { readJsonText } from "./call-argument.js";
 import { arithmeticCallArgument, concreteScalarArguments, isNestedScalarCall, resolveScalarArgument, resolveScalarArguments, resolveScalarInvocation, visitScalarCallSources } from "./scalar-call.js";
 import type { NestedScalarCall, ScalarArgumentReaders, ScalarCallArgument } from "./scalar-call.js";
 import { joinCueList, joinStringValues, runStringValidator, visitStringList } from "./stdlib-strings.js";
+import { checkListTransformOutput, transformLiveList } from "./stdlib-list.js";
 import { reduceLiveNumericList } from "./stdlib-list-numeric.js";
 import { regexConstraintsWork, regexWork, testRegex } from "./regex.js";
 import { stringTestsWork } from "./string-tests.js";
@@ -775,6 +776,36 @@ function checkFieldComputation(
       }
 
       return { code: "conflict", message: "List length does not satisfy its CUE bounds" };
+    } else if (reference.operation === "listTransform") {
+      const { span, plan } = reference;
+      if (!Array.isArray(actual)) return { code: "type", message: "A CUE list transform needs a destination list" };
+
+      const readers = compiledScalarArguments(read, budget);
+      const args = plan.arguments.map((argument) => resolveScalarArgument(argument, "int", budget, readers, false));
+      const reader = new DataReader(budget, level + 1, (size) => {
+        fuel.text -= size;
+        return fuel.text >= 0;
+      });
+      if (args.every((argument): argument is number => typeof argument === "number" && Number.isSafeInteger(argument))) {
+        let original: Atom | undefined;
+        if ("branches" in plan.source) {
+          original = builtinOperand(plan.source, budget, span);
+        } else {
+          const source = fieldOperandValue(input, plan.source, fuel, level, operation, limit);
+          if (!Array.isArray(source)) return { code: "type", message: "A CUE list transform needs a source list" };
+
+          original = reader.read(source, []).branches[0];
+        }
+
+        const result = transformLiveList(plan.name, original, args[0], args[1], span, budget);
+        if (typeof result === "object") {
+          checkListTransformOutput(result, span, budget);
+          const provided = reader.read(actual, []);
+          if (validFinal(meet(result, provided, budget, level + 1), budget, level + 1)) return undefined;
+        }
+      }
+
+      return { code: "conflict", message: "Value does not match the CUE list transform" };
     } else if (reference.operation === "numericReduction") {
       const { span, plan } = reference;
       const inputList = fieldOperandValue(input, plan.source, fuel, level, operation, limit);
@@ -1756,8 +1787,12 @@ class Compiler {
               const { operand } = reference.plan;
               if (arithmeticSource(operand)) this.registerArithmeticScopes(operand.steps);
               else this.registerReferenceScopes(operand);
-            } else if (reference.operation === "numericReduction") {
-              this.registerReferenceScopes(reference.plan.source);
+            } else if (reference.operation === "numericReduction" || reference.operation === "listTransform") {
+              if (!("branches" in reference.plan.source)) this.registerReferenceScopes(reference.plan.source);
+
+              if (reference.operation === "listTransform") {
+                this.registerScalarCallScopes(reference.plan.arguments, reference.span);
+              }
             } else if (reference.operation === "stringJoin") {
               const { input, separator } = reference.plan;
               this.registerScalarCallScopes([separator], reference.span);

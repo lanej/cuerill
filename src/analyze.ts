@@ -55,9 +55,10 @@ import { marshalJson } from "./json-marshal.js";
 import type { FieldOrders } from "./json-marshal.js";
 import { callJson, jsonMember, validateJson } from "./stdlib-json.js";
 import { isNumericReducer } from "./stdlib-list-numeric.js";
-import { callList, callMatchN } from "./stdlib-list.js";
+import { callList, callMatchN, isListTransform, listTransformArity } from "./stdlib-list.js";
 import { callStrings, isStringListFunction, scalarStringCall } from "./stdlib-strings.js";
 import { classifyCallArgument, unresolvedCallArgument } from "./call-argument.js";
+import type { CallArgumentKind } from "./call-argument.js";
 import { isNestedScalarCall } from "./scalar-call.js";
 import type { ScalarCallArgument, NestedScalarCall } from "./scalar-call.js";
 import { callTime, durationConversion, timeMember } from "./stdlib-time.js";
@@ -1452,6 +1453,7 @@ class Analyzer {
       this.fieldListSlice(value, scope, references, explicitSliceList) ??
       this.fieldListValidator(value, scope, references) ??
       this.fieldNumericReduction(value, scope, references) ??
+      this.fieldListTransform(value, scope, references) ??
       this.fieldLength(value, scope, references) ??
       this.fieldAlias(value, scope, references, allowPackageReceiver);
 
@@ -1460,13 +1462,16 @@ class Analyzer {
 
       const grouping = { listAlternatives: 0, hasFixedListTest: false, prunedListTest: false };
       const jsonClosureOperands: Choice[] = [];
-      const hasNumericReducer = expr.values.some((term) =>
-        term.kind === "call" && isNumericReducer(this.standardMember(term.callee, scope, "list")),
-      );
+      const hasListComputation = expr.values.some((term) => {
+        if (term.kind !== "call") return false;
+
+        const name = this.standardMember(term.callee, scope, "list");
+        return isNumericReducer(name) || isListTransform(name);
+      });
       const result = this.conjunction(expr.values, (value) => {
         const candidate = this.liveLetExpression(value, scope) ?? value;
-        // A bare self-conjunct contributes no constraint to the reducer result.
-        if (hasNumericReducer && candidate.kind === "reference" && candidate.selectors === undefined &&
+        // A bare self-conjunct contributes no constraint to the computed result.
+        if (hasListComputation && candidate.kind === "reference" && candidate.selectors === undefined &&
           scope.groups.get(candidate.name) === owner) {
           return choice({ kind: "scalar", type: "any", sources: [candidate.span] });
         }
@@ -1490,7 +1495,7 @@ class Analyzer {
         (grouping.prunedListTest || (grouping.hasFixedListTest && grouping.listAlternatives > result.branches.length)) &&
         references.some((reference) =>
           reference.operation === "listValidator" || reference.operation === "stringList" || reference.operation === "stringJoin" ||
-          reference.operation === "numericReduction",
+          reference.operation === "numericReduction" || reference.operation === "listTransform",
         )
       ) {
         fail("unsupported", "A fixed CUE list test pruned an alternative before a live list computation could resolve", expr.span);
@@ -1775,13 +1780,7 @@ class Analyzer {
     return choice({ kind: "scalar", type: "any", sources: [expr.span] });
   }
 
-  private fieldNumericReduction(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
-    if (expr.kind !== "call" || scope.parent === undefined || expr.arguments.length !== 1) return undefined;
-
-    const name = this.standardMember(expr.callee, scope, "list");
-    if (!isNumericReducer(name)) return undefined;
-
-    const argument = present(expr.arguments[0]);
+  private liveListSource(argument: Expr, scope: Scope): AliasReference | undefined {
     const candidate = this.liveLetExpression(argument, scope) ?? argument;
     const indexed = candidate.kind === "reference" ? this.indexedReference(candidate, scope, true) : undefined;
     const source = indexed !== undefined && !("kind" in indexed)
@@ -1790,9 +1789,47 @@ class Analyzer {
     if (source === undefined || source.operation !== undefined) return undefined;
 
     this.registerArithmeticScopes([source]);
+    return source;
+  }
+
+  private fieldNumericReduction(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
+    if (expr.kind !== "call" || scope.parent === undefined || expr.arguments.length !== 1) return undefined;
+
+    const name = this.standardMember(expr.callee, scope, "list");
+    if (!isNumericReducer(name)) return undefined;
+
+    const source = this.liveListSource(present(expr.arguments[0]), scope);
+    if (source === undefined) return undefined;
+
     this.deferred = true;
     references.push({ operation: "numericReduction", span: expr.span, plan: { name, source } });
     return choice({ kind: "scalar", type: "any", sources: [expr.span] });
+  }
+
+  private fieldListTransform(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
+    if (expr.kind !== "call" || scope.parent === undefined) return undefined;
+
+    const name = this.standardMember(expr.callee, scope, "list");
+    if (!isListTransform(name) || expr.arguments.length !== listTransformArity(name)) return undefined;
+
+    try {
+      const argument = present(expr.arguments[0]);
+      const source = this.liveListSource(argument, scope);
+      const operands = expr.arguments.slice(1);
+      const reads = operands.map((item) => this.scalarCallRead(item, scope, 0));
+      if (source === undefined && reads.every((read) => read === undefined)) return undefined;
+
+      const args = operands.map((item, index) => reads[index] ?? this.fixedCallArgument(item, scope, "int"));
+      this.deferred = true;
+      references.push({ operation: "listTransform", span: expr.span, plan: { name, source: source ?? this.operandValue(argument, scope, true), arguments: args } });
+      return choice({ kind: "scalar", type: "any", sources: [expr.span] });
+    } catch (error) {
+      if (error instanceof CueError && error.diagnostic.code === "cycle") {
+        fail("unsupported", "A cyclic CUE list transform needs a supplied-value fixpoint", expr.span);
+      }
+
+      throw error;
+    }
   }
 
   private fieldListSlice(
@@ -1891,16 +1928,16 @@ class Analyzer {
     if (reads.every((read) => read === undefined)) return undefined;
 
     return { name, arguments: expr.arguments.map((argument, index) =>
-      reads[index] ?? this.fixedStringArgument(argument, scope),
+      reads[index] ?? this.fixedCallArgument(argument, scope),
     ) };
   }
 
-  private fixedStringArgument(expr: Expr, scope: Scope): ScalarCallArgument {
+  private fixedCallArgument(expr: Expr, scope: Scope, kind: CallArgumentKind = "string"): ScalarCallArgument {
     const value = this.operandValue(expr, scope, true);
     if (value.branches.length === 0) return undefined;
 
     const atom = builtinOperand(value, this.budget, expr.span);
-    return atom === undefined ? unresolvedCallArgument : classifyCallArgument("string", atom);
+    return atom === undefined ? unresolvedCallArgument : classifyCallArgument(kind, atom);
   }
 
   private fieldStringJoin(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
@@ -1922,7 +1959,7 @@ class Analyzer {
       span: expr.span,
       plan: {
         input: input ?? { kind: "fixed", value: this.operandValue(inputExpr, scope, true) },
-        separator: separator ?? this.fixedStringArgument(separatorExpr, scope),
+        separator: separator ?? this.fixedCallArgument(separatorExpr, scope),
       },
     });
     return choice({ kind: "scalar", type: "any", sources: [expr.span] });
@@ -1943,7 +1980,7 @@ class Analyzer {
     const reads = expr.prefix.map((item) => this.scalarCallRead(item, scope, 0));
     if (reads.every((read) => read === undefined)) return undefined;
 
-    return { kind: "list", items: expr.prefix.map((item, index) => reads[index] ?? this.fixedStringArgument(item, scope)) };
+    return { kind: "list", items: expr.prefix.map((item, index) => reads[index] ?? this.fixedCallArgument(item, scope)) };
   }
 
   private fieldJsonDecode(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
@@ -3189,6 +3226,7 @@ class Analyzer {
           isStringListFunction(this.standardMember(value.callee, lexical, "strings")) ||
           this.standardMember(value.callee, lexical, "strings") === "Join" ||
           isNumericReducer(this.standardMember(value.callee, lexical, "list")) ||
+          isListTransform(this.standardMember(value.callee, lexical, "list")) ||
           ["Unmarshal", "UnmarshalStream", "Marshal", "MarshalStream"].some((name) => this.standardMember(value.callee, lexical, "encoding/json") === name))) ||
       (value.kind === "builtin" && value.name === "len");
     if (!canLower) return undefined;
