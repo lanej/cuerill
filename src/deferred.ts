@@ -35,13 +35,14 @@ import {
 } from "./call-argument.js";
 import type { CallArgument, CallArgumentKind } from "./call-argument.js";
 import {
+  arithmeticCallArgument,
   concreteScalarArguments,
   isNestedScalarCall,
   resolveScalarArguments,
   resolveScalarInvocation,
   visitScalarCallSources,
 } from "./scalar-call.js";
-import type { NestedScalarCall } from "./scalar-call.js";
+import type { NestedScalarCall, ScalarArgumentReaders, ScalarCallArgument } from "./scalar-call.js";
 import { createStringTest } from "./stdlib-strings.js";
 import { RegexCompileError } from "./re2-syntax.js";
 import { listMembershipConstraint } from "./list-equality.js";
@@ -377,7 +378,7 @@ class DeferredFields {
         if (step.kind === "call") {
           visitScalarCallSources(step.call.arguments, () => {
             this.budget.consume(step.span);
-          }, inspectPath);
+          }, inspectPath, inspectArithmetic);
         }
       }
     };
@@ -411,7 +412,7 @@ class DeferredFields {
       } else if (ref.operation === "scalarCall") {
         visitScalarCallSources(ref.plan.arguments, () => {
           this.budget.consume(ref.span);
-        }, inspectPath);
+        }, inspectPath, inspectArithmetic);
       } else if (ref.operation === "predicate") {
         mapPredicateOperands(ref.plan, (operand) => {
           if (arithmeticSource(operand)) inspectArithmetic(operand.steps);
@@ -1252,7 +1253,7 @@ class DeferredFields {
     const sources = [span];
     const bottom: Choice = { branches: [], sources };
     const args = resolveScalarArguments(plan.arguments, plan.call, offset, span, this.budget,
-      (source, kind) => this.scalarCallArgument(frame, source, path, kind), this.finalValidation,
+      this.scalarArgumentReaders(frame, path), this.finalValidation,
     );
     if (args.includes(undefined)) return { constraint: bottom };
 
@@ -1305,14 +1306,14 @@ class DeferredFields {
   }
 
   private finalArithmeticCall(frame: StructFrame, call: NestedScalarCall, path: Path): FinalArithmeticInput | undefined {
-    const value = resolveScalarInvocation(call, this.budget, (source, kind) => this.scalarCallArgument(frame, source, path, kind), true);
+    const value = resolveScalarInvocation(call, this.budget, this.scalarArgumentReaders(frame, path), true);
     if (typeof value === "symbol" || isNestedScalarCall(value)) return incompleteArithmetic;
 
     return scalarArithmeticOperand(value);
   }
 
   private arithmeticCall(frame: StructFrame, call: NestedScalarCall, path: Path): ArithmeticInput | undefined {
-    const value = resolveScalarInvocation(call, this.budget, (source, kind) => this.callArgument(frame, source, path, kind), false);
+    const value = resolveScalarInvocation(call, this.budget, this.scalarArgumentReaders(frame, path), false);
     if (isNestedScalarCall(value)) {
       if (call.call.result === "bool") return undefined;
 
@@ -1324,6 +1325,36 @@ class DeferredFields {
     }
 
     return scalarArithmeticOperand(value);
+  }
+
+  private scalarArgumentReaders(frame: StructFrame, path: Path): ScalarArgumentReaders {
+    return {
+      read: (source, kind) => this.scalarCallArgument(frame, source, path, kind),
+      arithmetic: (expression, kind) => this.scalarArithmeticArgument(frame, expression, kind, path),
+    };
+  }
+
+  private scalarArithmeticArgument(
+    frame: StructFrame,
+    expression: ArithmeticExpression,
+    kind: CallArgumentKind,
+    path: Path,
+  ): ScalarCallArgument {
+    const { steps, span } = expression;
+    const result = this.finalValidation
+      ? runFinalArithmetic(
+          steps, (source) => this.finalArithmeticInput(frame, source, path), this.budget,
+          (call) => this.finalArithmeticCall(frame, call, path),
+        )
+      : runArithmetic(
+          steps, (source) => this.arithmeticInput(frame, source, path), this.budget,
+          (call) => this.arithmeticCall(frame, call, path),
+        );
+    if (result === incompleteArithmetic) return unresolvedCallArgument;
+
+    if (typeof result === "object" && "input" in result) return expression;
+
+    return arithmeticCallArgument(result, kind, span);
   }
 
   private scalarCallArgument(frame: StructFrame, source: OperandReference, path: Path, kind: CallArgumentKind): CallArgument {

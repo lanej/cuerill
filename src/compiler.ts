@@ -18,7 +18,8 @@ import type { LabelMatcher } from "./label.js";
 import { satisfiesOrder, stringOrder, stringOrderWork } from "./ordering.js";
 import { listLengthRange, satisfiesListLength } from "./list-length.js";
 import { dataStringOrder } from "./string-list-order.js";
-import { concreteScalarArguments, isNestedScalarCall, resolveScalarArguments, resolveScalarInvocation, visitScalarCallSources } from "./scalar-call.js";
+import { arithmeticCallArgument, concreteScalarArguments, isNestedScalarCall, resolveScalarArguments, resolveScalarInvocation, visitScalarCallSources } from "./scalar-call.js";
+import type { NestedScalarCall, ScalarArgumentReaders } from "./scalar-call.js";
 import { runStringValidator } from "./stdlib-strings.js";
 import { regexConstraintsWork, regexWork, testRegex } from "./regex.js";
 import { stringTestsWork } from "./string-tests.js";
@@ -617,6 +618,30 @@ function scalarCallValue(value: Scalar): string | number | bigint | undefined {
   return typeof value === "string" || typeof value === "number" || typeof value === "bigint" ? value : undefined;
 }
 
+function compiledScalarArguments(
+  read: (source: OperandReference) => Scalar,
+  budget: Budget,
+): ScalarArgumentReaders {
+  const readers: ScalarArgumentReaders = {
+    read: (source) => scalarCallValue(read(source)),
+    arithmetic: (expression, kind) => {
+      const result = runArithmetic(
+        expression.steps, (source) => scalarArithmeticOperand(read(source)), budget,
+        (call) => compiledArithmeticCall(call, budget, readers),
+      );
+      if (typeof result === "object" && "input" in result) return undefined;
+
+      return arithmeticCallArgument(result, kind, expression.span);
+    },
+  };
+  return readers;
+}
+
+function compiledArithmeticCall(call: NestedScalarCall, budget: Budget, readers: ScalarArgumentReaders) {
+  const value = resolveScalarInvocation(call, budget, readers, false);
+  return typeof value === "symbol" || isNestedScalarCall(value) ? undefined : scalarArithmeticOperand(value);
+}
+
 function checkFieldComputation(
   input: Record<string, unknown>,
   actual: unknown,
@@ -728,7 +753,7 @@ function checkFieldComputation(
       if (call === undefined) fail("unsupported", "A fixed CUE string constraint must be resolved before compilation", reference.span);
 
       const args = resolveScalarArguments(operands, call, validator === undefined ? 0 : 1, reference.span, budget,
-        (source) => scalarCallValue(read(source)), false,
+        compiledScalarArguments(read, budget), false,
       );
       if (!concreteScalarArguments(args)) return { code: "conflict", message: "A CUE scalar call argument is invalid" };
 
@@ -752,10 +777,7 @@ function checkFieldComputation(
           return fail("type", "Invalid source value for CUE arithmetic", source.span);
         },
         budget,
-        (call) => {
-          const value = resolveScalarInvocation(call, budget, (source) => scalarCallValue(read(source)), false);
-          return typeof value === "symbol" || isNestedScalarCall(value) ? undefined : scalarArithmeticOperand(value);
-        },
+        (call) => compiledArithmeticCall(call, budget, compiledScalarArguments(read, budget)),
       );
       if (reference.bound !== undefined) {
         if (matchOperator(reference.bound)) {
@@ -1109,6 +1131,8 @@ class Compiler {
           if (--this.remaining < 0) fail("limit", "CUE compiler work limit exceeded", step.span);
         }, (source) => {
           this.registerReferenceScopes(source);
+        }, (steps) => {
+          this.registerArithmeticScopes(steps);
         });
       }
     }
@@ -1532,6 +1556,8 @@ class Compiler {
                 if (--this.remaining < 0) fail("limit", "CUE compiler work limit exceeded", reference.span);
               }, (source) => {
                 this.registerReferenceScopes(source);
+              }, (steps) => {
+                this.registerArithmeticScopes(steps);
               });
             } else if (reference.operation === "predicate") {
               mapPredicateOperands(

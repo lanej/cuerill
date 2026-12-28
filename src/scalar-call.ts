@@ -1,3 +1,5 @@
+import { arithmeticResult, arithmeticSource } from "./arithmetic-plan.js";
+import type { ArithmeticExpression, ArithmeticStep, ArithmeticValue } from "./arithmetic-plan.js";
 import { present } from "./ast.js";
 import type { Scalar, Span } from "./ast.js";
 import {
@@ -40,7 +42,20 @@ export interface NestedScalarCall {
   readonly span: Span;
 }
 
-export type ScalarCallArgument = CallArgument | NestedScalarCall;
+export type ScalarCallArgument = CallArgument | NestedScalarCall | ArithmeticExpression;
+
+export interface ScalarArgumentReaders {
+  readonly read: (source: OperandReference, kind: CallArgumentKind) => CallArgument;
+  readonly arithmetic: (expression: ArithmeticExpression, kind: CallArgumentKind) => ScalarCallArgument;
+}
+
+export function arithmeticCallArgument(
+  value: ArithmeticValue | undefined,
+  kind: CallArgumentKind,
+  span: Span,
+): CallArgument {
+  return value === undefined ? undefined : classifyCallArgument(kind, arithmeticResult(value, span));
+}
 
 export function isNestedScalarCall(argument: unknown): argument is NestedScalarCall {
   return typeof argument === "object" && argument !== null && "kind" in argument && argument.kind === "call";
@@ -50,10 +65,12 @@ export function visitScalarCallSources(
   args: readonly ScalarCallArgument[],
   spend: () => void,
   visit: (source: OperandReference) => void,
+  visitArithmetic: (steps: readonly ArithmeticStep[]) => void,
 ): void {
   for (const argument of args) {
     spend();
-    if (isNestedScalarCall(argument)) visitScalarCallSources(argument.arguments, spend, visit);
+    if (isNestedScalarCall(argument)) visitScalarCallSources(argument.arguments, spend, visit, visitArithmetic);
+    else if (arithmeticSource(argument)) visitArithmetic(argument.steps);
     else if (typeof argument === "object") visit(argument);
   }
 }
@@ -70,7 +87,7 @@ export function resolveScalarArguments(
   offset: number,
   span: Span,
   budget: Budget,
-  read: (source: OperandReference, kind: CallArgumentKind) => CallArgument,
+  readers: ScalarArgumentReaders,
   final: boolean,
 ): ScalarCallArgument[] {
   return args.map((arg, index) => {
@@ -78,9 +95,11 @@ export function resolveScalarArguments(
     if (typeof arg !== "object") return arg;
 
     const kind = present(call.parameters[index + offset]);
-    if (!isNestedScalarCall(arg)) return read(arg, kind);
+    if (arithmeticSource(arg)) return readers.arithmetic(arg, kind);
 
-    const value = resolveScalarInvocation(arg, budget, read, final);
+    if (!isNestedScalarCall(arg)) return readers.read(arg, kind);
+
+    const value = resolveScalarInvocation(arg, budget, readers, final);
     if (value === undefined || typeof value === "symbol" || isNestedScalarCall(value)) return value;
 
     return classifyCallArgument(kind, { kind: "scalar", type: arg.call.result, literal: value, sources: [arg.span] });
@@ -90,11 +109,11 @@ export function resolveScalarArguments(
 export function resolveScalarInvocation(
   invocation: NestedScalarCall,
   budget: Budget,
-  read: (source: OperandReference, kind: CallArgumentKind) => CallArgument,
+  readers: ScalarArgumentReaders,
   final: boolean,
 ): Scalar | NestedScalarCall | typeof unresolvedCallArgument | typeof pendingCallArgument | undefined {
   const { arguments: args, call, span } = invocation;
-  const operands = resolveScalarArguments(args, call, 0, span, budget, read, final);
+  const operands = resolveScalarArguments(args, call, 0, span, budget, readers, final);
   if (operands.includes(undefined)) return undefined;
 
   if (final && operands.includes(unresolvedCallArgument)) return unresolvedCallArgument;

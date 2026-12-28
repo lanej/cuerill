@@ -3,6 +3,7 @@ import type { Span } from "./ast.js";
 import { inspectFinalDeferred, resolveFinalDeferred } from "./deferred.js";
 import { finalValidationBudget, isFinalValidationBudget, validFinal } from "./final-validation.js";
 import { jsonDocumentValue, parseJsonDocument } from "./json-document.js";
+import { arithmeticSource } from "./arithmetic-plan.js";
 import { isNestedScalarCall } from "./scalar-call.js";
 import { hasListTests } from "./list-constraints.js";
 import { validJson } from "./json-text.js";
@@ -60,7 +61,10 @@ function checkFinalValidatorGroups(schema: Choice, budget: Budget, seen = new We
           field.value.branches.some((branch) => branch.kind === "scalar" && branch.stringTests !== undefined) &&
           field.references.some((reference) => {
             if (reference.operation === "scalarCall") {
-              return reference.plan.call?.module === "time" || reference.plan.arguments.some(isNestedScalarCall);
+              return (
+                reference.plan.call?.module === "time" ||
+                reference.plan.arguments.some((argument) => isNestedScalarCall(argument) || arithmeticSource(argument))
+              );
             }
 
             return (
