@@ -14,6 +14,7 @@ import { matchesList, sameListMatches } from "./list-match.js";
 import {
   Budget,
   invalidDefinition,
+  missingHiddenRequirement,
   presentOperandBranches,
   recursiveBody,
   sameDefinitions,
@@ -53,6 +54,7 @@ function sameLimit(left: Limit | undefined, right: Limit | undefined): boolean {
 
 export interface ExportProjection<T> {
   readonly listRoot?: true;
+  readonly omitHiddenRequirements?: true;
   scalar(value: Scalar, constraint: Constraint, path: Path): T;
   list(items: T[], path: Path, sources: readonly Span[]): T;
   struct(entries: readonly (readonly [string, T])[], atom: Struct, path: Path): T;
@@ -399,6 +401,12 @@ class Exporter<T> {
             this.remaining -= units;
             if (this.remaining < 0) throw issue("limit", "CUE export work limit exceeded", path, atom.sources);
           });
+          const missing = this.projection.omitHiddenRequirements ? undefined : missingHiddenRequirement(atom, budget);
+          if (missing) {
+            const [key, value] = missing;
+            throw issue("required", "Required hidden member has no value", [...path, memberName(key)], value.sources);
+          }
+
           const invalid = invalidDefinition(atom, budget, path.length);
           if (invalid) {
             const [key, value] = invalid;

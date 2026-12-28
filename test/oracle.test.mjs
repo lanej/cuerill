@@ -141,7 +141,7 @@ test('quoted underscore labels remain data across compilation, completion and pr
   assert.doesNotMatch(recursive.types('#Root').declaration, /#Node/);
   assert.equal(recursive.compile('#Root').check({node: {value: 1, next: {value: 2}}}), true);
   for (const source of [
-    'x: {_p?: int}', 'x: {_p!: int}',
+    'x: {_p?: int, p: _p} & {_p: 2}', 'x: {_p!: int, p: _p} & {_p: 2}',
     'x: {_p: *1 | int, p: _p} & {_p: 2}',
     'x: {c: {_p: *1 | int}, b: c._p} & {c: {_p: 2}}',
   ]) assert.throws(() => load(source), error => error.diagnostic?.code === 'unsupported', source);
@@ -150,11 +150,11 @@ test('quoted underscore labels remain data across compilation, completion and pr
 test('hidden declarations unify across files and remain distinct across packages', () => {
   const directory = mkdtempSync(join(tmpdir(), 'cuerill-hidden-oracle-'));
   const root = [
-    {file: 'first.cue', text: 'package app\n_pin: int & >=0\nroot: _pin'},
+    {file: 'first.cue', text: 'package app\n_pin?: int & >=0\n_pin!: int\nroot: _pin'},
     {file: 'second.cue', text: 'package app\n_pin: 3'},
   ];
   const packages = {
-    left: [{file: 'left/pkg.cue', text: 'package shared\nPublic: {_private: 1, name: "svc"}\nread: Public._private\n_#Only: {tag: "private"}'}],
+    left: [{file: 'left/pkg.cue', text: 'package shared\nPublic: {_private: 1, name: "svc"}\nNeeds: {_private!: int}\nread: Public._private\n_#Only: {tag: "private"}'}],
     right: [{file: 'right/pkg.cue', text: 'package shared\nPublic: {_private: 2, name: "svc"}'}],
   };
   const prefix = 'package app\nimport a "example.test/app/left:shared"\n';
@@ -169,6 +169,7 @@ test('hidden declarations unify across files and remain distinct across packages
     for (const body of [
       'x: a.Public & {_private: 3, name: "svc"}',
       'x: a.Public & b.Public',
+      'x: a.Needs & b.Public',
       'x: (a.Public & {_private: 3})._private',
       'x: a.read',
       'x: a.Public._private',
@@ -187,6 +188,104 @@ test('hidden declarations unify across files and remain distinct across packages
   } finally {
     rmSync(directory, {recursive: true, force: true});
   }
+});
+
+test('hidden presence meets match official CUE through closure and defaults', () => {
+  const cases = [
+    'x: {_v?: 1 & 2, p: 1}',
+    'x: {_v!: 1 & 2, p: 1}',
+    'x: {_v?: 2, _v: 2, p: _v}',
+    'x: {_v!: 2, _v: 2, p: _v}',
+    'x: {_v?: int} & {_v: "1"}',
+    'x: {_v!: int} & {_v: "1"}',
+    'x: {_v!: int} & {_v: int}',
+    'x: {_v?: 2} & {_v!: 2}',
+    'x: {_v?: 1} & {_v?: 2}',
+    'x: *{_v!: int, p: 1} | {p: 2}',
+    'x: *{_v!: _|_, p: 1} | {p: 2}',
+    'x: (*{_v!: int, p: 1} | {p: 2}) & {_v: 2}',
+    'x: {o: {_v!: 2, _v: 2}, p: o._v}',
+    'x: {_v?: int} & {_v: 2}\ny: x._v',
+    'x: { _#D?: int, p: 1 }',
+    'x: { _#D!: int, p: 1 }',
+    'x: {_#D?: int} & {_#D: 1}\ny: x._#D',
+    'x: close({_v?: int}) & {_v: 1}',
+    '#D: {_v?: int}\nx: #D & {_v: 1}',
+    '#D: {_v?: int}\nx: #D & {_v: "s"}',
+    '#D: {_v!: int}\nx: #D & {"_v": 1}',
+    '#D: {_v?: int}\nx: {#D, _v: "s"}',
+    'x: {_hidden: {_v!: int}, p: 1}',
+    'x: {_v?: 1, p: 1} == {p: 1}',
+  ];
+  for (const source of cases) {
+    const official = reference(source);
+    const model = load(source);
+    const result = model.evaluate();
+    assert.equal(result.ok, official.status === 0, source + '\n' + official.stderr);
+    if (result.ok) assert.deepEqual(JSON.parse(model.exportJson()), JSON.parse(official.stdout), source);
+  }
+  const nested = load('x: {visible: {_required!: int}}').evaluate();
+  assert.equal(nested.error.code, 'required');
+  assert.deepEqual(nested.error.path, ['x', 'visible', '_required']);
+});
+
+test('external values cannot satisfy required hidden fields with quoted data', () => {
+  const schemas = [
+    '#D: {_pin!: int, "_pin"!: int}',
+    '#D: {_pin?: _|_, "_pin"!: int}',
+    '#D: {_pin!: int, "_pin"!: int} & {_pin: 2}',
+    '#D: {_pin!: int, "_pin"!: int} | {name!: string}',
+    '#D: {_#Pin!: int, "_pin"!: int}',
+  ];
+  for (const schema of schemas) {
+    const model = load(schema);
+    const validator = model.compile('#D');
+    for (const input of [{_pin: 2}, {name: 'test'}, {}, {_pin: 'no'}]) {
+      const source = schema + '\nx: #D & ' + JSON.stringify(input);
+      const official = reference(source, ['export', '-e', 'x', '-']);
+      const complete = model.complete('#D', input);
+      const valid = official.status === 0;
+      assert.equal(complete.ok, valid, source);
+      assert.equal(validator.check(input), valid, source);
+      assert.equal(validator.validate(input).ok, valid, source);
+      if (complete.ok) assert.deepEqual(JSON.parse(JSON.stringify(complete.value)), JSON.parse(official.stdout), source);
+    }
+  }
+  const missing = load(schemas[0]);
+  const input = {_pin: 2};
+  for (const result of [missing.complete('#D', input), missing.compile('#D').validate(input)]) {
+    assert.equal(result.error.code, 'required');
+    assert.deepEqual(result.error.path, ['_pin']);
+  }
+  assert.match(missing.types('#D').declaration, /type D = never/);
+  assert.deepEqual(missing.jsonSchema('#D').allOf, [false]);
+  const present = load(schemas[2]);
+  assert.match(present.types('#D').declaration, /"_pin": number/);
+  assert.deepEqual(present.jsonSchema('#D').required, ['_pin']);
+});
+
+test('JSON marshaling and validation use official CUE hidden presence rules', () => {
+  const cases = [
+    'x: json.Marshal({_v!: int, p: 1})',
+    'x: json.Marshal({_v!: _|_, p: 1})',
+    'x: json.Marshal({_v?: _|_, p: 1})',
+    'x: json.MarshalStream([{_v!: int, p: 1}, {_v?: _|_, p: 2}])',
+    '#D: {_v!: int, p!: string}\nx: json.Validate("{\\"p\\":\\"yes\\"}", #D)',
+    '#D: {_v?: _|_, p!: string}\nx: json.Validate("{\\"p\\":\\"yes\\"}", #D)',
+    '#D: {_v!: int, p!: string} & {_v: 2}\nx: json.Validate("{\\"p\\":\\"yes\\"}", #D)',
+  ];
+  for (const body of cases) {
+    const source = 'import "encoding/json"\n' + body;
+    const official = reference(source, ['export', '-e', 'x', '-']);
+    const model = load(source);
+    assert.equal(model.evaluate('x').ok, official.status === 0, source);
+    if (official.status === 0) assert.deepEqual(JSON.parse(model.exportJson('x')), JSON.parse(official.stdout), source);
+  }
+  const schema = 'import "encoding/json"\n#Inner: {_pin!: int, "_pin"!: int}\n#D: {payload!: json.Validate(#Inner)}';
+  const model = load(schema);
+  const input = {payload: '{"_pin":2}'};
+  assert.equal(model.compile('#D').check(input), false);
+  assert.equal(model.complete('#D', input).ok, false);
 });
 
 test('predeclared integer ranges and reserved aliases match official CUE at exact boundaries', () => {

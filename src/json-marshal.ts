@@ -155,6 +155,7 @@ export function marshalJson(
     budget.consume(span, 1 + Math.ceil(size / 32));
   };
   const projection: ExportProjection<string> = {
+    omitHiddenRequirements: true,
     ...(stream ? { listRoot: true } : {}),
     scalar(value, constraint, path) {
       let text: string;

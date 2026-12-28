@@ -2,7 +2,13 @@ import { sameScalar } from "./numeric.js";
 import { fail, limits, present } from "./ast.js";
 import type { Scalar, Span } from "./ast.js";
 import { violatesPresentListConstraints } from "./list-constraints.js";
-import { invalidDefinition, presentOperandBranches, recursiveBody, requireResolvedConditionalFields } from "./value.js";
+import {
+  invalidDefinition,
+  missingHiddenRequirement,
+  presentOperandBranches,
+  recursiveBody,
+  requireResolvedConditionalFields,
+} from "./value.js";
 import type { Budget, Choice, Constraint } from "./value.js";
 
 export type Concrete =
@@ -71,7 +77,7 @@ export function concreteOperand(value: Choice, budget: Budget, span: Span, depth
   if (atom.kind === "recursive") return concreteOperand(recursiveBody(atom), budget, span, depth + 1);
 
   requireResolvedConditionalFields(atom, span);
-  if (invalidDefinition(atom, budget, depth)) return undefined;
+  if (missingHiddenRequirement(atom, budget) || invalidDefinition(atom, budget, depth)) return undefined;
 
   const fields = new Map<string, Concrete>();
   for (const [label, field] of atom.fields) {

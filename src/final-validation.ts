@@ -2,7 +2,7 @@ import { fail, limits, present } from "./ast.js";
 import type { Span } from "./ast.js";
 import { sameAlternative } from "./equivalence.js";
 import { violatesPresentListConstraints } from "./list-constraints.js";
-import { Budget, invalidDefinition, recursiveBody } from "./value.js";
+import { Budget, invalidDefinition, missingHiddenRequirement, recursiveBody } from "./value.js";
 import type { Atom, Choice } from "./value.js";
 
 const finalBudgets = new WeakSet<Budget>();
@@ -83,7 +83,7 @@ function validateAtom(atom: Atom, budget: Budget, depth: number, required: boole
         fail("unsupported", "CUE final validation needs resolved conditional guards", span);
       }
 
-      if (invalidDefinition(atom, budget, depth)) return false;
+      if ((required && missingHiddenRequirement(atom, budget)) || invalidDefinition(atom, budget, depth)) return false;
 
       for (const field of atom.fields.values()) {
         budget.consume(span);

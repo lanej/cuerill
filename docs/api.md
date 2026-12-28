@@ -51,7 +51,7 @@ _#Port: uint16 & >=1
 }
 ```
 
-Hidden fields with `?` or `!` and refinements that need to recompute a previously read hidden value report an unsupported diagnostic.
+Optional hidden declarations (`?`) constrain their value when it is supplied. Required hidden declarations (`!`) must be supplied by a regular declaration in the same package for configuration export or validation. Quoted data labels cannot satisfy them. CUE’s `json.Marshal` skips unresolved hidden requirements. A reference that needs a later conjunct to materialize or recompute a hidden value reports an unsupported diagnostic.
 
 ## String constraints and functions
 

@@ -30,6 +30,7 @@ import {
   acceptsScalar,
   Budget,
   invalidDefinition,
+  missingHiddenRequirement,
   isBoundReference,
   isComputationReference,
   isNumber,
@@ -1326,7 +1327,8 @@ class Compiler {
         };
       }
       case "struct": {
-        const invalid = invalidDefinition(atom, this.definitionBudget, depth, this.definitionViability);
+        const missing = missingHiddenRequirement(atom, this.definitionBudget);
+        const invalid = missing ?? invalidDefinition(atom, this.definitionBudget, depth, this.definitionViability);
         if (invalid) {
           const [name, value] = invalid;
           const kind = isHiddenFieldKey(name) ? "hidden field" : "definition";
@@ -1334,7 +1336,11 @@ class Compiler {
           return {
             check: () => false,
             explain: (_input, _fuel, path) => ({
-              ...failure([...path, memberName(name)], "conflict", `Incompatible CUE ${kind}`),
+              ...failure(
+                [...path, memberName(name)],
+                missing ? "required" : "conflict",
+                missing ? "Required hidden member has no value" : `Incompatible CUE ${kind}`,
+              ),
               sources: value.sources,
             }),
           };
