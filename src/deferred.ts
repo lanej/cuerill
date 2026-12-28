@@ -147,6 +147,7 @@ interface Source {
   readonly path: Path;
   readonly parent: StructFrame;
   readonly mayBeAbsent: boolean;
+  readonly projected?: true;
 }
 
 interface UntaggedAlternatives {
@@ -1345,26 +1346,30 @@ class DeferredFields {
       this.requireConcrete &&
       binding.branches.length > 0 &&
       (source.mayBeAbsent || binding.branches.length !== 1 || !fixedLength(selected, span, this.budget));
-    if (live && binding.branches.length > 1) {
-      this.budget.consume(span, binding.branches.length);
-      const records = binding.branches.filter(
-        (atom) => atom.kind === "struct" || (atom.kind === "scalar" && atom.type === "any"),
-      );
-      if (
-        records.length > 1 &&
-        records.some((atom) => atom.kind === "struct") &&
-        discriminator(records, () => {
-          this.budget.consume(span);
-        }) === undefined
-      ) {
-        return reject("unsupported", "A live CUE length needs unambiguous struct source alternatives", path, [span]);
-      }
-    }
+    if (live && source.projected !== true) this.checkLengthAlternatives(binding, path, span);
 
     const constraint = live
       ? choice({ kind: "scalar", type: "int", sources: [span] })
       : builtinLength(selected, span, this.budget);
     return { constraint, live };
+  }
+
+  private checkLengthAlternatives(value: Choice, path: Path, span: Span): void {
+    if (value.branches.length < 2) return;
+
+    this.budget.consume(span, value.branches.length);
+    const records = value.branches.filter(
+      (atom) => atom.kind === "struct" || (atom.kind === "scalar" && atom.type === "any"),
+    );
+    if (
+      records.length > 1 &&
+      records.some((atom) => atom.kind === "struct") &&
+      discriminator(records, () => {
+        this.budget.consume(span);
+      }) === undefined
+    ) {
+      reject("unsupported", "A live CUE length needs unambiguous struct source alternatives", path, [span]);
+    }
   }
 
   private source(
@@ -1457,6 +1462,7 @@ class DeferredFields {
             path: [...path, ...selectors.slice(index)],
             parent,
             mayBeAbsent: missing,
+            projected: true,
           };
         }
 
@@ -1491,6 +1497,10 @@ class DeferredFields {
 
         path = [...path, key];
       }
+
+      // Different tagged receivers may project structurally different length sources.
+      // Within each receiver, the selected leaf must still be independently unambiguous.
+      if (projecting && preparePath === "length") this.checkLengthAlternatives(value, destination, span);
 
       return { value, path, parent, mayBeAbsent };
     };

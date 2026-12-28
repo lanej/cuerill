@@ -272,7 +272,7 @@ For example, `#Job: {kind: "batch", count!: int, total: count * 2} | {kind: "sin
 
 The same tag proof allows a live `len()` to read a struct whose shape varies by tag. An enclosing disjunction with overlapping, optional, or missing tags still needs branch-local evaluation for live aliases and computations. Existing bounds support for overlapping alternatives is described under [Bounds from related fields](#bounds-from-related-fields).
 
-Static selectors can also read through a tagged receiver, such as `destination: route.options[0].target` when `route` has disjoint tags. Compilation checks the source path on the selected variant at runtime. TypeScript projects the possible leaf types, and arithmetic and ordered bounds still need compatible operand types across those variants. An optional destination can be omitted when its path is absent. A supplied destination needs a present source. An untagged or overlapping receiver still reports `unsupported`.
+Static selectors can also read through a tagged receiver, such as `destination: route.options[0].target` when `route` has disjoint tags. Compilation checks the source path on the selected variant at runtime. A length expression such as `len(route.payload)` can read a differently shaped struct in each variant. TypeScript projects the possible leaf types, and arithmetic and ordered bounds still need compatible operand types across those variants. An optional destination can be omitted when its path is absent. A supplied destination needs a present source. An untagged or overlapping receiver still reports `unsupported`.
 
 ## Limits
 

@@ -6459,6 +6459,27 @@ test('tagged deferred selects preserve optional source presence and reject ambig
   assert.throws(() => load(wide).compile('#D'), (error) => error.diagnostic?.code === 'limit');
 });
 
+test('a tagged receiver can select differently shaped struct length sources', () => {
+  const schema = '#D:{route!:({tag:"a",payload!:{a!:int}}|{tag:"b",payload!:{b!:int,c!:int}}), size:len(route.payload)}';
+  const program = load(schema);
+  const validator = program.compile('#D');
+  for (const [route, size] of [[{tag:'a',payload:{a:1}}, 1], [{tag:'b',payload:{b:1,c:2}}, 2]]) {
+    const source = schema + '\nout:#D & ' + JSON.stringify({route});
+    const official = reference(source, ['export', '-e', 'out', '-']);
+    assert.equal(official.status, 0, source + '\n' + official.stderr);
+    const completed = program.complete('#D', {route});
+    assert.equal(completed.ok, true);
+    assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), JSON.parse(official.stdout));
+    assert.equal(validator.check({route,size}), true);
+    assert.equal(validator.check({route,size:size+1}), false);
+    assert.deepEqual(validator.validate({route,size:size+1}).error.path, ['size']);
+  }
+
+  const overlapping =
+    '#D:{route!:({tag:"a",payload!:({a!:int}|{b!:int,c!:int})}|{tag:"b",payload!:{d!:int}}), size:len(route.payload)}';
+  assert.throws(() => load(overlapping).compile('#D'), (error) => error.diagnostic?.code === 'unsupported');
+});
+
 test('compiled scalar aliases honor presence and lexical paths against CUE', () => {
   const cases = [
     ['{source!: int | string | bool | null, copy!: source}', [
