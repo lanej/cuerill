@@ -18,6 +18,8 @@ import { regexConstraintsWork, regexWork } from "./regex.js";
 import { stringTestsWork } from "./string-tests.js";
 import { dataMembership, dataUniqueness } from "./list-equality.js";
 import { DataReader } from "./data.js";
+import { hasCapturedDefinitions, validateCapturedDefinitions } from "./deferred.js";
+import type { CaptureFrame } from "./deferred.js";
 import { matchesList } from "./list-match.js";
 import {
   acceptsScalar,
@@ -58,7 +60,7 @@ interface LabelFrame {
   readonly parent: LabelFrame | undefined;
 }
 
-interface LexicalFrame {
+interface LexicalFrame extends CaptureFrame {
   readonly input: Record<string, unknown>;
   readonly scopes: ReadonlySet<symbol>;
   readonly parent: LexicalFrame | undefined;
@@ -367,13 +369,13 @@ function readIndexedAlias(
   return selected === missingFieldSource ? selected : readFieldSelectors(selected, index.suffix, fuel, level);
 }
 
-function withLexicalScopes(shape: Compiled, scopes: ReadonlySet<symbol>): Compiled {
+function withLexicalScopes(shape: Compiled, atom: Struct, scopes: ReadonlySet<symbol>): Compiled {
   return {
     check: (input, fuel, level) => {
       if (!record(input)) return false;
 
       const parent = fuel.scope;
-      fuel.scope = { input, scopes, parent };
+      fuel.scope = { input, scopes, parent, atom, level };
       try {
         return shape.check(input, fuel, level);
       } finally {
@@ -384,13 +386,40 @@ function withLexicalScopes(shape: Compiled, scopes: ReadonlySet<symbol>): Compil
       if (!record(input)) return shape.explain(input, fuel, path);
 
       const parent = fuel.scope;
-      fuel.scope = { input, scopes, parent };
+      fuel.scope = { input, scopes, parent, atom, level: path.length };
       try {
         return shape.explain(input, fuel, path);
       } finally {
         fuel.scope = parent;
       }
     },
+  };
+}
+
+// Hidden definitions may have incomplete fields of their own. Check them in the
+// validated lexical context without treating their fields as input properties.
+function withCapturedDefinitions(shape: Compiled, atom: Struct): Compiled {
+  const span = present(atom.sources[0]);
+  const verify = (input: unknown, fuel: Fuel, path: Path): Diagnostic | undefined => {
+    const budget = new Budget((units) => {
+      fuel.remaining -= units;
+      if (fuel.remaining < 0) fail("limit", "Validation work limit exceeded", span);
+    });
+    try {
+      return validateCapturedDefinitions(atom, input, fuel.scope, path, budget);
+    } catch (error) {
+      if (!(error instanceof CueError)) throw error;
+
+      if (error.diagnostic.code === "limit") fuel.remaining = -1;
+
+      return error.diagnostic;
+    }
+  };
+
+  return {
+    check: (input, fuel, level) =>
+      shape.check(input, fuel, level) && verify(input, fuel, Array<number>(level).fill(0)) === undefined,
+    explain: (input, fuel, path) => shape.explain(input, fuel, path) ?? verify(input, fuel, path),
   };
 }
 
@@ -713,7 +742,10 @@ class Compiler {
   private readonly definitionBudget = new Budget();
   private readonly definitionViability = new WeakMap<Atom, boolean>();
 
-  constructor(private readonly prepare: (value: Choice) => Choice) {}
+  constructor(
+    private readonly prepare: (value: Choice) => Choice,
+    private readonly hasDefinitionCaptures: boolean,
+  ) {}
 
   compile(value: Choice): Compiled {
     const entry = this.choice(this.prepare(value), 0);
@@ -1268,20 +1300,22 @@ class Compiler {
 
         const bounded = rulesByField.length > 0 ? withFieldRules(shape, rulesByField) : shape;
         const scopes = atom.lexicalScopes;
-        if (scopes) {
-          for (const scope of scopes) {
-            if (this.liveScopes.has(scope)) return withLexicalScopes(bounded, scopes);
-          }
-        }
+        const scoped = scopes && (this.hasDefinitionCaptures || [...scopes].some((scope) => this.liveScopes.has(scope)))
+          ? withLexicalScopes(bounded, atom, scopes)
+          : bounded;
 
-        return bounded;
+        return hasCapturedDefinitions(atom) ? withCapturedDefinitions(scoped, atom) : scoped;
       }
     }
   }
 }
 
-export function compile(value: Choice, prepare: (value: Choice) => Choice): Validator {
-  const compiled = new Compiler(prepare).compile(value);
+export function compile(
+  value: Choice,
+  prepare: (value: Choice) => Choice,
+  hasDefinitionCaptures: boolean,
+): Validator {
+  const compiled = new Compiler(prepare, hasDefinitionCaptures).compile(value);
   const budget = (): Fuel => ({ remaining: limits.work, text: limits.source * 8, tryingAlternatives: false });
   const check = (input: unknown) => {
     const fuel = budget();

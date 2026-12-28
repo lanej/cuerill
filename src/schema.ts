@@ -1,3 +1,4 @@
+import { hasCapturedDefinitions } from "./deferred.js";
 import { isExtendedNumber } from "./numeric.js";
 import { fail, limits, present } from "./ast.js";
 import { concreteOperand } from "./concrete.js";
@@ -323,6 +324,10 @@ export function generateSchema(value: Choice, prepare: (value: Choice) => Choice
       }
       case "struct": {
         if (invalidDefinition(input, budget, depth)) return false;
+
+        if (hasCapturedDefinitions(input)) {
+          fail("unsupported", "JSON Schema cannot express live CUE definition captures", present(input.sources[0]));
+        }
 
         const fields = [...input.fields].sort(([a], [b]) => {
           if (a < b) return -1;

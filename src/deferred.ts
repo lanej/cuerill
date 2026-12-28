@@ -1,5 +1,5 @@
 import { isNumeric, sameScalar } from "./numeric.js";
-import { inputSpan } from "./data.js";
+import { DataReader, inputSpan } from "./data.js";
 import { interpolationScalar, literalInterpolation, renderInterpolation } from "./interpolation.js";
 import type { InterpolationPart } from "./interpolation.js";
 import { arithmeticSource, scalarSource } from "./comparison.js";
@@ -8,7 +8,7 @@ import { exactNumber } from "./arithmetic.js";
 import { arithmeticResult, arithmeticScalar, concreteArithmeticOperand, runArithmetic } from "./arithmetic-plan.js";
 import type { ArithmeticInput } from "./arithmetic-plan.js";
 import { CueError, fail, limits, present } from "./ast.js";
-import type { ErrorCode, Path, Span } from "./ast.js";
+import type { Diagnostic, ErrorCode, Path, Span } from "./ast.js";
 import { mapPredicateOperands, runPredicate } from "./predicate.js";
 import { sameAlternative } from "./equivalence.js";
 import { discriminator } from "./discriminator.js";
@@ -19,6 +19,7 @@ import {
   activateConditionalDefaults,
   bound,
   Budget,
+  capturedNestedDefinitions,
   fieldReferenceSteps,
   choice,
   closeLabels,
@@ -88,6 +89,23 @@ class IncompleteBound extends CueError {
 }
 
 class IncompleteGuard extends CueError {}
+
+class MissingLexicalSource extends CueError {}
+
+export interface CaptureFrame {
+  readonly atom: Struct;
+  readonly input: unknown;
+  readonly level: number;
+  readonly parent: CaptureFrame | undefined;
+}
+
+export function hasCapturedDefinitions(atom: Struct): boolean {
+  for (const value of atom.definitions?.values() ?? []) {
+    if (capturedNestedDefinitions.has(value)) return true;
+  }
+
+  return false;
+}
 
 function boundType(atom: Atom): "number" | "string" | undefined {
   if (atom.kind !== "scalar") return undefined;
@@ -169,7 +187,7 @@ class DeferredFields {
     private readonly finalValidation = false,
     private readonly budget = new Budget(),
     private readonly requireFields = finalValidation,
-    private readonly inspectingDefinition = false,
+    private inspectingDefinition = false,
   ) {}
 
   resolve(value: Choice, path: Path, parent?: StructFrame, depth = 0): Choice {
@@ -295,7 +313,7 @@ class DeferredFields {
       case "scalar":
         return atom;
       case "struct":
-        if (this.requireFields && this.alternativeDepth === 0 && atom.conditionalGuard === undefined) {
+        if (this.requireFields && !this.inspectingDefinition && this.alternativeDepth === 0 && atom.conditionalGuard === undefined) {
           for (const [name, field] of atom.fields) {
             this.budget.consume(present(field.value.sources[0]));
             if (field.presence === "required") {
@@ -423,9 +441,69 @@ class DeferredFields {
       : atom.labelRules;
     changed ||= labelRules?.some((rule, index) => rule !== atom.labelRules?.[index]) ?? false;
 
+    const failure = this.requireConcrete ? undefined : this.capturedConflict(frame, depth);
+    if (failure !== undefined) {
+      const definition = present(atom.definitions?.get(failure));
+      const definitions = new Map(atom.definitions);
+      definitions.set(failure, { branches: [], sources: definition.sources });
+      return (frame.materialized = { ...atom, fields, pattern, ...(labelRules ? { labelRules } : {}), definitions });
+    }
+
     frame.materialized =
       changed || pattern !== atom.pattern ? { ...atom, fields, pattern, ...(labelRules ? { labelRules } : {}) } : atom;
     return frame.materialized;
+  }
+
+  private capturedConflict(frame: StructFrame, depth: number): string | undefined {
+    if (!frame.atom.definitions) return undefined;
+
+    const previous = this.inspectingDefinition;
+    this.inspectingDefinition = true;
+    try {
+      for (const [name, value] of frame.atom.definitions) {
+        this.budget.consume(present(value.sources[0]));
+        if (!capturedNestedDefinitions.has(value)) continue;
+
+        const resolved = this.resolve(value, [...frame.path, name], frame, depth + 1);
+        if (!resolved.branches.some((branch) => viable(branch, this.budget, depth + 1))) return name;
+      }
+    } finally {
+      this.inspectingDefinition = previous;
+    }
+
+    return undefined;
+  }
+
+  validateCaptures(atom: Struct, input: unknown, parent: CaptureFrame | undefined, path: Path): Diagnostic | undefined {
+    const ancestors: CaptureFrame[] = [];
+    for (let cursor = parent; cursor; cursor = cursor.parent) ancestors.push(cursor);
+
+    const supplied = (schema: Struct, data: unknown, at: Path) => {
+      const value = meet(choice(schema), new DataReader(this.budget).read(data, at), this.budget, at.length);
+      const receiver = value.branches[0];
+      if (receiver?.kind !== "struct") {
+        return reject("conflict", "Incompatible CUE definition receiver", at, value.sources);
+      }
+
+      return receiver;
+    };
+    let frame: StructFrame | undefined;
+    for (const source of ancestors.reverse()) {
+      const at = path.slice(0, source.level);
+      frame = this.frame(supplied(source.atom, source.input, at), at, frame);
+    }
+
+    const receiver = this.frame(supplied(atom, input, path), path, frame);
+    const invalid = this.capturedConflict(receiver, path.length);
+
+    return invalid === undefined
+      ? undefined
+      : {
+          code: "conflict",
+          message: "Incompatible CUE definition",
+          path: [...path, invalid],
+          sources: present(atom.definitions?.get(invalid)).sources,
+        };
   }
 
   // Resolve the selected field itself before traversing children. A source struct
@@ -495,7 +573,7 @@ class DeferredFields {
     } catch (error) {
       if (this.inspectingDefinition && error instanceof CueError && error.diagnostic.code === "incomplete") {
         if (field.value.branches.length === 0) {
-          return reject("unsupported", "A conflicting nested CUE field requires an incomplete operand", path, sources);
+          return reject("unsupported", "An incomplete operand prevents checking the nested CUE field conflict", path, sources);
         }
 
         return field;
@@ -1573,12 +1651,12 @@ class DeferredFields {
       this.budget.consume(span);
       const parent = owner.parent;
       if (!parent) {
-        return reject(
-          "unsupported",
-          "The lexical source of a deferred CUE reference is outside the selected value",
-          destination,
-          [span],
-        );
+        throw new MissingLexicalSource({
+          code: "unsupported",
+          message: "The lexical source of a deferred CUE reference is outside the selected value",
+          path: diagnosticPath(destination),
+          sources: [span],
+        });
       }
 
       owner = parent;
@@ -1742,12 +1820,30 @@ class DeferredFields {
 }
 
 /** Check a reusable nested definition without committing its defaults to later uses. */
-export function inspectNestedDefinition(value: Choice, budget: Budget): Choice {
-  // Prove that references resolve inside the definition without an enclosing receiver.
-  new DeferredFields(true, false, budget).resolve(value, []);
-  const defaults = new DeferredFields(false, false, budget, false, true).resolve(value, []);
+export function inspectNestedDefinition(value: Choice, budget: Budget): { value: Choice; captures: boolean } {
+  try {
+    new DeferredFields(true, false, budget).resolve(value, []);
+    const defaults = new DeferredFields(false, false, budget, false, true).resolve(value, []);
 
-  return defaults.branches.some((branch) => viable(branch, budget)) ? value : { branches: [], sources: value.sources };
+    return {
+      value: defaults.branches.some((branch) => viable(branch, budget)) ? value : { branches: [], sources: value.sources },
+      captures: false,
+    };
+  } catch (error) {
+    if (!(error instanceof MissingLexicalSource)) throw error;
+
+    return { value, captures: true };
+  }
+}
+
+export function validateCapturedDefinitions(
+  atom: Struct,
+  input: unknown,
+  parent: CaptureFrame | undefined,
+  path: Path,
+  budget: Budget,
+): Diagnostic | undefined {
+  return new DeferredFields(false, false, budget).validateCaptures(atom, input, parent, path);
 }
 
 // A projection prepares the entry and each reachable recursive body under one budget.

@@ -28,7 +28,7 @@ import { concreteOperand } from "./concrete.js";
 import { booleanValue, combineLogical } from "./predicate.js";
 import type { PredicatePlan } from "./predicate.js";
 import { sameAlternative } from "./equivalence.js";
-import { inspectNestedDefinition } from "./deferred.js";
+import { hasCapturedDefinitions, inspectNestedDefinition } from "./deferred.js";
 import { evaluate } from "./evaluate.js";
 import {
   compileLabelPattern,
@@ -54,6 +54,7 @@ import {
   activateConditionalDefaults,
   bound,
   Budget,
+  capturedNestedDefinitions,
   fieldReferenceSteps,
   choice,
   closeLabels,
@@ -197,6 +198,7 @@ export interface ProgramModel {
   readonly definitions: ReadonlyMap<string, Choice>;
   readonly deferred: boolean;
   readonly hasConditionalFields: boolean;
+  readonly hasDefinitionCaptures: boolean;
   readonly fields: ReadonlyMap<string, FieldValue>;
 }
 
@@ -301,6 +303,7 @@ export class AnalysisContext {
   hasShallowDefinitionsOrClosedConjunctions = false;
   hasUniqueItems = false;
   hasNestedDefinitions = false;
+  hasDefinitionCaptures = false;
   hasConditionalFields = false;
   readonly beforePattern = new WeakMap<FieldValue, Choice>();
 }
@@ -421,6 +424,7 @@ class Analyzer {
       definitions: root.definitions ?? this.root.definitions,
       deferred: this.deferred,
       hasConditionalFields: this.context.hasConditionalFields,
+      hasDefinitionCaptures: this.context.hasDefinitionCaptures,
     };
   }
 
@@ -479,7 +483,8 @@ class Analyzer {
       }
       result = this.close(result, 0);
       const nestedLive = scope.parent !== undefined && this.deferred && this.containsDeferredValues(result);
-      if (nestedLive) result = inspectNestedDefinition(result, this.budget);
+      const inspection = nestedLive ? inspectNestedDefinition(result, this.budget) : undefined;
+      if (inspection) result = inspection.value;
 
       if (recursive !== undefined) {
         if (result.branches.length !== 1 || result.branches[0]?.kind !== "struct") {
@@ -508,6 +513,11 @@ class Analyzer {
 
       this.context.hasNestedDefinitions ||= scope.parent !== undefined;
       if (nestedLive) liveNestedDefinitions.add(result);
+
+      if (inspection?.captures === true) {
+        capturedNestedDefinitions.add(result);
+        this.context.hasDefinitionCaptures = true;
+      }
 
       scope.definitions.set(name, result);
       return result;
@@ -705,6 +715,8 @@ class Analyzer {
       }
 
       if (atom.kind === "struct") {
+        if (spelling === undefined && hasCapturedDefinitions(atom)) return true;
+
         for (const field of atom.fields.values()) {
           if (field.references !== undefined || check(field.value)) return true;
         }

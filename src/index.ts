@@ -112,7 +112,7 @@ export function load(source: string | readonly Source[], options: LoadOptions = 
     /** Export compact JSON with UTF-16-sorted object keys. Throws CueError on failure. */
     exportJson: (name?: string) => exportJson(select(name), resolve),
     /** Compile a reusable shape validator for already parsed JSON-compatible input. */
-    compile: (name: string) => compile(select(name), prepare()),
+    compile: (name: string) => compile(select(name), prepare(), program.hasDefinitionCaptures),
     /** Unify external JSON-compatible data with a named schema and return a concrete value. */
     complete: (name: string, input: unknown) => complete(select(name), input, resolve),
     /** Export the selected compiled shape as JSON Schema draft 2020-12. */
