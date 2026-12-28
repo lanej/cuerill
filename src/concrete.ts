@@ -1,3 +1,4 @@
+import { sameScalar } from "./numeric.js";
 import { fail, limits, present } from "./ast.js";
 import type { Scalar, Span } from "./ast.js";
 import { violatesPresentListConstraints } from "./list-constraints.js";
@@ -27,7 +28,7 @@ export function concreteOperand(value: Choice, budget: Budget, span: Span, depth
     for (const branch of branches) {
       const textUnits = branch.kind === "scalar" && typeof branch.literal === "string" ? branch.literal.length : 0;
       budget.consume(span, 1 + Math.ceil(textUnits / 32));
-      if (branch.kind !== "scalar" || branch.type !== atom.type || branch.literal !== atom.literal) {
+      if (branch.kind !== "scalar" || branch.type !== atom.type || !sameScalar(branch.literal, atom.literal)) {
         fail("unsupported", "A CUE operand must resolve to a single concrete value", span);
       }
     }

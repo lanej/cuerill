@@ -1,3 +1,4 @@
+import { ExactDecimal } from "./numeric.js";
 import type { Scalar, Span } from "./ast.js";
 import type { Atom, Budget, Choice, Constraint, Kind } from "./value.js";
 
@@ -23,7 +24,7 @@ class LiteralMap<Value> {
   private readonly kinds = new Map<Kind, Map<Scalar, Value>>();
 
   get(atom: Literal): Value | undefined {
-    return this.kinds.get(atom.type)?.get(atom.literal);
+    return this.kinds.get(atom.type)?.get(this.key(atom.literal));
   }
 
   set(atom: Literal, value: Value): void {
@@ -33,7 +34,13 @@ class LiteralMap<Value> {
       this.kinds.set(atom.type, literals);
     }
 
-    literals.set(atom.literal, value);
+    literals.set(this.key(atom.literal), value);
+  }
+
+  private key(literal: Scalar): Scalar {
+    // Only nonintegral floats use this representation, so their exact text
+    // cannot collide with CUE string values in the separate string kind.
+    return literal instanceof ExactDecimal ? literal.toString() : literal;
   }
 }
 

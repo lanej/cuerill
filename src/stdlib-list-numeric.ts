@@ -2,7 +2,7 @@ import { arithmeticText, authoredNumber, calculate, chargeArithmetic, exactNumbe
 import type { ExactNumber } from "./arithmetic.js";
 import { fail, present } from "./ast.js";
 import type { Span } from "./ast.js";
-import { isNumeric } from "./numeric.js";
+import { compareNumeric, isNumeric } from "./numeric.js";
 import type { CueNumber } from "./numeric.js";
 import { builtinOperand } from "./builtins.js";
 import { choice } from "./value.js";
@@ -20,7 +20,7 @@ function exact(atom: NumericAtom): ExactNumber {
 }
 
 function numberResult(value: ExactNumber, sources: readonly Span[], span: Span): Choice {
-  const literal = authoredNumber(value, span);
+  const literal = authoredNumber(value);
   const isInteger = typeof literal === "bigint" || Number.isInteger(literal);
   // The standard-library bridge converts integral decimals to CUE integers.
   let numberText: string | null;
@@ -65,7 +65,8 @@ export function reduceNumericList(
     for (const item of operands) {
       budget.consume(span);
       // Mixed number and bigint ordering preserves the supported decimal and integer values.
-      if (name === "Max" ? item.literal > selected.literal : item.literal < selected.literal) selected = item;
+      const order = compareNumeric(item.literal, selected.literal);
+      if (name === "Max" ? order > 0 : order < 0) selected = item;
     }
 
     return numberResult(exact(selected), sources, span);

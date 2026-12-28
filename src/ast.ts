@@ -1,3 +1,5 @@
+import type { CueNumber } from "./numeric.js";
+
 export interface Span {
   readonly file: string;
   /** UTF-16 offsets, zero based and end exclusive. */
@@ -8,7 +10,7 @@ export interface Span {
   readonly column: number;
 }
 
-export type Scalar = string | number | bigint | boolean | null;
+export type Scalar = string | CueNumber | boolean | null;
 export type Primitive = "string" | "number" | "int" | "float" | "bool" | "_";
 export type ArithmeticOperator = "+" | "-" | "*" | "/";
 export type BuiltinName = "len" | "and" | "or";
@@ -72,7 +74,7 @@ export type Expr = Located &
     | { readonly kind: "bottom" }
     | { readonly kind: "reference"; readonly name: string; readonly selectors?: readonly Selector[] }
     | { readonly kind: "selection"; readonly value: Expr; readonly selectors: readonly Selector[] }
-    | { readonly kind: "bound"; readonly op: Bound; readonly value: number | bigint | Expr }
+    | { readonly kind: "bound"; readonly op: Bound; readonly value: CueNumber | Expr }
     | { readonly kind: "comparison"; readonly first: Expr; readonly terms: readonly ComparisonTerm[] }
     | { readonly kind: "arithmetic"; readonly first: Expr; readonly terms: readonly ArithmeticTerm[] }
     | {

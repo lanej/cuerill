@@ -558,13 +558,16 @@ test('decimal validators agree with CUE at numeric boundary values', () => {
   }
 });
 
-test('decimals beyond the supported round-trip boundary fail explicitly', () => {
-  const outside = ['0.10000000000000001', '9007199254740991.1', '0.' + '0'.repeat(400) + '1'];
+test('decimals beyond JavaScript precision retain exact text and report conversion errors', () => {
+  const outside = ['0.10000000000000001', '9007199254740991.1', '1E-400'];
   for (const decimal of outside) {
     const source = 'x: ' + decimal;
-    assert.equal(reference(source).status, 0, source);
-    assert.throws(() => load(source), error => error instanceof CueError && error.diagnostic.code === 'unsupported', source);
+    assert.equal(reference(source, ['export', '-e', 'x', '-']).stdout.trim(), decimal, source);
+    const program = load(source);
+    assert.equal(program.exportJson('x'), decimal, source);
+    assert.equal(program.evaluate('x').error.code, 'unsupported', source);
   }
+  assert.throws(() => load('x: 1e-1025'), error => error.diagnostic.code === 'limit');
   assert.throws(() => load('x: 0.' + '0'.repeat(512) + '1'), error =>
     error instanceof CueError && error.diagnostic.code === 'limit');
   assert.notEqual(reference('x: <-.5').status, 0);
@@ -595,8 +598,10 @@ test('base-10 exponents and digit separators agree with official CUE', () => {
 
   for (const expr of ['1e-324', '1.0000000000000001e0']) {
     const source = 'x: ' + expr;
-    assert.equal(reference(source).status, 0, source);
-    assert.throws(() => load(source), error => error instanceof CueError && error.diagnostic.code === 'unsupported', source);
+    const official = reference(source, ['export', '-e', 'x', '-']);
+    assert.equal(official.status, 0, source);
+    assert.equal(load(source).exportJson('x'), official.stdout.trim(), source);
+    assert.equal(load(source).evaluate('x').error.code, 'unsupported', source);
   }
 });
 
@@ -636,7 +641,7 @@ test('wide integral values agree with official CUE without decoding oracle numbe
     ['json.Validate(>9007199254740992) & "9007199254740993"', '"9007199254740993"'],
     ['json.Unmarshal("9007199254740993")', '9007199254740993'],
   ];
-  for (const [expression, expected] of cases) {
+  for (const [expression, expected, oracleExpected = expected] of cases) {
     const imports = expression.startsWith('list.') ? 'import "list"\n' : expression.startsWith('json.') ? 'import "encoding/json"\n' : '';
     const source = imports + 'x: ' + expression;
     const oracle = reference(source, ['export', '-e', 'x', '-']);
@@ -646,7 +651,7 @@ test('wide integral values agree with official CUE without decoding oracle numbe
       assert.equal(model.evaluate('x').ok, false, source);
     } else {
       const output = oracle.stdout.trim();
-      assert.equal(output.startsWith('[') ? output.replace(/\s/g, '') : output, expected, source);
+      assert.equal(output.startsWith('[') ? output.replace(/\s/g, '') : output, oracleExpected, source);
       assert.equal(model.exportJson('x'), expected, source);
     }
   }
@@ -685,6 +690,80 @@ test('wide integer bounds preserve the safe external JavaScript validation contr
   assert.equal(schema.complete('#Record', {}).error.code, 'unsupported');
   assert.equal(schema.complete('#Record', {n:9007199254740992}).error.code, 'type');
   assert.equal(schema.complete('#Record', {n:1}).ok, true);
+});
+
+test('exact fractional values retain precision through arithmetic, references and JSON text', () => {
+  const cases = [
+    ['0.100000000000000010 & 0.10000000000000001', '0.10000000000000001', '0.100000000000000010'],
+    ['0.100000000000000010 == 0.10000000000000001', 'true'],
+    ['0.10000000000000001 == 0.1', 'false'],
+    ['0.10000000000000001 > 0.1', 'true'],
+    ['-0.10000000000000001 & < -0.1', '-0.10000000000000001'],
+    ['0.10000000000000001 & <=0.1', undefined],
+    ['0.10000000000000001 & int', undefined],
+    ['0.10000000000000001 & float', '0.10000000000000001'],
+    ['0.10000000000000001 - 0.1', '1e-17', '1E-17'],
+    ['0.10000000000000001 + 0.2', '0.30000000000000001'],
+    ['0.10000000000000001*2', '0.20000000000000002'],
+    ['0.10000000000000001 / .01', '10.000000000000001'],
+    ['0.12345678901234567 + .7', '0.82345678901234567'],
+    ['1e-320*1e-20', '1E-340'],
+    ['[0.10000000000000001] == [0.100000000000000010]', 'true'],
+    ['int & >1.0000000000000000001 & <2.0000000000000000001 & 2', '2'],
+    ['int & >1.0000000000000000001 & <1.9999999999999999999 & 2', undefined],
+    ['int & > -2.0000000000000000001 & < -1.9999999999999999999 & -2', '-2'],
+    ['int & > -1.9999999999999999999 & < -1.0000000000000000001 & -2', undefined],
+    ['list.Max([0.1,0.10000000000000001])', '0.10000000000000001'],
+    ['list.Range(0.10000000000000001,0.10000000000000004,0.00000000000000001)', '[0.10000000000000001,0.10000000000000002,0.10000000000000003]'],
+    ['list.UniqueItems & [0.10000000000000001,0.100000000000000010]', undefined],
+    ['json.Marshal([0.100000000000000010,1e-400])', '"[0.100000000000000010,1E-400]"'],
+    ['json.Unmarshal("0.10000000000000001")', '0.10000000000000001'],
+    ['json.Validate(>0.1) & "0.10000000000000001"', '"0.10000000000000001"'],
+    ['"n=\\(0.100000000000000010)"', '"n=0.100000000000000010"'],
+  ];
+
+  for (const [expression, expected, oracleExpected = expected] of cases) {
+    const imports = expression.startsWith('list.') ? 'import "list"\n' : expression.startsWith('json.') ? 'import "encoding/json"\n' : '';
+    const source = imports + 'x: ' + expression;
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    assert.equal(oracle.status === 0, expected !== undefined, source + '\n' + oracle.stderr);
+    const model = load(source);
+    if (expected === undefined) {
+      assert.equal(model.evaluate('x').ok, false, source);
+    } else {
+      const output = oracle.stdout.trim();
+      const canonical = model.exportJson('x');
+      assert.equal(output.startsWith('[') ? output.replace(/\s/g, '') : output, oracleExpected, source);
+      assert.equal(canonical, expected, source);
+    }
+  }
+
+  const referenceSource = 'n: 0.10000000000000001\nx: {limit: n, sum: n + 0.2, meets: n < 0.10000000000000002}';
+  const oracle = reference(referenceSource, ['export', '-e', 'x', '-']);
+  assert.equal(oracle.status, 0, oracle.stderr);
+  assert.match(oracle.stdout, /"sum": 0\.30000000000000001/);
+  assert.equal(load(referenceSource).exportJson('x'), '{"limit":0.10000000000000001,"meets":true,"sum":0.30000000000000001}');
+});
+
+test('exact fractional constraints compare JavaScript inputs without rounding either endpoint', () => {
+  const schema = '#Bound: >0.10000000000000001 & <0.10000000000000003\n#Exact: 0.10000000000000001\n#Default: {n: *0.10000000000000001 | number}';
+  const model = load(schema);
+  const validator = model.compile('#Bound');
+  for (const value of [0.1, 0.10000000000000002, 0.10000000000000003, 0.11]) {
+    const source = schema + '\nx: #Bound & ' + JSON.stringify(value);
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    const expected = oracle.status === 0;
+    assert.equal(validator.check(value), expected, source);
+    assert.equal(validator.validate(value).ok, expected, source);
+    assert.equal(model.complete('#Bound', value).ok, expected, source);
+  }
+  assert.equal(model.compile('#Exact').check(0.1), false);
+  assert.equal(model.evaluate('#Exact').error.code, 'unsupported');
+  assert.equal(model.complete('#Default', {}).error.code, 'unsupported');
+  assert.equal(model.exportJson('#Default'), '{"n":0.10000000000000001}');
+  assert.equal(model.complete('#Default', {n:0.1}).ok, true);
+  assert.match(model.types('#Exact').declaration, /type Exact = never/);
+  assert.throws(() => model.jsonSchema('#Bound'), (error) => error.diagnostic.code === 'unsupported');
 });
 
 test('closed unions projected to TypeScript still agree with CUE validation', () => {
@@ -1952,8 +2031,6 @@ test('arithmetic requiring rounding, excess range, or late data fails explicitly
     'x: (1/3)*3',
     'x: 1+1e-40',
     'x: (9007199254740991*9007199254740991*9007199254740991) - (9007199254740991*9007199254740991*9007199254740991+1)',
-    'x: 0.12345678901234567 + .7',
-    'x: 1e-320*1e-20',
     'config: {count!: int, amount: count * 2}\nx: config & {count: 4}',
     'div: 4\nx: div(3, 2) | 9',
   ]) {
@@ -4208,16 +4285,16 @@ test('encoding/json text functions and decoders agree with official CUE', () => 
     if (oracle.status === 0) assert.deepEqual(JSON.parse(program.exportJson('x')), JSON.parse(oracle.stdout), expression);
   }
 
-  for (const text of ['1e-400', '0.10000000000000001']) {
+  for (const text of ['1E-400', '0.10000000000000001']) {
     const prefix = 'import "encoding/json"\nx: json.';
     const arg = JSON.stringify(text);
     const valid = prefix + 'Valid(' + arg + ')';
     const decoded = prefix + 'Unmarshal(' + arg + ')';
     assert.equal(reference(valid, ['export', '-e', 'x', '-']).stdout.trim(), 'true');
     assert.equal(load(valid).evaluate('x').value, true);
-    assert.equal(reference(decoded, ['export', '-e', 'x', '-']).status, 0);
-    assert.throws(() => load(decoded), (error) =>
-      error.diagnostic.code === 'unsupported' && error.diagnostic.sources[0].line === 2, text);
+    assert.equal(reference(decoded, ['export', '-e', 'x', '-']).stdout.trim(), text);
+    assert.equal(load(decoded).exportJson('x'), text);
+    assert.equal(load(decoded).evaluate('x').error.code, 'unsupported');
   }
 });
 
@@ -4387,13 +4464,13 @@ test('partial json.Validate shares typed decoding and final validation with comp
 test('partial json.Validate shares work budgets and preserves structured errors', () => {
   const program = load([{file:'record.cue', text:'import "encoding/json"\n#Envelope: {doc!: json.Validate([...int])}\n#Batch: [...#Envelope]'}]);
   const validator = program.compile('#Envelope');
-  const unrepresentable = {doc:'[0.10000000000000001]'};
-  assert.equal(validator.check(unrepresentable), false);
-  const result = validator.validate(unrepresentable);
-  assert.equal(result.error.code, 'unsupported');
+  const oversizedExponent = {doc:'[1e-1025]'};
+  assert.equal(validator.check(oversizedExponent), false);
+  const result = validator.validate(oversizedExponent);
+  assert.equal(result.error.code, 'limit');
   assert.deepEqual(result.error.path, ['doc']);
   assert.ok(result.error.sources.some(({file,line}) => file === 'record.cue' && line === 2));
-  assert.equal(program.complete('#Envelope', unrepresentable).error.code, 'unsupported');
+  assert.equal(program.complete('#Envelope', oversizedExponent).error.code, 'limit');
 
   const documents = Array.from({length:150}, () => ({doc:JSON.stringify(Array.from({length:1000}, () => 0))}));
   const batch = program.compile('#Batch');

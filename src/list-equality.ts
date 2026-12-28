@@ -1,3 +1,4 @@
+import { isExtendedNumber } from "./numeric.js";
 import { fail, limits, present } from "./ast.js";
 import type { Scalar, Span } from "./ast.js";
 import { authoredStringOrder } from "./string-list-order.js";
@@ -109,7 +110,7 @@ function authoredScalar(atom: Constraint, work: KeyWork, parts: string[], depth:
   if ("literal" in atom) {
     const literal = present(atom.literal);
     const text = String(literal);
-    if ((typeof literal === "string" || typeof literal === "bigint") && !work.charge(1 + text.length, depth)) {
+    if ((typeof literal === "string" || isExtendedNumber(literal)) && !work.charge(1 + text.length, depth)) {
       return undefined;
     }
 

@@ -1,3 +1,4 @@
+import { isNumeric, negateNumeric } from "./numeric.js";
 import { fail, limits, present } from "./ast.js";
 import type { Expr, Scalar } from "./ast.js";
 import { compareScalar } from "./comparison.js";
@@ -12,10 +13,10 @@ function literal(expr: Expr): Literal | undefined {
   if (
     expr.kind === "sign" &&
     expr.value.kind === "literal" &&
-    typeof expr.value.value === "number" &&
+    isNumeric(expr.value.value) &&
     expr.value.decimal !== true
   ) {
-    return { kind: "literal", value: expr.op === "-" ? -expr.value.value : expr.value.value, span: expr.span };
+    return { kind: "literal", value: expr.op === "-" ? negateNumeric(expr.value.value) : expr.value.value, span: expr.span };
   }
 
   return undefined;

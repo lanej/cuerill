@@ -1,4 +1,4 @@
-import { isNumeric } from "./numeric.js";
+import { isNumeric, sameScalar } from "./numeric.js";
 import { inputSpan } from "./data.js";
 import { interpolationScalar, literalInterpolation, renderInterpolation } from "./interpolation.js";
 import type { InterpolationPart } from "./interpolation.js";
@@ -793,7 +793,7 @@ class DeferredFields {
             this.budget.consume(operand.span, Math.ceil(Math.min(item.literal.length, first.literal.length) / 32));
           }
 
-          return item.literal === first.literal;
+          return sameScalar(item.literal, first.literal);
         })
       ) {
         return first.literal;
@@ -905,7 +905,7 @@ class DeferredFields {
             this.budget.consume(span, stringOrderWork(literal, atom.literal));
           }
 
-          return atom.literal === literal;
+          return sameScalar(atom.literal, literal);
         });
         if (concrete) {
           value = meet(value, choice(bound(operation, literal, span)), this.budget, path.length);
