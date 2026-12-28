@@ -123,6 +123,8 @@ class Exporter<T> {
       let message = "Pattern defaults across unresolved alternatives require branch-local evaluation";
       if (value.unresolvedListDefaults === true) {
         message = "A list restored by a later conjunct requires reevaluating inherited defaults";
+      } else if (value.separatedScalarDefaults === true) {
+        message = "Narrowing equivalent CUE alternatives produces different default preferences";
       } else if (value.unresolvedDefaults === true) {
         message = "Nested defaults on the right of an unresolved conjunction require branch-local evaluation";
       }

@@ -8938,6 +8938,186 @@ test('layered choices preserve provenance across files and bound their product',
   assert.equal(validator.check(input), false);
 });
 
+test('hard refinements replay nested scalar defaults in authored schema layers', () => {
+  const cases = [
+    ['(*3|1)|2','int','>=2', {}, false],
+    ['(*3|1)|2','int','>=2', {value:2}, true],
+    ['(*3|1)|2','int','>=2', {value:3}, true],
+    ['(*3|1)|2','int','>=2', {value:1}, false],
+    ['*(*3|1)|2','int','>=2', {}, true],
+    ['*(*3|1)|2','int','<=2', {}, true],
+    ['*(*3|1)|2','<=2','>=2', {}, true],
+    ['*(*3|1)|*2','int','>=2', {}, false],
+    ['((*3|1)|2)|4','int','>=4', {}, true],
+    ['(*"abc"|"xyz")|"def"','string','=~"^[ad]"', {}, false],
+    ['*(*"abc"|"xyz")|"def"','string','=~"^[ad]"', {}, true],
+    ['*(*"abc"|"xyz")|"def"','string','=~"^[ad]"', {value:'xyz'}, false],
+    ['*(*1.5|0.5)|2.5','number','>=1.5', {}, true],
+  ];
+  for (const [group, first, last, input, valid] of cases) {
+    const layers = [group,first,last].map((part) => '{namespace:{#Item:{name!:string,value:' + part + '}}}');
+    for (const order of [[0,1,2],[0,2,1],[1,0,2],[1,2,0],[2,0,1],[2,1,0]]) {
+      const schema = '#Rule:' + order.map((index) => layers[index]).join(' & ');
+      const name = '#Rule.namespace.#Item';
+      const data = {name:'ok',...input};
+      const source = schema + '\nout:' + name + ' & ' + JSON.stringify(data);
+      const oracle = reference(source, ['export','-e','out','-']);
+      assert.equal(oracle.status === 0, valid, source + '\n' + oracle.stderr);
+      const authored = load(source).evaluate('out');
+      const program = load(schema);
+      const completed = program.complete(name, data);
+      const validator = program.compile(name);
+      assert.equal(authored.ok, valid, source);
+      assert.equal(completed.ok, valid, source);
+      if (valid) {
+        const expected = JSON.parse(oracle.stdout);
+        assert.deepEqual(JSON.parse(JSON.stringify(authored.value)), expected, source);
+        assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected, source);
+        assert.equal(validator.check(expected), true, source);
+        assert.equal(validator.validate(expected).ok, true, source);
+      } else {
+        assert.equal(validator.check(data), false, source);
+        assert.equal(validator.validate(data).ok, false, source);
+        if (!Object.hasOwn(input, 'value')) assert.equal(completed.error.code, 'incomplete', source);
+      }
+    }
+  }
+});
+
+test('direct nested scalar definitions replay a hard filter without weakening the result', () => {
+  for (const source of [
+    'p:{#V:(*3|1)|2} & {#V:>=2}\nout:p.#V',
+    'p:{#V:>=2} & {#V:(*3|1)|2}\nout:p.#V',
+    'p:{#V:*(*3|1)|2} & {#V:<=2}\nout:p.#V',
+    'p:{#V:<=2} & {#V:*(*3|1)|2}\nout:p.#V',
+  ]) {
+    const official = reference(source, ['export','-e','out','-']);
+    const actual = load(source).evaluate('out');
+    assert.equal(actual.ok, official.status === 0, source + '\n' + official.stderr);
+    if (actual.ok) assert.equal(actual.value, JSON.parse(official.stdout), source);
+    else assert.equal(actual.error.code, 'incomplete', source);
+  }
+});
+
+test('nested scalar default groups preserve source locations across files and embeddings', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'cuerill-nested-defaults-'));
+  try {
+    const base = {file:join(directory, 'base.cue'),text:'package app\n#Base:{ns:{#Item:{value:*(*3|1)|2}}}'};
+    const refine = {file:join(directory, 'refine.cue'),text:'package app\n#Refine:{ns:{#Item:{value:<=2}}}'};
+    for (const pair of ['#Base,#Refine', '#Refine,#Base']) {
+      const root = {file:join(directory, 'root.cue'),text:'package app\n#Rule:{' + pair + '}\nout:#Rule.ns.#Item'};
+      const files = [root,base,refine];
+      for (const {file,text} of files) writeFileSync(file, text);
+      for (const order of [files,files.toReversed()]) {
+        const oracle = reference('', ['export','-e','out',...order.map(({file}) => file)]);
+        assert.equal(oracle.status, 0, oracle.stderr);
+        const expected = JSON.parse(oracle.stdout);
+        assert.deepEqual(expected,{value:1});
+        const program = load(order);
+        assert.deepEqual(JSON.parse(program.exportJson('out')), expected);
+        const validator = program.compile('#Rule.ns.#Item');
+        assert.equal(validator.check(expected), true);
+        const failure = validator.validate({value:3});
+        assert.equal(failure.ok, false);
+        assert.deepEqual(failure.error.path, ['value']);
+        for (const {file} of [base,refine]) assert.ok(failure.error.sources.some((span) => span.file === file));
+      }
+    }
+  } finally {
+    rmSync(directory, {recursive:true, force:true});
+  }
+});
+
+test('equivalent structural alternatives with distinct default histories fail explicitly after narrowing', () => {
+  const declarations = '#A:{f:(*3|1)|2}\n#B:{f:*(*3|1)|2}\n';
+  const aFirst = declarations + 'out:(#A | *#B) & {f:>=2}';
+  const bFirst = declarations + 'out:(#B | *#A) & {f:>=2}';
+  assert.notEqual(reference(aFirst, ['export','-e','out','-']).status, 0);
+  const official = reference(bFirst, ['export','-e','out','-']);
+  assert.equal(official.status, 0, official.stderr);
+  assert.deepEqual(JSON.parse(official.stdout), {f:3});
+  for (const source of [aFirst,bFirst]) {
+    assert.equal(load(source).evaluate('out').error.code, 'unsupported');
+    const supplied = source + ' & {f:2}';
+    assert.deepEqual(JSON.parse(load(supplied).exportJson('out')), {f:2});
+    assert.deepEqual(JSON.parse(reference(supplied, ['export','-e','out','-']).stdout), {f:2});
+  }
+});
+
+test('overlapping structural arms must agree after inheriting narrowed scalar defaults', () => {
+  const cases = [
+    ['#A:{f:3|1|2,g?:string}\n#B:{f:*(*3|1)|2,g?:string}\nout:(#A | *#B) & {f:<=2}', false],
+    ['#A:{f:*(*3|1)|2,g?:string}\n#B:{f:(1|*3)|2,g?:string}\nout:(#A | *#B) & ({f:>=2}&{f:<=3})', true],
+    ['#A:{f:*3|1|2,g?:string}\n#B:{f:(1|*3)|2,g:"A"}\nout:(#A | *#B) & {f:>=2,g:"A"}', true, {f:2,g:'A'}],
+  ];
+  for (const [source, valid, expected = {f:2}] of cases) {
+    const official = reference(source, ['export','-e','out','-']);
+    assert.equal(official.status === 0, valid, source + '\n' + official.stderr);
+    assert.equal(load(source).evaluate('out').error.code, 'unsupported');
+    const supplied = source + ' & {f:2}';
+    assert.deepEqual(JSON.parse(reference(supplied, ['export','-e','out','-']).stdout), expected);
+    assert.deepEqual(JSON.parse(load(supplied).exportJson('out')), expected);
+  }
+});
+
+test('unproven disjunctive refinements keep explicit values available for nested scalar groups', () => {
+  const schema = '#Root:{ns:{#Item:{value:*(*3|1)|2}}} & {ns:{#Item:{value:<=2|4}}}';
+  const selection = '#Root.ns.#Item';
+  const program = load(schema);
+  assert.equal(program.complete(selection, {}).error.code, 'unsupported');
+  const validator = program.compile(selection);
+  for (const [value, valid] of [[1,true],[2,true],[3,false],[4,false]]) {
+    const input = {value};
+    const source = schema + '\nout:' + selection + ' & ' + JSON.stringify(input);
+    const official = reference(source, ['export','-e','out','-']);
+    assert.equal(official.status === 0, valid, source + '\n' + official.stderr);
+    assert.equal(program.complete(selection, input).ok, valid, source);
+    assert.equal(validator.check(input), valid, source);
+    assert.equal(validator.validate(input).ok, valid, source);
+  }
+});
+
+test('JSON Final checks supplied values after narrowing nested preference groups', () => {
+  for (const group of ['(*3|1)|2', '*(*3|1)|2']) {
+    const rule = '#Root:{ns:{#Item:{value!: ' + group + '}}} & {ns:{#Item:{value:>=2}}}';
+    for (const [input, named, inline] of [[{},true,false],[{value:1},false,false],[{value:2},true,true],
+      [{value:3},true,true],[{value:4},false,false]]) {
+      const text = JSON.stringify(JSON.stringify(input));
+      for (const [schema, valid] of [['#Root.ns.#Item', named],['{value!: (' + group + ') & >=2}', inline]]) {
+        const source = 'import "encoding/json"\n' + rule + '\nx:json.Validate(' + text + ',' + schema + ')';
+        const official = reference(source, ['export','-e','x','-']);
+        assert.equal(official.status === 0, valid, source + '\n' + official.stderr);
+        assert.equal(load(source).evaluate('x').ok, valid, source);
+      }
+    }
+  }
+});
+
+test('JSON Final reads a concrete value when nested default branches converge', () => {
+  const shape = String.raw`{v:*(*2|int)|3,other:"\(v)"} & {v:2}`;
+  for (const input of [{other:4},{other:'3'},{other:'2'},{other:'2',v:2},{}]) {
+    for(const named of [true,false]) {
+      const source = 'import "encoding/json"\n' + (named ? '#Rule:' + shape + '\n' : '') +
+        'x:json.Validate(' + JSON.stringify(JSON.stringify(input)) + ',' + (named ? '#Rule' : '(' + shape + ')') + ')';
+      const official = reference(source, ['export','-e','x','-']);
+      assert.equal(load(source).evaluate('x').ok, official.status === 0, source + '\n' + official.stderr);
+    }
+  }
+});
+
+test('hard refinements share one work budget across nested preference replays', () => {
+  const grouped = Array.from({length:30}, (_, index) => '(*2|' + (index + 8) + ')').join('|');
+  const names = Array.from({length:30}, (_, index) => 'f' + index);
+  const base = '#Defaults:' + grouped + '\n#Rule:{ns:{#Item:{' +
+    names.map((name) => name + ':#Defaults').join(',') + '}}}';
+  const filter = '{ns:{#Item:{' + names.map((name) => name + ':>=0').join(',') + '}}}';
+  assert.equal(load(base + ' & ' + filter).evaluate('#Rule.ns.#Item').ok, true);
+  assert.throws(
+    () => load(base + ' & ' + Array(20).fill(filter).join(' & ')),
+    error => error.diagnostic?.code === 'limit',
+  );
+});
+
 test('nested schema reevaluation and definition equality limits fail explicitly', () => {
   const cases = [
     'r: {a:{#A:*"one"|string}, (a.#A):3} & {a:{#A:"two"}}',
@@ -8950,7 +9130,6 @@ test('nested schema reevaluation and definition equality limits fail explicitly'
     'import "list"\nx: (*{v:1} | {v:2}) & {#A:list.MinItems(1)&[...int]}',
     'import "list"\nx: (*{v:1} | {v:2}) & {child:{#A:list.MinItems(1)&[...int]},v:1}',
     'r:{#S:{[string]:int}} & {#S:{y:2}}',
-    'ns:{#S:{f:(*3|1)|2}} & {#S:{f:int}} & {#S:{f:>=2}}\nout:ns.#S',
     '#Embed:{#Q:{a:1}}\nns:{#Top:{#Q:{#D:{c:3}}}} & {#Top:{#Embed}}\nout:ns.#Top.#Q',
     '#A:{p:{#S:{a:1}}}\n#B:{p:{#S:close({b:2})}}\n#R:{#A,#B}\nx:#R.p.#S',
   ];

@@ -722,8 +722,9 @@ class Analyzer {
 
     const atom = value.branches[0];
     if (value.branches.length !== 1 || atom?.kind === "scalar") {
-      return value.groupedDefaultMarks !== true && value.nestedDefaults !== true && value.unresolvedDefaults !== true &&
-        (value.conjoinedDefaults === undefined || value.conjunctDefaultGroups !== undefined || value.branches.length === 1) &&
+      return (value.scalarAlternativePlan !== undefined ||
+        (value.groupedDefaultMarks !== true && value.nestedDefaults !== true && value.unresolvedDefaults !== true &&
+          (value.conjoinedDefaults === undefined || value.conjunctDefaultGroups !== undefined || value.branches.length === 1))) &&
         value.branches.every((branch) => branch.kind === "scalar" && branch.labelTerms === undefined);
     }
 
