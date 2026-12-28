@@ -234,7 +234,7 @@ TypeScript lists live computed field equality in `runtimeOnly`, and JSON Schema 
 
 ## Computed comparisons
 
-A field such as `eligible: score >= minimum` fills a boolean during completion and checks the supplied boolean during compiled validation. Comparisons can read scalar siblings, enclosing fields, and static field or list paths. Equality supports strings, numbers, booleans, and null. Ordered comparisons use numeric or UTF-8 string order. A match such as `internal: name =~ "^int-"` uses the bounded regex engine with a fixed pattern.
+A field such as `eligible: score >= minimum` fills a boolean during completion and checks the supplied boolean during compiled validation. Comparisons can read scalar siblings, enclosing fields, and static field or list paths. Equality supports strings, numbers, booleans, and null. Ordered comparisons use numeric or UTF-8 string order. An operand may use the arithmetic above, as in `affordable: price * quantity <= budget - reserve`. The arithmetic result must fit the same exact JavaScript representation as a standalone arithmetic field. A match such as `internal: name =~ "^int-"` uses the bounded regex engine with a fixed pattern.
 
 TypeScript projects a boolean and lists live computed field equality in `runtimeOnly`. JSON Schema projects a statically fixed result and reports `unsupported` for live comparisons. Comparisons of live composites or bottom, live regex patterns, dynamic selectors, live package-qualified sources, and comparisons inside deferred expressions other than logical predicates, and comparisons in unresolved structural alternatives remain unsupported.
 

@@ -9,7 +9,7 @@ import {
 } from "./arithmetic.js";
 import type { ExactNumber } from "./arithmetic.js";
 import { fail, limits } from "./ast.js";
-import type { ArithmeticOperator, IntegerOperator, Span } from "./ast.js";
+import type { ArithmeticOperator, IntegerOperator, Scalar, Span } from "./ast.js";
 import type { Atom, Budget, Constraint, OperandReference } from "./value.js";
 
 export type ArithmeticValue = ExactNumber | string;
@@ -29,6 +29,16 @@ export function arithmeticOperand(literal: Constraint | undefined): ArithmeticVa
   }
 
   return typeof literal?.literal === "string" ? literal.literal : undefined;
+}
+
+export function scalarArithmeticOperand(value: Scalar | undefined): ArithmeticValue | undefined {
+  if (typeof value === "number") return exactNumber(value, !Number.isInteger(value), undefined);
+
+  return typeof value === "string" ? value : undefined;
+}
+
+export function arithmeticScalar(result: ArithmeticValue | undefined, span: Span): Scalar | undefined {
+  return typeof result === "object" ? roundTrip(result, span) : result;
 }
 
 export function concreteArithmeticOperand(
@@ -91,6 +101,11 @@ export function applyArithmetic(
     return left + right;
   }
 
+  if (op === "*") {
+    if (typeof left === "string") rejectStringRepetition(right, span);
+    else if (typeof right === "string") rejectStringRepetition(left, span);
+  }
+
   if (typeof left !== "object" || typeof right !== "object") return undefined;
 
   const integer = op === "div" || op === "mod" || op === "quo" || op === "rem";
@@ -101,6 +116,12 @@ export function applyArithmetic(
 
 function dynamic(input: ArithmeticInput): input is { readonly input: "number" | "string" } {
   return typeof input === "object" && "input" in input;
+}
+
+function rejectStringRepetition(count: ArithmeticInput | undefined, span: Span): void {
+  if (typeof count === "object" && (dynamic(count) || (!count.float && count.coefficient >= 0n))) {
+    fail("unsupported", "CUE string repetition through multiplication is unsupported", span);
+  }
 }
 
 function inputType(input: ArithmeticInput): "number" | "string" {
@@ -138,7 +159,12 @@ export function runArithmetic(
 
         if (dynamic(left) || dynamic(right)) {
           const type = inputType(left);
-          if (type !== inputType(right) || (type === "string" && step.op !== "+")) return undefined;
+          const rightType = inputType(right);
+          if (step.op === "*" && type !== rightType) {
+            rejectStringRepetition(type === "number" ? left : right, step.span);
+          }
+
+          if (type !== rightType || (type === "string" && step.op !== "+")) return undefined;
 
           stack.push({ input: type });
         } else {

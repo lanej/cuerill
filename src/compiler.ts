@@ -1,9 +1,10 @@
 // See NOTICE for attribution.
-import { exactNumber, roundTrip } from "./arithmetic.js";
-import { runArithmetic } from "./arithmetic-plan.js";
+import { roundTrip } from "./arithmetic.js";
+import { runArithmetic, scalarArithmeticOperand } from "./arithmetic-plan.js";
+import type { ArithmeticStep } from "./arithmetic-plan.js";
 import { CueError, fail, limits, wellFormed, present } from "./ast.js";
 import type { Diagnostic, Path, Scalar } from "./ast.js";
-import { scalarSource } from "./comparison.js";
+import { arithmeticSource, scalarSource } from "./comparison.js";
 import { utf8ByteCount } from "./builtins.js";
 import { mapPredicateOperands, runPredicate } from "./predicate.js";
 import { dispatchKey } from "./discriminator.js";
@@ -380,10 +381,8 @@ function checkFieldComputation(
       const result = runArithmetic(
         reference.plan,
         (source) => {
-          const value = read(source);
-          if (typeof value === "number") return exactNumber(value, !Number.isInteger(value), undefined);
-
-          if (typeof value === "string") return value;
+          const value = scalarArithmeticOperand(read(source));
+          if (value !== undefined) return value;
 
           return fail("type", "Invalid source value for CUE arithmetic", source.span);
         },
@@ -571,6 +570,14 @@ class Compiler {
     const result = this.alternatives(value, depth);
     this.cache.set(value, result);
     return result;
+  }
+
+  private registerArithmeticScopes(plan: readonly ArithmeticStep[]): void {
+    for (const step of plan) {
+      if (--this.remaining < 0) fail("limit", "CUE compiler work limit exceeded", step.span);
+
+      if (step.kind === "read" && step.reference.scope !== undefined) this.liveScopes.add(step.reference.scope);
+    }
   }
 
   private alternatives(value: Choice, depth: number): Compiled {
@@ -863,18 +870,16 @@ class Compiler {
 
           for (const reference of field.references) {
             if (reference.operation === "arithmetic") {
-              for (const step of reference.plan) {
-                if (--this.remaining < 0) fail("limit", "CUE compiler work limit exceeded", step.span);
-
-                if (step.kind === "read" && step.reference.scope !== undefined) {
-                  this.liveScopes.add(step.reference.scope);
-                }
-              }
+              this.registerArithmeticScopes(reference.plan);
             } else if (reference.operation === "predicate") {
               mapPredicateOperands(
                 reference.plan,
                 (operand) => {
-                  if (scalarSource(operand) && operand.scope !== undefined) this.liveScopes.add(operand.scope);
+                  if (arithmeticSource(operand)) {
+                    this.registerArithmeticScopes(operand.steps);
+                  } else if (scalarSource(operand) && operand.scope !== undefined) {
+                    this.liveScopes.add(operand.scope);
+                  }
 
                   return operand;
                 },

@@ -1,3 +1,5 @@
+import { arithmeticScalar, runArithmetic, scalarArithmeticOperand } from "./arithmetic-plan.js";
+import type { ArithmeticStep } from "./arithmetic-plan.js";
 import { present } from "./ast.js";
 import type { ComparisonOperator, Scalar, Span } from "./ast.js";
 import type { Concrete } from "./concrete.js";
@@ -39,7 +41,13 @@ export function equal(left: Concrete, right: Concrete, budget: Budget, span: Spa
 type RegexOperator = "=~" | "!~";
 type ScalarOperator = Exclude<ComparisonOperator, RegexOperator>;
 
-export type ComparisonOperand = Scalar | OperandReference | undefined;
+export interface ArithmeticComparisonOperand {
+  readonly kind: "arithmetic";
+  readonly steps: readonly ArithmeticStep[];
+  readonly span: Span;
+}
+
+export type ComparisonOperand = Scalar | OperandReference | ArithmeticComparisonOperand | undefined;
 export type ComparisonTermPlan =
   | { readonly op: ScalarOperator; readonly right: ComparisonOperand; readonly span: Span }
   | {
@@ -55,7 +63,26 @@ export interface ComparisonPlan {
 }
 
 export function scalarSource(value: ComparisonOperand): value is OperandReference {
-  return typeof value === "object" && value !== null;
+  return typeof value === "object" && value !== null && "name" in value;
+}
+
+export function arithmeticSource(value: ComparisonOperand): value is ArithmeticComparisonOperand {
+  return typeof value === "object" && value !== null && "steps" in value;
+}
+
+export function resolveComparisonOperand(
+  operand: ComparisonOperand,
+  read: (reference: OperandReference) => Scalar | undefined,
+  budget: Budget,
+): Scalar | undefined {
+  if (arithmeticSource(operand)) {
+    const result = runArithmetic(operand.steps, (source) => scalarArithmeticOperand(read(source)), budget);
+    if (typeof result === "object" && "input" in result) return undefined;
+
+    return arithmeticScalar(result, operand.span);
+  }
+
+  return scalarSource(operand) ? read(operand) : operand;
 }
 
 export function regexComparison(op: RegexOperator, pattern: string, span: Span, budget: Budget): ComparisonTermPlan {
@@ -102,14 +129,13 @@ export function runComparison(
   read: (reference: OperandReference) => Scalar | undefined,
   budget: Budget,
 ): boolean | undefined {
-  const resolve = (operand: ComparisonOperand): Scalar | undefined => (scalarSource(operand) ? read(operand) : operand);
-  let left = resolve(plan.first);
+  let left = resolveComparisonOperand(plan.first, read, budget);
   let result: boolean | undefined;
   for (const term of plan.terms) {
     const { span } = term;
     budget.consume(span);
     if ("right" in term) {
-      const right = resolve(term.right);
+      const right = resolveComparisonOperand(term.right, read, budget);
       result =
         left === undefined || right === undefined ? undefined : compareScalar(term.op, left, right, budget, span);
     } else {

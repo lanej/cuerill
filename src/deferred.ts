@@ -1,7 +1,7 @@
-import { scalarSource } from "./comparison.js";
+import { arithmeticSource, scalarSource } from "./comparison.js";
 import type { ComparisonOperand } from "./comparison.js";
 import { exactNumber } from "./arithmetic.js";
-import { arithmeticResult, concreteArithmeticOperand, runArithmetic } from "./arithmetic-plan.js";
+import { arithmeticResult, arithmeticScalar, concreteArithmeticOperand, runArithmetic } from "./arithmetic-plan.js";
 import type { ArithmeticInput } from "./arithmetic-plan.js";
 import { CueError, fail, limits, present } from "./ast.js";
 import type { ErrorCode, Path, Span } from "./ast.js";
@@ -461,19 +461,29 @@ class DeferredFields {
     path: Path,
   ): { constraint: Choice; pending?: PredicateReference } {
     const { span } = reference;
-    const reads = new Set<OperandReference>();
-    const lengthState = { impossible: false };
+    const state = { pending: false, impossible: false };
     const resolve = (operand: ComparisonOperand): ComparisonOperand => {
+      if (arithmeticSource(operand)) {
+        const result = runArithmetic(operand.steps, (source) => this.arithmeticInput(frame, source, path), this.budget);
+        if (typeof result === "object" && "input" in result) {
+          state.pending = true;
+          return operand;
+        }
+
+        state.impossible ||= result === undefined;
+        return arithmeticScalar(result, operand.span);
+      }
+
       if (!scalarSource(operand)) return operand;
 
       if (operand.operation === "length") {
         const length = this.lengthOperand(frame, operand, path);
         if (length === "live") {
-          reads.add(operand);
+          state.pending = true;
           return operand;
         }
 
-        lengthState.impossible ||= length === undefined;
+        state.impossible ||= length === undefined;
         return length;
       }
 
@@ -509,7 +519,7 @@ class DeferredFields {
       }
 
       if (this.requireConcrete) {
-        reads.add(operand);
+        state.pending = true;
         return operand;
       }
 
@@ -520,9 +530,9 @@ class DeferredFields {
       this.budget.consume(source, units);
     });
     const sources = [span];
-    if (lengthState.impossible) return { constraint: { branches: [], sources } };
+    if (state.impossible) return { constraint: { branches: [], sources } };
 
-    if (reads.size > 0) {
+    if (state.pending) {
       return {
         constraint: choice({ kind: "scalar", type: "bool", sources }),
         pending: plan === original ? reference : { ...reference, plan },
