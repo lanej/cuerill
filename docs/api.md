@@ -4,7 +4,7 @@
 | --- | --- |
 | `parse(text, file?)` | Returns a typed AST with UTF-16 offsets and one-based line and column. Throws `CueError` on malformed or unsupported syntax. |
 | `load(textOrSources, options?)` | Parses and analyzes a source string or array of `{file, text}` values. Multi-file inputs must declare the same package name. Supply `options.resolveImport` to load imported packages from host-provided source files. |
-| `program.evaluate(name?)` | Returns `{ok: true, value}` or `{ok: false, error}`. With no selection, exports the package's regular fields. Select a named definition with `#Name` or a regular top-level field by its label. Unknown selectors throw `CueError`. |
+| `program.evaluate(name?)` | Returns `{ok: true, value}` or `{ok: false, error}`. With no selection, exports the package root. The result can be a struct, list, or scalar. Select a named definition with `#Name` or a regular top-level field by its label. Unknown selectors throw `CueError`. |
 | `program.exportJson(name?)` | Returns compact JSON sorted by UTF-16 key order, including integer-like property names. Conflicts and incomplete output throw `CueError`. Numeric serialization uses the JavaScript representation. |
 | `program.compile(name)` | Specializes the semantic model into reusable closures. `check(input)` returns a boolean. `validate(input)` returns the first failure with an input path and contributing CUE spans. Reuse the compiled result across records. |
 | `program.complete(name, input)` | Unifies a named schema with a plain JSON-compatible JavaScript value and returns an evaluation result. A successful result contains a new concrete value with applicable defaults resolved. The input is left intact. |
@@ -37,7 +37,13 @@ const service = load(
 service.complete("#Service", {}); // { ok: true, value: { port: 8080 } }
 ```
 
-Each alias belongs to its source file, so files in one package can use different aliases for the same imported package. The default alias is its package name. Use dot selectors for definitions such as `limits.#Port`, and dot or string-index selection for regular fields. Missing packages, cycles, duplicate aliases and unused imports raise diagnostics. Give each file a distinct source name within any package that declares imports. A missing or nonregular selector is bottom and can be eliminated by a disjunction. The built-in `strings`, `list`, and `time` imports are resolved internally. Other standard-library packages, package namespace values, and projections that require re-expanding copied closed definitions remain outside the current subset.
+Each alias belongs to its source file, so files in one package can use different aliases for the same imported package. The default alias is its package name. Use dot selectors for definitions such as `limits.#Port`, and dot or string-index selection for regular fields. Missing packages, cycles, duplicate aliases and unused imports raise diagnostics. Give each file a distinct source name within any package that declares imports. A missing or nonregular selector is bottom and can be eliminated by a disjunction. Use the import alias as an expression to read the package root. For a list-valued package, a concrete numeric index selects an element. The built-in `strings`, `list`, `time`, and `encoding/json` imports are resolved internally. Other standard-library packages and projections that require re-expanding copied closed definitions remain outside the current subset.
+
+## File embeddings and root values
+
+A CUE file can embed an expression at its top level. A struct embedding contributes fields to the package root. A scalar or list embedding supplies the root value and can unify with other embeddings across files in the same package. Incompatible values produce a conflict. For example, `load("[1, ...int]\n[1, 2]").exportJson()` returns `"[1,2]"`.
+
+A field introduced by an embedding is available through the resulting package value. A bare reference inside a CUE declaration still needs a name bound in its lexical scope. Reading through an unresolved file-level alternative or combining embeddings that require shared closure can produce an unsupported diagnostic.
 
 ## Hidden fields and definitions
 
