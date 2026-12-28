@@ -62,18 +62,31 @@ function evaluatePredicate(
         if (final) {
           const { first, terms } = node.comparison;
           let incomplete = pending(first);
+          let prefixLength = 0;
           if (first === undefined) return undefined;
 
           for (const term of terms) {
             budget.consume(term.span);
-            if (!("right" in term)) continue;
+            if ("right" in term) {
+              if (term.right === undefined) return undefined;
 
-            if (term.right === undefined) return undefined;
+              incomplete ||= pending(term.right);
+            }
 
-            incomplete ||= pending(term.right);
+            if (!incomplete) prefixLength++;
           }
 
-          if (incomplete) return incompletePredicate;
+          if (incomplete) {
+            // A later incomplete operand must not hide an error in the resolved prefix.
+            if (
+              prefixLength > 0 &&
+              runComparison({ ...node.comparison, terms: terms.slice(0, prefixLength) }, read, budget) === undefined
+            ) {
+              return undefined;
+            }
+
+            return incompletePredicate;
+          }
         }
 
         return runComparison(node.comparison, read, budget);

@@ -1428,6 +1428,22 @@ test('compiled regex comparisons share the work budget', () => {
   assert.equal(v.validate(input).error.code, 'limit');
 });
 
+test('live CUE regular expressions share compilation and match fuel across a batch', () => {
+  const validator = load('#D: [...{value!: string, pattern!: string, matched!: value =~ pattern}]').compile('#D');
+  const row = {value: 'ab'.repeat(600), pattern: '^(a|b)+$', matched: true};
+  assert.equal(validator.check([row]), true);
+  assert.equal(validator.validate([row]).ok, true);
+
+  const batch = Array(240).fill(row);
+  assert.equal(validator.check(batch), false);
+  const explain = validator.validate(batch);
+  assert.equal(explain.error.code, 'limit');
+  assert.equal(explain.error.path.at(-1), 'matched');
+
+  const oversized = [{value: 'a', pattern: 'a'.repeat(513), matched: false}];
+  assert.equal(validator.check(oversized), false);
+  assert.equal(validator.validate(oversized).error.code, 'limit');
+});
 test('preparation charges repeated comparison plans before specializing their operands', () => {
   const source = '#Item: {x!: int, ok: x >= 0' + ' == true'.repeat(1024) + '}\n'
     + '#Batch: [' + Array(300).fill('#Item').join(',') + ']';
