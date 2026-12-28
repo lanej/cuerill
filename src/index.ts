@@ -6,6 +6,7 @@ import { resolveDeferred } from "./deferred.js";
 import { evaluate, exportJson } from "./evaluate.js";
 import { parse } from "./parser.js";
 import { generate } from "./types.js";
+import { generateSchema } from "./schema.js";
 import type { Choice } from "./value.js";
 
 export { CueError } from "./ast.js";
@@ -60,6 +61,8 @@ export function load(source: string | readonly Source[]) {
     compile: (name: string) => compile(compileTime(select(name))),
     /** Unify external JSON-compatible data with a named schema and return a concrete value. */
     complete: (name: string, input: unknown) => complete(select(name), input, program.deferred),
+    /** Export the selected compiled shape as JSON Schema draft 2020-12. */
+    jsonSchema: (name: string) => generateSchema(compileTime(select(name))),
     /** Generate a TypeScript alias and list the constraints left to runtime. */
     types: (name: string) => {
       const value = select(name);
