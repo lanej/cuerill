@@ -132,7 +132,9 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
 
       if (reference.operation === "length") runtimeOnly.add("field length equality");
 
-      if (reference.operation === undefined) runtimeOnly.add("field alias equality");
+      if (reference.operation === undefined) {
+        runtimeOnly.add(reference.copiesStruct === true ? "composite field unification" : "field alias equality");
+      }
 
       if (!isBoundReference(reference) || reference.valueType === undefined) continue;
 

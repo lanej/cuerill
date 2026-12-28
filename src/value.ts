@@ -89,6 +89,8 @@ export type AliasReference = PathReference & {
   readonly operation?: undefined;
   readonly packageReceiver?: true;
   readonly index?: LiveIndex;
+  readonly copiesStruct?: true;
+  readonly closedDestination?: true;
 };
 export type LengthReference = PathReference & { readonly operation: "length" };
 export type OperandReference = AliasReference | LengthReference;
@@ -748,14 +750,21 @@ function structMeet(
     const va = left?.value ?? labelConstraint(key, a.pattern, a.labelRules, budget, depth + 1);
     const vb = right?.value ?? labelConstraint(key, b.pattern, b.labelRules, budget, depth + 1);
     const value = va && vb ? meet(va, vb, budget, depth + 1, patternContext || !left || !right) : field.value;
-    if (value.branches.length === 0 && presence === "regular") {
-      return undefined;
-    }
-
     const references =
       left?.references && right?.references
         ? [...left.references, ...right.references]
         : (left?.references ?? right?.references);
+    if (value.branches.length === 0 && presence === "regular") {
+      const alias = references?.find(
+        (reference) => reference.operation === undefined && reference.closedDestination === true,
+      );
+      if (alias) {
+        fail("unsupported", "A composite CUE alias with a closed destination needs shared closure", alias.span);
+      }
+
+      return undefined;
+    }
+
     fields.set(key, { presence, value, ...(references ? { references } : {}) });
   }
   let pattern: Choice | undefined;

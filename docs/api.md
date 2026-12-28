@@ -181,7 +181,7 @@ Bare references look for an unquoted field in the nearest enclosing struct, then
 
 For example, `load('#Config: {settings!: {port!: int}, client: {listen: settings.port}}').complete('#Config', { settings: { port: 8080 } })` completes `client.listen` to `8080`. The source remains in its original lexical scope, and setting the destination alone does not supply it. Evaluation and completion report missing and conflicting values at the affected field. Compiled validation checks that each supplied scalar destination matches its source. A compiled validator checks concrete data, so the input must already include every regular or required destination. An optional destination may be omitted, and supplying it requires its full source path to be present. A static constraint such as `listen: settings.port & >0` also applies to the destination.
 
-TypeScript projects the source's scalar type and reports live field alias equality in `runtimeOnly`. JSON Schema exports a fixed alias literal when the source path is guaranteed present. A live alias reports `unsupported` during JSON Schema export. Live package- and definition-qualified sources, composite aliases, multiple different live sources for one destination, unresolved structural alternatives, and reference cycles needing fixpoint evaluation remain outside the compiled subset.
+TypeScript projects the source's scalar type and reports live field alias equality in `runtimeOnly`. JSON Schema exports a fixed alias literal when the source path is guaranteed present. A live alias reports `unsupported` during JSON Schema export. Live package- and definition-qualified sources, multiple different live sources for one destination, unresolved structural alternatives, and reference cycles needing fixpoint evaluation remain outside the compiled subset.
 
 ```cue
 service: {
@@ -194,9 +194,15 @@ service: {
 
 ## Indexes supplied by related fields
 
-A scalar field can select a map entry or list element using a lexical reference. For example, `target: routes[environment].target` uses the supplied environment string, and `selected: options[choice.index]` uses the supplied nonnegative integer. The receiver and the key can come from different enclosing scopes. The selection can continue through static fields or indexes.
+A field can select a map entry or list element using a lexical reference. For example, `target: routes[environment].target` uses the supplied environment string, and `selected: options[choice.index]` uses the supplied nonnegative integer. The receiver and the key can come from different enclosing scopes. The selection can continue through static fields or indexes.
 
-Authored evaluation and completion resolve the selection after unification. Compiled validators check that a supplied destination equals the selected scalar. A supplied destination requires the key, the selected entry, and the remaining path to be present. TypeScript uses `unknown` for a live selection without an explicit destination constraint and records the equality check in `runtimeOnly`. JSON Schema reports `unsupported` for a live selection. This subset supports one live index per scalar assignment. Multiple live indexes, computed key expressions, composite destinations, and unresolved receiver alternatives remain outside this subset.
+Authored evaluation and completion resolve the selection after unification. Compiled validators check that a supplied destination equals the selected scalar. A supplied destination requires the key, the selected entry, and the remaining path to be present. TypeScript uses `unknown` for a live selection without an explicit destination constraint and records the equality check in `runtimeOnly`. JSON Schema reports `unsupported` for a live selection. This subset supports one live index per assignment. Multiple live indexes, computed key expressions, and unresolved receiver alternatives remain outside this subset.
+
+## Composite field aliases
+
+Authored evaluation and completion can copy a struct or list constraint into another field. For example, `effective: profiles[environment]` selects a profile after another conjunct or external data supplies the key. The copied constraints still apply at the destination, including field constraints, defaults, and closure. An additional field can be supplied when the copied constraints admit it.
+
+Compiled validation can compare lists containing scalars or nested lists. It checks length, order, and element values on supplied data. Struct copies, including structs inside lists, require completion and report `unsupported` in compiled validation. TypeScript can project a fixed source shape and records the live relationship. JSON Schema reports `unsupported` for live copies. Composite sources that need lexical rebinding, nested definitions or label bindings, unresolved structural alternatives, and combinations requiring shared struct closure remain outside this subset.
 
 ## Bounds from related fields
 

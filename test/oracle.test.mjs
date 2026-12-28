@@ -6187,7 +6187,7 @@ test('data-dependent indexes agree with CUE during completion and compiled valid
   }
 });
 
-test('live indexed aliases reject unresolved receiver alternatives and composite results', () => {
+test('live indexed aliases reject unresolved receiver alternatives and compiled struct results', () => {
   const union = '#D: {key!: int, values!: [1] | [...int], selected: values[key]}';
   assert.throws(() => load(union).compile('#D'), error =>
     error.diagnostic?.code === 'unsupported' && /unambiguous receiver/.test(error.message));
@@ -6211,8 +6211,121 @@ test('live indexed aliases reject unresolved receiver alternatives and composite
   const expected = reference(shape + '\nout: #D & ' + JSON.stringify(input), ['export', '-e', 'out', '-']);
   assert.equal(expected.status, 0, expected.stderr);
   const program = load(shape);
-  assert.equal(program.complete('#D', input).error.code, 'unsupported');
+  assert.equal(program.complete('#D', input).ok, true);
   const validator = program.compile('#D');
   assert.equal(validator.check(input), false);
   assert.equal(validator.validate(input).error.code, 'unsupported');
+});
+
+test('composite field assignments preserve source constraints during authored evaluation and completion', () => {
+  const cases = [
+    ['{profiles!: {[string]: {port!: int}}, environment!: string, effective: profiles[environment]}', [
+      {profiles:{prod:{port:8080}},environment:'prod'}, {profiles:{prod:{port:8080}},environment:'prod',effective:{}},
+      {profiles:{prod:{port:8080}},environment:'prod',effective:{port:8080}},
+      {profiles:{prod:{port:8080}},environment:'prod',effective:{port:8081}},
+      {profiles:{prod:{port:8080}},environment:'prod',effective:{port:8080,extra:true}},
+    ]],
+    ['{source!: {n: *2 | int}, copy: source}', [
+      {source:{}}, {source:{},copy:{n:3}}, {source:{n:2},copy:{n:3}},
+      {source:{n:2},copy:{n:2}}, {source:{n:2},copy:{n:2,extra:true}},
+    ]],
+    ['{source!: {[string]: int}, copy: source}', [
+      {source:{x:1},copy:{y:2}}, {source:{x:1},copy:{x:1,y:2}},
+      {source:{x:1},copy:{y:'wrong'}}, {source:{x:1},copy:{x:2}},
+    ]],
+    ['{options!: {profile!: {name!: string}}, copy?: options.profile}', [
+      {options:{profile:{name:'p'}}}, {options:{profile:{name:'p'}},copy:{}},
+      {options:{profile:{name:'p'}},copy:{name:'p'}}, {options:{profile:{name:'p'}},copy:{name:'q'}},
+    ]],
+    ['{options!: [...{profile!: {ports!: [...int]}}], n!: int, copy: options[n].profile}', [
+      {options:[{profile:{ports:[80,443]}}],n:0}, {options:[{profile:{ports:[80,443]}}],n:0,copy:{ports:[80,443]}},
+      {options:[{profile:{ports:[80,443]}}],n:0,copy:{ports:[80]}}, {options:[],n:0},
+    ]],
+    ['{source!: {x!: int}, copy!: source}', [
+      {source:{x:1}}, {source:{x:1},copy:{}}, {source:{x:1},copy:{x:1}},
+    ]],
+  ];
+  for (const [shape, inputs] of cases) {
+    const source = '#D: ' + shape;
+    const program = load(source);
+    for (const data of inputs) {
+      const authored = source + '\nout: #D & ' + JSON.stringify(data);
+      const oracle = reference(authored, ['export', '-e', 'out', '-']);
+      const completed = program.complete('#D', data);
+      const evaluated = load(authored).evaluate('out');
+      assert.equal(completed.ok, oracle.status === 0, authored + '\n' + oracle.stderr);
+      assert.equal(evaluated.ok, completed.ok, authored);
+      if (completed.ok) {
+        const expected = JSON.parse(oracle.stdout);
+        assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected, authored);
+        assert.deepEqual(JSON.parse(JSON.stringify(evaluated.value)), expected, authored);
+      }
+    }
+  }
+});
+
+test('compiled list aliases match CUE for nested lists, order and length', () => {
+  const cases = [
+    ['{source!: [...int], copy: source}', [
+      {source:[]}, {source:[1,2]}, {source:[1,2],copy:[1,2]},
+      {source:[1,2],copy:[2,1]}, {source:[1,2],copy:[1]}, {source:[1,2],copy:[1,2,3]},
+    ]],
+    ['{source!: [...[...string]], copy?: source}', [
+      {source:[[],['é','🙂']]}, {source:[[],['é','🙂']],copy:[[],['é','🙂']]},
+      {source:[[],['é','🙂']],copy:[[],['é','é']]},
+    ]],
+    ['{key!: string, groups!: {[string]: [...int]}, copy!: groups[key]}', [
+      {key:'one',groups:{one:[1,2]},copy:[1,2]}, {key:'one',groups:{one:[1,2]},copy:[1,3]},
+      {key:'one',groups:{one:[1,2]}}, {key:'other',groups:{one:[1,2]},copy:[1,2]},
+    ]],
+  ];
+  for (const [shape, inputs] of cases) {
+    const source = '#D: ' + shape;
+    const program = load(source);
+    const validator = program.compile('#D');
+    for (const data of inputs) {
+      const authored = source + '\nout: #D & ' + JSON.stringify(data);
+      const oracle = reference(authored, ['export', '-e', 'out', '-']);
+      const completed = program.complete('#D', data);
+      const checked = validator.validate(data);
+      assert.equal(completed.ok, oracle.status === 0, authored + '\n' + oracle.stderr);
+      assert.equal(validator.check(data), checked.ok, authored);
+      if (completed.ok) {
+        const expected = JSON.parse(oracle.stdout);
+        assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected, authored);
+        assert.equal(validator.check(completed.value), true, authored);
+        if (checked.ok) assert.deepEqual(data, expected, authored);
+        else assert.notDeepEqual(data, expected, authored);
+      } else {
+        assert.equal(checked.ok, false, authored);
+      }
+    }
+  }
+});
+
+test('composite alias scope rebinding and shared struct closure report unsupported', () => {
+  for (const source of [
+    'out: {source: {n: *1 | int, label: n}, copy: source & {n:2}}',
+    '#D: {source: {n: 1}, copy: source & {extra: 2}}\nout: #D',
+    '#D: {source: [{n: 1}], copy: source & [{extra: 2}]}\nout: #D',
+  ]) {
+    const oracle = reference(source, ['export', '-e', 'out', '-']);
+    assert.equal(oracle.status, 0, oracle.stderr);
+    const result = load(source).evaluate('out');
+    assert.equal(result.error.code, 'unsupported', source);
+  }
+});
+
+test('external data cannot erase the shared-closure diagnostic from authored composite aliases', () => {
+  for (const [shape, data] of [
+    ['{source!: {a!:int}, copy: source & {b:2}}', {source:{a:2},copy:{a:2}}],
+    ['{source!: [...{a!:int}], copy: source & [{b:2}]}', {source:[{a:2}],copy:[{a:2}]}],
+  ]) {
+    const schema = '#D: ' + shape;
+    const oracle = reference(schema + '\nout: #D & ' + JSON.stringify(data), ['export', '-e', 'out', '-']);
+    assert.equal(oracle.status, 0, oracle.stderr);
+    const result = load(schema).complete('#D', data);
+    assert.equal(result.error.code, 'unsupported', shape);
+    assert.match(result.error.message, /shared closure/, shape);
+  }
 });
