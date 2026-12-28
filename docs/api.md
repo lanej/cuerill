@@ -251,7 +251,7 @@ service: {
 
 Use `==` or `!=` to compare lists and structs supplied by local fields, static paths, or supported live indexes. For example, `#Pair: {left!: [...int], right!: [...int], equal: left == right}` computes `equal` during completion and checks the supplied boolean during compiled validation.
 
-List order matters. Struct comparison uses regular field names and values independently of field order. Defaults can fill fields before comparison. Nested authored values preserve the distinction between CUE integers and floats, including numeric spellings read by `json.Validate`. TypeScript emits the boolean and lists the equality check in `runtimeOnly`.
+List order matters. Struct comparison uses regular field names and values independently of field order. Defaults can fill fields before comparison. Nested authored values preserve the distinction between CUE integers and floats, including numeric spellings read by `json.Validate`. TypeScript emits the boolean and lists the equality check in `runtimeOnly`. JavaScript numbers such as `1.0` lose their spelling, so validating a JavaScript projection can produce a different equality result when it contains an integral CUE float. See [Numbers](#numbers).
 
 ## Let bindings that read configuration fields
 
