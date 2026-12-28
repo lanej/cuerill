@@ -1,6 +1,6 @@
 import { CueError, fail } from "./ast.js";
 import type { Span } from "./ast.js";
-import { resolveFinalDeferred } from "./deferred.js";
+import { inspectFinalDeferred, resolveFinalDeferred } from "./deferred.js";
 import { finalValidationBudget, isFinalValidationBudget, validFinal } from "./final-validation.js";
 import { jsonDocumentValue, parseJsonDocument } from "./json-document.js";
 import { validJson } from "./json-text.js";
@@ -12,6 +12,32 @@ export interface JsonSchemaTest {
   readonly schema: Choice;
   readonly span: Span;
   readonly deferred: boolean;
+  readonly needsBranchCheck?: true;
+}
+
+/** A bare schema reference is evaluated independently before JSON unification. */
+export function checkJsonSchemaBeforeData(
+  schema: Choice,
+  span: Span,
+  budget: Budget,
+  named: boolean,
+): "conflict" | "unsupported" | undefined {
+  if (!named && schema.branches.length < 2) return undefined;
+
+  const validation = finalValidationBudget(budget, span);
+  let inspected: ReturnType<typeof inspectFinalDeferred>;
+  try {
+    inspected = inspectFinalDeferred(schema, validation);
+  } catch (error) {
+    if (!(error instanceof CueError) || error.diagnostic.code === "limit") throw error;
+
+    // A schema that still needs its input is checked after unification.
+    return named && (error.diagnostic.code === "conflict" || error.diagnostic.code === "type") ? "conflict" : undefined;
+  }
+
+  if (inspected.allRootArmsPending) return "unsupported";
+
+  return named && !validFinal(inspected.value, validation, 0, false) ? "conflict" : undefined;
 }
 
 export function validJsonAgainstSchema(text: string, test: JsonSchemaTest, budget: Budget): boolean {
@@ -21,6 +47,10 @@ export function validJsonAgainstSchema(text: string, test: JsonSchemaTest, budge
 
   const document = parseJsonDocument(text, span, budget, 1);
   if (document === undefined) return false;
+
+  if (test.needsBranchCheck === true) {
+    fail("unsupported", "CUE JSON validation needs branch-local checks before applying data", span);
+  }
 
   try {
     // A validator invoked inside Final can remain incomplete. Its conflicts

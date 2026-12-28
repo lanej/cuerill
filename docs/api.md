@@ -159,6 +159,12 @@ Use CUE's `=~` constraint for strings and pattern-field labels. Concrete compari
 
 Expanded expressions share the operation's work budget across fields and alternatives. A single match is charged against the pattern size and input length. Budget exhaustion produces a `limit` diagnostic. JSON Schema export supports expressions that can be projected to bounded ECMAScript patterns and reports `unsupported` for the others. The [compatibility matrix](compatibility.md) lists the supported RE2 forms.
 
+## JSON schema validation with CUE
+
+Use `encoding/json.Validate` to check JSON text against a CUE constraint. It checks final validity, which permits incomplete regular fields and enforces missing required fields. For example, with `#Input: {unitPrice: int, total: unitPrice * 2}`, `json.Validate("{}", #Input)` can succeed while the multiplication is incomplete. Once the JSON supplies `unitPrice`, any supplied `total` must match the result. Explicit constraints on `total` apply even while the multiplication is incomplete.
+
+The two-argument call returns `true` or a validation error. The schema-only form creates a reusable string constraint. Use `program.complete()` or `program.exportJson()` when you need to materialize a concrete configuration. CUE checks a bare schema reference for conflicts before applying the JSON. With an inline schema, the JSON can refine the expression directly. Unresolved selectors, guards, and root structural alternatives whose surviving arms all need an operand still report an unsupported diagnostic.
+
 ## Data and trust boundaries
 
 Give validation and completion values from a JSON parser or equivalent plain, enumerable-data trees. The compiler assumes input is ordinary data and accesses properties directly. Pass ordinary data without accessors or proxies. The compiler accesses properties directly, and proxies can run traps during completion. Cycles in data trees and unsupported numeric values are rejected when traversed. Reject precision-sensitive numbers at the host's JSON decoding boundary if a lossy decoder could already have rounded them.

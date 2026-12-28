@@ -17,10 +17,10 @@ import {
   runArithmetic,
   runFinalArithmetic,
 } from "./arithmetic-plan.js";
-import type { ArithmeticInput, ArithmeticStep } from "./arithmetic-plan.js";
+import type { ArithmeticInput, ArithmeticStep, FinalArithmeticInput } from "./arithmetic-plan.js";
 import { CueError, fail, limits, present } from "./ast.js";
 import type { Diagnostic, ErrorCode, Path, Span } from "./ast.js";
-import { mapPredicateOperands, runPredicate } from "./predicate.js";
+import { incompletePredicate, mapPredicateOperands, runFinalPredicate, runPredicate } from "./predicate.js";
 import { sameAlternative } from "./equivalence.js";
 import { discriminator, guardDiscriminator } from "./discriminator.js";
 import { listLengthRange } from "./list-length.js";
@@ -107,6 +107,8 @@ class IncompleteBound extends CueError {
 
 class IncompleteGuard extends CueError {}
 
+class UnresolvedFinalSource extends CueError {}
+
 class MissingLexicalSource extends CueError {}
 
 export interface CaptureFrame {
@@ -183,6 +185,7 @@ interface Source {
   readonly path: Path;
   readonly parent: StructFrame;
   readonly mayBeAbsent: boolean;
+  readonly pendingFinal?: true;
   readonly projected?: true;
   readonly pendingIndex?: true;
 }
@@ -200,6 +203,9 @@ class DeferredFields {
   private activatedGuards: WeakMap<Choice, Choice> | undefined;
   private alternativeDepth = 0;
   private readonly untagged: UntaggedAlternatives[] = [];
+  private pendingFinalFields?: WeakSet<FieldValue>;
+  private finalPendingCount = 0;
+  private rootAlternativeInspection?: { allSurvivorsPending: boolean };
   private readonly indexProofs = new WeakMap<Atom, Map<number, IndexedProof>>();
 
   constructor(
@@ -209,6 +215,25 @@ class DeferredFields {
     private readonly requireFields = finalValidation,
     private inspectingDefinition = false,
   ) {}
+
+  inspectFinal(value: Choice): { value: Choice; allRootArmsPending: boolean } {
+    // Guard-generated arms belong to a single authored struct. JSON validation
+    // already checks their selector defaults independently of authored disjunctions.
+    if (
+      value.branches.length > 1 &&
+      value.branches.every((branch) => branch.kind === "struct" && branch.conditionalGuards === undefined)
+    ) {
+      this.rootAlternativeInspection = { allSurvivorsPending: true };
+    }
+
+    const resolved = this.resolve(value, []);
+
+    return {
+      value: resolved,
+      allRootArmsPending:
+        resolved.branches.length > 0 && this.rootAlternativeInspection?.allSurvivorsPending === true,
+    };
+  }
 
   readForClose(atom: Struct): Struct {
     return this.copyCloseStruct(this.frame(atom, [], undefined), atom.lexicalScopes, 0);
@@ -415,6 +440,7 @@ class DeferredFields {
       for (const atom of value.branches) {
         if (untagged !== undefined) untagged.current = atom;
 
+        const pendingBefore = this.finalPendingCount;
         let branch: Atom;
         try {
           branch = this.atom(atom, path, parent, depth);
@@ -461,6 +487,10 @@ class DeferredFields {
         if (branch !== atom && !viable(branch, this.budget, depth, this.viability)) {
           changed = true;
           continue;
+        }
+
+        if (depth === 0 && this.rootAlternativeInspection !== undefined) {
+          this.rootAlternativeInspection.allSurvivorsPending &&= this.finalPendingCount !== pendingBefore;
         }
 
         changed ||= branch !== atom;
@@ -715,7 +745,11 @@ class DeferredFields {
     const path = [...frame.path, name];
     const sources = field.value.sources;
     const liveValue = computations || (!bounds && references.some((item) => item.operation !== undefined || item.hidden === undefined));
-    if (liveValue && this.finalValidation && this.untagged.length > 0) {
+    if (
+      liveValue &&
+      this.finalValidation &&
+      this.untagged.some((alternative) => this.rootAlternativeInspection === undefined || alternative.path.length > 0)
+    ) {
       return reject("unsupported", "CUE JSON final validation needs a resolved deferred alternative", path, sources);
     }
 
@@ -759,6 +793,16 @@ class DeferredFields {
       frame.fields.set(name, result);
       return result;
     } catch (error) {
+      if (
+        this.finalValidation &&
+        (error instanceof UnresolvedFinalSource ||
+          (reference.operation === "length" && error instanceof CueError && error.diagnostic.code === "incomplete"))
+      ) {
+        const pending = this.finalPending(field, field.value);
+        frame.fields.set(name, pending);
+        return pending;
+      }
+
       if (this.inspectingDefinition && error instanceof CueError && error.diagnostic.code === "incomplete") {
         if (field.value.branches.length === 0) {
           return reject("unsupported", "An incomplete operand prevents checking the nested CUE field conflict", path, sources);
@@ -864,6 +908,14 @@ class DeferredFields {
     }
   }
 
+  private finalPending(field: FieldValue, value: Choice): FieldValue {
+    const pending = { presence: field.presence, value };
+    (this.pendingFinalFields ??= new WeakSet()).add(pending);
+    this.finalPendingCount++;
+
+    return pending;
+  }
+
   private computation(
     frame: StructFrame,
     field: FieldValue,
@@ -871,6 +923,7 @@ class DeferredFields {
     path: Path,
   ): FieldValue {
     let value = field.value;
+    let waiting = false;
     const live: FieldReference[] = [];
     const hasComputedBound = references.some(
       (reference) => reference.operation === "arithmetic" && reference.bound !== undefined,
@@ -882,6 +935,8 @@ class DeferredFields {
           const resolved = this.bounds(frame, { ...field, value }, [reference], path);
           value = resolved.value;
           if (resolved.references !== undefined) live.push(...resolved.references);
+
+          waiting ||= this.pendingFinalFields?.has(resolved) === true;
 
           continue;
         }
@@ -895,31 +950,31 @@ class DeferredFields {
       }
 
       try {
-        if (reference.operation === "predicate") {
-          const { constraint, pending } = this.predicate(frame, reference, path);
+        if (reference.operation === "predicate" || reference.operation === "interpolation") {
+          const { constraint, pending } = reference.operation === "predicate"
+            ? this.predicate(frame, reference, path)
+            : this.interpolation(frame, reference, path);
           value = meet(value, constraint, this.budget, path.length);
-          if (pending) live.push(pending);
-
-          continue;
-        }
-
-        if (reference.operation === "interpolation") {
-          const { constraint, pending } = this.interpolation(frame, reference, path);
-          value = meet(value, constraint, this.budget, path.length);
-          if (pending) live.push(pending);
+          if (pending) {
+            if (this.finalValidation) waiting = true;
+            else live.push(pending);
+          }
 
           continue;
         }
 
         const computedBound = reference.bound !== undefined;
-        const result = this.finalValidation && computedBound
+        const result = this.finalValidation
           ? runFinalArithmetic(reference.plan, (source) => this.finalArithmeticInput(frame, source, path), this.budget)
           : runArithmetic(
               reference.plan,
               (source) => this.arithmeticInput(frame, source, path, computedBound),
               this.budget,
             );
-        if (result === incompleteArithmetic) continue;
+        if (result === incompleteArithmetic) {
+          waiting = true;
+          continue;
+        }
 
         if (result === undefined) {
           value = { branches: [], sources: [span] };
@@ -955,6 +1010,8 @@ class DeferredFields {
       }
     }
 
+    if (waiting && value.branches.length > 0) return this.finalPending(field, value);
+
     return {
       presence: field.presence,
       value,
@@ -970,13 +1027,22 @@ class DeferredFields {
     const { span } = reference;
     const plan = reference.plan.map((part): InterpolationPart => {
       this.budget.consume(span);
-      return typeof part === "object" ? this.interpolationOperand(frame, part, path) : part;
+      if (typeof part !== "object") return part;
+
+      try {
+        return this.interpolationOperand(frame, part, path);
+      } catch (error) {
+        if (this.finalValidation && error instanceof CueError && error.diagnostic.code === "incomplete") return part;
+
+        throw error;
+      }
     });
     const sources = [span];
     if (plan.includes(undefined)) return { constraint: { branches: [], sources } };
 
     if (plan.some((part) => typeof part === "object")) {
-      return { constraint: choice({ kind: "scalar", type: "string", sources }), pending: { ...reference, plan } };
+      const type = this.finalValidation ? "any" : "string";
+      return { constraint: choice({ kind: "scalar", type, sources }), pending: { ...reference, plan } };
     }
 
     const literal = renderInterpolation(
@@ -1077,10 +1143,13 @@ class DeferredFields {
   ): { constraint: Choice; pending?: PredicateReference } {
     const { span } = reference;
     const state = { pending: false, impossible: false };
+    const nonBoolean = new Set<ComparisonOperand>();
     const resolve = (operand: ComparisonOperand): ComparisonOperand => {
       if (arithmeticSource(operand)) {
-        const result = runArithmetic(operand.steps, (source) => this.arithmeticInput(frame, source, path), this.budget);
-        if (typeof result === "object" && "input" in result) {
+        const result = this.finalValidation
+          ? runFinalArithmetic(operand.steps, (source) => this.finalArithmeticInput(frame, source, path), this.budget)
+          : runArithmetic(operand.steps, (source) => this.arithmeticInput(frame, source, path), this.budget);
+        if (result === incompleteArithmetic || (typeof result === "object" && "input" in result)) {
           state.pending = true;
           return operand;
         }
@@ -1133,28 +1202,47 @@ class DeferredFields {
         return first.literal;
       }
 
-      if (this.requireConcrete) {
+      if (this.requireConcrete || this.finalValidation) {
         state.pending = true;
+        if (this.finalValidation && !located.mayBeAbsent && candidates.length === 1 &&
+          first.kind === "scalar" && first.type !== "bool" && first.type !== "any") {
+          nonBoolean.add(operand);
+        }
+
         return operand;
       }
 
       return reject("incomplete", "A deferred CUE predicate needs a concrete scalar operand", path, [operand.span]);
     };
     const original = reference.plan;
-    const plan = mapPredicateOperands(original, resolve, (source, units) => {
+    const plan = mapPredicateOperands(original, (operand) => {
+      try {
+        return resolve(operand);
+      } catch (error) {
+        if (!this.finalValidation || !(error instanceof CueError) || error.diagnostic.code !== "incomplete") throw error;
+
+        state.pending = true;
+        return operand;
+      }
+    }, (source, units) => {
       this.budget.consume(source, units);
     });
     const sources = [span];
     if (state.impossible) return { constraint: { branches: [], sources } };
 
-    if (state.pending) {
+    if (state.pending && !this.finalValidation) {
       return {
         constraint: choice({ kind: "scalar", type: "bool", sources }),
         pending: plan === original ? reference : { ...reference, plan },
       };
     }
 
-    const result = runPredicate(plan, () => fail("reference", "Unexpected CUE predicate source", span), this.budget);
+    const result = this.finalValidation
+      ? runFinalPredicate(plan, this.budget, (operand) => nonBoolean.has(operand))
+      : runPredicate(plan, () => fail("reference", "Unexpected CUE predicate source", span), this.budget);
+    if (result === incompletePredicate) {
+      return { constraint: choice({ kind: "scalar", type: "any", sources }), pending: reference };
+    }
 
     return {
       constraint:
@@ -1164,9 +1252,18 @@ class DeferredFields {
     };
   }
 
-  private finalArithmeticInput(frame: StructFrame, reference: OperandReference, path: Path) {
+  private finalArithmeticInput(
+    frame: StructFrame,
+    reference: OperandReference,
+    path: Path,
+  ): FinalArithmeticInput | undefined {
     try {
-      if (reference.operation === "length") return this.arithmeticInput(frame, reference, path, true);
+      if (reference.operation === "length") {
+        const length = this.lengthOperand(frame, reference, path, true);
+        if (length === "live") return incompleteArithmetic;
+
+        return length === undefined ? undefined : exactNumber(length, false, undefined);
+      }
 
       const source = this.source(frame, reference, path, "bound");
       const operands = presentOperandBranches(source.value, (units) => {
@@ -1183,6 +1280,8 @@ class DeferredFields {
       if (operands.length === 1) {
         const operand = present(operands[0]);
         if (operand.kind !== "scalar" || operand.literal !== undefined) return invalidArithmeticOperand;
+
+        return { pendingKind: operand.type };
       }
 
       return incompleteArithmetic;
@@ -1241,6 +1340,7 @@ class DeferredFields {
 
   private bounds(frame: StructFrame, field: FieldValue, references: readonly FieldReference[], path: Path): FieldValue {
     let value = field.value;
+    let waiting = false;
     const live: BoundReference[] = [];
     for (const reference of references) {
       if (!isBoundReference(reference)) {
@@ -1254,11 +1354,17 @@ class DeferredFields {
       try {
         located = this.source(frame, reference, path);
       } catch (error) {
-        if (reference.indexPath === undefined || !(error instanceof CueError) || error.diagnostic.code !== "incomplete") {
-          throw error;
+        const indexedIncomplete =
+          reference.indexPath !== undefined && error instanceof CueError && error.diagnostic.code === "incomplete";
+        if (
+          this.finalValidation &&
+          (error instanceof IncompleteBound || error instanceof UnresolvedFinalSource || indexedIncomplete)
+        ) {
+          waiting = true;
+          continue;
         }
 
-        if (this.finalValidation) continue;
+        if (!indexedIncomplete) throw error;
 
         throw new IncompleteBound(frame.atom, error.diagnostic.message, path, present(error.diagnostic.sources[0]));
       }
@@ -1299,8 +1405,11 @@ class DeferredFields {
         !this.requireConcrete &&
         candidates.every((atom) => boundType(atom) !== undefined || (atom.kind === "scalar" && atom.type === "any"))
       ) {
-        // An incomplete bound does not impose a kind or a comparison during Final.
-        if (this.finalValidation) continue;
+        // An incomplete bound does not impose a kind or comparison during Final.
+        if (this.finalValidation) {
+          waiting = true;
+          continue;
+        }
 
         throw new IncompleteBound(frame.atom, "A deferred CUE bound needs a concrete source", path, span);
       }
@@ -1315,6 +1424,8 @@ class DeferredFields {
       value = meet(value, orderable, this.budget, path.length);
       live.push({ ...reference, valueType });
     }
+
+    if (waiting && value.branches.length > 0) return this.finalPending(field, value);
 
     return {
       presence: field.presence,
@@ -1556,6 +1667,8 @@ class DeferredFields {
         ? this.closeAliasValue(constraint, path, path.length, span)
         : constraint;
     const value = meet(transferred, field.value, this.budget, path.length);
+    if ("pendingFinal" in source && value.branches.length > 0) return this.finalPending(field, value);
+
     const prepared = copy.copiesStruct
       ? {
           ...reference,
@@ -2060,6 +2173,8 @@ class DeferredFields {
 
   private length(frame: StructFrame, field: FieldValue, reference: LengthReference, path: Path): FieldValue {
     const length = this.prepareLength(frame, reference, path);
+    if (this.finalValidation && length.live) return this.finalPending(field, field.value);
+
     const value = meet(length.constraint, field.value, this.budget, path.length);
 
     return {
@@ -2130,6 +2245,17 @@ class DeferredFields {
           (selected.type === "any" || selected.type === "string")))
     ) {
       return reject("incomplete", "A deferred CUE length needs a concrete source", path, [span]);
+    }
+
+    if (
+      this.finalValidation &&
+      binding.branches.length > 0 &&
+      (source.mayBeAbsent ||
+        selected === undefined ||
+        (selected.kind === "scalar" && selected.literal === undefined &&
+          (selected.type === "string" || selected.type === "bytes" || selected.type === "any")))
+    ) {
+      return { constraint: choice({ kind: "scalar", type: "any", sources: [span] }), live: true };
     }
 
     const live =
@@ -2236,6 +2362,13 @@ class DeferredFields {
     if (!available(target)) return unavailable(`CUE field ${name} has no supplied value`);
 
     const selectors = reference.selectors ?? [];
+    let pendingFinal = false;
+    const recordPending = () => {
+      pendingFinal = true;
+    };
+    const read = (receiver: StructFrame, key: string, field: FieldValue, leaf: boolean): Choice =>
+      this.referencedValue(receiver, key, field, bound, leaf && preparePath === "alias" ? recordPending : undefined);
+
     const project = (source: Source, start: number, projecting = false): Source => {
       let { value, path, parent, mayBeAbsent } = source;
       for (let index = start; index < selectors.length; index++) {
@@ -2305,7 +2438,7 @@ class DeferredFields {
           if (!available(field)) return unavailable(`CUE field ${key} has no supplied value`);
 
           mayBeAbsent ||= field.presence === "optional";
-          value = this.referencedValue(parent, key, field, bound);
+          value = read(parent, key, field, index + 1 === selectors.length);
         } else if (atom.kind === "list" && typeof key === "number") {
           const [minimum, maximum] = listLengthRange(atom);
           const item = atom.prefix[key] ?? (acceptShape && key < maximum ? atom.rest : undefined);
@@ -2337,12 +2470,12 @@ class DeferredFields {
         this.checkIndexedReceivers(value, destination, span);
       }
 
-      return { value, path, parent, mayBeAbsent };
+      return { value, path, parent, mayBeAbsent, ...(pendingFinal ? { pendingFinal: true } : {}) };
     };
 
     return project(
       {
-        value: this.referencedValue(owner, name, target, bound),
+        value: read(owner, name, target, selectors.length === 0),
         path: sourcePath,
         parent: owner,
         mayBeAbsent: target.presence === "optional",
@@ -2364,15 +2497,21 @@ class DeferredFields {
     name: string,
     field: FieldValue,
     bound: BoundReference | undefined,
+    onPending?: () => void,
   ): Choice {
     // The default selected the receiver's field set. A reference still reads
     // the original selector constraint and lets the consuming operation use its default.
     if (field.defaultedGuard !== undefined) return field.defaultedGuard;
 
     // A bound can read a supplied literal before testing the source field's
-    // own constraints. Materialization also checks the source field itself.
+    // own constraints. During Final, only do so to break an active bound cycle.
+    // Otherwise resolve the source first so pending computations remain visible.
     const raw = field.value;
-    if (bound !== undefined) {
+    if (
+      bound !== undefined &&
+      (!this.finalValidation ||
+        (owner.active.has(name) && field.references?.every(isBoundReference) === true))
+    ) {
       this.budget.consume(bound.span, raw.branches.length);
       const first = raw.branches[0];
       const ordered = this.requireConcrete
@@ -2383,7 +2522,22 @@ class DeferredFields {
       if (ordered) return raw;
     }
 
-    return this.field(owner, name, field).value;
+    const resolved = this.field(owner, name, field);
+    if (this.pendingFinalFields?.has(resolved) === true) {
+      if (onPending) {
+        onPending();
+        return resolved.value;
+      }
+
+      throw new UnresolvedFinalSource({
+        code: "incomplete",
+        message: "CUE final validation needs a resolved computation before reading its result",
+        path: diagnosticPath([...owner.path, name]),
+        sources: resolved.value.sources,
+      });
+    }
+
+    return resolved.value;
   }
 }
 
@@ -2437,6 +2591,10 @@ export function resolveDeferred(value: Choice): Choice {
   return new DeferredFields(false).resolve(value, []);
 }
 
+
+export function inspectFinalDeferred(value: Choice, budget: Budget): { value: Choice; allRootArmsPending: boolean } {
+  return new DeferredFields(false, true, budget, false).inspectFinal(value);
+}
 
 export function resolveFinalDeferred(value: Choice, budget: Budget, requireFields = true): Choice {
   return new DeferredFields(false, true, budget, requireFields).resolve(value, []);
