@@ -31,7 +31,7 @@ import { compileLabelPattern, labelPatternSource, labelSteps, literalLabels, tes
 import { conflictsAtPresentListConstraints } from "./list-constraints.js";
 import { violatesPresentListLength } from "./list-length.js";
 import { compileRegex } from "./regex.js";
-import { callList } from "./stdlib-list.js";
+import { callList, callMatchN } from "./stdlib-list.js";
 import { callStrings } from "./stdlib-strings.js";
 import { authoredUniqueness, keyStability } from "./list-equality.js";
 import {
@@ -2505,6 +2505,15 @@ class Analyzer {
     }
 
     if (binding.standard === "list") {
+      if (member.name === "MatchN") {
+        const argumentsAsChoices = expr.arguments.map((argument) => {
+          this.checkListCallOperand(argument);
+          return this.operandValue(argument, scope);
+        });
+        const result = callMatchN(argumentsAsChoices, span, this.budget);
+        return result.branches[0]?.kind === "list" ? this.markFoldMaterialization(result) : result;
+      }
+
       const values = expr.arguments.map((argument) => {
         this.checkListCallOperand(argument);
         return builtinOperand(this.operandValue(argument, scope), this.budget, argument.span, member.name === "Range");

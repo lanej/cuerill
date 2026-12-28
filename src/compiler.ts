@@ -1,5 +1,5 @@
 // See NOTICE for attribution.
-import { fail, limits, wellFormed, present } from "./ast.js";
+import { CueError, fail, limits, wellFormed, present } from "./ast.js";
 import type { Diagnostic, Path } from "./ast.js";
 import { labelSteps, testLabel } from "./label.js";
 import type { LabelMatcher } from "./label.js";
@@ -7,7 +7,9 @@ import { listLengthRange } from "./list-length.js";
 import { dataStringOrder } from "./string-list-order.js";
 import { stringTestsWork } from "./string-tests.js";
 import { dataMembership, dataUniqueness } from "./list-equality.js";
-import { acceptsScalar, isNumber } from "./value.js";
+import { DataReader } from "./data.js";
+import { matchesList } from "./list-match.js";
+import { acceptsScalar, Budget, isNumber } from "./value.js";
 import type { Atom, Choice, Constraint, Struct } from "./value.js";
 
 interface Fuel {
@@ -353,6 +355,42 @@ class Compiler {
                   return fuel.remaining >= 0 && level + depth + 1 <= limits.depth;
                 });
 
+        const requirements = atom.matches;
+        const matching =
+          requirements === undefined
+            ? undefined
+            : (input: readonly unknown[], fuel: Fuel, level: number) => {
+                const span = present(atom.sources[0]);
+                const budget = new Budget((units) => {
+                  fuel.remaining -= units;
+                  if (fuel.remaining < 0) fail("limit", "Validation list matching work limit exceeded", span);
+                });
+                try {
+                  const data = new DataReader(budget, level).read(input, []);
+                  const items = present(data.branches[0]);
+
+                  if (
+                    items.kind !== "list" ||
+                    requirements.some((rule) => !matchesList(items.prefix, rule, budget, span, level))
+                  ) {
+                    return {
+                      code: "conflict",
+                      message: "List does not have the required number of schema matches",
+                    } as const;
+                  }
+
+                  return undefined;
+                } catch (error) {
+                  if (error instanceof CueError) {
+                    if (error.diagnostic.code === "limit") fuel.remaining = -1;
+
+                    return error.diagnostic;
+                  }
+
+                  throw error;
+                }
+              };
+
         const order = (input: readonly unknown[], fuel: Fuel) =>
           dataStringOrder(input, (units) => {
             fuel.remaining -= units;
@@ -374,6 +412,7 @@ class Compiler {
 
             return (
               (membership === undefined || membership(input, fuel, level) === "match") &&
+              matching?.(input, fuel, level) === undefined &&
               (atom.sortedStrings !== true || order(input, fuel).kind === "sorted") &&
               (atom.uniqueItems !== true || uniqueness(input, fuel, level).kind === "unique")
             );
@@ -404,6 +443,9 @@ class Compiler {
                 ? failure(path, "limit", "Validation membership work limit exceeded")
                 : failure(path, "conflict", "List does not contain every required value");
             }
+
+            const matchFailure = matching?.(input, fuel, path.length);
+            if (matchFailure !== undefined) return failure(path, matchFailure.code, matchFailure.message);
 
             if (atom.sortedStrings === true) {
               const result = order(input, fuel);

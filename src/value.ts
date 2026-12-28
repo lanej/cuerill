@@ -11,6 +11,7 @@ import type { StringTest } from "./string-tests.js";
 import { authoredStringOrder, permanentStringConflict } from "./string-list-order.js";
 import { authoredUniqueness, keyStability, needleIdentity } from "./list-equality.js";
 import type { ListNeedle } from "./list-equality.js";
+import type { ListMatch } from "./list-match.js";
 
 interface Located {
   readonly sources: readonly Span[];
@@ -95,6 +96,7 @@ export interface List extends Located {
   readonly uniqueItems?: true;
   readonly sortedStrings?: true;
   readonly contains?: readonly ListNeedle[];
+  readonly matches?: readonly ListMatch[];
   readonly sliceOrigin?: { readonly span: Span; readonly writtenList: boolean };
 }
 
@@ -103,7 +105,10 @@ export type Atom = Constraint | Struct | List;
 export class Budget {
   remaining: number = limits.work;
 
+  constructor(private readonly charge?: (units: number) => void) {}
+
   consume(span: Span, amount = 1): void {
+    this.charge?.(amount);
     this.remaining -= amount;
     if (this.remaining < 0) {
       fail("limit", "CUE semantic work limit exceeded", span);
@@ -485,6 +490,12 @@ function listMeet(
     contains = [...needles.values()];
   }
 
+  let matches = a.matches ?? b.matches;
+  if (a.matches && b.matches) {
+    budget.consume(present(sources[0]), a.matches.length + b.matches.length);
+    matches = [...new Set([...a.matches, ...b.matches])];
+  }
+
   return {
     kind: "list",
     prefix,
@@ -494,6 +505,7 @@ function listMeet(
     ...(a.uniqueItems || b.uniqueItems ? { uniqueItems: true } : {}),
     ...(a.sortedStrings || b.sortedStrings ? { sortedStrings: true } : {}),
     ...(contains ? { contains } : {}),
+    ...(matches ? { matches } : {}),
     ...(sliceOrigin ? { sliceOrigin } : {}),
   };
 }

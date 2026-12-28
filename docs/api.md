@@ -81,6 +81,17 @@ Use `list.IsSortedStrings` or `list.IsSortedStrings()` to require strings in non
 
 Use `list.Contains(value)` to require an equal list member. Multiple membership constraints each require a match. Equality compares whole values, including nested list positions and object fields independent of their order. Authored CUE retains numeric kinds. JSON Schema projects representable membership through `contains` and `const`. A needle such as `1.0` can match authored CUE floats, while JavaScript input has no integral float kind. Completion evaluates the schema and input together, like an inline CUE conjunct.
 
+Use `list.MatchN(count, schema)` to require a number of list members to unify with a schema. The count can be an integer, a numeric bound, or a disjunction. A matcher can add regular fields when testing whether a member unifies. Use required fields (such as `state!`) to require them in the member. Matching leaves the original list unchanged. The full call `list.MatchN(items, count, schema)` returns a boolean.
+
+```cue
+import "list"
+
+#Deployments: [..._] & list.MatchN(>=2, {state!: "ready"})
+deployments: #Deployments & [{state: "ready"}, {state: "waiting"}, {state: "ready"}]
+```
+
+Generated TypeScript reports match counts as a runtime constraint. JSON Schema projects scalar matchers through `contains`, `minContains`, and `maxContains`. Structural matchers report an explicit error during JSON Schema export. Unresolved required fields across structural alternatives and deferred field references in a matcher require more CUE evaluation support.
+
 ## Data and trust boundaries
 
 Give validation and completion values from a JSON parser or equivalent plain, enumerable-data trees. The compiler assumes input is ordinary data and accesses properties directly. Pass ordinary data without accessors or proxies. The compiler accesses properties directly, and proxies can run traps during completion. Cycles in data trees and unsupported numeric values are rejected when traversed. Reject precision-sensitive numbers at the host's JSON decoding boundary if a lossy decoder could already have rounded them.
