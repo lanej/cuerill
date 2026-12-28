@@ -37,6 +37,8 @@ export interface Choice extends Located {
   readonly lastMarked?: readonly Atom[];
   readonly nestedDefaults?: true;
   readonly unresolvedDefaults?: true;
+  /** A default has already interacted with constraints or other preferences. */
+  readonly conjoinedDefaults?: "filtered" | "competing";
   /** Reviving these branches can change default inheritance in an enclosing disjunction. */
   readonly pendingListDefaults?: readonly Atom[];
   readonly unresolvedListDefaults?: true;
@@ -1109,6 +1111,19 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPatter
   const rightMarked =
     b.defaults !== undefined || b.disjunctiveConjuncts?.marked === true || b.patternDefaults === "marked";
   const marked = leftMarked || rightMarked;
+  const hasLeftPreference = leftMarked || a.conjoinedDefaults !== undefined;
+  const hasRightPreference = rightMarked || b.conjoinedDefaults !== undefined;
+  let conjoinedDefaults: Choice["conjoinedDefaults"];
+  if (
+    a.conjoinedDefaults === "competing" ||
+    b.conjoinedDefaults === "competing" ||
+    (hasLeftPreference && hasRightPreference)
+  ) {
+    conjoinedDefaults = "competing";
+  } else if (hasLeftPreference || hasRightPreference) {
+    conjoinedDefaults = "filtered";
+  }
+
   let commonDefault: Constraint | undefined;
   if (conjunctCount > 1 && marked) {
     const leftDefault = literalDefault(a);
@@ -1162,6 +1177,7 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPatter
     ...(a.foldMayDefer || b.foldMayDefer ? { foldMayDefer: true } : {}),
     ...(importClosure !== undefined && branches.some((atom) => atom.kind !== "scalar") ? { importClosure } : {}),
     ...(unresolved ? { unresolvedDefaults: true } : {}),
+    ...(conjoinedDefaults === undefined ? {} : { conjoinedDefaults }),
     ...(pendingListDefaults ? { pendingListDefaults } : {}),
     ...(unresolvedListDefaults && branches.length > 1 ? { unresolvedListDefaults: true } : {}),
     ...(literalDefaultClauses !== undefined ? { literalDefaultClauses } : {}),
