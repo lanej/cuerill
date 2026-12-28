@@ -88,7 +88,10 @@ export function checkNames(expr: Expr, known: KnownName, budget: Budget, allowDe
           checkNames(declaration.label, inStruct, budget);
         }
 
-        checkNames(declaration.value, inStruct, budget);
+        const binding = declaration.kind === "pattern" ? declaration.binding : undefined;
+        const inValue: KnownName =
+          binding === undefined ? inStruct : (name, span) => name === binding.name || inStruct(name, span);
+        checkNames(declaration.value, inValue, budget);
       }
 
       return;

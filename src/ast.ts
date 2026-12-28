@@ -121,7 +121,12 @@ export type Declaration = Located &
     | { readonly kind: "dynamicField"; readonly label: Expr; readonly presence: Presence; readonly value: Expr }
     | { readonly kind: "definition"; readonly name: string; readonly value: Expr }
     | { readonly kind: "embedding"; readonly name: string; readonly value: Expr }
-    | { readonly kind: "pattern"; readonly label: LabelPattern; readonly value: Expr }
+    | {
+        readonly kind: "pattern";
+        readonly label: LabelPattern;
+        readonly binding?: { readonly name: string; readonly span: Span };
+        readonly value: Expr;
+      }
   );
 
 export interface ImportDeclaration extends Located {

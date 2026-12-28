@@ -31,7 +31,12 @@ export function sameAlternative(
   }
 
   if (left.kind === "scalar" && right.kind === "scalar") {
-    if (left.type !== right.type) {
+    budget.consume(span, (left.labelKeys?.length ?? 0) * (right.labelKeys?.length ?? 0));
+    if (
+      left.type !== right.type ||
+      left.labelKeys?.length !== right.labelKeys?.length ||
+      left.labelKeys?.some((binding) => right.labelKeys?.includes(binding) !== true) === true
+    ) {
       return false;
     }
 

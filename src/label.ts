@@ -15,9 +15,8 @@ type CompoundMatcher = {
   readonly test: (key: string) => boolean;
 };
 
-export type LabelMatcher = LiteralMatcher | RegexMatcher | CompoundMatcher;
-type ConstantMatcher = { readonly kind: "all" } | { readonly kind: "none" };
-type Predicate = LabelMatcher | ConstantMatcher;
+export type LabelMatcher = LiteralMatcher | RegexMatcher | CompoundMatcher | { readonly kind: "all" };
+type Predicate = LabelMatcher | { readonly kind: "none" };
 
 export function labelSteps(matcher: LabelMatcher): number {
   return matcher.kind === "compound" ? matcher.steps : 1;
@@ -25,6 +24,7 @@ export function labelSteps(matcher: LabelMatcher): number {
 
 function workPerCharacter(matcher: LabelMatcher): number {
   switch (matcher.kind) {
+    case "all":
     case "literal":
       return 0;
     case "compound":
@@ -40,6 +40,7 @@ export function labelRegexWork(matcher: LabelMatcher, key: string): number {
 
 export function portableLabel(matcher: LabelMatcher): boolean {
   switch (matcher.kind) {
+    case "all":
     case "literal":
       return true;
     case "compound":
@@ -51,6 +52,8 @@ export function portableLabel(matcher: LabelMatcher): boolean {
 
 export function testLabel(matcher: LabelMatcher, key: string): boolean {
   switch (matcher.kind) {
+    case "all":
+      return true;
     case "literal":
       return key === matcher.text;
     case "regex":
@@ -66,6 +69,8 @@ export function escapePatternLiteral(text: string): string {
 
 export function labelPatternSource(matcher: LabelMatcher): string {
   switch (matcher.kind) {
+    case "all":
+      return "^";
     case "literal":
       return "^" + escapePatternLiteral(matcher.text) + "$";
     case "regex":

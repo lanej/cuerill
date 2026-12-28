@@ -1193,3 +1193,30 @@ test('compiled lexical bound reads share the structure traversal work budget', (
   assert.equal(failure.error.code, 'limit');
   assert.equal(validator.check(small), true);
 });
+
+test('label binding diagnostics and projections keep the exact key check at runtime', () => {
+  const source = '#Catalog: {[ID=string]: {name: ID}}';
+  const program = load([{ file: 'catalog.cue', text: source }]);
+  const validator = program.compile('#Catalog');
+  const data = {oak: {name: 'pine'}};
+  assert.equal(validator.check(data), false);
+  const invalid = validator.validate(data);
+  assert.equal(invalid.ok, false);
+  assert.deepEqual(invalid.error.path, ['oak', 'name']);
+  assert.equal(invalid.error.sources[0].file, 'catalog.cue');
+  const generated = program.types('#Catalog');
+  assert.ok(generated.runtimeOnly.includes('field label equality'));
+  assert.match(generated.declaration, /\[key: string\].*"name": string/);
+  assert.throws(() => program.jsonSchema('#Catalog'), error => error.diagnostic?.code === 'unsupported');
+});
+
+test('label binding work is shared by compiled checks and diagnostics', () => {
+  const validator = load('#D: [...{[K=string]: K}]').compile('#D');
+  const row = { x: 'x' };
+  assert.equal(validator.check(Array(100).fill(row)), true);
+  const input = Array(100_000).fill(row);
+  assert.equal(validator.check(input), false);
+  const result = validator.validate(input);
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, 'limit');
+});
