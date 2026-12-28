@@ -6278,6 +6278,79 @@ test('tagged alternatives preserve list equality and struct copy contracts', () 
   }
 });
 
+test('compiled dispatch proves disjoint finite JSON scalar tag sets', () => {
+  const schema = [
+    '#D: {version:1, mode:true|1|1.5|"one", n!:int, total:n*2} |',
+    '{version:1, mode:false|2|2.5|null|"two", n!:int, total:n+10}',
+  ].join(' ');
+  const program = load(schema);
+  const validator = program.compile('#D');
+  for (const [tags, total] of [
+    [[true, 1, 1.5, 'one'], 8],
+    [[false, 2, 2.5, null, 'two'], 14],
+    [[0, '', '1', undefined, [], {}], undefined],
+  ]) {
+    for (const mode of tags) {
+      for (const result of total === undefined ? [8, 14] : [total, total + 1]) {
+        const input = {version:1, mode, n:4, total:result};
+        const source = schema + '\nout: #D & ' + JSON.stringify(input);
+        const official = reference(source, ['export', '-e', 'out', '-']);
+        const valid = total !== undefined && result === total;
+        // Missing regular tags can be filled only when CUE finds a concrete value.
+        assert.equal(official.status === 0, valid, source + '\n' + official.stderr);
+        assert.equal(validator.check(input), valid, source);
+        const checked = validator.validate(input);
+        assert.equal(checked.ok, valid, source);
+        if (!checked.ok && total !== undefined) assert.deepEqual(checked.error.path, ['total']);
+      }
+    }
+  }
+});
+
+test('boolean conditionals and finite tagged length sources support live validation', () => {
+  const schema = [
+    '#D: {',
+    '  enabled!:bool',
+    '  if enabled {n!:int, total:n*2}',
+    '  payload!: ({kind:0|1, text!:string} | {kind:2|3, left!:int, right!:int})',
+    '  size:len(payload)',
+    '}',
+  ].join('\n');
+  const program = load(schema);
+  const validator = program.compile('#D');
+  for (const [input, valid] of [
+    [{enabled:true, n:5, total:10, payload:{kind:1,text:'ok'}, size:2}, true],
+    [{enabled:true, n:5, total:11, payload:{kind:1,text:'ok'}, size:2}, false],
+    [{enabled:true, n:5, total:10, payload:{kind:1,text:'ok'}, size:3}, false],
+    [{enabled:false, payload:{kind:3,left:1,right:2}, size:3}, true],
+    [{enabled:false, payload:{kind:3,left:1,right:2}, size:2}, false],
+    [{enabled:false, n:5, total:10, payload:{kind:3,left:1,right:2}, size:3}, false],
+  ]) {
+    const source = schema + '\nout: #D & ' + JSON.stringify(input);
+    const official = reference(source, ['export', '-e', 'out', '-']);
+    assert.equal(official.status === 0, valid, source + '\n' + official.stderr);
+    assert.equal(validator.check(input), valid, source);
+    assert.equal(validator.validate(input).ok, valid, source);
+    assert.equal(program.complete('#D', input).ok, valid, source);
+  }
+});
+
+test('overlapping tag sets and lost JavaScript number spelling cannot prove dispatch', () => {
+  for (const [first, second] of [['1|2', '2|3'], ['1.0', '1'], ['-0', '0'], ['"a"|string', '"b"']]) {
+    const schema = '#D:{tag:' + first + ',n!:int,result:n*2}|{tag:' + second + ',m!:int,result:m+1}';
+    assert.throws(() => load(schema).compile('#D'), (error) => error.diagnostic?.code === 'unsupported', schema);
+  }
+
+  const schema = '#D:{tag:1.0,decimal!:int}|{tag:1,integer!:int}';
+  const validator = load(schema).compile('#D');
+  for (const [input, valid] of [[{tag:1,decimal:2}, false], [{tag:1,integer:2}, true]]) {
+    const source = schema + '\nout: #D & ' + JSON.stringify(input);
+    assert.equal(reference(source, ['export', '-e', 'out', '-']).status === 0, valid, source);
+    assert.equal(validator.check(input), valid, source);
+    assert.equal(validator.validate(input).ok, valid, source);
+  }
+});
+
 test('compiled scalar aliases honor presence and lexical paths against CUE', () => {
   const cases = [
     ['{source!: int | string | bool | null, copy!: source}', [

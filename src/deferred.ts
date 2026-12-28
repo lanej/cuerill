@@ -10,7 +10,7 @@ import { CueError, fail, limits, present } from "./ast.js";
 import type { ErrorCode, Path, Span } from "./ast.js";
 import { mapPredicateOperands, runPredicate } from "./predicate.js";
 import { sameAlternative } from "./equivalence.js";
-import { dispatchKey } from "./discriminator.js";
+import { discriminator } from "./discriminator.js";
 import { listLengthRange } from "./list-length.js";
 import { stringOrderWork } from "./ordering.js";
 import { builtinLength, builtinOperand, fixedLength } from "./builtins.js";
@@ -196,7 +196,7 @@ class DeferredFields {
     const span = present(value.sources[0]);
     const untagged =
       this.requireConcrete &&
-      dispatchKey(value.branches, () => {
+      discriminator(value.branches, () => {
         this.budget.consume(span);
       }) === undefined;
     if (untagged) this.untagged.push({ path, branches: value.branches });
@@ -1352,7 +1352,7 @@ class DeferredFields {
       if (
         records.length > 1 &&
         records.some((atom) => atom.kind === "struct") &&
-        dispatchKey(records, () => {
+        discriminator(records, () => {
           this.budget.consume(span);
         }) === undefined
       ) {

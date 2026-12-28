@@ -266,11 +266,11 @@ CUE v0.17 resolves both operands before applying a logical operator. Even `true 
 
 ## Live fields in tagged alternatives
 
-Compiled validators can check live aliases, lengths, arithmetic, predicates, and interpolation inside a struct disjunction when every enclosing disjunction has a common tag field with a different string literal in each alternative. The tag must be a regular or required field. The validator reads the supplied tag and checks that alternative’s expressions within its own lexical scope, including fields in enclosing structs and list elements.
+Compiled validators can check live aliases, lengths, arithmetic, predicates, and interpolation inside a struct disjunction when every enclosing disjunction has a common regular or required tag field. Each alternative can use a single literal or a finite set of literals. Strings, booleans, null, and supported numbers can be mixed if the sets are disjoint as JavaScript values. For example, `1` and `1.0` cannot distinguish two alternatives after decoding JSON. The validator reads the supplied tag and checks that alternative’s expressions within its own lexical scope, including fields in enclosing structs and list elements.
 
 For example, `#Job: {kind: "batch", count!: int, total: count * 2} | {kind: "single", label!: string}` checks `total` only for a batch. `complete()` can fill `total` when the supplied data selects the batch variant. Compilation needs the tag and every regular or required result in concrete input. TypeScript records live relationships in `runtimeOnly`. JSON Schema projects fixed results and reports live ones as unsupported.
 
-An enclosing disjunction with overlapping, optional, or missing tags still needs branch-local evaluation for live aliases and computations. Existing bounds support for overlapping alternatives is described under [Bounds from related fields](#bounds-from-related-fields).
+The same tag proof allows a live `len()` to read a struct whose shape varies by tag. An enclosing disjunction with overlapping, optional, or missing tags still needs branch-local evaluation for live aliases and computations. Existing bounds support for overlapping alternatives is described under [Bounds from related fields](#bounds-from-related-fields).
 
 ## Limits
 
