@@ -1460,7 +1460,7 @@ test('reused deferred logical chains share preparation and validation budgets', 
   assert.equal(check.validate(input).error.code, 'limit');
 });
 
-test('arithmetic comparisons preserve projection and reject unsupported precision', () => {
+test('arithmetic comparisons preserve projection and compare rounded CUE results', () => {
   const fixed = load('#D: {price: 1.25, n: 4, valid: price * n == 5}');
   assert.equal(fixed.jsonSchema('#D').properties.valid.const, true);
   assert.match(fixed.types('#D').declaration, /"valid": true/);
@@ -1470,14 +1470,15 @@ test('arithmetic comparisons preserve projection and reject unsupported precisio
   assert.ok(dynamic.types('#D').runtimeOnly.includes('computed field equality'));
   assert.throws(() => dynamic.jsonSchema('#D'), error => error.diagnostic?.code === 'unsupported');
 
-  const inexact = load([{file:'precision.cue',text:'#D: {n!: int, valid: n / 3 > 0}'}]);
-  const validator = inexact.compile('#D');
-  assert.equal(validator.check({n:1,valid:true}), false);
-  const diagnostic = validator.validate({n:1,valid:true}).error;
-  assert.equal(diagnostic.code, 'unsupported');
+  const fraction = load([{file:'precision.cue',text:'#D: {n!: int, valid: n / 3 > 0.3333333333333333333333333333333332}'}]);
+  const validator = fraction.compile('#D');
+  assert.equal(validator.check({n:1,valid:true}), true);
+  assert.equal(validator.validate({n:1,valid:true}).ok, true);
+  const diagnostic = validator.validate({n:1,valid:false}).error;
+  assert.equal(diagnostic.code, 'conflict');
   assert.deepEqual(diagnostic.path, ['valid']);
   assert.equal(diagnostic.sources[0].file, 'precision.cue');
-  assert.equal(inexact.complete('#D', {n:1}).error.code, 'unsupported');
+  assert.equal(fraction.complete('#D', {n:1}).value.valid, true);
 });
 
 test('compiled arithmetic comparisons charge repeated concatenation to the shared work budget', () => {
