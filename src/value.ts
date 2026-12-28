@@ -97,6 +97,7 @@ export type IndexedStep = string | number | IndexKey;
 
 export type AliasReference = PathReference & {
   readonly operation?: undefined;
+  readonly hidden?: { readonly key: string; readonly index: number };
   readonly packageReceiver?: true;
   readonly copiesStruct?: true;
   readonly checkStructCopy?: true;
@@ -177,7 +178,9 @@ export function sameFieldReference(left: FieldReference, right: FieldReference):
     samePathReference(left, right) &&
     (left.operation !== undefined ||
       right.operation !== undefined ||
-      left.packageReceiver === right.packageReceiver)
+      (left.packageReceiver === right.packageReceiver &&
+        left.hidden?.key === right.hidden?.key &&
+        left.hidden?.index === right.hidden?.index))
   );
 }
 

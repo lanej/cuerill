@@ -39,6 +39,7 @@ import {
   isComputationReference,
   joinSources,
   labelConstraint,
+  liveNestedDefinitions,
   meet,
   permitsLabel,
   presentOperandBranches,
@@ -713,7 +714,7 @@ class DeferredFields {
     const computations = references.some(isComputationReference);
     const path = [...frame.path, name];
     const sources = field.value.sources;
-    const liveValue = computations || !bounds;
+    const liveValue = computations || (!bounds && references.some((item) => item.operation !== undefined || item.hidden === undefined));
     if (liveValue && this.finalValidation && this.untagged.length > 0) {
       return reject("unsupported", "CUE JSON final validation needs a resolved deferred alternative", path, sources);
     }
@@ -1493,8 +1494,12 @@ class DeferredFields {
 
   private alias(frame: StructFrame, field: FieldValue, reference: DirectReference, path: Path): FieldValue {
     const span = reference.span;
-    const sameSource = field.references?.every((other) => sameFieldReference(reference, other));
-    if (sameSource !== true || field.value.branches.length > 1) {
+    const references = present(field.references);
+    if (references.every((item): item is AliasReference => item.operation === undefined && item.hidden !== undefined)) {
+      return references.reduce((result, item) => this.hiddenAlias(frame, result, item, path), field);
+    }
+
+    if (!references.every((other) => sameFieldReference(reference, other)) || field.value.branches.length > 1) {
       return reject(
         "unsupported",
         "Deferred field references require a single source and no destination disjunction",
@@ -1564,6 +1569,26 @@ class DeferredFields {
       value,
       ...(live && value.branches.length > 0 ? { references: [prepared] } : {}),
     };
+  }
+
+  private hiddenAlias(frame: StructFrame, field: FieldValue, reference: AliasReference, path: Path): FieldValue {
+    const span = reference.span;
+    const source = this.source(frame, reference, path, "alias");
+    const value = source.value;
+    if (this.requireConcrete && (source.mayBeAbsent || source.projected)) {
+      return reject("unsupported", "A deferred hidden CUE alias needs a present and unambiguous receiver", path, [span]);
+    }
+
+    let constraint = value;
+    if (value.branches.some((atom) => atom.kind !== "scalar")) {
+      const copy: CompositeCopy = { copiesStruct: false, unsupportedShape: false, unresolvedStructural: false };
+      this.checkCompositeAlias(value, field.value, path, span, reference.closedDestination === true, copy);
+      if (this.copyUsesRecursiveClosure(frame, span)) {
+        constraint = this.closeAliasValue(value, path, path.length, span);
+      }
+    }
+
+    return { presence: field.presence, value: meet(constraint, field.value, this.budget, path.length) };
   }
 
   private checkCompositeAlias(
@@ -2192,7 +2217,22 @@ class DeferredFields {
     };
 
     const sourcePath = [...owner.path, name];
-    const target = owner.atom.fields.get(name);
+    const hidden = reference.operation === undefined ? reference.hidden : undefined;
+    const readHidden = (atom: Struct, key: string): FieldValue => {
+      const value = atom.definitions?.get(key);
+      if (value === undefined || atom.hiddenConstraints?.has(key) === true) {
+        if (!this.requireConcrete) return unavailable(`CUE hidden member ${memberName(key)} has no regular declaration`);
+
+        return { presence: "regular", value: { branches: [], sources: [span] } };
+      }
+
+      if (liveNestedDefinitions.has(value)) {
+        return reject("unsupported", "A deferred hidden CUE alias needs a source without live computations", destination, [span]);
+      }
+
+      return { presence: "regular", value };
+    };
+    const target = hidden?.index === 0 ? readHidden(owner.atom, hidden.key) : owner.atom.fields.get(name);
     if (!available(target)) return unavailable(`CUE field ${name} has no supplied value`);
 
     const selectors = reference.selectors ?? [];
@@ -2251,7 +2291,7 @@ class DeferredFields {
 
         if (atom.kind === "struct" && typeof key === "string") {
           parent = this.frame(atom, path, parent);
-          let field = atom.fields.get(key);
+          let field = hidden?.index === index + 1 ? readHidden(atom, hidden.key) : atom.fields.get(key);
           if (field === undefined) {
             if (preparePath === "bound" && this.finalValidation) {
               const pattern = labelConstraint(key, atom.pattern, atom.labelRules, this.budget, path.length);

@@ -51,7 +51,7 @@ _#Port: uint16 & >=1
 }
 ```
 
-Optional hidden declarations (`?`) constrain their value when it is supplied. Required hidden declarations (`!`) must be supplied by a regular declaration in the same package for configuration export or validation. Quoted data labels cannot satisfy them. CUE’s `json.Marshal` skips unresolved hidden requirements. A reference that needs a later conjunct to materialize or recompute a hidden value reports an unsupported diagnostic.
+Optional hidden declarations (`?`) constrain their value when it is supplied. Required hidden declarations (`!`) must be supplied by a regular declaration in the same package for configuration export or validation. Quoted data labels cannot satisfy them. CUE’s `json.Marshal` skips unresolved hidden requirements. A direct field alias can read a hidden member supplied by a later authored conjunct. This also works through supported lexical and static selector paths, as in `#Service: {_port!: uint16, port: _port} & {_port: 8080}`. Where the source is fully described, compilation specializes the alias to its authored constraint. A hidden read inside a composed expression or through a receiver whose presence or shape cannot be proved may still report an unsupported diagnostic.
 
 ## String constraints and functions
 
