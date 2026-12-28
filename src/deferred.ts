@@ -95,6 +95,31 @@ function boundType(atom: Atom): "number" | "string" | undefined {
   return atom.type === "int" || atom.type === "float" || atom.type === "number" ? "number" : undefined;
 }
 
+function hasConditionalGuard(value: Choice, budget: Budget, depth: number): boolean {
+  const span = present(value.sources[0]);
+  budget.consume(span);
+  if (depth > limits.depth) fail("limit", "CUE list matching nesting limit exceeded", span);
+
+  const nested = (child: Choice) => hasConditionalGuard(child, budget, depth + 1);
+
+  return value.branches.some((branch) => {
+    budget.consume(span);
+    if (branch.kind === "list") {
+      return branch.prefix.some(nested) || (branch.rest !== undefined && nested(branch.rest));
+    }
+
+    if (branch.kind !== "struct") return false;
+
+    if (branch.conditionalGuard !== undefined || (branch.pattern !== undefined && nested(branch.pattern))) return true;
+
+    for (const field of branch.fields.values()) {
+      if (nested(field.value)) return true;
+    }
+
+    return branch.labelRules?.some((rule) => nested(rule.value)) === true;
+  });
+}
+
 class Occurrence {
   readonly children = new Map<string | number, Occurrence>();
   readonly frames = new WeakMap<Struct, Map<StructFrame | undefined, StructFrame>>();
@@ -260,6 +285,21 @@ class DeferredFields {
 
         return this.materialize(this.frame(atom, path, parent), depth);
       case "list": {
+        if (atom.matches !== undefined) {
+          const guarded = (value: Choice) => hasConditionalGuard(value, this.budget, depth + 1);
+          if (
+            (!this.requireConcrete && atom.prefix.some(guarded)) ||
+            atom.matches.some((match) => guarded(match.item))
+          ) {
+            return reject(
+              "unsupported",
+              "list.MatchN needs the authored CUE conditional guard domain",
+              path,
+              atom.sources,
+            );
+          }
+        }
+
         const prefix = atom.prefix.map((item, index) => this.resolve(item, [...path, index], parent, depth + 1));
         const rest =
           this.requireConcrete && atom.rest

@@ -2341,6 +2341,22 @@ test('grouped or competing discriminator defaults and defaulted guards with live
   }
 });
 
+test('authored list.MatchN reports conditional guard domains explicitly', () => {
+  const schema = 'import "list"\n#D:{k:*"a"|"b",if k=="a" {p:1}}';
+  for (const [list, schemaArgument] of [['[#D]', '{k:"b"}'], ['[{p:1}]', '#D']]) {
+    for (const count of [0, 1]) {
+      const source = schema + '\nx:' + list + ' & list.MatchN(' + count + ',' + schemaArgument + ')';
+      const official = reference(source, ['export', '-e', 'x', '-']);
+      assert.equal(official.status === 0, count === 1, source + '\n' + official.stderr);
+      assert.equal(load(source).evaluate('x').error?.code, 'unsupported', source);
+    }
+  }
+  const program = load(schema + '\n#List:[..._] & list.MatchN(1,#D)');
+  for (const project of [program.compile, program.jsonSchema, program.types]) {
+    assert.throws(() => project('#List'), (error) => error.diagnostic?.code === 'unsupported');
+  }
+});
+
 test('finite discriminators select conditional fields in completion and validation', async () => {
   const schema = `
 #Endpoint: {
