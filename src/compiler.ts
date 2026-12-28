@@ -31,7 +31,7 @@ import { DataReader } from "./data.js";
 import { marshalJsonText } from "./json-marshal.js";
 import { evaluateExternal } from "./evaluate.js";
 import { changesFieldName, isHiddenFieldKey, memberName } from "./field-name.js";
-import { hasCapturedDefinitions, resolveCompiledComprehension, resolveDeferred, validateCapturedDefinitions } from "./deferred.js";
+import { hasCapturedDefinitions, resolveCompiledProjection, resolveDeferred, validateCapturedDefinitions } from "./deferred.js";
 import type { CaptureFrame } from "./deferred.js";
 import { decodeJson, jsonDocumentValue } from "./json-document.js";
 import { validFinal } from "./final-validation.js";
@@ -45,6 +45,7 @@ import {
   isBoundReference,
   isComputationReference,
   isNumber,
+  joinSources,
   meet,
   recursiveBody,
   stringBoundsWork,
@@ -825,7 +826,7 @@ function checkFieldComputation(
         return fuel.text >= 0;
       };
       const reader = new DataReader(budget, 0, shareText);
-      const expected = resolveCompiledComprehension(reference, fuel.scope, reader, budget);
+      const expected = resolveCompiledProjection(reference, fuel.scope, reader, budget);
       // Validation needs every generated regular field to be present in the supplied output.
       const data = new DataReader(budget, level + 1, shareText, true).read(actual, []);
       const result = resolveDeferred(meet(expected, data, budget, level + 1), budget);
@@ -1201,6 +1202,35 @@ function matchesAliasedValue(
   return source === actual;
 }
 
+function checkDefinitionProjection(
+  input: unknown,
+  reference: AliasReference,
+  fuel: Fuel,
+  level: number,
+): (ComputationFailure & { readonly sources: readonly Span[] }) | undefined {
+  const { span } = reference;
+  const budget = new Budget((units) => {
+    fuel.remaining -= units;
+    if (fuel.remaining < 0) fail("limit", "Validation definition projection work limit exceeded", span);
+  });
+  const shareText = (size: number) => {
+    fuel.text -= size;
+    return fuel.text >= 0;
+  };
+  if (fuel.scope === undefined) fail("unsupported", "Compiled CUE definition projection needs its lexical receiver", span);
+
+  const expected = resolveCompiledProjection(reference, fuel.scope, new DataReader(budget, 0, shareText), budget);
+  const actual = new DataReader(budget, level + 1, shareText).read(input, []);
+
+  return meet(expected, actual, budget, level + 1).branches.length > 0
+    ? undefined
+    : {
+        code: "conflict",
+        message: "Value does not satisfy the selected CUE definition",
+        sources: joinSources([span], expected.sources),
+      };
+}
+
 function withFieldRules(
   shape: Compiled,
   rules: readonly {
@@ -1226,6 +1256,13 @@ function withFieldRules(
 
       let boundary: unknown;
       try {
+        if (reference.operation === undefined && reference.definitionSteps !== undefined) {
+          const failure = checkDefinitionProjection(input[key], reference, fuel, level);
+          if (failure) return { key, reference, ...failure };
+
+          continue;
+        }
+
         boundary = reference.indexPath !== undefined
           ? readIndexedAlias(input, reference, fuel, level, limit)
           : readFieldSource(input, reference, fuel, level + 1);
@@ -1363,7 +1400,7 @@ function withFieldRules(
           code: rule.code,
           message: rule.message,
           path: [...path, rule.key],
-          sources: [rule.reference.span],
+          sources: "sources" in rule ? rule.sources : [rule.reference.span],
         }
       );
     },
@@ -1825,7 +1862,7 @@ class Compiler {
           if (field.references === undefined) continue;
 
           for (const reference of field.references) {
-            if (reference.operation === undefined && (reference.hidden !== undefined || reference.definitionSteps !== undefined)) {
+            if (reference.operation === undefined && reference.hidden !== undefined) {
               fail("unsupported", "A compiled CUE namespace alias requires an authored source", reference.span);
             }
 

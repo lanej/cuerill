@@ -7875,9 +7875,162 @@ test('refined scalar definition reads preserve surviving structural defaults', (
   }
 });
 
+test('later conjuncts supply or narrow scalar definition receivers without exposing the namespace', () => {
+  const cases = [
+    ['{a!:{#V:*1|int},v:a.#V}', '{a:{#V:2}}', {a:{},v:2}],
+    ['{a?:{#V:2},v:a.#V}', '{a:{}}', {a:{},v:2}],
+    ['{a:({#V:1}|{#V:2}),v:a.#V}', '{a:{#V:2}}', {a:{},v:2}],
+    ['{a:(*{#V:1}|{#V:2}),v:a.#V}', '{a:{#V:2}}', {a:{},v:2}],
+    ['{a:{#D:{#V:*1|int}},v:a.#D.#V}', '{a:{#D:{#V:2}}}', {a:{},v:2}],
+  ];
+  for (const [base, refinement, expected] of cases) {
+    for (const layers of [[base, refinement], [refinement, base]]) {
+      const schema = '#Rule:' + layers.join(' & ');
+      const model = load(schema);
+      const validator = model.compile('#Rule');
+      for (const [input, valid] of [[{}, true], [{...expected,v:1}, false], [{...expected,a:{extra:true}}, false]]) {
+        const source = schema + '\nx:#Rule & ' + JSON.stringify(input);
+        const official = reference(source, ['export','-e','x','-']);
+        assert.equal(official.status === 0, valid, source + '\n' + official.stderr);
+        const authored = load(source).evaluate('x');
+        const completed = model.complete('#Rule', input);
+        assert.equal(authored.ok, valid, source);
+        assert.equal(completed.ok, valid, source);
+        if (valid) {
+          assert.deepEqual(JSON.parse(official.stdout), expected, source);
+          assert.deepEqual(JSON.parse(JSON.stringify(authored.value)), expected);
+          assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected);
+        }
+        const concrete = valid ? expected : input;
+        assert.equal(validator.check(concrete), valid, source);
+        assert.equal(validator.validate(concrete).ok, valid, source);
+      }
+    }
+  }
+});
+
+test('definition namespace refinements retain their provenance across files', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'cuerill-namespace-'));
+  try {
+    const files = [
+      {file:join(directory, 'base.cue'),text:'package app\n#Rule:{a!:{#D:{#V:*1|int}},v:a.#D.#V}'},
+      {file:join(directory, 'refinement.cue'),text:'package app\n#Rule:{a:{#D:{#V:2}}}\nx:#Rule'},
+    ];
+    for (const {file, text} of files) writeFileSync(file, text);
+    for (const order of [files, files.toReversed()]) {
+      const official = reference('', ['export','-e','x',...order.map(({file}) => file)]);
+      assert.equal(official.status, 0, official.stderr);
+      const model = load(order);
+      const expected = JSON.parse(official.stdout);
+      assert.deepEqual(JSON.parse(model.exportJson('x')), expected);
+      assert.equal(model.compile('#Rule').check(expected), true);
+      const error = model.complete('#Rule', {v:1}).error;
+      assert.deepEqual(error.path, ['v']);
+      assert.ok(error.sources.some(({file}) => file === files[0].file));
+      assert.ok(error.sources.some(({file}) => file === files[1].file));
+    }
+  } finally {
+    rmSync(directory, {recursive:true, force:true});
+  }
+});
+
+test('tagged definition receivers select a scalar constraint from supplied data in compiled validation', () => {
+  const schema = String.raw`#Rule: {
+  receiver!: {#D:{#V:1}, tag:"small"} | {#D:{#V:2}, tag:"large"}
+  value: receiver.#D.#V
+  doubled: value * 2
+}`;
+  const model = load([{file:'tagged.cue',text:schema}]);
+  const validator = model.compile('#Rule');
+  const cases = [
+    [{receiver:{tag:'small'}}, true],
+    [{receiver:{tag:'large'},value:2,doubled:4}, true],
+    [{receiver:{tag:'large'},value:1,doubled:2}, false],
+    [{receiver:{tag:'small'},value:2,doubled:4}, false],
+    [{receiver:{tag:'large'},value:2,doubled:5}, false],
+    [{receiver:{tag:'unknown'},value:1,doubled:2}, false],
+    [{receiver:{}}, false],
+    [{}, false],
+  ];
+  for (const [input, valid] of cases) {
+    const source = schema + '\nx:#Rule & ' + JSON.stringify(input);
+    const official = reference(source, ['export','-e','x','-']);
+    assert.equal(official.status === 0, valid, source + '\n' + official.stderr);
+    const completed = model.complete('#Rule', input);
+    const authored = load(source).evaluate('x');
+    assert.equal(completed.ok, valid, source);
+    assert.equal(authored.ok, valid, source);
+    if (valid) {
+      const expected = JSON.parse(official.stdout);
+      assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected);
+      assert.deepEqual(JSON.parse(JSON.stringify(authored.value)), expected);
+      assert.equal(validator.check(expected), true);
+      assert.equal(validator.validate(expected).ok, true);
+    } else {
+      assert.equal(validator.check(input), false);
+      assert.equal(validator.validate(input).ok, false);
+    }
+  }
+
+  const wrongArm = validator.validate({receiver:{tag:'small'},value:2,doubled:4});
+  assert.deepEqual(wrongArm.error.path, ['value']);
+  assert.equal(wrongArm.error.sources[0].file, 'tagged.cue');
+  assert.ok(wrongArm.error.sources.some(({line}) => line === 2));
+  assert.throws(() => model.jsonSchema('#Rule'), (error) => error.diagnostic?.code === 'unsupported');
+});
+
+test('definition-only namespaces share closure across named embeddings', () => {
+  const base = '#Base:{a:{#D:{#V:*1|int}},v:a.#D.#V}';
+  const refined = '#Refined:{a:{#D:{#V:2,#Extra:4}},name!:string}';
+  for (const parts of [['#Base','#Refined'], ['#Refined','#Base']]) {
+    const schema = [base, refined, '#Rule:{' + parts.join(',') + '}'].join('\n');
+    const model = load(schema);
+    const validator = model.compile('#Rule');
+    for (const [input, valid] of [[{name:'ok'}, true], [{name:'ok',v:1}, false], [{name:'ok',a:{newField:3}}, false], [{}, false]]) {
+      const source = schema + '\nx:#Rule & ' + JSON.stringify(input);
+      const official = reference(source, ['export','-e','x','-']);
+      assert.equal(official.status === 0, valid, official.stderr);
+      const result = model.complete('#Rule', input);
+      const authored = load(source).evaluate('x');
+      assert.equal(result.ok, valid, source);
+      assert.equal(authored.ok, valid, source);
+      if (valid) {
+        const expected = JSON.parse(official.stdout);
+        assert.deepEqual(expected, {a:{},v:2,name:'ok'});
+        assert.deepEqual(JSON.parse(JSON.stringify(result.value)), expected);
+        assert.deepEqual(JSON.parse(JSON.stringify(authored.value)), expected);
+        assert.equal(validator.check(expected), true);
+      } else {
+        assert.equal(validator.check(input), false);
+      }
+    }
+  }
+});
+
+test('missing or indistinguishable definition receivers remain explicit', () => {
+  const cases = [
+    ['{a!: {#V:1},v:a.#V}', [{}, {a:{}}], [false, true], false],
+    ['{a?: {#V:1},v:a.#V}', [{}, {a:{}}], [false, true], true],
+    ['{a: (*{#V:1}|{#V:2}),v:a.#V}', [{}, {v:2}], [true, false], true],
+    ['{a: ({#V:1}|{#V:2}),v:a.#V}', [{}, {v:2}], [false, false], true],
+  ];
+  for (const [body, inputs, statuses, needsProof] of cases) {
+    const schema = '#Rule:' + body;
+    const program = load(schema);
+    for (const [index, input] of inputs.entries()) {
+      const source = schema + '\nx:#Rule & ' + JSON.stringify(input);
+      const official = reference(source, ['export','-e','x','-']);
+      const result = program.complete('#Rule', input);
+      assert.equal(official.status === 0, statuses[index], source + '\n' + official.stderr);
+      assert.equal(result.ok, statuses[index], source);
+      if (result.ok) assert.deepEqual(JSON.parse(JSON.stringify(result.value)), JSON.parse(official.stdout));
+    }
+    if (needsProof) assert.throws(() => program.compile('#Rule'), (error) => error.diagnostic?.code === 'unsupported');
+  }
+});
+
 test('nested schema reevaluation and definition equality limits fail explicitly', () => {
   const cases = [
-    'r: {a:{#A:{#B:*1|int}}, b:a.#A.#B} & {a:{#A:{#B:2}}}',
     'r: {a:{#A:*"one"|string}, (a.#A):3} & {a:{#A:"two"}}',
     'import "list"\nx: *{#A:list.MinItems(1)&[...int]} | 9',
     'import "list"\n#X: {#A:list.MinItems(1)&[...int]} | 9\nx:#X & {}',
@@ -7899,7 +8052,7 @@ test('nested schema reevaluation and definition equality limits fail explicitly'
   assert.equal(oracle.status, 0, oracle.stderr);
   assert.equal(load(min).exportJson('x'), '{}');
 
-  const unequal = reference(cases[4], ['export','-e','x','-']);
+  const unequal = reference(cases[3], ['export','-e','x','-']);
   assert.equal(unequal.status, 0, unequal.stderr);
   assert.equal(JSON.parse(unequal.stdout), false);
 });

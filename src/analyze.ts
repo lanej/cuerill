@@ -75,6 +75,7 @@ import {
   choice,
   closeLabels,
   combineDefinitions,
+  isDefinitionNamespace,
   inheritsListClosure,
   isBoundReference,
   isComputationReference,
@@ -2297,8 +2298,9 @@ class Analyzer {
     if (schemaAlias?.definitionSteps !== undefined) {
       const placeholder = choice({ kind: "scalar", type: "any", sources: [expr.span] });
       const candidate = this.reference(expr, scope, false, { presence: "regular", value: placeholder }, false, false);
-      if (candidate !== placeholder && candidate.branches.length > 0 &&
-        candidate.branches.every((branch) => branch.kind === "scalar") && !liveNestedDefinitions.has(candidate)) {
+      if (candidate === placeholder
+        ? this.scalarDefinitionPath(schemaAlias, scope)
+        : this.nonLiveScalar(candidate)) {
         this.deferred = true;
         this.referencedScopes.add(schemaAlias.scope);
         references.push(schemaAlias);
@@ -2991,6 +2993,62 @@ class Analyzer {
     }
 
     return undefined;
+  }
+
+  private nonLiveScalar(value: Choice): boolean {
+    this.budget.consume(present(value.sources[0]), value.branches.length);
+
+    return value.branches.length > 0 &&
+      value.branches.every((branch) => branch.kind === "scalar") &&
+      !liveNestedDefinitions.has(value);
+  }
+
+  private scalarDefinitionPath(reference: AliasReference, destination: Scope): boolean {
+    const { name, span, selectors = [], definitionSteps } = reference;
+    if (definitionSteps?.at(-1) !== selectors.length || definitionSteps[0] === 0) return false;
+
+    let scope: Scope | undefined = destination;
+    while (scope !== undefined && scope.token !== reference.scope) {
+      this.budget.consume(span);
+      scope = scope.parent;
+    }
+
+    const group = scope?.groups.get(name);
+    if (scope === undefined || group === undefined || this.active.has(group)) return false;
+
+    const check = (field: FieldValue, index: number): boolean => {
+      const { value } = field;
+      this.budget.consume(span, 1 + value.branches.length);
+      if (index >= limits.depth) fail("limit", "CUE definition path exceeds the nesting limit", span);
+
+      if (field.references !== undefined || liveNestedDefinitions.has(value) || value.importClosure === "view") return false;
+
+      if (index === selectors.length) return this.nonLiveScalar(value);
+
+      const step = present(selectors[index]);
+      const definition = definitionSteps.includes(index + 1);
+
+      return value.branches.length > 0 && value.branches.every((atom) => {
+        if (atom.kind === "struct" && typeof step === "string" && atom.conditionalGuards === undefined) {
+          if (definition) {
+            const member = atom.definitions?.get(step);
+            return member !== undefined && check({ presence: "regular", value: member }, index + 1);
+          }
+
+          const member = atom.fields.get(step);
+          return member !== undefined && check(member, index + 1);
+        }
+
+        if (atom.kind === "list" && typeof step === "number" && !definition) {
+          const item = atom.prefix[step] ?? atom.rest;
+          return item !== undefined && check({ presence: "regular", value: item }, index + 1);
+        }
+
+        return false;
+      });
+    };
+
+    return check(this.field(scope, name, span), 0);
   }
 
   private scopedReference(
@@ -4633,6 +4691,27 @@ class Analyzer {
     this.checkedEmbeddedClosures.add(atom);
   }
 
+  private plainEmbeddingNamespace(value: Choice, depth: number): boolean {
+    if (this.nonLiveScalar(value)) {
+      return value.branches.every((atom) => atom.kind === "scalar" && atom.labelTerms === undefined);
+    }
+
+    if (!isDefinitionNamespace(value) || liveNestedDefinitions.has(value)) return false;
+
+    const span = present(value.sources[0]);
+    if (depth > limits.depth) fail("limit", "CUE embedding definition overlap exceeds the nesting limit", span);
+
+    const atom = value.branches[0];
+    if (atom?.kind !== "struct" || atom.definitions === undefined) return false;
+
+    this.budget.consume(span, atom.definitions.size);
+    for (const definition of atom.definitions.values()) {
+      if (!this.plainEmbeddingNamespace(definition, depth + 1)) return false;
+    }
+
+    return true;
+  }
+
   private plainEmbeddingValue(value: Choice, depth = 0, merged = false): boolean {
     const span = present(value.sources[0]);
     this.budget.consume(span, 1 + value.branches.length);
@@ -4672,8 +4751,8 @@ class Analyzer {
         atom.closed ||
         atom.pattern ||
         atom.labelRules ||
-        atom.definitions ||
-        atom.conditionalGuards !== undefined
+        atom.conditionalGuards !== undefined ||
+        (atom.definitions !== undefined && !this.plainEmbeddingNamespace(value, depth))
       ) {
         return false;
       }
