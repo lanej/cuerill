@@ -13850,3 +13850,161 @@ test('compiled Join preserves diagnostics and bounds output growth', () => {
   assert.equal(compiled.check({...tooLong, out: ''}), false);
   assert.equal(compiled.validate({...tooLong, out: ''}).error.code, 'limit');
 });
+
+test('live numeric reducers agree with CUE in evaluation, completion and compiled validation', () => {
+  const common = [
+    {xs: [0.1,0.2,-0.3]}, {xs: [-2,4,1]}, {xs: [2,2]}, {xs: []}, {xs: [0]}, {xs: ['2']},
+    {xs: [2,2], out: 99}, {}, {xs: [null]},
+  ];
+  for (const [fields, inputs] of [
+    ...['Sum','Product','Avg','Min','Max'].map(name => ['xs!:[...number],out:list.' + name + '(xs)', common]),
+    ['xs!:[...number],out:list.Sum(xs) & out', [{xs:[1,2]}, {xs:[1,2],out:3}, {xs:[1,2],out:4}]],
+    ['xs!:[...number],out:out & list.Sum(xs)', [{xs:[1,2]}, {xs:[1,2],out:3}, {xs:[1,2],out:4}]],
+    ['xs:[1,...number],out:list.Sum(xs)', [{}, {xs: [1,2,3]}, {xs: [1,2], out: 3}]],
+    ['xs:*[2,4]|[...number],sub:{let Total=list.Avg(xs),out:Total}', [{}, {xs: [8,4]}, {xs: [8,4], sub: {out: 6}}]],
+    ['xs!:[...number],region:xs[1:] & [..._],out:list.Sum(region)', [
+      {xs: [1,2,3]}, {xs: [1]}, {xs: []}, {xs: [1,2,3], region: [2,3], out: 5},
+    ]],
+    ['table!:{[string]:[...number]},key!:string,out:list.Max(table[key])', [
+      {table: {a:[1,3]}, key: 'a'}, {table: {a:[1,3]}, key: 'b'},
+    ]],
+  ]) {
+    const schema = 'import "list"\n#Rule:{' + fields + '}';
+    const model = load(schema);
+    const validator = model.compile('#Rule');
+    assert.ok(model.types('#Rule').runtimeOnly.includes('computed field equality'));
+    assert.throws(() => model.jsonSchema('#Rule'), error => error.diagnostic?.code === 'unsupported');
+    for (const input of inputs) {
+      const source = schema + '\nx:#Rule & ' + JSON.stringify(input);
+      const oracle = reference(source, ['export', '-e', 'x', '-']);
+      const valid = oracle.status === 0;
+      const evaluated = load(source).evaluate('x');
+      const completed = model.complete('#Rule', input);
+      assert.equal(evaluated.ok, valid, source + '\n' + JSON.stringify(evaluated) + '\n' + oracle.stderr);
+      assert.equal(completed.ok, valid, source + '\n' + JSON.stringify(completed) + '\n' + oracle.stderr);
+      const data = valid ? JSON.parse(oracle.stdout) : input;
+      if (valid) {
+        assert.deepEqual(JSON.parse(JSON.stringify(evaluated.value)), data, source);
+        assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), data, source);
+      }
+      assert.equal(validator.check(data), valid, source);
+      assert.equal(validator.validate(data).ok, valid, source);
+    }
+  }
+});
+
+test('numeric reducer export preserves exact results beyond the JavaScript contract', () => {
+  for (const [name, args, js] of [
+    ['Avg','[1,2,2]', [1,2,2]],
+    ['Sum','[9007199254740991,2]', [9007199254740991,2]],
+    ['Product','[0.00000000000000000000000000000001,9007199254740991,9007199254740991,9007]',
+      [1e-32,9007199254740991,9007199254740991,9007]],
+  ]) {
+    const schema = 'import "list"\n#Rule:{xs!:[...number],out:list.' + name + '(xs)}';
+    const source = schema + '\nx:#Rule & {xs:' + args + '}';
+    const oracle = reference(source, ['export', '-e', 'x.out', '-']);
+    assert.equal(oracle.status, 0, source + '\n' + oracle.stderr);
+    assert.ok(load(source).exportJson('x').includes('"out":' + oracle.stdout.trim() + ','), source);
+    const model = load(schema);
+    assert.equal(model.complete('#Rule', {xs: js}).error.code, 'unsupported', source);
+    const validator = model.compile('#Rule');
+    const input = {xs: js, out: 0};
+    assert.equal(validator.check(input), false, source);
+    assert.equal(validator.validate(input).error.code, 'unsupported', source);
+  }
+});
+
+test('JSON Final numeric reducers preserve incomplete elements, source bounds and empty cases', () => {
+  for (const [shape, name, inputs, constraint = '', operand = 'xs'] of [
+    ['[...number]', 'Sum', [{}, {xs: []}, {xs: [0.1,0.2]}, {xs: [0.1,0.2], out: 0.3}, {xs: [1], out: 2}]],
+    ['[...number]', 'Avg', [{}, {xs: [1,2]}, {xs: [1,2,2]}]],
+    ['[...number]', 'Min', [{}, {xs: [-1,-2]}]],
+    ['[number,"wrong"]', 'Sum', [{}, {out: true}, {xs: [1,'wrong']}]],
+    ['["wrong",number]', 'Sum', [{}, {xs: ['wrong',1]}]],
+    ['[...number] & list.MinItems(2)', 'Sum', [{}, {out: true}, {xs: []}, {xs: [1]}, {xs: [1,2]}]],
+    ['[1,...number] & list.MinItems(2) & list.MaxItems(1)', 'Product', [{}, {xs: [1]}, {xs: [1,2]}]],
+    ['[number]', 'Sum', [{out: []}, {xs: [1]}, {xs: [1],out: []}], ' & list.MinItems(1)'],
+    ['_', 'Sum', [{}, {xs: [[1]]}, {xs: []}, {xs: 'wrong'}], '', 'xs[0]'],
+    ['_', 'Sum', [{}, {xs: {parts:[1]}}, {xs: {}}, {xs: 'wrong'}], '', 'xs.parts'],
+    ['_', 'Max', [{}, {out: 'pending'}, {xs: null}, {xs: [1,'wrong']}, {xs: [-1,-2]}]],
+  ]) {
+    for (const named of [true, false]) {
+      const rule = '{xs:' + shape + ',out:list.' + name + '(' + operand + ')' + constraint + '}';
+      for (const input of inputs) {
+        const source = 'import ("encoding/json"\n"list")\n' + (named ? '#Rule:' + rule + '\n' : '') +
+          'x:json.Validate(' + JSON.stringify(JSON.stringify(input)) + ',' + (named ? '#Rule' : rule) + ')';
+        const oracle = reference(source, ['export', '-e', 'x', '-']);
+        const result = load(source).evaluate('x');
+        assert.equal(result.ok, oracle.status === 0, source + '\n' + JSON.stringify(result) + '\n' + oracle.stderr);
+      }
+    }
+  }
+});
+
+test('compiled numeric reductions share work limits and preserve destination provenance', () => {
+  const schema = 'import "list"\n#Rule:{xs!:[...number],out:list.Sum(xs)}';
+  const model = load(schema);
+  const validator = model.compile('#Rule');
+  const wrong = validator.validate({xs: [0.1,0.2], out: 0.30000000000000004});
+  assert.equal(wrong.error.code, 'conflict');
+  assert.deepEqual(wrong.error.path, ['out']);
+  assert.ok(wrong.error.sources.some(span => schema.slice(span.start, span.end) === 'list.Sum(xs)'));
+
+  const xs = Array(60000).fill(1);
+  assert.equal(model.complete('#Rule', {xs}).error.code, 'limit');
+  assert.equal(validator.check({xs, out: xs.length}), false);
+  const exhausted = validator.validate({xs, out: xs.length});
+  assert.equal(exhausted.error.code, 'limit');
+  assert.deepEqual(exhausted.error.path, ['out']);
+});
+
+test('JSON Final reports fixed string tests on pending reductions explicitly', () => {
+  for (const named of [false, true]) {
+    const rule = '{xs:[number],out:list.Sum(xs) & time.Duration}';
+    const source = 'import ("encoding/json"\n"list"\n"time")\n' + (named ? '#Rule:' + rule + '\n' : '') +
+      'x:json.Validate(' + JSON.stringify('{"out":"bad"}') + ',' + (named ? '#Rule' : rule) + ')';
+    assert.equal(reference(source, ['export', '-e', 'x', '-']).status, 0);
+    assert.throws(() => load(source), error => error.diagnostic?.code === 'unsupported');
+  }
+});
+
+test('JSON Final reports grouped string validators and fixed regex on pending reductions explicitly', () => {
+  const rule = '{xs:[number],s:string,out:list.Sum(xs) & strings.HasPrefix(s) & =~"^z"}';
+  for (const named of [false, true]) {
+    const source = 'import ("encoding/json"\n"list"\n"strings")\n' + (named ? '#Rule:' + rule + '\n' : '') +
+      'x:json.Validate(' + JSON.stringify('{"out":"bad"}') + ',' + (named ? '#Rule' : rule) + ')';
+    assert.equal(reference(source, ['export', '-e', 'x', '-']).status, 0);
+    assert.throws(() => load(source), error => error.diagnostic?.code === 'unsupported');
+  }
+});
+
+test('JSON Final reports unresolved dynamic reducer indexes explicitly and resolves concrete ones', () => {
+  for (const [shape, key, input] of [
+    ['_', '_', {out:'bad'}], ['_', 'null', {}], ['int', 'int', {}],
+    ['[...[...number]]', 'bool', {}], ['_', 'string', {}],
+  ]) {
+    const rule = '{xs:' + shape + ',key:' + key + ',out:list.Sum(xs[key])}';
+    for (const named of [false, true]) {
+      const source = 'import ("encoding/json"\n"list")\n' + (named ? '#Rule:' + rule + '\n' : '') +
+        'x:json.Validate(' + JSON.stringify(JSON.stringify(input)) + ',' + (named ? '#Rule' : rule) + ')';
+      assert.throws(() => load(source), error => error.diagnostic?.code === 'unsupported' &&
+        /dynamic list reducer receiver and index/.test(error.diagnostic.message), source);
+    }
+  }
+
+  for (const [rule, inputs] of [
+    ['{xs:[...[...number]],key:int,out:list.Sum(xs[key])}', [
+      {xs:[[1,2]],key:0,out:3}, {xs:[[1]],key:1}, {xs:[],key:0}, {xs:[[1,2]],key:0,out:4},
+    ]],
+    ['{xs:{[string]:[...number]},key:string,out:list.Sum(xs[key])}', [
+      {xs:{a:[1,2]},key:'a',out:3}, {xs:{a:[1,2]},key:'a',out:4},
+    ]],
+  ]) {
+    for (const input of inputs) {
+      const source = 'import ("encoding/json"\n"list")\nx:json.Validate(' +
+        JSON.stringify(JSON.stringify(input)) + ',' + rule + ')';
+      const oracle = reference(source, ['export', '-e', 'x', '-']);
+      assert.equal(load(source).evaluate('x').ok, oracle.status === 0, source + '\n' + oracle.stderr);
+    }
+  }
+});

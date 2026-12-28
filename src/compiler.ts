@@ -22,6 +22,7 @@ import { readJsonText } from "./call-argument.js";
 import { arithmeticCallArgument, concreteScalarArguments, isNestedScalarCall, resolveScalarArgument, resolveScalarArguments, resolveScalarInvocation, visitScalarCallSources } from "./scalar-call.js";
 import type { NestedScalarCall, ScalarArgumentReaders, ScalarCallArgument } from "./scalar-call.js";
 import { joinCueList, joinStringValues, runStringValidator, visitStringList } from "./stdlib-strings.js";
+import { reduceLiveNumericList } from "./stdlib-list-numeric.js";
 import { regexConstraintsWork, regexWork, testRegex } from "./regex.js";
 import { stringTestsWork } from "./string-tests.js";
 import { dataMembership, dataUniqueness, listNeedle } from "./list-equality.js";
@@ -774,6 +775,28 @@ function checkFieldComputation(
       }
 
       return { code: "conflict", message: "List length does not satisfy its CUE bounds" };
+    } else if (reference.operation === "numericReduction") {
+      const { span, plan } = reference;
+      const inputList = fieldOperandValue(input, plan.source, fuel, level, operation, limit);
+      if (!Array.isArray(inputList)) return { code: "type", message: "A CUE list reducer needs a list" };
+
+      const value = new DataReader(budget, level + 1, (size) => {
+        fuel.text -= size;
+        return fuel.text >= 0;
+      }).read(inputList, []);
+      const reduced = reduceLiveNumericList(plan.name, value.branches[0], span, budget);
+      if (typeof reduced === "object") {
+        const atom = reduced.branches[0];
+        if (atom?.kind === "scalar" && "literal" in atom) {
+          if (!isNumber(atom.literal)) {
+            fail("unsupported", "CUE list reduction result cannot round-trip through a JavaScript number", span);
+          }
+
+          if (atom.literal === actual) return undefined;
+        }
+      }
+
+      return { code: "conflict", message: "Value does not match the CUE list reduction" };
     } else if (reference.operation === "stringJoin") {
       const { span, plan } = reference;
       const readers = compiledScalarArguments(read, budget);
@@ -1733,6 +1756,8 @@ class Compiler {
               const { operand } = reference.plan;
               if (arithmeticSource(operand)) this.registerArithmeticScopes(operand.steps);
               else this.registerReferenceScopes(operand);
+            } else if (reference.operation === "numericReduction") {
+              this.registerReferenceScopes(reference.plan.source);
             } else if (reference.operation === "stringJoin") {
               const { input, separator } = reference.plan;
               this.registerScalarCallScopes([separator], reference.span);

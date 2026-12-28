@@ -1,7 +1,7 @@
 import { fail, limits, present } from "./ast.js";
 import type { Scalar, Span } from "./ast.js";
 import { builtinOperand, utf8Length } from "./builtins.js";
-import { violatesPresentListConstraints } from "./list-constraints.js";
+import { listCallPrefix } from "./list-constraints.js";
 import { matchesStringTests, runeCount, stringTestsWork } from "./string-tests.js";
 import type { ContentTest } from "./string-tests.js";
 import {
@@ -329,23 +329,16 @@ export function joinCueList(
 ): string | typeof pendingCallArgument | undefined {
   if (atom?.kind !== "list") return undefined;
 
-  if (atom.lengthBounds?.withoutShape === true) return pendingCallArgument;
-
-  const length = atom.lengthBounds;
-  const pendingMinimum =
-    final && atom.rest !== undefined && length !== undefined && atom.prefix.length < length.minimum;
-  // Final leaves an open list's minimum pending, even when another bound
-  // would prevent extension. Its other tests still apply to the prefix.
-  const checked = pendingMinimum ? { ...atom, lengthBounds: { ...length, minimum: atom.prefix.length } } : atom;
-  if (
-    violatesPresentListConstraints(checked, (units) => {
+  const state = listCallPrefix(
+    atom,
+    (units) => {
       budget.consume(span, units);
-    })
-  ) {
-    return undefined;
-  }
+    },
+    final,
+  );
+  if (state === "invalid") return undefined;
 
-  if (pendingMinimum) return pendingCallArgument;
+  if (state === "pending") return pendingCallArgument;
 
   return joinStringValues(atom.prefix.length, separator, span, budget, (index) => {
     const element = present(atom.prefix[index]);

@@ -49,6 +49,7 @@ import { decodeJson, jsonDocumentValue } from "./json-document.js";
 import { createStringTest, joinCueList, joinStringValues, stringListItemType, stringListValue } from "./stdlib-strings.js";
 import { RegexCompileError } from "./re2-syntax.js";
 import { listMembershipConstraint } from "./list-equality.js";
+import { reduceLiveNumericList } from "./stdlib-list-numeric.js";
 import { hasListTests } from "./list-constraints.js";
 import { listLengthConstraint, listLengthRange } from "./list-length.js";
 import { stringOrderWork } from "./ordering.js";
@@ -98,6 +99,8 @@ import type {
   StringListReference,
   StringJoinReference,
   StringJoinInput,
+  NumericReductionReference,
+  ComputationReference,
   OperandReference,
   ScalarCallReference,
   Struct,
@@ -144,6 +147,8 @@ class IncompleteBound extends CueError {
 }
 
 class IncompleteGuard extends CueError {}
+
+export class ReducerIndexPhaseError extends CueError {}
 
 class UnresolvedFinalSource extends CueError {}
 
@@ -432,6 +437,8 @@ class DeferredFields {
         if (input.kind === "field") inspectPath(input.source);
         else if (input.kind === "list") inspectScalarCall(input.items, ref.span);
         else if (input.kind === "call") inspectScalarCall(input.plan.arguments, ref.span);
+      } else if (ref.operation === "numericReduction") {
+        inspectPath(ref.plan.source);
       } else if (ref.operation === "listSlice") {
         inspectPath(ref.plan.source);
         for (const bound of [ref.plan.start, ref.plan.end]) {
@@ -1034,7 +1041,8 @@ class DeferredFields {
       value = meet(value, constraint, this.budget, path.length);
     };
     if (this.finalValidation && (hasListValidator || references.some(
-      (reference) => reference.operation === "stringList" || reference.operation === "stringJoin",
+      (reference) =>
+        reference.operation === "stringList" || reference.operation === "stringJoin" || reference.operation === "numericReduction",
     ))) {
       const fixed = value.branches.find(hasListTests);
       if (fixed?.kind === "list") {
@@ -1220,7 +1228,7 @@ class DeferredFields {
 
   private fieldComputation(
     frame: StructFrame,
-    reference: InterpolationReference | PredicateReference | ScalarCallReference | ListValidatorReference | JsonDecodeReference | JsonMarshalReference | ListSliceReference | StringListReference | StringJoinReference,
+    reference: Exclude<ComputationReference, { operation: "arithmetic" }>,
     path: Path,
   ) {
     switch (reference.operation) {
@@ -1242,7 +1250,55 @@ class DeferredFields {
         return this.stringList(frame, reference, path);
       case "stringJoin":
         return this.stringJoin(frame, reference, path);
+      case "numericReduction":
+        return this.numericReduction(frame, reference, path);
     }
+  }
+
+  private numericReduction(
+    frame: StructFrame,
+    reference: NumericReductionReference,
+    path: Path,
+  ): { constraint: Choice; pending?: NumericReductionReference } {
+    const { span, plan } = reference;
+    const sources = [span];
+    const pending = (type: "number" | "any") => ({ constraint: choice({ kind: "scalar", type, sources }), pending: reference });
+    const incomplete = () => {
+      if (this.finalValidation) return pending("any");
+
+      return reject("incomplete", "A live CUE list reducer needs numeric elements", path, sources);
+    };
+
+    let source: Source;
+    try {
+      source = this.source(frame, plan.source, path, "reduction");
+    } catch (error) {
+      if (error instanceof CueError && error.diagnostic.code === "cycle") {
+        return reject("unsupported", "A cyclic CUE list reduction needs a supplied-value fixpoint", path, sources);
+      }
+
+      if (this.finalValidation && error instanceof CueError && error.diagnostic.code === "incomplete") return incomplete();
+
+      throw error;
+    }
+
+    if (this.requireConcrete) return pending("number");
+
+    if (source.value.branches.length === 0) return { constraint: { branches: [], sources } };
+
+    if (source.mayBeAbsent || source.pendingIndex || source.pendingFinal) return incomplete();
+
+    const value = this.resolve(source.value, source.path, source.parent, source.path.length);
+    const bottom = { constraint: { branches: [], sources } };
+    if (value.branches.length === 0) return bottom;
+
+    const atom = builtinOperand(value, this.budget, span, true);
+    if (atom === undefined || (atom.kind === "scalar" && atom.type === "any")) return incomplete();
+
+    const result = reduceLiveNumericList(plan.name, atom, span, this.budget, this.finalValidation);
+    if (result === pendingCallArgument) return incomplete();
+
+    return result === undefined ? bottom : { constraint: result };
   }
 
   private stringJoin(
@@ -2961,6 +3017,67 @@ class DeferredFields {
     return replacements ? replaceBranches(source, [...replacements.values()], replacements, this.budget) : source;
   }
 
+  private finalReducerIndex<T extends PathReference>(
+    frame: StructFrame,
+    reference: T,
+    path: Path,
+  ): Omit<T, "indexPath"> | undefined {
+    const { indexPath, ...base } = reference;
+    const { name, span, scope } = reference;
+    const selectors = [...(reference.selectors ?? [])];
+    const undecided = (at: Span): never => {
+      throw new ReducerIndexPhaseError({
+        code: "unsupported",
+        message: "CUE Final needs a resolved dynamic list reducer receiver and index",
+        path: diagnosticPath(path),
+        sources: [at],
+      });
+    };
+    for (const step of present(indexPath)) {
+      if (typeof step !== "object") {
+        selectors.push(step);
+        continue;
+      }
+
+      const receiver = this.source(frame, { name, span, selectors, ...(scope === undefined ? {} : { scope }) }, path, "reduction");
+      if (receiver.value.branches.length === 0) return undefined;
+
+      if (receiver.mayBeAbsent || receiver.pendingFinal || receiver.pendingIndex) return undecided(step.span);
+
+      const container = builtinOperand(receiver.value, this.budget, step.span);
+      if (container?.kind !== "list" && container?.kind !== "struct") return undecided(step.span);
+
+      let key: string | number | undefined;
+      if ("plan" in step) {
+        const value = runFinalArithmetic(step.plan, (operand) => this.finalArithmeticInput(frame, operand, path), this.budget);
+        if (value === incompleteArithmetic) return undecided(step.span);
+
+        key = arithmeticIndexKey(value);
+      } else {
+        const read = this.source(frame, step, path, "reduction");
+        if (read.value.branches.length === 0) return undefined;
+
+        if (read.mayBeAbsent || read.pendingFinal || read.pendingIndex) return undecided(step.span);
+
+        const atom = builtinOperand(read.value, this.budget, step.span);
+        if (atom === undefined || (atom.kind === "scalar" && atom.literal === undefined)) return undecided(step.span);
+
+        if (atom.kind === "scalar") {
+          if (typeof atom.literal === "string") key = atom.literal;
+          else if (atom.type === "int" && typeof atom.literal === "number" && atom.literal >= 0) key = atom.literal;
+        }
+      }
+
+      if (key === undefined) return reject("type", "Invalid CUE index key", path, [step.span]);
+
+      if (typeof key === "string") this.budget.consume(step.span, Math.ceil(key.length / 32));
+
+      selectors.push(key);
+    }
+
+    return { ...base, selectors };
+  }
+
   private indexedAlias<T extends PathReference>(
     frame: StructFrame,
     reference: T,
@@ -3382,10 +3499,12 @@ class DeferredFields {
     reference: DirectReference,
     destination: Path,
     preparePath?:
-      "alias" | "arithmetic" | "bound" | "indexReceiver" | "interpolation" | "length" | "marshal" | "membership" | "predicate",
+      "alias" | "arithmetic" | "bound" | "indexReceiver" | "interpolation" | "length" | "marshal" | "membership" | "predicate" | "reduction",
   ): Source {
     if (reference.indexPath !== undefined) {
-      const selected = this.indexedAlias(frame, reference, destination);
+      const selected = this.finalValidation && preparePath === "reduction"
+        ? this.finalReducerIndex(frame, reference, destination)
+        : this.indexedAlias(frame, reference, destination);
       if (selected === undefined || "pending" in selected) {
         const sources = [reference.span];
         const value = selected === undefined
@@ -3451,8 +3570,9 @@ class DeferredFields {
       return { presence: "regular", value };
     };
     const target = hidden?.index === 0 ? readHidden(owner.atom, hidden.key) : owner.atom.fields.get(name);
-    const pendingMarshal = this.finalValidation && preparePath === "marshal";
-    const pendingMarshaledSource = (path: Path, parent: StructFrame, computed = false): Source => ({
+    const deferredProjection = preparePath === "reduction" || preparePath === "marshal";
+    const pendingProjection = this.finalValidation && deferredProjection;
+    const pendingProjectionSource = (path: Path, parent: StructFrame, computed = false): Source => ({
       value: choice({ kind: "scalar", type: "any", sources: [span] }),
       path,
       parent,
@@ -3460,7 +3580,7 @@ class DeferredFields {
       ...(computed ? { computedMarshalSource: true } : {}),
     });
     if (!available(target)) {
-      if (pendingMarshal) return pendingMarshaledSource(sourcePath, owner);
+      if (pendingProjection) return pendingProjectionSource(sourcePath, owner);
 
       return unavailable(`CUE field ${name} has no supplied value`);
     }
@@ -3513,7 +3633,7 @@ class DeferredFields {
         );
       }
 
-      const readsPending = next === undefined && (preparePath === "alias" || preparePath === "marshal");
+      const readsPending = next === undefined && (preparePath === "alias" || deferredProjection);
       return this.referencedValue(receiver, key, field, bound, readsPending ? recordPending : undefined);
     };
 
@@ -3571,8 +3691,8 @@ class DeferredFields {
           };
         }
 
-        if (preparePath === "marshal" && atom.kind === "scalar" && atom.type === "any") {
-          return pendingMarshaledSource([...path, ...selectors.slice(index)], parent, computedMarshalSource);
+        if (deferredProjection && atom.kind === "scalar" && atom.type === "any") {
+          return pendingProjectionSource([...path, ...selectors.slice(index)], parent, computedMarshalSource);
         }
 
         if (atom.kind === "struct" && typeof key === "string") {
@@ -3591,21 +3711,21 @@ class DeferredFields {
             if (prepareSelector || projecting) field = this.patternSource(atom, key, path.length, span);
           }
 
-          if (field === undefined && (projectionBeforeData !== undefined || pendingMarshal)) {
+          if (field === undefined && (projectionBeforeData !== undefined || pendingProjection)) {
             // Data-only structs enter through top without closure flags. In a definition
             // the receiver still inherits closure when it has no open field constraints.
-            const dataClosed = pendingMarshal && atom.authoredFieldOrder === true && !atom.hasEllipsis &&
+            const dataClosed = pendingProjection && atom.authoredFieldOrder === true && !atom.hasEllipsis &&
               atom.pattern === undefined && atom.labelRules === undefined && this.copyUsesRecursiveClosure(parent, span);
             if (dataClosed || !permitsLabel(atom, key, this.budget)) {
               const message = projectionBeforeData !== undefined
                 ? `A named CUE schema selects a missing ${projectionBeforeData} field before unification`
-                : "CUE JSON marshaling selects a prohibited field";
+                : "A CUE computation selects a prohibited field";
               return reject("type", message, destination, [span]);
             }
           }
 
           if (!available(field)) {
-            if (pendingMarshal) return pendingMarshaledSource([...path, key], parent);
+            if (pendingProjection) return pendingProjectionSource([...path, key], parent);
 
             return unavailable(`CUE field ${key} has no supplied value`);
           }
@@ -3628,10 +3748,10 @@ class DeferredFields {
           }
 
           if (!item) {
-            if (pendingMarshal) {
-              if (key >= maximum) return reject("type", "CUE JSON marshaling selects an out-of-range index", destination, [span]);
+            if (pendingProjection) {
+              if (key >= maximum) return reject("type", "A CUE computation selects an out-of-range index", destination, [span]);
 
-              return pendingMarshaledSource([...path, key], parent);
+              return pendingProjectionSource([...path, key], parent);
             }
 
             return unavailable("A deferred CUE index needs a supplied element");
