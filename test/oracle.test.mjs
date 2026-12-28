@@ -226,10 +226,15 @@ test('deferred sibling references agree with official CUE after authored unifica
   }
 });
 
-test('compound deferred references remain unsupported', () => {
-  const source = 'x: {base: int, copy: base & >0} & {base: 7}';
-  assert.equal(reference(source).status, 0, source);
-  assert.throws(() => load(source), error => error instanceof CueError && error.diagnostic.code === 'unsupported');
+test('deferred scalar aliases can be narrowed by a static constraint', () => {
+  const schema = '#D: {base!: int, copy: base & >0}';
+  const program = load(schema);
+  const check = program.compile('#D').check;
+  for (const input of [{base: 7, copy: 7}, {base: 7, copy: 8}, {base: -7, copy: -7}]) {
+    const source = schema + '\nx: #D & ' + JSON.stringify(input);
+    assert.equal(check(input), reference(source, ['export', '-e', 'x', '-']).status === 0, source);
+  }
+  assert.deepEqual({...program.complete('#D', {base: 7}).value}, {base: 7, copy: 7});
 });
 
 test('definition-qualified references do not read the narrowed instance', () => {
@@ -2110,7 +2115,9 @@ test('repeated generated aliases share their deferred sibling connection', () =>
   const actual = program.complete('#D', {a: 2});
   assert.equal(actual.ok, true);
   assert.deepEqual({ ...actual.value }, JSON.parse(official.stdout));
-  assert.throws(() => program.compile('#D'), (error) => error.diagnostic.code === 'unsupported');
+  const compiled = program.compile('#D');
+  assert.equal(compiled.check({a:2, b:2}), true);
+  assert.equal(compiled.check({a:2, b:3}), false);
   const fixed = load(schema + '\n#Fixed: #D & {a:2}').compile('#Fixed');
   assert.equal(fixed.check({a:2, b:2}), true);
   assert.equal(fixed.check({a:2, b:3}), false);
@@ -4514,7 +4521,15 @@ test('completion isolates scoped paths across reusable schema occurrences and ca
   assert.equal(failure.error.code, 'conflict');
   assert.deepEqual(failure.error.path, ['services',0,'client','listen']);
   assert.ok(failure.error.sources.some(({file,line}) => file === 'scoped.cue' && line === 4));
-  assert.throws(() => schema.compile('#Config'), (error) => error.diagnostic.code === 'unsupported');
+  const validator = schema.compile('#Config');
+  assert.equal(validator.check({services:[
+    {server:{port:3000},client:{listen:3000,echo:3000}},
+    {server:{port:8080},client:{listen:8080,echo:8080}},
+  ]}), true);
+  assert.equal(validator.check({services:[
+    {server:{port:3000},client:{listen:3000,echo:3000}},
+    {server:{port:8080},client:{listen:3000,echo:3000}},
+  ]}), false);
 });
 
 test('static authored cross-struct aliases project to precise validators, types and JSON Schema', async () => {
@@ -5421,4 +5436,100 @@ test('deferred arithmetic reports cycles, unrepresentable results and unsupporte
 
   const alternative = '#D: { n!: int, value: n * 2 } | { ok!: bool }';
   assert.throws(() => load(alternative).compile('#D'), error => error.diagnostic?.code === 'unsupported');
+});
+
+test('compiled scalar aliases honor presence and lexical paths against CUE', () => {
+  const cases = [
+    ['{source!: int | string | bool | null, copy!: source}', [
+      {source: 3, copy: 3}, {source: 3, copy: '3'}, {source: false, copy: false},
+      {source: null, copy: null}, {source: 'a', copy: 'b'}, {source: false},
+    ]],
+    ['{source?: 2, copy?: source}', [
+      {}, {source: 2}, {source: 2, copy: 2}, {copy: 2}, {source: 2, copy: 1},
+    ]],
+    ['{bounds?: {value?: "open"}, copy?: bounds.value}', [
+      {}, {bounds: {}, copy: 'open'}, {bounds: {value: 'open'}, copy: 'open'},
+    ]],
+    ['{items!: [..."item"], copy?: items[1]}', [
+      {items: ['item']}, {items: ['item'], copy: 'item'}, {items: ['item','item'], copy: 'item'},
+      {items: ['item','item'], copy: 'other'},
+    ]],
+    ['{source: *"open" | string, copy: source}', [
+      {}, {source: 'closed'}, {source: 'open', copy: 'open'}, {source: 'closed', copy: 'open'},
+    ]],
+    ['{source!: number, copy: source}', [{source: 0.5}, {source: 0.5, copy: 0.5}, {source: 0.5, copy: 1}]],
+    ['{source!: string, nested!: {value!: source}}', [
+      {source: '北', nested: {value: '北'}}, {source: '北', nested: {value: '北海'}},
+    ]],
+    ['{settings!: {"port-number"!: int}, copy: settings["port-number"]}', [
+      {settings: {'port-number': 41}}, {settings: {'port-number': 41}, copy: 41},
+      {settings: {'port-number': 41}, copy: 42},
+    ]],
+    ['{options!: {[string]: int}, copy?: options["id"]}', [
+      {options: {}}, {options: {}, copy: 3}, {options: {id: 3}}, {options: {id: 3}, copy: 3},
+      {options: {id: 3}, copy: 4},
+    ]],
+    ['{options!: {[K=string]: K}, copy?: options["key"]}', [
+      {options: {}}, {options: {}, copy: 'key'}, {options: {key: 'key'}, copy: 'key'},
+    ]],
+    ['{options!: {[string]: {value!: int}}, copy?: options.item.value}', [
+      {options: {item: {value: 3}}, copy: 3}, {options: {item: {value: 3}}, copy: 4},
+      {options: {}, copy: 4},
+    ]],
+    ['{source!: string, [=~"^item"]: {name: source}}', [
+      {source: 'ok', itemOne: {}, itemTwo: {}},
+      {source: 'ok', itemOne: {name: 'ok'}, itemTwo: {name: 'ok'}},
+      {source: 'ok', itemOne: {name: 'ok'}, itemTwo: {name: 'bad'}},
+    ]],
+  ];
+  for (const [shape, inputs] of cases) {
+    const source = '#D: ' + shape;
+    const program = load(source);
+    const validator = program.compile('#D');
+    for (const input of inputs) {
+      const unified = source + '\nout: #D & ' + JSON.stringify(input);
+      const official = reference(unified, ['export', '-e', 'out', '-']);
+      const completed = program.complete('#D', input);
+      assert.equal(completed.ok, official.status === 0, unified + '\n' + official.stderr);
+      const validation = validator.validate(input);
+      assert.equal(validator.check(input), validation.ok, unified);
+      if (!completed.ok) {
+        assert.equal(validation.ok, false, unified);
+        continue;
+      }
+
+      const expected = JSON.parse(official.stdout);
+      assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected, unified);
+      assert.equal(validator.check(completed.value), true, unified);
+      if (validation.ok) assert.deepEqual(input, expected, unified);
+      else assert.notDeepEqual(input, expected, unified);
+    }
+  }
+});
+
+test('live package-qualified aliases keep their original receiver explicit', () => {
+  const source = 'base: {source!: int, copy: base.source}';
+  const official = reference(source + '\nout: base & {source: 3, copy: 3}', ['export', '-e', 'out', '-']);
+  assert.notEqual(official.status, 0);
+  assert.match(official.stderr, /source/);
+  assert.throws(() => load(source).compile('base'), error =>
+    error.diagnostic?.code === 'unsupported' && /original package receiver/.test(error.message));
+});
+
+test('an optional alias of an impossible selector can remain absent', () => {
+  for (const [shape, receiver] of [
+    ['{items!: [1], copy?: items[1]}', {items: [1]}],
+    ['{data!: {}, copy?: data.key}', {data: {}}],
+    ['{data!: close({[=~"^x"]: int}), copy?: data.y}', {data: {x: 1}}],
+  ]) {
+    const source = '#D: ' + shape;
+    const program = load(source);
+    const validator = program.compile('#D');
+    for (const input of [receiver, {...receiver, copy: 1}]) {
+      const official = reference(source + '\nout: #D & ' + JSON.stringify(input), ['export', '-e', 'out', '-']);
+      assert.equal(validator.check(input), official.status === 0, source + '\n' + official.stderr);
+      assert.equal(program.complete('#D', input).ok, official.status === 0, source);
+    }
+    assert.match(program.types('#D').declaration, /"copy"\?: never/);
+  }
 });

@@ -467,9 +467,11 @@ test('completion resolves deferred sibling fields independently on each call', (
   const conflict = schema.complete('#Config', { input: 1, output: 2 });
   assert.equal(conflict.error.code, 'conflict');
   assert.deepEqual(conflict.error.path, ['output']);
-  assert.throws(() => schema.compile('#Config'), error =>
-    error instanceof CueError && error.diagnostic.code === 'incomplete');
-  assert.throws(() => schema.types('#Config'), CueError);
+  const compiled = schema.compile('#Config');
+  assert.equal(compiled.check({ input: 4, output: 4, echo: 4 }), true);
+  assert.equal(compiled.check({ input: 4, output: 4, echo: 1 }), false);
+  assert.match(schema.types('#Config').declaration, /"echo": number/);
+  assert.ok(schema.types('#Config').runtimeOnly.includes('field alias equality'));
 
   const authored = load('#Config: {input: int, output: input} & {input: 3}');
   assert.equal(authored.compile('#Config').check({ input: 3, output: 3 }), true);
@@ -1247,4 +1249,45 @@ test('arithmetic steps and lexical reads consume the same validation budget', ()
   const large = {rate: 2, lines: Array(50_000).fill(row)};
   assert.equal(validator.check(large), false);
   assert.equal(validator.validate(large).error.code, 'limit');
+});
+
+test('live alias errors identify the destination and reference source span', () => {
+  const source = '#D: {config?: {name?: string}, copy?: config.name}';
+  const program = load([{file: 'aliases.cue', text: source}]);
+  const validator = program.compile('#D');
+  for (const [input, code] of [
+    [{copy: 'blue'}, 'required'],
+    [{config: {name: 'blue'}, copy: 'red'}, 'conflict'],
+  ]) {
+    assert.equal(validator.check(input), false);
+    const result = validator.validate(input);
+    assert.equal(result.ok, false);
+    assert.deepEqual(result.error.path, ['copy']);
+    assert.equal(result.error.code, code);
+    assert.equal(result.error.sources[0].file, 'aliases.cue');
+  }
+  const projected = program.types('#D');
+  assert.ok(projected.runtimeOnly.includes('field alias equality'));
+  assert.match(projected.declaration, /"copy"\?: string/);
+  assert.throws(() => program.jsonSchema('#D'), error => error.diagnostic?.code === 'unsupported');
+});
+
+test('live alias lookups and string equality charge shared validation work', () => {
+  const validator = load('#D: [...{name!: string, copy!: name}]').compile('#D');
+  const name = 'a'.repeat(80);
+  const row = {name, copy: name};
+  assert.equal(validator.check(Array(100).fill(row)), true);
+  const input = Array(40_000).fill(row);
+  assert.equal(validator.check(input), false);
+  assert.equal(validator.validate(input).error.code, 'limit');
+});
+
+test('live alias checks reject composite sources explicitly', () => {
+  const program = load('#D: {source!: _, copy!: source}');
+  const validator = program.compile('#D');
+  const input = {source: [1], copy: [1]};
+  assert.equal(validator.check({source: 1, copy: 1}), true);
+  assert.equal(validator.check(input), false);
+  assert.equal(validator.validate(input).error.code, 'unsupported');
+  assert.equal(program.complete('#D', input).error.code, 'unsupported');
 });

@@ -59,6 +59,7 @@ import type {
   FieldValue,
   LabelRule,
   NestedDefinitions,
+  AliasReference,
   DirectReference,
   FieldReference,
   Struct,
@@ -645,7 +646,7 @@ class Analyzer {
       const originalGroupedDefaults = original.value.disjunctiveConjuncts?.marked === true;
       const seen = { alias: new Set<string>(), length: new Set<string>() };
       for (const reference of references) {
-        if (reference.operation === undefined && reference.scope === undefined) {
+        if (reference.operation === undefined && reference.scope === undefined && reference.packageReceiver !== true) {
           seen.alias.add(reference.name);
         } else if (reference.operation === "length") {
           seen.length.add(reference.name);
@@ -662,7 +663,12 @@ class Analyzer {
         value = this.meet(value, contribution.value, groupedDefaults);
         for (const reference of contribution.references ?? []) {
           this.budget.consume(reference.span);
-          if (reference.operation === "arithmetic" || reference.scope !== undefined || isBoundReference(reference)) {
+          if (
+            reference.operation === "arithmetic" ||
+            reference.scope !== undefined ||
+            (reference.operation === undefined && reference.packageReceiver === true) ||
+            isBoundReference(reference)
+          ) {
             const steps = reference.operation === "arithmetic" ? 1 : 1 + (reference.selectors?.length ?? 0);
             this.budget.consume(reference.span, references.length * steps);
             if (!references.some((existing) => sameFieldReference(existing, reference))) references.push(reference);
@@ -799,47 +805,11 @@ class Analyzer {
       }
     }
 
-    if (expr.kind === "reference" && declaration.presence === "regular" && scope.parent !== undefined) {
-      const target = this.sibling(expr, scope);
-      if (target) {
-        const known = scope.groups.has(target.name) ? this.field(scope, target.name, target.span) : undefined;
-        const literal = known?.value.branches[0];
-        if (
-          known?.presence === "regular" &&
-          known.references === undefined &&
-          (known.value.branches.length === 0 ||
-            (known.value.branches.length === 1 && literal?.kind === "scalar" && "literal" in literal))
-        ) {
-          return known.value;
-        }
-
-        this.deferred = true;
-        references.push(target);
-        return choice({ kind: "scalar", type: "any", sources: [expr.span] });
-      }
-
-      const scoped = this.scopedReference(expr, scope);
-      if (scoped !== undefined) {
-        const late: FieldValue = {
-          presence: "regular",
-          value: choice({ kind: "scalar", type: "any", sources: [expr.span] }),
-          references: [scoped],
-        };
-        const value = this.reference(expr, scope, false, late);
-        if (value === late.value) {
-          this.deferred = true;
-          this.referencedScopes.add(scoped.scope);
-          references.push(scoped);
-        }
-
-        return value;
-      }
-    }
-
     if (scope.parent !== undefined && (expr.kind === "and" || expr.kind === "bound")) {
       const operand = (value: Expr) =>
         this.fieldBound(value, scope, references) ??
         this.fieldArithmetic(value, scope, references) ??
+        this.fieldAlias(value, scope, references) ??
         this.expr(value, scope.closed, scope, owner);
       if (expr.kind === "bound") return operand(expr);
 
@@ -847,7 +817,59 @@ class Analyzer {
       return this.conjunction(expr.values, operand);
     }
 
-    return this.fieldArithmetic(expr, scope, references) ?? this.expr(expr, scope.closed, scope, owner);
+    return (
+      this.fieldArithmetic(expr, scope, references) ??
+      this.fieldAlias(expr, scope, references, declaration.presence === "regular") ??
+      this.expr(expr, scope.closed, scope, owner)
+    );
+  }
+
+  private fieldAlias(
+    expr: Expr,
+    scope: Scope,
+    references: FieldReference[],
+    allowPackageReceiver = false,
+  ): Choice | undefined {
+    if (expr.kind !== "reference" || scope.parent === undefined) return undefined;
+
+    const packageReceiver =
+      expr.selectors !== undefined && this.findLexicalScope(scope, expr.name, expr.span) === this.root;
+    if (packageReceiver && !allowPackageReceiver) return undefined;
+
+    const target = this.sibling(expr, scope);
+    if (target) {
+      const known = scope.groups.has(target.name) ? this.field(scope, target.name, target.span) : undefined;
+      const literal = known?.value.branches[0];
+      if (
+        known?.presence === "regular" &&
+        known.references === undefined &&
+        (known.value.branches.length === 0 ||
+          (known.value.branches.length === 1 && literal?.kind === "scalar" && "literal" in literal))
+      ) {
+        return known.value;
+      }
+
+      this.deferred = true;
+      references.push(packageReceiver ? { ...target, packageReceiver: true } : target);
+      return choice({ kind: "scalar", type: "any", sources: [expr.span] });
+    }
+
+    const scoped = this.scopedReference(expr, scope);
+    if (scoped === undefined) return undefined;
+
+    const late: FieldValue = {
+      presence: "regular",
+      value: choice({ kind: "scalar", type: "any", sources: [expr.span] }),
+      references: [scoped],
+    };
+    const value = this.reference(expr, scope, false, late);
+    if (value === late.value) {
+      this.deferred = true;
+      this.referencedScopes.add(scoped.scope);
+      references.push(packageReceiver ? { ...scoped, packageReceiver: true } : scoped);
+    }
+
+    return value;
   }
 
   private fieldArithmetic(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
@@ -977,7 +999,7 @@ class Analyzer {
     expr: Reference,
     destination: Scope,
     allowPackageSelf = true,
-  ): (DirectReference & { readonly scope: symbol }) | undefined {
+  ): (AliasReference & { readonly scope: symbol }) | undefined {
     if (expr.name.startsWith("#")) return undefined;
 
     const origin = this.findLexicalScope(destination, expr.name, expr.span);
@@ -1027,7 +1049,7 @@ class Analyzer {
       : undefined;
   }
 
-  private sibling(expr: Reference, scope: Scope): DirectReference | undefined {
+  private sibling(expr: Reference, scope: Scope): AliasReference | undefined {
     const { name, selectors, span } = expr;
     if (selectors === undefined) {
       return scope.names.has(name) ? { name, span } : undefined;
