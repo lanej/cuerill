@@ -2,7 +2,14 @@ import { fail, limits, present } from "./ast.js";
 import { concreteOperand } from "./concrete.js";
 import type { Concrete } from "./concrete.js";
 import type { Json } from "./evaluate.js";
-import { escapePatternLiteral, labelPatternSource, labelSteps, testLabel } from "./label.js";
+import {
+  escapePatternLiteral,
+  labelPatternSource,
+  labelRegexWork,
+  labelSteps,
+  portableLabel,
+  testLabel,
+} from "./label.js";
 import type { LabelMatcher } from "./label.js";
 import type { ListMatch } from "./list-match.js";
 import { listLengthRange } from "./list-length.js";
@@ -127,8 +134,20 @@ export function generateSchema(value: Choice): { [key: string]: Json } {
     return ranges.length === 1 ? present(ranges[0]) : { anyOf: ranges };
   }
 
+  function portablePattern(matcher: LabelMatcher): string {
+    if (!portableLabel(matcher)) {
+      fail(
+        "unsupported",
+        "JSON Schema cannot portably execute this bounded RE2 label pattern",
+        present(value.sources[0]),
+      );
+    }
+
+    return labelPatternSource(matcher);
+  }
+
   function unnamedPattern(matcher: LabelMatcher, named: ReadonlySet<string>, depth: number): string | undefined {
-    const source = labelPatternSource(matcher);
+    const source = portablePattern(matcher);
     if (matcher.kind === "literal") {
       return named.has(matcher.text) ? undefined : source;
     }
@@ -136,7 +155,10 @@ export function generateSchema(value: Choice): { [key: string]: Json } {
     const exclusions: string[] = [];
     let size = 0;
     for (const name of named) {
-      budget.consume(present(value.sources[0]), labelSteps(matcher) * (1 + Math.ceil(name.length / 32)));
+      budget.consume(
+        present(value.sources[0]),
+        labelSteps(matcher) * (1 + Math.ceil(name.length / 32)) + labelRegexWork(matcher, name),
+      );
       if (testLabel(matcher, name)) {
         const escaped = escapePatternLiteral(name);
         size += escaped.length + 1;
@@ -199,6 +221,14 @@ export function generateSchema(value: Choice): { [key: string]: Json } {
 
         const patterns: { pattern: string }[] = [];
         for (const regex of input.regex ?? []) {
+          if (regex.expression.portable === false) {
+            fail(
+              "unsupported",
+              "JSON Schema cannot portably execute this bounded RE2 expression",
+              present(input.sources[0]),
+            );
+          }
+
           spend(regex.expression.source.length, depth);
           patterns.push({ pattern: regex.expression.source });
         }
@@ -266,7 +296,7 @@ export function generateSchema(value: Choice): { [key: string]: Json } {
           const labelRestrictions = (input.labelClosures ?? []).map(({ fields, matchers }): Schema => {
             const names = [...fields.keys()].sort();
             const alternatives: Schema[] = matchers.map((matcher) => {
-              const source = labelPatternSource(matcher);
+              const source = portablePattern(matcher);
               spend(source.length, depth);
 
               return { pattern: source };

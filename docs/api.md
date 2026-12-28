@@ -92,6 +92,12 @@ deployments: #Deployments & [{state: "ready"}, {state: "waiting"}, {state: "read
 
 Generated TypeScript reports match counts as a runtime constraint. JSON Schema projects scalar matchers through `contains`, `minContains`, and `maxContains`. Structural matchers report an explicit error during JSON Schema export. Unresolved required fields across structural alternatives and deferred field references in a matcher require more CUE evaluation support.
 
+## Regular expressions
+
+Use CUE's `=~` constraint for strings and pattern-field labels. Concrete comparisons also support `!~`. For example, `=~"^([A-Z]+[0-9]+|none)$"` matches `"AB123"` and `"none"`. An unanchored expression searches for a substring. Matching uses Unicode code points, with RE2's ASCII behavior for Perl classes and word boundaries.
+
+Expanded expressions share the operation's work budget across fields and alternatives. A single match is charged against the pattern size and input length. Budget exhaustion produces a `limit` diagnostic. JSON Schema export supports expressions that can be projected to bounded ECMAScript patterns and reports `unsupported` for the others. The [compatibility matrix](compatibility.md) lists the supported RE2 forms.
+
 ## Data and trust boundaries
 
 Give validation and completion values from a JSON parser or equivalent plain, enumerable-data trees. The compiler assumes input is ordinary data and accesses properties directly. Pass ordinary data without accessors or proxies. The compiler accesses properties directly, and proxies can run traps during completion. Cycles in data trees and unsupported numeric values are rejected when traversed. Reject precision-sensitive numbers at the host's JSON decoding boundary if a lossy decoder could already have rounded them.

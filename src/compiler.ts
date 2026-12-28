@@ -1,10 +1,11 @@
 // See NOTICE for attribution.
 import { CueError, fail, limits, wellFormed, present } from "./ast.js";
 import type { Diagnostic, Path } from "./ast.js";
-import { labelSteps, testLabel } from "./label.js";
+import { labelRegexWork, labelSteps, testLabel } from "./label.js";
 import type { LabelMatcher } from "./label.js";
 import { listLengthRange } from "./list-length.js";
 import { dataStringOrder } from "./string-list-order.js";
+import { regexConstraintsWork, regexWork } from "./regex.js";
 import { stringTestsWork } from "./string-tests.js";
 import { dataMembership, dataUniqueness } from "./list-equality.js";
 import { DataReader } from "./data.js";
@@ -56,7 +57,7 @@ function string(input: string, fuel: Fuel): boolean {
 // Both validation paths count each label test, including tests of an empty key.
 function labelMatch(matcher: LabelMatcher, key: string, fuel: Fuel, level: number): boolean | undefined {
   const extra = labelSteps(matcher) - 1;
-  fuel.remaining -= extra;
+  fuel.remaining -= extra + labelRegexWork(matcher, key);
   fuel.text -= key.length * extra;
 
   return spend(fuel, level) && spendText(key, fuel) ? testLabel(matcher, key) : undefined;
@@ -110,7 +111,7 @@ function matchScalar(atom: Constraint): Check {
           return false;
         }
 
-        fuel.remaining -= stringTestsWork(input, stringTests);
+        fuel.remaining -= stringTestsWork(input, stringTests) + regexConstraintsWork(regex, input);
         return fuel.remaining >= 0 && acceptsScalar(input, atom);
       };
     }
@@ -119,7 +120,16 @@ function matchScalar(atom: Constraint): Check {
     if (regex?.length === 1 && first) {
       const checkText = first.asciiOnly ? spendText : string;
       const expression = first.expression;
-      return (input, fuel) => typeof input === "string" && checkText(input, fuel) && expression.test(input);
+      if (expression.work === undefined) {
+        return (input, fuel) => typeof input === "string" && checkText(input, fuel) && expression.test(input);
+      }
+
+      return (input, fuel) => {
+        if (typeof input !== "string" || !checkText(input, fuel)) return false;
+
+        fuel.remaining -= regexWork(expression, input);
+        return fuel.remaining >= 0 && expression.test(input);
+      };
     }
 
     if (!regex) {
@@ -127,7 +137,13 @@ function matchScalar(atom: Constraint): Check {
     }
 
     const checkText = regex.some((constraint) => constraint.asciiOnly) ? spendText : string;
-    return (input, fuel) => typeof input === "string" && checkText(input, fuel) && acceptsScalar(input, atom);
+
+    return (input, fuel) => {
+      if (typeof input !== "string" || !checkText(input, fuel)) return false;
+
+      fuel.remaining -= regexConstraintsWork(regex, input);
+      return fuel.remaining >= 0 && acceptsScalar(input, atom);
+    };
   }
 
   return (input) => acceptsScalar(input, atom);

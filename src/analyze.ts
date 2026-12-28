@@ -27,7 +27,14 @@ import { checkComprehension, checkNames } from "./comprehension.js";
 import { concreteOperand } from "./concrete.js";
 import { sameAlternative } from "./equivalence.js";
 import { evaluate } from "./evaluate.js";
-import { compileLabelPattern, labelPatternSource, labelSteps, literalLabels, testLabel } from "./label.js";
+import {
+  compileLabelPattern,
+  labelPatternSource,
+  labelRegexWork,
+  labelSteps,
+  literalLabels,
+  testLabel,
+} from "./label.js";
 import { conflictsAtPresentListConstraints } from "./list-constraints.js";
 import { violatesPresentListLength } from "./list-length.js";
 import { compileRegex } from "./regex.js";
@@ -1979,7 +1986,12 @@ class Analyzer {
           domain === undefined ||
           domain.some((label) => {
             const steps = labelSteps(rule.matcher) + labelSteps(previous.matcher);
-            this.budget.consume(span, steps * (1 + Math.ceil(label.length / 32)));
+            this.budget.consume(
+              span,
+              steps * (1 + Math.ceil(label.length / 32)) +
+                labelRegexWork(rule.matcher, label) +
+                labelRegexWork(previous.matcher, label),
+            );
 
             return testLabel(rule.matcher, label) && testLabel(previous.matcher, label);
           });
@@ -2741,7 +2753,16 @@ class Analyzer {
             : this.literalOperand(expr.pattern, scope, "regex operand")?.literal;
 
         return typeof pattern === "string"
-          ? choice({ kind: "scalar", type: "string", regex: [compileRegex(pattern, expr.span)], sources })
+          ? choice({
+              kind: "scalar",
+              type: "string",
+              regex: [
+                compileRegex(pattern, expr.span, (units) => {
+                  this.budget.consume(expr.span, units);
+                }),
+              ],
+              sources,
+            })
           : { branches: [], sources };
       }
       case "reference":

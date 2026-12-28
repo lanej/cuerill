@@ -102,7 +102,7 @@ test('unsupported syntax and bounded hostile inputs fail explicitly', () => {
     '"a": 0\nb: a',
     'int: 0\nb: int',
     '#Root: string & =~"(?=x)"',
-    '#Root: =~"^(a+)+$"',
+    '#Root: =~"^(?=a)a$"',
     '#Root: =~"[^]"',
     'x: (1\n)',
     'x\n: 1',
@@ -812,8 +812,8 @@ test('selective label matching rejects unsupported syntax and charges key work',
   for (const source of [
     '#D: {[string & <"m"]: int}',
     '#D: {[*"x" | "z"]: int}',
-    '#D: {[=~"x+$"]: int}',
-    '#D: {[=~"(x|z)"]: int}',
+    '#D: {[=~"(?i)x"]: int}',
+    '#D: {[=~"(?=x)x"]: int}',
   ]) {
     assert.throws(() => load(source), (error) => error.diagnostic?.code === 'unsupported', source);
   }
