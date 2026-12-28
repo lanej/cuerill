@@ -9028,35 +9028,142 @@ test('nested scalar default groups preserve source locations across files and em
   }
 });
 
-test('equivalent structural alternatives with distinct default histories fail explicitly after narrowing', () => {
+test('equivalent narrowed structs retain the first branch and its nested preferences', () => {
   const declarations = '#A:{f:(*3|1)|2}\n#B:{f:*(*3|1)|2}\n';
-  const aFirst = declarations + 'out:(#A | *#B) & {f:>=2}';
-  const bFirst = declarations + 'out:(#B | *#A) & {f:>=2}';
-  assert.notEqual(reference(aFirst, ['export','-e','out','-']).status, 0);
-  const official = reference(bFirst, ['export','-e','out','-']);
-  assert.equal(official.status, 0, official.stderr);
-  assert.deepEqual(JSON.parse(official.stdout), {f:3});
-  for (const source of [aFirst,bFirst]) {
-    assert.equal(load(source).evaluate('out').error.code, 'unsupported');
-    const supplied = source + ' & {f:2}';
-    assert.deepEqual(JSON.parse(load(supplied).exportJson('out')), {f:2});
-    assert.deepEqual(JSON.parse(reference(supplied, ['export','-e','out','-']).stdout), {f:2});
+  for (const [arms, expected] of [['#A | *#B', undefined], ['#B | *#A', {f:3}], ['*#B | #A', {f:3}]]) {
+    for (const filter of ['{f:>=2}', '{f:>=2} & {f:<=3}', '{f:<=3} & {f:>=2}']) {
+      const source = declarations + 'out:(' + arms + ') & ' + filter;
+      compareMergedStruct(source, expected, {f:2});
+    }
   }
 });
 
-test('overlapping structural arms must agree after inheriting narrowed scalar defaults', () => {
+test('narrowing can make differently declared struct arms equivalent', () => {
   const cases = [
-    ['#A:{f:3|1|2,g?:string}\n#B:{f:*(*3|1)|2,g?:string}\nout:(#A | *#B) & {f:<=2}', false],
-    ['#A:{f:*(*3|1)|2,g?:string}\n#B:{f:(1|*3)|2,g?:string}\nout:(#A | *#B) & ({f:>=2}&{f:<=3})', true],
-    ['#A:{f:*3|1|2,g?:string}\n#B:{f:(1|*3)|2,g:"A"}\nout:(#A | *#B) & {f:>=2,g:"A"}', true, {f:2,g:'A'}],
+    ['#A:{f:3|1|2,g?:string}\n#B:{f:*(*3|1)|2,g?:string}\nout:(#A | *#B) & {f:<=2}', undefined],
+    ['#A:{f:*(*3|1)|2,g?:string}\n#B:{f:(1|*3)|2,g?:string}\nout:(#A | *#B) & ({f:>=2}&{f:<=3})', {f:3}],
+    ['#A:{f:*3|1|2,g?:string}\n#B:{f:(1|*3)|2,g:"A"}\nout:(#A | *#B) & {f:>=2,g:"A"}', {f:3,g:'A'}, {f:2,g:'A'}],
+    ['#A:{f:*3|1|2,g?:string}\n#B:{f:3|1|2,g:"A"}\nout:(#A | *#B) & {f:>=2,g:"A"}', {f:3,g:'A'}, {f:2,g:'A'}],
   ];
-  for (const [source, valid, expected = {f:2}] of cases) {
-    const official = reference(source, ['export','-e','out','-']);
-    assert.equal(official.status === 0, valid, source + '\n' + official.stderr);
-    assert.equal(load(source).evaluate('out').error.code, 'unsupported');
-    const supplied = source + ' & {f:2}';
-    assert.deepEqual(JSON.parse(reference(supplied, ['export','-e','out','-']).stdout), expected);
-    assert.deepEqual(JSON.parse(load(supplied).exportJson('out')), expected);
+  for (const [source, expected, supplied = {f:2}] of cases) compareMergedStruct(source, expected, supplied);
+});
+
+function compareMergedStruct(source, expected, supplied) {
+  const official = reference(source, ['export','-e','out','-']);
+  const program = load(source);
+  const result = program.evaluate('out');
+  assert.equal(official.status === 0, expected !== undefined, source + '\n' + official.stderr);
+  assert.equal(result.ok, expected !== undefined, source);
+  if (expected !== undefined) {
+    assert.deepEqual(JSON.parse(official.stdout), expected, source);
+    assert.deepEqual(JSON.parse(JSON.stringify(result.value)), expected, source);
+  } else {
+    assert.equal(result.error.code, 'incomplete', source);
+  }
+  const schema = source.replace('out:', '#Rule:');
+  const actual = load(schema);
+  const authored = schema + '\nout:#Rule & ' + JSON.stringify(supplied);
+  const resultWithData = reference(authored, ['export','-e','out','-']);
+  assert.equal(resultWithData.status, 0, resultWithData.stderr);
+  assert.deepEqual(JSON.parse(resultWithData.stdout), supplied);
+  const completed = actual.complete('#Rule', supplied);
+  assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), supplied);
+  const validator = actual.compile('#Rule');
+  assert.equal(validator.check(supplied), true);
+  assert.equal(validator.validate(supplied).ok, true);
+  assert.equal(validator.check({...supplied, f:4}), false);
+}
+
+test('a later refinement can distinguish previously equivalent struct products', () => {
+  const definitions = '#A:{f:2|3|*4|1}\n#B:{f:*4|*3|2|1}\n';
+  for (const [arms, expected] of [['#B | *#A', undefined], ['#A | *#B', {f:3}]]) {
+    const narrowed = '(' + arms + ') & {f:>=1}';
+    const sources = [
+      [definitions + 'out:' + narrowed, expected],
+      [definitions + '#R:' + narrowed + '\nout:#R', expected],
+      [definitions + 'r:{#R:' + narrowed + '}\nout:r.#R', expected],
+      [definitions + 'out:{(' + narrowed + ')}', expected],
+      [definitions + '#R:' + narrowed + '\nout:{#R}', expected],
+      [definitions + 'out:{(' + narrowed + '), extra?:int}', expected],
+      [definitions + 'out:(' + narrowed + ' | {f:9})', expected],
+      [definitions + 'out:(*(' + narrowed + ') | {f:9})', expected],
+      [definitions + 'out:(' + narrowed + ' | *{f:9})', undefined],
+    ];
+    for (const [source, result] of sources) {
+      compareMergedStruct(source + ' & {f:<=3}', result, {f:2});
+    }
+  }
+});
+
+test('interacting structural disjunctions require explicit values when preference replay is unproven', () => {
+  const sources = [
+    ['#A:{f:2|3|*4|1}\n#B:{f:*4|*3|2|1}\n' +
+      '#L:(#A|*#B)&{f:>=1}\n#R:(#B|*#A)&{f:>=1}\n#Rule:#L & #R & {f:<=3}', undefined],
+    ['#A:{f:*(*3|1)|*2|4}\n#B:{f:*3|*4|*2|1}\n' +
+      '#Rule:((#A|*#B)&{f:>=1}) & ({f:<=3}|*{f:<=2})', undefined],
+    ['#A:{f:*(*3|1)|*2|4}\n#B:{f:*3|*4|*2|1}\n' +
+      '#Rule:((#B|*#A)&{f:>=1}) & ({f:<=3}|*{f:<=2})', {f:2}],
+  ];
+  for (const [source, expected] of sources) {
+    const oracle = reference(source + '\nout:#Rule', ['export','-e','out','-']);
+    assert.equal(oracle.status === 0, expected !== undefined, source + '\n' + oracle.stderr);
+    if (expected !== undefined) assert.deepEqual(JSON.parse(oracle.stdout), expected, source);
+
+    const program = load(source);
+    assert.equal(program.complete('#Rule', {}).error.code, 'unsupported', source);
+    const validator = program.compile('#Rule');
+    for (const f of [1,2,3,4]) {
+      const input = {f};
+      const official = reference(source + '\nout:#Rule & ' + JSON.stringify(input), ['export','-e','out','-']);
+      assert.equal(official.status === 0, f < 4, source + '\n' + official.stderr);
+      assert.equal(program.complete('#Rule', input).ok, f < 4, source);
+      assert.equal(validator.check(input), f < 4, source);
+      assert.equal(validator.validate(input).ok, f < 4, source);
+    }
+  }
+});
+
+test('an outer disjunction preserves explicit overrides of unresolved structural defaults', () => {
+  const source = '#A:{f:2|3|*4|1}\n#B:{f:*4|*3|2|1}\n' +
+    '#L:(#A|*#B)&{f:>=1}\n#R:(#B|*#A)&{f:>=1}\n';
+  for (const mark of ['', '*']) {
+    const schema = source + '#Rule:(#L & #R) | ' + mark + '{f:9}';
+    const program = load(schema);
+    const validator = program.compile('#Rule');
+    for (const f of [1,2,3,4,9,10]) {
+      const input = {f};
+      const official = reference(schema + '\nout:#Rule & ' + JSON.stringify(input), ['export','-e','out','-']);
+      assert.equal(official.status === 0, f !== 10, schema + '\n' + official.stderr);
+      assert.equal(program.complete('#Rule', input).ok, f !== 10, schema);
+      assert.equal(validator.check(input), f !== 10, schema);
+      assert.equal(validator.validate(input).ok, f !== 10, schema);
+    }
+  }
+});
+
+test('retained struct products still count toward the unification alternative limit', () => {
+  const alternatives = Array.from({length:12}, (_, index) => index % 2 === 0 ? '#A' : '*#B').join('|');
+  const filters = Array.from({length:12}, (_, index) => '{f:<=' + (index + 3) + '}').join('|');
+  const source = '#A:{f:2|3|*4|1}\n#B:{f:*4|*3|2|1}\n' +
+    '#Rule:(' + alternatives + ') & {f:>=1}\nout:#Rule & (' + filters + ')';
+  assert.throws(() => load(source), error =>
+    error.diagnostic?.code === 'limit' && /disjunction product/.test(error.diagnostic.message));
+});
+
+test('JSON Final observes refinement of equivalent struct products through definitions', () => {
+  const definitions = 'import "encoding/json"\n#A:{f:2|3|*4|1}\n#B:{f:*4|*3|2|1}\n';
+  for (const [arms, accepted] of [['#B | *#A', true], ['#A | *#B', false]]) {
+    const rule = '{item:#Item & {f:<=3}, other:item.f+1}';
+    for (const named of [false, true]) {
+      const source = definitions + '#Item:(' + arms + ') & {f:>=1}\n' +
+        (named ? '#Rule:' + rule + '\n' : '') +
+        'out:json.Validate(' + JSON.stringify('{"other":2}') + ',' + (named ? '#Rule' : rule) + ')';
+      const official = reference(source, ['export','-e','out','-']);
+      assert.equal(official.status === 0, accepted, source + '\n' + official.stderr);
+      const result = load(source).evaluate('out');
+      assert.equal(result.ok, accepted, source);
+      if (accepted) assert.equal(result.value, true, source);
+    }
   }
 });
 

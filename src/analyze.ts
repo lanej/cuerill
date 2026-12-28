@@ -524,19 +524,12 @@ class Analyzer {
     }
 
     // Optional fields and patterns only restrict struct arms of an embedded value.
-    const replacements = new Map<Atom, Atom>();
-    for (const branch of combined.branches) {
-      this.budget.consume(span);
-      if (branch.kind !== "struct") {
-        replacements.set(branch, branch);
-        continue;
-      }
+    const value = this.mapEmbeddingBranches(combined, (branch) => {
+      if (branch.kind !== "struct") return branch;
 
       const merged = this.meet(base, choice(branch));
-      if (this.hasValue(merged)) replacements.set(branch, present(merged.branches[0]));
-    }
-
-    const value = replaceBranches(combined, [...replacements.values()], replacements, this.budget);
+      return this.hasValue(merged) ? present(merged.branches[0]) : undefined;
+    });
     return this.finishEmbedding(value, embeddings.closure);
   }
 
@@ -552,12 +545,24 @@ class Analyzer {
   private finishEmbedding(value: Choice, closure: EmbeddingClosure | undefined): Choice {
     if (!closure) return value;
 
+    return this.mapEmbeddingBranches(value, (branch) =>
+      branch.kind === "struct" ? this.applyEmbeddingClosure(branch, closure) : branch,
+    );
+  }
+
+  private mapEmbeddingBranches(value: Choice, transform: (atom: Atom) => Atom | undefined): Choice {
+    const { structuralProductHistory, ...base } = value;
     const replacements = new Map<Atom, Atom>();
     for (const branch of value.branches) {
       this.budget.consume(present(branch.sources[0]));
-      replacements.set(branch, branch.kind === "struct" ? this.applyEmbeddingClosure(branch, closure) : branch);
+      const mapped = transform(branch);
+      if (mapped !== undefined) replacements.set(branch, mapped);
     }
-    return replaceBranches(value, [...replacements.values()], replacements, this.budget);
+
+    const result = replaceBranches(base, [...replacements.values()], replacements, this.budget);
+    if (structuralProductHistory === undefined) return result;
+
+    return { ...result, structuralProductHistory: this.mapEmbeddingBranches(structuralProductHistory, transform) };
   }
 
   private checkResidualEmbeddingOverlap(root: Struct, values: readonly Choice[]): void {
@@ -4813,7 +4818,8 @@ class Analyzer {
           shallow ||= !recursive;
         }
 
-        if (atom?.kind !== "struct" || atom.conditionalGuards !== undefined || atom.pattern || atom.labelRules) {
+        if (value.structuralProductHistory !== undefined || atom?.kind !== "struct" ||
+          atom.conditionalGuards !== undefined || atom.pattern || atom.labelRules) {
           if (nested && value.branches.some((branch) =>
             branch.kind === "struct" &&
             (branch.conditionalGuards !== undefined || (branch.closed && (atom === undefined || branch.hasEllipsis || scope.hasEllipsis))),
@@ -4872,14 +4878,9 @@ class Analyzer {
   }
 
   private openEmbedding(value: Choice, scope: Scope): Choice {
-    const replacements = new Map<Atom, Atom>();
-    for (const branch of value.branches) {
+    return this.mapEmbeddingBranches(value, (branch) => {
       const span = present(branch.sources[0]);
-      this.budget.consume(span);
-      if (branch.kind !== "struct" || !branch.closed) {
-        replacements.set(branch, branch);
-        continue;
-      }
+      if (branch.kind !== "struct" || !branch.closed) return branch;
 
       if ([...branch.fields].some(([name, field]) =>
         scope.groups.has(name) && field.value.branches.some((member) => member.kind !== "scalar"),
@@ -4890,10 +4891,8 @@ class Analyzer {
       const structure = { ...branch, closed: false };
       delete structure.labelClosures;
       delete structure.recursivelyClosed;
-      replacements.set(branch, structure);
-    }
-
-    return replaceBranches(value, [...replacements.values()], replacements, this.budget);
+      return structure;
+    });
   }
 
   private checkEmbeddedClosures(atom: Struct): void {
@@ -5690,10 +5689,13 @@ class Analyzer {
       mapped.set(atom, closed);
       inheritedClosure ||= atom !== closed;
     }
-    const { importClosure, ...base } = value;
+    const { importClosure, structuralProductHistory, ...base } = value;
     const result: Choice = {
       ...replaceBranches(base, [...mapped.values()], mapped, this.budget),
       ...(importClosure !== undefined && importClosure !== "shallow" ? { importClosure } : {}),
+      ...(structuralProductHistory === undefined
+        ? {}
+        : { structuralProductHistory: this.close(structuralProductHistory, depth) }),
     };
     if (this.context.closedConjunctions.has(value)) {
       this.context.closedConjunctions.add(result);

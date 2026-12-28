@@ -54,6 +54,8 @@ export interface Choice extends Located {
   readonly unresolvedDefaults?: true;
   /** A narrowing exposed distinct scalar preferences in equivalent structural arms. */
   readonly separatedScalarDefaults?: true;
+  /** Products before equivalent default choices were collapsed for presentation. */
+  readonly structuralProductHistory?: Choice;
   /** A default has already interacted with constraints or other preferences. */
   readonly conjoinedDefaults?: "filtered" | "competing";
   /** Reviving these branches can change default inheritance in an enclosing disjunction. */
@@ -527,10 +529,11 @@ export function replaceBranches(
       ? { conjunctDefaultGroups: value.conjunctDefaultGroups.map((group) => new Set(remap(group))) }
       : {}),
   };
-  if (result.scalarAlternativePlan !== undefined) {
+  if (result.scalarAlternativePlan !== undefined || result.structuralProductHistory !== undefined) {
     budget.consume(span, branches.length);
     if (branches.length !== value.branches.length || branches.some((branch, index) => branch !== value.branches[index])) {
       delete result.scalarAlternativePlan;
+      delete result.structuralProductHistory;
     }
   }
 
@@ -1742,12 +1745,16 @@ interface AlternativeProduct {
   readonly result: Atom;
 }
 
-function separatesEquivalentAlternatives(
+function compareReplayedProducts(
   products: readonly AlternativeProduct[],
   budget: Budget,
   span: Span,
   depth: number,
-): boolean {
+  replayed: boolean,
+  recovering: boolean,
+): { substitutions: ReadonlyMap<Atom, Atom>; separated: boolean } {
+  const substitutions = new Map<Atom, Atom>();
+  let separated = false;
   for (const [index, first] of products.entries()) {
     for (let next = index + 1; next < products.length; next++) {
       const other = present(products[next]);
@@ -1756,18 +1763,64 @@ function separatesEquivalentAlternatives(
       const sameRight = first.right === other.right;
       if (!sameLeft && !sameRight) continue;
 
+      const sameConstraints = sameAlternative(first.result, other.result, budget, span, "constraints", depth);
+      if (sameConstraints && !recovering) continue;
+
       if (
-        !sameAlternative(first.result, other.result, budget, span, "constraints", depth) &&
-        ((sameLeft && sameAlternative(first.right, other.right, budget, span, "declaredFields", depth)) ||
-          (sameRight && sameAlternative(first.left, other.left, budget, span, "declaredFields", depth)) ||
-          sameAlternative(first.result, other.result, budget, span, "declaredFields", depth))
+        first.result.kind === "struct" && other.result.kind === "struct" &&
+        sameAlternative(first.result, other.result, budget, span, "orderedProducts", depth)
       ) {
-        return true;
+        if (!substitutions.has(other.result)) {
+          substitutions.set(other.result, substitutions.get(first.result) ?? first.result);
+        }
+      } else if (!sameConstraints && replayed && (
+        (sameLeft && sameAlternative(first.right, other.right, budget, span, "declaredFields", depth)) ||
+        (sameRight && sameAlternative(first.left, other.left, budget, span, "declaredFields", depth)) ||
+        sameAlternative(first.result, other.result, budget, span, "declaredFields", depth)
+      )) {
+        separated = true;
       }
     }
   }
 
-  return false;
+  return { substitutions, separated };
+}
+
+function collapseEquivalentProducts(
+  value: Choice,
+  substitutions: ReadonlyMap<Atom, Atom> | undefined,
+  budget: Budget,
+): Choice {
+  if (substitutions === undefined || substitutions.size === 0) return value;
+
+  const replacements = new Map<Atom, Atom>();
+  const sources = new Map<Atom, readonly Span[]>();
+  const span = present(value.sources[0]);
+  for (const branch of value.branches) {
+    budget.consume(span);
+    const representative = substitutions.get(branch) ?? branch;
+    sources.set(representative, joinSources(sources.get(representative) ?? [], branch.sources));
+  }
+
+  const survivors = new Map<Atom, Atom>();
+  for (const [branch, combinedSources] of sources) {
+    budget.consume(span);
+    survivors.set(branch, { ...branch, sources: combinedSources });
+  }
+
+  for (const branch of value.branches) {
+    const representative = substitutions.get(branch) ?? branch;
+    replacements.set(branch, present(survivors.get(representative)));
+  }
+
+  const normalized = replaceBranches(value, [...survivors.values()], replacements, budget);
+
+  return {
+    ...normalized,
+    structuralProductHistory: value,
+    ...(normalized.defaults === undefined ? {} : { defaults: [...new Set(normalized.defaults)] }),
+    ...(normalized.lastMarked === undefined ? {} : { lastMarked: [...new Set(normalized.lastMarked)] }),
+  };
 }
 
 export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPattern = false): Choice {
@@ -1775,6 +1828,11 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPatter
     return a;
   }
 
+  // A later conjunct can distinguish alternatives whose ordered values
+  // coincided under an earlier constraint. Replay the original products.
+  const replayedProducts = a.structuralProductHistory !== undefined || b.structuralProductHistory !== undefined;
+  a = a.structuralProductHistory ?? a;
+  b = b.structuralProductHistory ?? b;
   const sources = joinSources(a.sources, b.sources);
   const branches: Atom[] = [];
   const span = present(sources[0]);
@@ -1879,12 +1937,21 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPatter
   const needsScalarReplay = hasScalarPlan && !patternContext && hasAlternatives &&
     (budget.retainScalarDefaultGroups || a.scalarAlternativePlan?.filter !== undefined || b.scalarAlternativePlan?.filter !== undefined) &&
     branches.every((atom) => atom.kind === "scalar");
+  const recovering = a.separatedScalarDefaults === true || b.separatedScalarDefaults === true;
+  const comparison = products !== undefined
+    ? compareReplayedProducts(products, budget, span, depth, replaysBefore !== budget.scalarDefaultReplays, recovering)
+    : undefined;
+  // Products sharing a single opposing conjunct can be compared in order.
+  // Crossing two disjunctions has additional preference groups to resolve.
+  const crossingProducts = a.branches.length > 1 && b.branches.length > 1 &&
+    (replayedProducts || (comparison?.substitutions.size ?? 0) > 0);
   const first = branches[0];
-  const stillSeparated = (a.separatedScalarDefaults === true || b.separatedScalarDefaults === true) &&
-    first !== undefined && branches.some((branch) => !sameAlternative(first, branch, budget, span, "constraints", depth));
-  const separatesStructuralAlternatives = stillSeparated ||
-    (products !== undefined && replaysBefore !== budget.scalarDefaultReplays &&
-      separatesEquivalentAlternatives(products, budget, span, depth));
+  const stillSeparated = (crossingProducts || recovering) &&
+    first !== undefined && branches.some((branch) =>
+      !sameAlternative(first, branch, budget, span, "constraints", depth),
+    );
+  const separatesStructuralAlternatives = stillSeparated || comparison?.separated === true;
+  const substitutions = stillSeparated ? undefined : comparison?.substitutions;
   const unresolved =
     needsScalarReplay ||
     (a.unresolvedDefaults === true && a.separatedScalarDefaults !== true) ||
@@ -2005,12 +2072,12 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPatter
   // The most recent disjunction can keep a marked branch alive even when the
   // accumulated conjunction has no default for that branch.
   if (!leftSurvives && !rightSurvives) {
-    return combined;
+    return collapseEquivalentProducts(combined, substitutions, budget);
   }
 
   const defaults = preferences
     .filter(({ left, right }) => (!leftSurvives || left) && (!rightSurvives || right))
     .map(({ result }) => result);
   const lastMarked = preferences.filter(({ right }) => right).map(({ result }) => result);
-  return { ...combined, defaults, lastMarked };
+  return collapseEquivalentProducts({ ...combined, defaults, lastMarked }, substitutions, budget);
 }

@@ -59,6 +59,17 @@ export function combineAlternatives(
   budget: Budget,
   visit?: (value: Choice, surviving: readonly Atom[], span: Span) => void,
 ): Choice {
+  return collectAlternatives(alternatives, hasMarks, sources, budget, visit);
+}
+
+function collectAlternatives(
+  alternatives: Iterable<Alternative>,
+  hasMarks: boolean,
+  sources: readonly Span[],
+  budget: Budget,
+  visit?: (value: Choice, surviving: readonly Atom[], span: Span) => void,
+  replay = false,
+): Choice {
   const branches: Atom[] = [];
   const defaults: Atom[] = [];
   const pendingListDefaults: Atom[] = [];
@@ -68,13 +79,23 @@ export function combineAlternatives(
   let groupedDefaultMarks = false;
   let conjoinedDefaults: Choice["conjoinedDefaults"];
   let unresolved = false;
+  let separated = false;
   let patternDefaults: Choice["patternDefaults"];
   let conjunctCount = 0;
   let markedConjunct = false;
   let importClosure: Choice["importClosure"];
+  const retained: Alternative[] = [];
+  let retainsProducts = false;
   for (const alternative of alternatives) {
-    const { value, marked, span } = alternative;
+    const { value: original, marked, span } = alternative;
     budget.consume(span);
+    const history = original.structuralProductHistory;
+    const value = replay && history !== undefined ? history : original;
+    if (!replay && original.branches.length > 0) {
+      retained.push(alternative);
+      retainsProducts ||= history !== undefined;
+    }
+
     groupedDefaultMarks ||= value.defaults !== undefined || value.groupedDefaultMarks === true;
     if (scalarAlternatives !== undefined) {
       budget.consume(span, value.branches.length);
@@ -100,13 +121,27 @@ export function combineAlternatives(
     }
 
     branches.push(...surviving);
-    const inheritance = marked || !hasMarks ? inheritedDefaults(value, span, budget) : {};
+    let inheritance: ReturnType<typeof inheritedDefaults> = {};
+    if (marked || !hasMarks) {
+      // During replay the equivalent products are distinct again. Their
+      // original marks determine inheritance after a later conjunct.
+      if (!replay || history === undefined) {
+        inheritance = inheritedDefaults(value, span, budget);
+      } else if (value.defaults !== undefined && value.defaults.length > 0) {
+        inheritance = { selected: value.defaults };
+      }
+    }
+
     const inherited = inheritance.selected;
     for (const pending of [...(value.pendingListDefaults ?? []), ...(inheritance.pending ?? [])]) {
       if (surviving.includes(pending) && !pendingListDefaults.includes(pending)) pendingListDefaults.push(pending);
     }
     unresolvedListDefaults ||= surviving.length > 0 && value.unresolvedListDefaults === true;
-    unresolved ||= surviving.length > 0 && value.unresolvedDefaults === true;
+    if (surviving.length > 0 && value.unresolvedDefaults === true) {
+      separated ||= value.separatedScalarDefaults === true;
+      unresolved ||= value.separatedScalarDefaults !== true;
+    }
+
     if (surviving.length > 0 && conjoinedDefaults !== "competing") {
       conjoinedDefaults = value.conjoinedDefaults ?? conjoinedDefaults;
     }
@@ -147,7 +182,8 @@ export function combineAlternatives(
           scalarAlternativePlan: { alternatives: scalarAlternatives, hasMarks },
         }
       : {}),
-    ...(unresolved ? { unresolvedDefaults: true } : {}),
+    ...(unresolved || separated ? { unresolvedDefaults: true } : {}),
+    ...(separated && !unresolved ? { separatedScalarDefaults: true } : {}),
     ...(conjoinedDefaults === undefined ? {} : { conjoinedDefaults }),
     ...(pendingListDefaults.length > 0 ? { pendingListDefaults } : {}),
     ...(unresolvedListDefaults ? { unresolvedListDefaults: true } : {}),
@@ -162,5 +198,10 @@ export function combineAlternatives(
         }
       : {}),
   };
-  return result;
+  if (!retainsProducts) return result;
+
+  return {
+    ...result,
+    structuralProductHistory: collectAlternatives(retained, hasMarks, sources, budget, undefined, true),
+  };
 }
