@@ -4,7 +4,7 @@ import { compileRegex } from "./regex.js";
 import type { RegexExpression } from "./regex.js";
 
 type LiteralMatcher = { readonly kind: "literal"; readonly text: string };
-type RegexMatcher = { readonly kind: "regex"; readonly expression: RegexExpression };
+type RegexMatcher = { readonly kind: "regex"; readonly text: string; readonly expression: RegexExpression };
 type CompoundMatcher = {
   readonly kind: "compound";
   readonly source: string;
@@ -145,6 +145,7 @@ export function compileLabelPattern(label: LabelPattern, charge: (span: Span, un
           ? { kind: "literal", text: pattern.text }
           : {
               kind: "regex",
+              text: pattern.text,
               expression: compileRegex(pattern.text, pattern.span, (units) => {
                 charge(pattern.span, units);
               }).expression,

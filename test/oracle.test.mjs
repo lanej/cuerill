@@ -4197,6 +4197,83 @@ test('marshaling keeps canonical export independent and rejects unproven spellin
   assert.throws(() => load(oversized), (error) => error.diagnostic.code === 'limit');
 });
 
+test('encoding/json.Validate shares final CUE validation for typed JSON and authored schemas', () => {
+  const cases = [
+    ['{}', '{x:int}'],
+    ['{}', '{x!:int}'],
+    ['{}', '{x:1|2}'],
+    ['{}', '{x!:*1|int}'],
+    ['{}', '{n:{x!:int}}'],
+    ['{}', '{n?:{x!:int}}'],
+    ['{}', '{n:[int, {x!:int}]}'],
+    ['{}', '{n:[int, ...{x!:int}]}'],
+    ['{}', '{x!:int}|{y!:int}'],
+    ['{}', '*{x!:int}|{y:int}'],
+    ['{}', '{x!:int}|{x!:int}'],
+    ['{}', '{x!:int}|{x!:string}'],
+    ['{}', '{x!:int,[=~"^z"]:int}|{x!:int,[=~"^z"]:int}'],
+    ['{}', 'close({x!:int,[=~"^z"]:int})|close({x!:int,[=~"^z"]:int})'],
+    ['{}', '{x!:int,#T:int}|{x!:int,#T:string}'],
+    ['{}', '{n:[{x!:int}]|[{x!:int}]}'],
+    ['{}', '{n:[{x!:int}]|[{y!:int}]}'],
+    ['{}', '{a:1&2}|{b!:int}'],
+    ['{}', '{#T:{n!:int}}'],
+    ['{}', '{#T:{n:1&2}}'],
+    ['{}', '{x?:_|_}'],
+    ['{"tag":"a"}', '{tag:"a",x!:int}|{tag:"b",x!:int}'],
+    ['{"x":2}', 'close({x?:int})'],
+    ['{"x":2}', 'close({})'],
+    ['[1]', '[int,...int]'],
+    ['[]', '[int,...int]'],
+    ['1.0', 'int'],
+    ['1.0', 'float'],
+    ['1', 'float'],
+    ['{"n":1,"n":1}', '_'],
+    ['{"n":1,"n":2}', '_'],
+    ['{"n":1,}', '_'],
+    ['{}', '{a:int,b:a}'],
+    ['{"a":1}', '{a:int,b:a}'],
+    ['{}', '{a!:int,b:a}'],
+    ['{"n":3,"x":2}', '{n:int,x:>n}'],
+    ['{"n":3,"x":4}', '{n:int,x:>n}'],
+    ['{"x":"bad"}', '{n:int,x:>n}'],
+    ['{"x":1,"m":2}', '{n:int,m:int,x:>n & >m}'],
+    ['{"x":1}', '{n:number|string,x:>n}'],
+    ['{}', '{n:list.MinItems(2) & [...int]}'],
+    ['{}', '{n:list.Contains(2) & [1,...int]}'],
+    ['[1,1]', 'list.UniqueItems|[1,1]'],
+    ['[1]', 'list.Contains(2)|list.Contains(3)'],
+    ['{"id":"a","next":{"id":"b"}}', '#Node'],
+    ['{"id":"a","next":{}}', '#Node'],
+  ];
+
+  for (const [data, schema] of cases) {
+    const imports = schema.includes('list.') ? 'import ("encoding/json"\n"list")' : 'import "encoding/json"';
+    const definition = schema === '#Node' ? '\n#Node: {id!:string, next?:#Node}' : '';
+    const call = 'json.Validate(' + JSON.stringify(data) + ', ' + schema + ')';
+    const source = imports + definition + '\nx: ' + call;
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    const result = load(source).evaluate('x');
+    assert.equal(result.ok, oracle.status === 0, source + '\n' + oracle.stderr);
+    if (result.ok) assert.equal(result.value, true, source);
+
+    const fallback = load(imports + definition + '\nx: *(' + call + ') | false').evaluate('x');
+    assert.equal(fallback.value, oracle.status === 0, source);
+  }
+});
+
+test('encoding/json.Validate reports unsupported and bounded cases explicitly', () => {
+  const importJson = 'import "encoding/json"\nx: ';
+  assert.throws(() => load(importJson + 'json.Validate({x!:int})'),
+    (error) => error.diagnostic.code === 'unsupported');
+  const wide = JSON.stringify(Array.from({ length: 35_000 }, () => 0));
+  assert.throws(() => load(importJson + 'json.Validate(' + JSON.stringify(wide) + ', [...int])'),
+    (error) => error.diagnostic.code === 'limit' && error.diagnostic.sources[0].line >= 1);
+  const exact = importJson + 'json.Validate("9007199254740993", number)';
+  assert.equal(reference(exact, ['export', '-e', 'x', '-']).status, 0);
+  assert.throws(() => load(exact), (error) => error.diagnostic.code === 'unsupported');
+});
+
 test('encoding/json.Valid is a bounded reusable validator', () => {
   const schema = 'import "encoding/json"\n#Request: {body!: json.Valid, copy?: json.Valid()}\n#Batch: [...#Request]';
   const program = load(schema);
@@ -5310,7 +5387,7 @@ import "list"
   }
 });
 
-test('list.MatchN bounds work and identifies unresolved structural matchers', () => {
+test('list.MatchN bounds work and finalizes resolved structural matchers', () => {
   const source = 'import "list"\n#Count: list.MatchN(int, {value:int})';
   const program = load(source);
   const validator = program.compile('#Count');
@@ -5318,10 +5395,28 @@ test('list.MatchN bounds work and identifies unresolved structural matchers', ()
   assert.equal(validator.check(input), false);
   assert.equal(validator.validate(input).error.code, 'limit');
   assert.equal(program.complete('#Count', input).error.code, 'limit');
-  const expression = 'import "list"\nx: list.MatchN([{}],1, {a!:int} | {b!:int})';
-  const oracle = reference(expression, ['export', '-e', 'x', '-']);
-  assert.equal(oracle.status, 0, oracle.stderr);
-  assert.throws(() => load(expression), (error) => error.diagnostic.code === 'unsupported');
+  for (const expression of [
+    'list.MatchN([{}], 1, {a!:int} | {b!:int})',
+    'list.MatchN([{}], 0, {a!:int} | {a!:int})',
+    'list.MatchN([{tag:"x"}], 0, {tag:"x", a!:int} | {tag:"y", b!:int})',
+  ]) {
+    const source = 'import "list"\nx: ' + expression;
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    assert.equal(oracle.status, 0, oracle.stderr);
+    assert.equal(load(source).evaluate('x').value, JSON.parse(oracle.stdout), source);
+  }
+
+  const tagged = 'import "list"\n#Count: list.MatchN(1, {tag:"x", a!:int} | {tag:"y", b!:int})';
+  const schema = load(tagged);
+  const compiled = schema.compile('#Count');
+  for (const input of [[{}], [{tag:'x'}], [{tag:'x',a:1}], [{tag:'y',a:1}], [{tag:'z'}], []]) {
+    const source = tagged + '\nx: #Count & ' + JSON.stringify(input);
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    const expected = oracle.status === 0;
+    assert.equal(compiled.check(input), expected, source + '\n' + oracle.stderr);
+    assert.equal(compiled.validate(input).ok, expected, source);
+    assert.equal(schema.complete('#Count', input).ok, expected, source);
+  }
 });
 
 test('bounded RE2 agrees on grouping, alternation, repetition and Unicode runes', () => {
