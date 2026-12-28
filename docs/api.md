@@ -70,6 +70,12 @@ The validators preserve the original string. The timestamp forms follow CUE v0.1
 
 Use `time.Time(value)` or `time.Format(value, layout)` for a concrete call. A valid argument yields `true`. An invalid one produces a conflict. TypeScript lists unresolved date and timestamp checks in `runtimeOnly`. JSON Schema export reports `unsupported` for these checks and can export a concrete validated string as a literal. Other layouts and time operations remain outside this subset.
 
+## Duration strings
+
+Use `time.Duration` or `time.Duration()` to validate a duration while preserving its original string. For example, `timeout: *"2s" | time.Duration` defaults to `"2s"` and accepts strings such as `"1.5s"` and `"2h45m"`. The syntax follows CUE v0.17 and accepts the units `ns`, `us` or `µs`, `ms`, `s`, `m`, and `h`.
+
+`time.Duration("1.5s")` returns `true`, `time.ParseDuration("1.5s")` returns the integer `1500000000` in nanoseconds, and `time.FormatDuration(1500000000)` returns `"1.5s"`. Parse and format calls require concrete arguments. Use `exportJson()` for a nanosecond count outside the safe JavaScript integer range. Generated TypeScript uses `string` and reports duration validation in `runtimeOnly`. JSON Schema projects a fixed validated string as a literal.
+
 ## List functions
 
 Import `"list"` to transform a list or check its present elements. The list-producing calls return fixed-length lists, even with an open list literal as input. `Slice` uses a half-open range, and a negative `FlattenN` depth flattens all nested lists. `SortStrings` and `IsSortedStrings` use UTF-8 ordering.
