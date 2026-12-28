@@ -6831,11 +6831,7 @@ test('fixed bounds inside CUE alternatives project precisely to JSON Schema', as
     assert.equal(model.compile('#Window').check(input), oracle.status === 0, source);
   }
 
-  for (const rule of ['{source: number, target: source}', '{source: [...int], target: len(source)}']) {
-    const legacy = load('#Window: ' + rule + ' | {other: true}');
-    assert.throws(() => legacy.compile('#Window'), (error) =>
-      error instanceof CueError && error.diagnostic.code === 'unsupported');
-  }
+
 });
 
 
@@ -7382,7 +7378,7 @@ test('deferred field arithmetic agrees with CUE after authored and data unificat
   }
 });
 
-test('deferred arithmetic reports cycles, unrepresentable results and unsupported alternative evaluation', () => {
+test('deferred arithmetic reports cycles and unrepresentable results', () => {
   const cyclic = '#D: {a: b + 1, b: a - 1}';
   const oracle = reference(cyclic + '\nout: #D & {}', ['export', '-e', 'out', '-']);
   assert.match(oracle.stderr, /cycle/);
@@ -7393,9 +7389,6 @@ test('deferred arithmetic reports cycles, unrepresentable results and unsupporte
   assert.equal(supportedByCue.status, 0, supportedByCue.stderr);
   assert.equal(load(quotient).complete('#D', {n: 1}).error.code, 'unsupported');
   assert.equal(load(quotient).compile('#D').validate({n: 1, value: 1 / 3}).error.code, 'unsupported');
-
-  const alternative = '#D: { n!: int, value: n * 2 } | { ok!: bool }';
-  assert.throws(() => load(alternative).compile('#D'), error => error.diagnostic?.code === 'unsupported');
 });
 
 test('compiled computations and references dispatch within tagged CUE alternatives', () => {
@@ -7484,15 +7477,123 @@ test('compiled computations and references dispatch within tagged CUE alternativ
   assert.throws(() => program.jsonSchema('#Queue'), (error) => error.diagnostic?.code === 'unsupported');
 });
 
-test('untagged or overlapping ancestor alternatives still reject live computations explicitly', () => {
-  for (const schema of [
-    '#D: {kind?: "a", n!: int, total: n * 2} | {kind?: "b", n!: int}',
-    '#D: {kind: "same", n!: int, total: n * 2} | {kind: "same", text!: string}',
-    '#D: {job: ({kind:"a", n!:int, total:n*2} | {kind:"b"})} | {other!:bool}',
-    '#D: {kind:"a", job: ({n!:int, total:n*2} | {text!:string})} | {kind:"b"}',
-  ]) {
-    assert.throws(() => load(schema).compile('#D'), (error) => error.diagnostic?.code === 'unsupported', schema);
+test('untagged structural alternatives resolve deferred rules against each arm', () => {
+  const cases = [
+    ['{kind:"same", n!:int, total:n*2} | {kind:"same", text!:string}', [
+      [{kind:'same', n:3, total:6}, true], [{kind:'same', n:3, total:7}, false],
+      [{kind:'same', text:'message'}, true], [{kind:'same', n:3}, false],
+    ]],
+    ['{n!:int, total:n*2} | {n!:int, total:n+10}', [
+      [{n:4, total:8}, true], [{n:4, total:14}, true], [{n:4, total:9}, false], [{n:4}, false],
+    ]],
+    ['{job:({kind:"a", n!:int, total:n*2}|{kind:"b"})}|{other!:bool}', [
+      [{job:{kind:'a', n:3, total:6}}, true], [{job:{kind:'a', n:3, total:7}}, false],
+      [{job:{kind:'b'}}, true], [{other:true}, true], [{other:true, job:{kind:'b'}}, false],
+    ]],
+    ['{kind:"a", job:({n!:int, total:n*2}|{text!:string})}|{kind:"b"}', [
+      [{kind:'a',job:{n:3,total:6}}, true], [{kind:'a',job:{n:3,total:7}}, false],
+      [{kind:'a',job:{text:'x'}}, true], [{kind:'b'}, true],
+    ]],
+    ['{source!:number, target:source}|{other:true}', [
+      [{source:3,target:3}, true], [{source:3,target:4}, false],
+      [{source:3}, false], [{other:true}, true],
+    ]],
+    ['{source!:[...int], target:len(source)}|{other:true}', [
+      [{source:[1,2],target:2}, true], [{source:[1,2],target:3}, false], [{other:true}, true],
+    ]],
+    ['{source!:[...int], target:source}|{source!:{n!:int}, target:source}', [
+      [{source:[1,2],target:[1,2]}, true], [{source:[1,2],target:[2,1]}, false],
+      [{source:{n:3},target:{n:3}}, true], [{source:{n:3},target:{n:2}}, false],
+    ]],
+    ['{text!:string, length:len(text), acceptable:len(text)>1, id:"a\\(text)"}|' +
+      '{text!:string, length:len(text), acceptable:len(text)<2, id:"b\\(text)"}', [
+      [{text:'é',length:2,acceptable:true,id:'aé'}, true], [{text:'é',length:2,acceptable:false,id:'bé'}, true],
+      [{text:'é',length:2,acceptable:true,id:'bé'}, false], [{text:'é',length:1,acceptable:true,id:'aé'}, false],
+    ]],
+    ['{values!:[...({n!:int, r:n+1}|{n!:int, r:n+10})]}', [
+      [{values:[{n:2,r:3},{n:3,r:13}]}, true], [{values:[{n:2,r:3},{n:3,r:12}]}, false],
+    ]],
+    ['{n!:int, result: >=(n+1)}|{n!:int, result: <=(n-1)}', [
+      [{n:2,result:3}, true], [{n:2,result:1}, true], [{n:2,result:2}, false],
+    ]],
+  ];
+  for (const [shape, casesForShape] of cases) {
+    const schema = '#D: ' + shape;
+    const model = load(schema);
+    const validator = model.compile('#D');
+    for (const [input, valid] of casesForShape) {
+      const source = schema + '\nx: #D & ' + JSON.stringify(input);
+      const official = reference(source, ['export', '-e', 'x', '-']);
+      const completed = model.complete('#D', input);
+      assert.equal(completed.ok, official.status === 0, source + '\n' + official.stderr);
+      if (completed.ok) assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), JSON.parse(official.stdout), source);
+      if (valid) assert.deepEqual(JSON.parse(official.stdout), input, source);
+      assert.equal(validator.check(input), valid, source);
+      assert.equal(validator.validate(input).ok, valid, source);
+    }
+    assert.ok(model.types('#D').runtimeOnly.length > 0, schema);
+    assert.throws(() => model.jsonSchema('#D'), error => error.diagnostic?.code === 'unsupported', schema);
   }
+});
+
+test('untagged completion applies defaults after branch-local computations', () => {
+  const cases = [
+    ['*{n:*2|int,result:n+1}|{n:*5|int,result:n+2}', [{}, {n:4}, {n:4,result:6}, {n:4,result:8}]],
+    ['*{n?:int,result:n+1}|{result:4}', [{}, {n:2}, {result:3}, {result:4}]],
+    ['*{n?:int,result:{value:n+1}}|{result:{value:4}}', [{}, {n:2}, {result:{value:4}}]],
+    ['{n:int,result:n+1}|{n:int,result:n+2}', [{n:3}, {n:3,result:4}, {n:3,result:5}]],
+  ];
+  for (const [shape, inputs] of cases) {
+    const schema = '#D: ' + shape;
+    const model = load(schema);
+    for (const input of inputs) {
+      const source = schema + '\nx: #D & ' + JSON.stringify(input);
+      const official = reference(source, ['export', '-e', 'x', '-']);
+      const completed = model.complete('#D', input);
+      const authored = load(source).evaluate('x');
+      assert.equal(completed.ok, official.status === 0, source + '\n' + official.stderr);
+      assert.equal(authored.ok, completed.ok, source);
+      if (completed.ok) {
+        const expected = JSON.parse(official.stdout);
+        assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected, source);
+        assert.deepEqual(JSON.parse(load(source).exportJson('x')), expected, source);
+      }
+    }
+  }
+});
+
+test('overlapping alternatives reject compilation when a peer can omit fields filled by another arm', () => {
+  for (const [shape, data] of [
+    ['{kind?:"a", n!:int, total:n*2}|{kind?:"b", n!:int}', {n:1}],
+    ['{n:int, total:n+1, extra:1}|{n:int, total:int}', {n:2,total:3}],
+    ['{n:int, total:n+1, extra?:{field:1}}|{n:int, total:int, extra?:{...}}', {n:2,total:3,extra:{}}],
+    ['{n:int, payload:{total:n+1, extra:1}}|{n:int, payload:{total:int}}', {n:2,payload:{total:3}}],
+  ]) {
+    const schema = '#D: ' + shape;
+    const source = schema + '\nx: #D & ' + JSON.stringify(data);
+    const official = reference(source, ['export', '-e', 'x', '-']);
+    assert.notEqual(official.status, 0, source);
+    assert.match(official.stderr, /incomplete value/, source);
+    const model = load(schema);
+    assert.equal(model.complete('#D', data).ok, false, source);
+    assert.throws(() => model.compile('#D'), error =>
+      error.diagnostic?.code === 'unsupported' && /can fill different fields/.test(error.message), source);
+  }
+});
+
+test('JSON final validation fails closed when live untagged alternatives remain unresolved', () => {
+  const schema = 'import "encoding/json"\n#D: {n!:int, total:n+1}|{n!:int, total:n+3}\n#Wrap: {doc!:json.Validate(#D)}';
+  const input = {doc: JSON.stringify({n:2,total:3})};
+  const source = schema + '\nx: #Wrap & ' + JSON.stringify(input);
+  const referenceResult = reference(source, ['export', '-e', 'x', '-']);
+  assert.notEqual(referenceResult.status, 0);
+  assert.match(referenceResult.stderr, /empty disjunction/);
+
+  const model = load(schema);
+  const validator = model.compile('#Wrap');
+  assert.equal(model.complete('#Wrap', input).error.code, 'unsupported');
+  assert.equal(validator.check(input), false);
+  assert.equal(validator.validate(input).error.code, 'unsupported');
 });
 
 test('tagged alternatives preserve list equality and struct copy contracts', () => {
@@ -7586,10 +7687,17 @@ test('boolean conditionals and finite tagged length sources support live validat
   }
 });
 
-test('overlapping tag sets and lost JavaScript number spelling cannot prove dispatch', () => {
-  for (const [first, second] of [['1|2', '2|3'], ['1.0', '1'], ['-0', '0'], ['"a"|string', '"b"']]) {
+test('overlapping tag sets preserve branch checks without requiring scalar dispatch', () => {
+  for (const [first, second, tag] of [['1|2', '2|3', 2], ['1.0', '1', 1], ['-0', '0', 0], ['"a"|string', '"b"', 'b']]) {
     const schema = '#D:{tag:' + first + ',n!:int,result:n*2}|{tag:' + second + ',m!:int,result:m+1}';
-    assert.throws(() => load(schema).compile('#D'), (error) => error.diagnostic?.code === 'unsupported', schema);
+    const validator = load(schema).compile('#D');
+    for (const input of [{tag,n:3,result:6}, {tag,m:3,result:4}, {tag,n:3,result:4}, {tag,m:3,result:6}]) {
+      const source = schema + '\nout: #D & ' + JSON.stringify(input);
+      const official = reference(source, ['export', '-e', 'out', '-']);
+      const valid = official.status === 0;
+      assert.equal(validator.check(input), valid, source + '\n' + official.stderr);
+      assert.equal(validator.validate(input).ok, valid, source);
+    }
   }
 
   const schema = '#D:{tag:1.0,decimal!:int}|{tag:1,integer!:int}';
@@ -7705,7 +7813,7 @@ test('tagged alternatives distinguish incomplete operands from incomplete result
   const untagged = 'x: *{kind: "same", n: *2 | int, out: n+1} | {kind: "same", n: *5 | int, out: n+2}';
   const oracle = reference(untagged, ['export', '-e', 'x', '-']);
   assert.equal(oracle.status, 0, oracle.stderr);
-  assert.equal(load(untagged).evaluate('x').error.code, 'unsupported');
+  assert.deepEqual(JSON.parse(load(untagged).exportJson('x')), JSON.parse(oracle.stdout));
 });
 
 test('tagged deferred selects preserve optional source presence and reject ambiguous receivers', () => {

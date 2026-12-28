@@ -187,6 +187,7 @@ interface Source {
 interface UntaggedAlternatives {
   readonly path: Path;
   readonly branches: readonly Atom[];
+  current: Atom;
 }
 
 class DeferredFields {
@@ -235,10 +236,13 @@ class DeferredFields {
 
   private alternatives(value: Choice, path: Path, parent: StructFrame | undefined, depth: number): Choice {
     const span = present(value.sources[0]);
-    const untagged = discriminator(value.branches, () => {
+    const tagged = discriminator(value.branches, () => {
       this.budget.consume(span);
-    }) === undefined;
-    if (untagged) this.untagged.push({ path, branches: value.branches });
+    });
+    const untagged: UntaggedAlternatives | undefined = tagged === undefined
+      ? { path, branches: value.branches, current: present(value.branches[0]) }
+      : undefined;
+    if (untagged !== undefined) this.untagged.push(untagged);
 
     this.alternativeDepth++;
     const replacements = new Map<Atom, Atom>();
@@ -247,6 +251,8 @@ class DeferredFields {
     let changed = false;
     try {
       for (const atom of value.branches) {
+        if (untagged !== undefined) untagged.current = atom;
+
         let branch: Atom;
         try {
           branch = this.atom(atom, path, parent, depth);
@@ -261,7 +267,7 @@ class DeferredFields {
           // missing operands can instead remain visible in the selected struct.
           if (
             !this.requireConcrete &&
-            this.untagged.length === 0 &&
+            (!this.finalValidation || this.untagged.length === 0) &&
             error instanceof CueError &&
             !(error instanceof IncompleteBound) &&
             error.diagnostic.code === "incomplete" &&
@@ -301,7 +307,7 @@ class DeferredFields {
       }
     } finally {
       this.alternativeDepth--;
-      if (untagged) this.untagged.pop();
+      if (untagged !== undefined) this.untagged.pop();
     }
 
     if (!changed) return value;
@@ -426,7 +432,8 @@ class DeferredFields {
         this.alternativeDepth > 0 &&
         field.presence === "required" &&
         field.references?.some((reference) =>
-          isBoundReference(reference) || (this.untagged.length === 0 && isComputationReference(reference)),
+          isBoundReference(reference) ||
+          ((!this.finalValidation || this.untagged.length === 0) && isComputationReference(reference)),
         ) === true;
       if (
         this.requireConcrete ||
@@ -534,29 +541,17 @@ class DeferredFields {
     const computations = references.some(isComputationReference);
     const path = [...frame.path, name];
     const sources = field.value.sources;
-    const unresolvedAlternative = this.untagged.length > 0;
-    if (computations && unresolvedAlternative) {
-      return reject(
-        "unsupported",
-        "Deferred computations inside unresolved CUE alternatives are unsupported",
-        path,
-        sources,
-      );
-    }
-
-    if (!bounds && !computations && unresolvedAlternative) {
-      return reject(
-        "unsupported",
-        "Deferred aliases and lengths inside unresolved CUE structural alternatives are unsupported",
-        path,
-        sources,
-      );
+    const liveValue = computations || !bounds;
+    if (liveValue && this.finalValidation && this.untagged.length > 0) {
+      return reject("unsupported", "CUE JSON final validation needs a resolved deferred alternative", path, sources);
     }
 
     const cached = frame.fields.get(name);
     if (cached) return cached;
 
     if (references.some((item) => item.operation === undefined && item.scalarCycle === true)) {
+      if (this.requireConcrete) this.checkAlternativeCoverage(path, reference.span, false);
+
       this.scalarAliasCycle(frame, name, path, reference.span);
       return present(frame.fields.get(name));
     }
@@ -581,6 +576,11 @@ class DeferredFields {
         result = this.bounds(frame, field, references, path);
       } else {
         result = this.alias(frame, field, reference, path);
+      }
+
+      if (this.requireConcrete && this.untagged.length > 0 && liveValue) {
+        const composite = result.value.branches.some((atom) => atom.kind !== "scalar");
+        this.checkAlternativeCoverage(path, reference.span, composite);
       }
 
       frame.fields.set(name, result);
@@ -1146,6 +1146,119 @@ class DeferredFields {
       value,
       ...(live.length > 0 && value.branches.length > 0 ? { references: live } : {}),
     };
+  }
+
+  private checkAlternativeCoverage(destination: Path, span: Span, composite: boolean): void {
+    for (const alternative of this.untagged) {
+      for (const peer of alternative.branches) {
+        this.budget.consume(span);
+        if (
+          peer === alternative.current ||
+          this.excludedByRequiredField(alternative.current, peer, span) ||
+          (!composite && this.coversRegularFields(alternative.current, peer, span, 0))
+        ) {
+          continue;
+        }
+
+        // An input accepted by the peer can leave this arm free to add fields.
+        // In CUE the resulting alternatives may remain distinct after export.
+        reject(
+          "unsupported",
+          "Overlapping CUE alternatives can fill different fields",
+          destination,
+          [span],
+        );
+      }
+    }
+  }
+
+  private excludedByRequiredField(current: Atom, peer: Atom, span: Span): boolean {
+    if (this.disjointContainers(current, peer)) return true;
+
+    if (current.kind !== "struct" || peer.kind !== "struct" || current.conditionalGuard !== undefined) return false;
+
+    for (const [name, field] of peer.fields) {
+      this.budget.consume(span);
+      if (field.presence === "optional") continue;
+
+      if (!permitsLabel(current, name, this.budget)) return true;
+
+      const source = current.fields.get(name);
+      if (
+        source !== undefined &&
+        source.value.branches.every((left) =>
+          field.value.branches.every((right) => {
+            this.budget.consume(span);
+
+            return this.disjointContainers(left, right);
+          }),
+        )
+      ) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  private disjointContainers(left: Atom, right: Atom): boolean {
+    return (left.kind === "list" && right.kind === "struct") || (left.kind === "struct" && right.kind === "list");
+  }
+
+  private coversRegularFields(current: Atom, peer: Atom, span: Span, depth: number): boolean {
+    this.budget.consume(span);
+    if (depth > limits.depth) fail("limit", "CUE alternative field proof exceeded the nesting limit", span);
+
+    if (current === peer || current.kind === "scalar") return true;
+
+    const covered = (source: Choice, target: Choice | undefined) =>
+      source.branches.every((shape) => {
+        this.budget.consume(span);
+
+        return target === undefined
+          ? shape.kind === "scalar"
+          : target.branches.every((branch) => this.coversRegularFields(shape, branch, span, depth + 1));
+      });
+
+    if (current.kind === "list" && peer.kind === "list") {
+      if (listLengthRange(current)[0] > listLengthRange(peer)[0]) return false;
+
+      for (const [index, item] of current.prefix.entries()) {
+        const other = peer.prefix[index] ?? peer.rest;
+        if (other !== undefined && !covered(item, other)) return false;
+      }
+
+      const tail = current.rest;
+      if (tail === undefined) return true;
+
+      for (let index = current.prefix.length; index < peer.prefix.length; index++) {
+        if (!covered(tail, peer.prefix[index])) return false;
+      }
+
+      return peer.rest === undefined || covered(tail, peer.rest);
+    }
+
+    if (current.kind !== "struct" || peer.kind !== "struct" || current.conditionalGuard !== undefined) return false;
+
+    const scalarPattern = (value: Choice) => covered(value, undefined);
+    if (
+      (current.pattern !== undefined && !scalarPattern(current.pattern)) ||
+      current.labelRules?.some(({ value }) => !scalarPattern(value)) === true
+    ) {
+      return false;
+    }
+
+    for (const [name, field] of current.fields) {
+      this.budget.consume(span);
+      const other = peer.fields.get(name);
+      if (field.presence === "regular" && (other === undefined || other.presence === "optional")) return false;
+
+      if (other !== undefined || permitsLabel(peer, name, this.budget)) {
+        if (!covered(field.value, other?.value)) return false;
+      }
+    }
+
+    return true;
   }
 
   private checkAlternativeSource(reference: BoundReference, destination: Path, source: Source): void {
