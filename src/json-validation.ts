@@ -1,4 +1,4 @@
-import { CueError, fail } from "./ast.js";
+import { CueError, fail, limits, present } from "./ast.js";
 import type { Span } from "./ast.js";
 import { inspectFinalDeferred, resolveFinalDeferred } from "./deferred.js";
 import { finalValidationBudget, isFinalValidationBudget, validFinal } from "./final-validation.js";
@@ -16,6 +16,61 @@ export interface JsonSchemaTest {
   readonly needsBranchCheck?: true;
 }
 
+function checkFinalStringValidatorGroups(
+  schema: Choice,
+  budget: Budget,
+  seen = new WeakSet<Choice>(),
+  depth = 0,
+): void {
+  const span = present(schema.sources[0]);
+  budget.consume(span);
+  if (depth > limits.depth) fail("limit", "CUE JSON schema inspection depth limit exceeded", span);
+
+  if (seen.has(schema)) return;
+
+  seen.add(schema);
+  const check = (child: Choice) => {
+    checkFinalStringValidatorGroups(child, budget, seen, depth + 1);
+  };
+  for (const atom of schema.branches) {
+    budget.consume(span);
+    if (atom.kind === "recursive" && atom.definition.body !== undefined) check(atom.definition.body);
+
+    if (atom.kind === "list") {
+      for (const item of atom.prefix) check(item);
+
+      if (atom.rest !== undefined) check(atom.rest);
+    }
+
+    if (atom.kind !== "struct") continue;
+
+    for (const field of atom.fields.values()) {
+      if (field.references !== undefined && field.references.length > 1) {
+        budget.consume(span, field.references.length);
+        const validators = field.references.filter(
+          (reference) => reference.operation === "stringCall" && reference.plan.validator !== undefined,
+        );
+        if (
+          validators.length > 1 &&
+          field.value.branches.some((branch) => branch.kind === "scalar" && branch.regex !== undefined)
+        ) {
+          fail(
+            "unsupported",
+            "CUE JSON validation needs branch-local checks for grouped string validators and a fixed regex",
+            present(field.value.sources[0]),
+          );
+        }
+      }
+
+      check(field.value);
+    }
+
+    if (atom.pattern !== undefined) check(atom.pattern);
+
+    for (const rule of atom.labelRules ?? []) check(rule.value);
+  }
+}
+
 /** A bare schema reference is evaluated independently before JSON unification. */
 export function checkJsonSchemaBeforeData(
   schema: Choice,
@@ -23,6 +78,7 @@ export function checkJsonSchemaBeforeData(
   budget: Budget,
   named: boolean,
 ): "conflict" | "unsupported" | undefined {
+  checkFinalStringValidatorGroups(schema, budget);
   if (!named && schema.branches.length < 2) return undefined;
 
   const validation = finalValidationBudget(budget, span);

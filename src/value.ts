@@ -1008,6 +1008,52 @@ export function missingHiddenRequirement(atom: Struct, budget: Budget): [string,
   return undefined;
 }
 
+function hasLiveStringValidator(field: FieldValue | undefined): boolean {
+  return field?.references?.some((reference) =>
+    reference.operation === "stringCall" && reference.plan.validator !== undefined && reference.plan.fixed === undefined,
+  ) === true;
+}
+
+function preserveFixedStringValidators(field: FieldValue | undefined, budget: Budget): FieldValue | undefined {
+  if (field === undefined) return undefined;
+
+  const { value } = field;
+  const span = present(value.sources[0]);
+  const fixed = value.branches.some((branch) => {
+    const tests = branch.kind === "scalar" ? branch.stringTests : undefined;
+    budget.consume(span, 1 + (tests?.length ?? 0));
+
+    return tests?.some((test) => "count" in test || "text" in test) === true;
+  });
+  if (!fixed) return field;
+
+  const first = present(value.branches[0]);
+  if (value.branches.length !== 1 || first.kind !== "scalar" || first.stringTests === undefined) {
+    fail("unsupported", "A fixed string validator in a disjunction needs branch-local evaluation", span);
+  }
+
+  const { stringTests, ...original } = first;
+  budget.consume(span, 2 * stringTests.length);
+  const tests = stringTests.filter((test) => "count" in test || "text" in test);
+  const remaining = stringTests.filter((test) => !("count" in test) && !("text" in test));
+  const shape = remaining.length === 0 ? original : { ...original, stringTests: remaining };
+  const reference: StringCallReference = {
+    operation: "stringCall",
+    span,
+    plan: {
+      validator: present(tests[0]).kind,
+      fixed: choice({ kind: "scalar", type: "string", stringTests: tests, sources: first.sources }),
+      arguments: [],
+    },
+  };
+
+  return {
+    ...field,
+    value: replaceBranches(value, [shape], new Map([[first, shape]]), budget),
+    references: [...(field.references ?? []), reference],
+  };
+}
+
 function structMeet(
   a: Struct,
   b: Struct,
@@ -1027,8 +1073,14 @@ function structMeet(
     b.labelRules !== undefined ||
     (hasClosedLabels && (a.pattern !== undefined || b.pattern !== undefined));
   for (const key of new Set([...a.fields.keys(), ...b.fields.keys()])) {
-    const left = a.fields.get(key);
-    const right = b.fields.get(key);
+    const authoredLeft = a.fields.get(key);
+    const authoredRight = b.fields.get(key);
+    const left = hasLiveStringValidator(authoredRight)
+      ? preserveFixedStringValidators(authoredLeft, budget)
+      : authoredLeft;
+    const right = hasLiveStringValidator(authoredLeft)
+      ? preserveFixedStringValidators(authoredRight, budget)
+      : authoredRight;
     const field = left ?? right;
     if (!field) {
       continue;

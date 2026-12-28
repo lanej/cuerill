@@ -97,6 +97,7 @@ import type {
   NestedDefinitions,
   AliasReference,
   FieldReference,
+  StringCallReference,
   LengthReference,
   IndexedStep,
   OperandReference,
@@ -1232,6 +1233,15 @@ class Analyzer {
         value = this.meet(value, this.fieldConstraint(declaration, scope, declarations, references));
       }
 
+      if (
+        references.every((reference): reference is StringCallReference =>
+          reference.operation === "stringCall" && reference.plan.fixed !== undefined)
+      ) {
+        for (const { plan } of references) value = this.meet(value, present(plan.fixed));
+
+        references.length = 0;
+      }
+
       const authored = { presence, value, ...(references.length > 0 ? { references } : {}) };
 
       return embedded
@@ -1417,7 +1427,7 @@ class Analyzer {
       this.fieldArithmetic(value, scope, references) ??
       this.fieldPredicate(value, scope, references) ??
       this.fieldInterpolation(value, scope, references) ??
-      this.fieldStringCall(value, scope, references) ??
+      this.fieldStringCall(value, scope, owner, references) ??
       this.fieldLength(value, scope, references) ??
       this.fieldAlias(value, scope, references, allowPackageReceiver);
 
@@ -1615,15 +1625,21 @@ class Analyzer {
     return member === undefined ? undefined : scalarStringCall(member.name);
   }
 
-  private fieldStringCall(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
+  private fieldStringCall(expr: Expr, scope: Scope, owner: Binding, references: FieldReference[]): Choice | undefined {
     if (expr.kind !== "call" || scope.parent === undefined) return undefined;
 
     const call = this.stringFunction(expr, scope);
-    if (call === undefined || expr.arguments.length !== call.parameters.length) return undefined;
+    if (call === undefined) return undefined;
 
+    const validator = expr.arguments.length === 1 ? call.test : undefined;
+    if (validator === undefined && expr.arguments.length !== call.parameters.length) return undefined;
+
+    const offset = validator === undefined ? 0 : 1;
     const reads = expr.arguments.map((argument) => this.deferredOperand(argument, scope));
-    if (reads.every((read) => read === undefined)) return undefined;
+    const live = reads.some((read) => read !== undefined);
+    if (!live && validator === undefined) return undefined;
 
+    let fixedArgument: Atom | undefined;
     const args = expr.arguments.map((argument, index) => {
       const read = reads[index];
       if (read !== undefined) {
@@ -1636,13 +1652,45 @@ class Analyzer {
       if (value.branches.length === 0) return undefined;
 
       const atom = builtinOperand(value, this.budget, argument.span);
+      if (!live) fixedArgument = atom;
 
-      return atom === undefined ? unresolvedStringArgument : classifyStringArgument(present(call.parameters[index]), atom);
+      return atom === undefined ? unresolvedStringArgument : classifyStringArgument(present(call.parameters[index + offset]), atom);
     });
-    this.deferred = true;
-    references.push({ operation: "stringCall", plan: { call, arguments: args }, span: expr.span });
+    let fixed: Choice | undefined;
+    if (!live && typeof args[0] !== "symbol") {
+      fixed = callStrings(call.name, [fixedArgument], expr.span, this.budget);
+      if (fixed.branches.length === 0 || !this.hasLocalFieldOperand(owner, scope)) return fixed;
+    }
+
+    if (fixed === undefined) this.deferred = true;
+
+    references.push({
+      operation: "stringCall",
+      plan: fixed === undefined
+        ? { call, arguments: args, ...(validator === undefined ? {} : { validator }) }
+        : { validator: present(validator), fixed, arguments: [] },
+      span: expr.span,
+    });
 
     return choice({ kind: "scalar", type: "any", sources: [expr.span] });
+  }
+
+  private hasLocalFieldOperand(owner: Binding, scope: Scope): boolean {
+    for (const declaration of owner) {
+      if (declaration.kind !== "field") continue;
+
+      const dependency = { local: false };
+      const value = this.liveLetExpression(declaration.value, scope) ?? declaration.value;
+      checkNames(value, (name, span) => {
+        const origin = this.findLexicalScope(scope, name, span);
+        dependency.local ||= origin !== undefined && origin !== this.root && origin !== this.importScope;
+
+        return origin !== undefined;
+      }, this.budget);
+      if (dependency.local) return true;
+    }
+
+    return false;
   }
 
   private lengthSource(expr: Expr, scope: Scope): LengthReference | undefined {
@@ -5088,10 +5136,32 @@ class Analyzer {
   private foldConjunction(values: Iterable<Choice>): Choice {
     let result: Choice | undefined;
     let needsClosure = false;
+    let rejectedValidatorFields: ReadonlySet<string> | undefined;
     for (const value of values) {
       this.budget.consume(present(value.sources[0]));
       needsClosure ||= value.branches.some((atom) => atom.kind === "struct" && atom.closed);
+      const next = value.branches[0];
+      if (rejectedValidatorFields !== undefined && next?.kind === "struct" && value.branches.length === 1) {
+        for (const key of rejectedValidatorFields) {
+          this.budget.consume(present(value.sources[0]));
+          if (next.fields.get(key)?.references?.some(
+            (reference) => reference.operation === "stringCall" && reference.plan.validator !== undefined,
+          ) === true) {
+            fail("unsupported", "A later CUE string validator needs to revisit a rejected struct conjunct", present(value.sources[0]));
+          }
+        }
+      }
+
+      const prior = result?.branches[0];
+      const previous = result;
       result = result ? this.meet(result, value) : value;
+      if (
+        result.branches.length === 0 &&
+        previous?.branches.length === 1 && prior?.kind === "struct" &&
+        value.branches.length === 1 && next?.kind === "struct"
+      ) {
+        rejectedValidatorFields = this.fixedStringValidatorOverlaps(prior, next);
+      }
     }
 
     const choice = present(result);
@@ -5117,6 +5187,24 @@ class Analyzer {
     this.context.hasShallowDefinitionsOrClosedConjunctions = true;
     this.context.closedConjunctions.add(combined);
     return combined;
+  }
+
+  private fixedStringValidatorOverlaps(left: Struct, right: Struct): ReadonlySet<string> | undefined {
+    let found: Set<string> | undefined;
+    const span = present(left.sources[0]);
+    const hasTest = (field: FieldValue): boolean => field.value.branches.some((atom) => {
+      const tests = atom.kind === "scalar" ? atom.stringTests : undefined;
+      this.budget.consume(span, 1 + (tests?.length ?? 0));
+
+      return tests?.some((test) => "count" in test || "text" in test) === true;
+    });
+    for (const [name, field] of left.fields) {
+      this.budget.consume(span);
+      const other = right.fields.get(name);
+      if (other !== undefined && (hasTest(field) || hasTest(other))) (found ??= new Set()).add(name);
+    }
+
+    return found;
   }
 
   private embeddingValue(expr: Expr, scope: Scope, receivingStruct: boolean): Choice {

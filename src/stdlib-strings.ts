@@ -111,9 +111,9 @@ function testName(name: string): ContentTest["kind"] | undefined {
   }
 }
 
-function createTest(kind: ContentTest["kind"], argument: Scalar | undefined): ContentTest | undefined {
+export function createStringTest(kind: ContentTest["kind"], argument: Scalar | undefined): ContentTest | undefined {
   if (kind === "minRunes" || kind === "maxRunes") {
-    return typeof argument === "number" ? { kind, count: argument } : undefined;
+    return typeof argument === "number" && Number.isSafeInteger(argument) ? { kind, count: argument } : undefined;
   }
 
   return typeof argument === "string" ? { kind, text: argument } : undefined;
@@ -125,6 +125,7 @@ export interface ScalarStringCall {
   readonly name: string;
   readonly parameters: readonly ArgumentKind[];
   readonly result: ArgumentKind | "bool";
+  readonly test?: ContentTest["kind"];
 }
 
 export const invalidStringArgument = Symbol("invalid CUE string argument kind");
@@ -139,10 +140,19 @@ type StringArgumentState =
   | typeof unresolvedStringArgument
   | undefined;
 
-export interface StringCallPlan {
-  readonly call: ScalarStringCall;
-  readonly arguments: readonly (StringArgumentState | OperandReference)[];
-}
+export type StringCallPlan =
+  | {
+      readonly call: ScalarStringCall;
+      readonly validator?: ContentTest["kind"];
+      readonly arguments: readonly (StringArgumentState | OperandReference)[];
+      readonly fixed?: never;
+    }
+  | {
+      readonly validator: ContentTest["kind"];
+      readonly fixed: Choice;
+      readonly call?: never;
+      readonly arguments: readonly [];
+    };
 
 const scalarCalls = new Map<string, ScalarStringCall>();
 function defineScalarCalls(
@@ -150,7 +160,10 @@ function defineScalarCalls(
   parameters: readonly ArgumentKind[],
   result: ScalarStringCall["result"],
 ): void {
-  for (const name of names) scalarCalls.set(name, { name, parameters, result });
+  for (const name of names) {
+    const test = testName(name);
+    scalarCalls.set(name, { name, parameters, result, ...(test === undefined ? {} : { test }) });
+  }
 }
 
 defineScalarCalls(["TrimSpace"], ["string"], "string");
@@ -181,6 +194,22 @@ export function classifyStringArgument(kind: ArgumentKind, argument: Atom): Stri
   return readStringArgument(kind, argument) ?? invalidStringArgument;
 }
 
+export function runStringValidator(
+  kind: ContentTest["kind"],
+  value: string,
+  argument: Scalar | undefined,
+  span: Span,
+  budget: Budget,
+): boolean | undefined {
+  const test = createStringTest(kind, argument);
+  if (test === undefined) return undefined;
+
+  const tests = [test];
+  budget.consume(span, stringTestsWork(value, tests));
+
+  return matchesStringTests(value, tests);
+}
+
 export function runScalarStringCall(
   call: ScalarStringCall,
   args: readonly (Scalar | undefined)[],
@@ -199,15 +228,7 @@ export function runScalarStringCall(
   const [value, second, replacement, count] = args;
   if (typeof value !== "string") return undefined;
 
-  const kind = testName(name);
-  if (kind !== undefined) {
-    const test = createTest(kind, second);
-    if (test === undefined) return undefined;
-
-    budget.consume(span, stringTestsWork(value, [test]));
-
-    return matchesStringTests(value, [test]);
-  }
+  if (call.test !== undefined) return runStringValidator(call.test, value, second, span, budget);
 
   budget.consume(span, 1 + Math.ceil(value.length / 32));
   if (name === "TrimSpace") return trimSpace(value);
@@ -280,7 +301,7 @@ export function callStrings(name: string, args: readonly (Atom | undefined)[], s
   const kind = testName(name);
   if (kind !== undefined && args.length === 1) {
     const argument = readStringArgument(kind === "minRunes" || kind === "maxRunes" ? "int" : "string", args[0]);
-    const test = createTest(kind, argument);
+    const test = createStringTest(kind, argument);
 
     return test === undefined ? bottom : choice({ kind: "scalar", type: "string", stringTests: [test], sources });
   }
