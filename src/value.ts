@@ -2,6 +2,8 @@ import { fail, limits, present } from "./ast.js";
 import type { Bound, Presence, Scalar, Span } from "./ast.js";
 import { labelRegexWork, labelSteps, testLabel } from "./label.js";
 import type { LabelMatcher } from "./label.js";
+import { joinLiteralDefaultClauses, resolveLiteralDefaults } from "./literal-defaults.js";
+import type { LiteralDefaultClause } from "./literal-defaults.js";
 import {
   conflictsAtPresentListConstraints,
   definitionNeedsBranchEvaluation,
@@ -36,6 +38,7 @@ export interface Choice extends Located {
   readonly foldMayDefer?: true;
   /** Closure provenance needed when a package re-exports a value. */
   readonly importClosure?: "shallow" | "merged" | "view";
+  readonly literalDefaultClauses?: readonly LiteralDefaultClause[];
   readonly patternDefaults?: "unmarked" | "marked" | "ambiguous";
   readonly disjunctiveConjuncts?: {
     readonly count: number;
@@ -887,6 +890,8 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPatter
     }
   }
 
+  const literalDefaultClauses = joinLiteralDefaultClauses(a, b);
+  let resolvedDefaults: readonly Atom[] | undefined;
   let patternDefaults: Choice["patternDefaults"];
   if (patternContext) {
     // When three or more disjunctive conjuncts interact through a wildcard,
@@ -898,6 +903,19 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPatter
     patternDefaults = marked ? "marked" : "unmarked";
     if (ambiguous) {
       patternDefaults = "ambiguous";
+      if (branches.length > 1 && literalDefaultClauses && !unresolved && !unresolvedListDefaults) {
+        resolvedDefaults = resolveLiteralDefaults(
+          literalDefaultClauses,
+          branches,
+          (literal, filter) => {
+            budget.consume(span);
+            return scalarMeet(literal, filter, sources, budget) !== undefined;
+          },
+          budget,
+          span,
+        );
+        if (resolvedDefaults !== undefined) patternDefaults = "marked";
+      }
     }
   }
 
@@ -916,12 +934,17 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPatter
     ...(unresolved ? { unresolvedDefaults: true } : {}),
     ...(pendingListDefaults ? { pendingListDefaults } : {}),
     ...(unresolvedListDefaults && branches.length > 1 ? { unresolvedListDefaults: true } : {}),
+    ...(literalDefaultClauses !== undefined ? { literalDefaultClauses } : {}),
     ...(patternDefaults !== undefined ? { patternDefaults } : {}),
     ...(nestedPattern ? { nestedDefaults: true } : {}),
     ...(branches.length > 1 && conjunctCount > 1
       ? { disjunctiveConjuncts: { count: conjunctCount, marked, ...(commonDefault ? { commonDefault } : {}) } }
       : {}),
   };
+
+  if (resolvedDefaults !== undefined) {
+    return resolvedDefaults.length > 0 ? { ...combined, defaults: resolvedDefaults } : combined;
+  }
 
   // The most recent disjunction can keep a marked branch alive even when the
   // accumulated conjunction has no default for that branch.

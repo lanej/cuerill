@@ -2255,6 +2255,82 @@ test('generated patterns reject re-expansion and unresolved body composition exp
   assert.deepEqual({ ...result.value }, JSON.parse(concrete.stdout));
 });
 
+test('overlapping literal patterns resolve surviving defaults and preserve all valid inputs', () => {
+  const cases = [
+    ['{mode: *"dev"|"stage"|"prod", [string]: "stage"|"prod", ["mode"]: *"prod"|"stage"}', "prod", "stage", "dev"],
+    ['{["mode"]: *"prod"|"stage", [string]: "stage"|"prod", mode: *"dev"|"stage"|"prod"}', "prod", "stage", "dev"],
+    ['{mode: *1|2|3, [string]: 2|3} & {["mode"]: *2|3}', 2, 3, 1],
+    ['{mode: *1|2|3, [string]: 2|3, ["mode"]: *2|3, [string]: >=2}', 2, 3, 1],
+    ['{mode: *1|2|3|4, [string]: 1|*2|3|4, ["mode"]: 3|*4}', 4, 3, 2],
+    ['{mode: *1.5|2.5|3.5, [string]: 2.5|3.5, ["mode"]: *2.5|3.5}', 2.5, 3.5, 1.5],
+    ['{if true {mode: *1|2|3, [string]: 2|3}, if true {["mode"]: *2|3}}', 2, 3, 1],
+  ];
+
+  for (const [schema, preferred, other, rejected] of cases) {
+    const source = 'x: ' + schema;
+    const model = load(source);
+    const validator = model.compile('x');
+    const official = reference(source, ['export', '-e', 'x', '-']);
+    assert.equal(official.status, 0, official.stderr);
+    assert.deepEqual(JSON.parse(official.stdout), {mode: preferred}, schema);
+    assert.deepEqual(JSON.parse(model.exportJson('x')), {mode: preferred}, schema);
+
+    for (const data of [{}, {mode: preferred}, {mode: other}, {mode: rejected}]) {
+      const input = JSON.stringify(data);
+      const pinned = reference(source + '\ny: x & ' + input, ['export', '-e', 'y', '-']);
+      const completed = model.complete('x', data);
+      assert.equal(completed.ok, pinned.status === 0, schema + ' ' + input);
+      if (completed.ok) assert.deepEqual({...completed.value}, JSON.parse(pinned.stdout), schema + ' ' + input);
+      assert.equal(validator.check(data), data.mode !== undefined && pinned.status === 0, schema + ' ' + input);
+    }
+  }
+
+  // CUE distinguishes an integer literal from an integral float before export.
+  const typed = 'x: {a: *1|2|2.0, [string]: 2|2.0, ["a"]: 2|*2.0}';
+  const chosen = reference(typed);
+  assert.equal(chosen.status, 0, chosen.stderr);
+  assert.deepEqual(JSON.parse(load(typed).exportJson()), JSON.parse(chosen.stdout));
+});
+
+test('competing literal pattern defaults stay incomplete when no preference survives', () => {
+  const cases = [
+    ['x: {a: *1|2|3, [string]: *2|3, ["a"]: 2|*3}', 'incomplete'],
+    ['x: {a: *1|2|3, [string]: *2|3} & {["a"]: 2|*3}', 'incomplete'],
+    ['x: {a: *1|2|3, [string]: 1|*2|3, ["a"]: 2|*3}', 'unsupported'],
+    ['x: {a: *1|2|2.0, [string]: 2|2.0, ["a"]: 2|2.0}', 'unsupported'],
+  ];
+  for (const [source, code] of cases) {
+    const official = reference(source);
+    assert.notEqual(official.status, 0, source);
+    assert.match(official.stderr, /incomplete value/, source);
+    const model = load(source);
+    const unresolved = model.evaluate('x');
+    assert.equal(unresolved.ok, false, source);
+    assert.equal(unresolved.error.code, code, source);
+    const completed = model.complete('x', {a: 2});
+    assert.equal(completed.ok, true, source);
+    assert.deepEqual({...completed.value}, {a: 2}, source);
+  }
+});
+
+test('literal pattern default proof remains bounded while supplied values are accepted', () => {
+  const repeated = Array.from({length: 6}, () => '[string]: 2|3').join(', ');
+  const source = 'x: {a: *1|2|3, [string]: 2|3, ["a"]: *2|3, ' + repeated + '}';
+  const official = reference(source);
+  assert.equal(official.status, 0, official.stderr);
+  assert.deepEqual(JSON.parse(official.stdout), {x: {a: 2}});
+
+  const model = load(source);
+  const unresolved = model.evaluate('x');
+  assert.equal(unresolved.ok, false);
+  assert.equal(unresolved.error.code, 'unsupported');
+  const supplied = reference(source + '\ny: x & {a: 3}', ['export', '-e', 'y', '-']);
+  assert.equal(supplied.status, 0, supplied.stderr);
+  const completed = model.complete('x', {a: 3});
+  assert.equal(completed.ok, true);
+  assert.deepEqual({...completed.value}, JSON.parse(supplied.stdout));
+});
+
 test('generated pattern defaults narrow against named values before competing', () => {
   for (const source of [
     'x: {if true {a:>=2,["a"]: *1 | int}, if true {[string]: *2 | int}}',

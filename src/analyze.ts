@@ -35,6 +35,7 @@ import {
   literalLabels,
   testLabel,
 } from "./label.js";
+import { authoredLiteralChoice } from "./literal-defaults.js";
 import { conflictsAtPresentListConstraints, definitionNeedsBranchEvaluation } from "./list-constraints.js";
 import { violatesPresentListLength } from "./list-length.js";
 import { compileRegex } from "./regex.js";
@@ -3090,12 +3091,17 @@ class Analyzer {
         return this.conjunction(expr.values, (operand) =>
           this.expr(operand, closed, scope, owner, allowStructReference),
         );
-      case "or":
-        return this.combineAlternatives(
+      case "or": {
+        const value = this.combineAlternatives(
           this.disjuncts(expr.values, closed, scope),
           expr.values.some((operand) => operand.kind === "default"),
           sources,
         );
+        const literals = expr.values.every(
+          (operand) => (operand.kind === "default" ? operand.value : operand).kind === "literal",
+        );
+        return literals ? authoredLiteralChoice(value) : value;
+      }
     }
   }
 

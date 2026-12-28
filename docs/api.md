@@ -128,7 +128,7 @@ Hash delimiters keep ordinary backslashes literal. For example, `#"C:\logs\app"#
 
 A `[string]: constraint` declaration applies to every ordinary field in its struct, including named declarations. For example, `{ [string]: int, count!: >=0 }` requires a nonnegative integer `count` and allows other integer-valued fields. Multiple `[string]` declarations combine by unification. An optional field whose constraints conflict may still be omitted.
 
-A universal pattern continues to admit matching fields within a closed struct. Patterns that match a subset of names, bind a label, or need recursive evaluation remain unsupported. Export reports an unsupported diagnostic when pattern defaults require resolving branch-local preferences across several unresolved alternatives.
+Patterns admit matching fields within a closed struct. When several patterns narrow a named field to flat literal alternatives, export and completion can select a surviving default when the result is independent of the order in which those constraints are applied. Competing preferences with no surviving default can leave the value incomplete. Export reports `unsupported` when the bounded analysis cannot establish how layered defaults interact, including cases that require evaluating nested alternatives or depend on constraint application order. Label bindings and recursive pattern evaluation remain unsupported.
 
 ## Explicit bottom
 
