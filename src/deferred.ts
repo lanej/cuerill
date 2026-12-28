@@ -15,7 +15,7 @@ import {
   runArithmetic,
   runFinalArithmetic,
 } from "./arithmetic-plan.js";
-import type { ArithmeticInput } from "./arithmetic-plan.js";
+import type { ArithmeticInput, ArithmeticStep } from "./arithmetic-plan.js";
 import { CueError, fail, limits, present } from "./ast.js";
 import type { Diagnostic, ErrorCode, Path, Span } from "./ast.js";
 import { mapPredicateOperands, runPredicate } from "./predicate.js";
@@ -206,6 +206,155 @@ class DeferredFields {
     private readonly requireFields = finalValidation,
     private inspectingDefinition = false,
   ) {}
+
+  readForClose(atom: Struct): Struct {
+    return this.copyCloseStruct(this.frame(atom, [], undefined), atom.lexicalScopes, 0);
+  }
+
+  private copyCloseStruct(frame: StructFrame, rootScopes: ReadonlySet<symbol> | undefined, depth: number): Struct {
+    const { atom, path } = frame;
+    const span = present(atom.sources[0]);
+    if (hasCapturedDefinitions(atom)) {
+      return reject("unsupported", "close() materialization needs the original receiver for a nested definition", path, [span]);
+    }
+
+    const fields = new Map<string, FieldValue>();
+    let changed = false;
+    for (const [name, field] of atom.fields) {
+      this.budget.consume(span);
+      const at = [...path, name];
+      const read = depth === 0
+        ? field.presence === "regular"
+        : this.readsCloseRoot(field.references, rootScopes, at);
+      const result = read ? this.field(frame, name, field) : field;
+      if (read && result.references !== undefined) {
+        return reject("unsupported", "close() materialization needs later resolution of a copied field", at, result.value.sources);
+      }
+
+      const value = depth === 0 && field.presence !== "regular"
+        ? result.value
+        : this.copyCloseValue(result.value, at, frame, rootScopes, depth + 1);
+      const copied = value === result.value ? result : { ...result, value };
+      fields.set(name, copied);
+      changed ||= copied !== field;
+    }
+
+    const pattern = depth > 0 && atom.pattern !== undefined
+      ? this.copyCloseValue(atom.pattern, [...path, patternField], frame, rootScopes, depth + 1)
+      : atom.pattern;
+    const labelRules = depth > 0 ? atom.labelRules?.map((rule) => {
+      const value = this.copyCloseValue(rule.value, [...path, patternField], frame, rootScopes, depth + 1);
+      return value === rule.value ? rule : { ...rule, value };
+    }) : atom.labelRules;
+    changed ||= labelRules?.some((rule, index) => rule !== atom.labelRules?.[index]) === true;
+
+    return changed || pattern !== atom.pattern
+      ? { ...atom, fields, pattern, ...(labelRules === undefined ? {} : { labelRules }) }
+      : atom;
+  }
+
+  private copyCloseValue(
+    value: Choice,
+    path: Path,
+    parent: StructFrame,
+    rootScopes: ReadonlySet<symbol> | undefined,
+    depth: number,
+  ): Choice {
+    const span = present(value.sources[0]);
+    this.budget.consume(span, 1 + value.branches.length);
+    if (depth > limits.depth) {
+      return reject("limit", "CUE close() materialization exceeds the nesting limit", path, value.sources);
+    }
+
+    // Preserve the nested receiver's choices. Only its reads of the copied
+    // outer receiver are evaluated now.
+    let replacements: Map<Atom, Atom> | undefined;
+    for (const atom of value.branches) {
+      let copied = atom;
+      if (atom.kind === "struct") {
+        copied = this.copyCloseStruct(this.frame(atom, path, parent), rootScopes, depth);
+      } else if (atom.kind === "list") {
+        const prefix = atom.prefix.map((item, index) => this.copyCloseValue(item, [...path, index], parent, rootScopes, depth + 1));
+        const rest = atom.rest && this.copyCloseValue(atom.rest, [...path, openListItem], parent, rootScopes, depth + 1);
+        if (rest !== atom.rest || prefix.some((item, index) => item !== atom.prefix[index])) {
+          copied = { ...atom, prefix, rest };
+        }
+      }
+
+      if (copied !== atom) (replacements ??= new Map()).set(atom, copied);
+    }
+
+    if (replacements === undefined) return value;
+
+    const mapped = replacements;
+    const branches = value.branches.map((atom) => {
+      const copied = mapped.get(atom);
+      if (copied !== undefined) return copied;
+
+      mapped.set(atom, atom);
+      return atom;
+    });
+    return replaceBranches(value, branches, mapped, this.budget);
+  }
+
+  private readsCloseRoot(
+    references: readonly FieldReference[] | undefined,
+    rootScopes: ReadonlySet<symbol> | undefined,
+    path: Path,
+  ): boolean {
+    if (references === undefined || rootScopes === undefined) return false;
+
+    const reads = { root: false, local: false };
+    const inspectArithmetic = (plan: readonly ArithmeticStep[]) => {
+      for (const step of plan) {
+        this.budget.consume(step.span);
+        if (step.kind === "read") inspectPath(step.reference);
+      }
+    };
+    const inspectPath = (ref: PathReference) => {
+      this.budget.consume(ref.span);
+      if (ref.scope !== undefined && rootScopes.has(ref.scope)) reads.root = true;
+      else reads.local = true;
+
+      for (const step of ref.indexPath ?? []) {
+        this.budget.consume(ref.span);
+        if (typeof step !== "object") continue;
+
+        if ("plan" in step) inspectArithmetic(step.plan);
+        else inspectPath(step);
+      }
+    };
+    for (const ref of references) {
+      this.budget.consume(ref.span);
+      if (ref.operation === "arithmetic") {
+        inspectArithmetic(ref.plan);
+      } else if (ref.operation === "interpolation") {
+        for (const part of ref.plan) {
+          this.budget.consume(ref.span);
+          if (typeof part === "object") inspectPath(part);
+        }
+      } else if (ref.operation === "predicate") {
+        mapPredicateOperands(ref.plan, (operand) => {
+          if (arithmeticSource(operand)) inspectArithmetic(operand.steps);
+          else if (scalarSource(operand)) inspectPath(operand);
+
+          return operand;
+        }, (span, units) => {
+          this.budget.consume(span, units);
+        });
+      } else {
+        inspectPath(ref);
+      }
+    }
+
+    if (reads.root && reads.local) {
+      return reject("unsupported", "close() materialization cannot separate local and captured operands", path, [
+        present(references[0]).span,
+      ]);
+    }
+
+    return reads.root;
+  }
 
   resolve(value: Choice, path: Path, parent?: StructFrame, depth = 0): Choice {
     const span = present(value.sources[0]);
@@ -2234,6 +2383,10 @@ export function prepareDeferred(): (value: Choice) => Choice {
     prepared.set(value, result);
     return result;
   };
+}
+
+export function resolveCloseFields(atom: Struct, budget: Budget): Struct {
+  return new DeferredFields(false, false, budget).readForClose(atom);
 }
 
 export function resolveDeferred(value: Choice): Choice {

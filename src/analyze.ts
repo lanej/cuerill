@@ -32,7 +32,7 @@ import { concreteOperand } from "./concrete.js";
 import { booleanValue, combineLogical } from "./predicate.js";
 import type { PredicatePlan } from "./predicate.js";
 import { sameAlternative } from "./equivalence.js";
-import { hasCapturedDefinitions, inspectNestedDefinition } from "./deferred.js";
+import { hasCapturedDefinitions, inspectNestedDefinition, resolveCloseFields } from "./deferred.js";
 import { evaluate } from "./evaluate.js";
 import {
   compileLabelPattern,
@@ -3803,7 +3803,13 @@ class Analyzer {
       }
 
       const resolved = this.closeDisjunctionValue(value, expr.value.span);
-      const selected = builtinOperand(resolved, this.budget, expr.value.span);
+      const candidates = presentOperandBranches(resolved, (units) => {
+        this.budget.consume(expr.span, units);
+      });
+      const branches = candidates.map((atom) =>
+        atom.kind === "struct" && !atom.closed ? this.readCloseFields(atom, expr.span) : atom,
+      );
+      const selected = builtinOperand({ branches, sources: resolved.sources }, this.budget, expr.value.span);
       if (selected?.kind !== "struct") return { branches: [], sources: joinSources([expr.span], value.sources) };
 
       if (selected.closed) {
@@ -3891,9 +3897,7 @@ class Analyzer {
         }
       }
 
-      // Reading an authored disjunction copies the selected field names but
-      // keeps each regular selector's original scalar constraint and default.
-      const selected = activateConditionalGuards(atom, this.budget, "domain");
+      const selected = activateConditionalGuards(atom, this.budget);
       if (selected !== undefined) {
         replacements.set(atom, selected);
         materialized.add(guards);
@@ -3933,6 +3937,59 @@ class Analyzer {
     }
 
     return closedAtom;
+  }
+
+  private readCloseFields(atom: Struct, span: Span): Struct {
+    const needsRead = this.deferred && [...atom.fields.values()].some((field) =>
+      field.presence === "regular" &&
+      (field.references !== undefined || this.containsDeferredValues(field.value)),
+    );
+    let read = atom;
+    if (needsRead) {
+      if (hasCapturedDefinitions(atom)) {
+        fail("unsupported", "close() materialization needs the original receiver for a nested definition", span);
+      }
+
+      try {
+        read = resolveCloseFields(atom, this.budget);
+      } catch (error) {
+        if (error instanceof CueError && (error.diagnostic.code === "incomplete" || error.diagnostic.code === "required")) {
+          throw new CueError({
+            ...error.diagnostic,
+            code: "unsupported",
+            message: "close() of a disjunction with unresolved fields needs materialization after unification",
+            sources: joinSources([span], error.diagnostic.sources),
+          });
+        }
+
+        throw error;
+      }
+
+      if (!viable(read, this.budget)) {
+        fail("unsupported", "close() of a disjunction with conflicting live fields needs branch-local evaluation", span);
+      }
+    }
+
+    const { deferredConditionalFields, ...shape } = read;
+    let fields: Map<string, FieldValue> | undefined;
+    for (const [name, field] of read.fields) {
+      this.budget.consume(span);
+      if (field.defaultedGuard === undefined) continue;
+
+      // Copy each selector's domain after its default has been read by the
+      // computations in the selected arm.
+      if (fields === undefined) {
+        this.budget.consume(span, read.fields.size);
+        fields = new Map(read.fields);
+      }
+
+      const { defaultedGuard, ...constraint } = field;
+      fields.set(name, { ...constraint, value: defaultedGuard });
+    }
+
+    return fields === undefined && deferredConditionalFields === undefined
+      ? read
+      : { ...shape, fields: fields ?? read.fields };
   }
 
   private materializeClose(atom: Struct, span: Span): Choice {
