@@ -2,7 +2,8 @@
 import { exactNumber, roundTrip } from "./arithmetic.js";
 import { runArithmetic } from "./arithmetic-plan.js";
 import { CueError, fail, limits, wellFormed, present } from "./ast.js";
-import type { Diagnostic, Path } from "./ast.js";
+import type { Diagnostic, Path, Scalar } from "./ast.js";
+import { runComparison, scalarSource } from "./comparison.js";
 import { utf8ByteCount } from "./builtins.js";
 import { dispatchKey } from "./discriminator.js";
 import { labelRegexWork, labelSteps, testLabel } from "./label.js";
@@ -15,10 +16,18 @@ import { stringTestsWork } from "./string-tests.js";
 import { dataMembership, dataUniqueness } from "./list-equality.js";
 import { DataReader } from "./data.js";
 import { matchesList } from "./list-match.js";
-import { acceptsScalar, Budget, invalidDefinition, isBoundReference, isNumber, stringBoundsWork } from "./value.js";
+import {
+  acceptsScalar,
+  Budget,
+  invalidDefinition,
+  isBoundReference,
+  isComputationReference,
+  isNumber,
+  stringBoundsWork,
+} from "./value.js";
 import type {
   AliasReference,
-  ArithmeticReference,
+  ComputationReference,
   Atom,
   BoundReference,
   Choice,
@@ -318,43 +327,61 @@ function withLexicalScopes(shape: Compiled, scopes: ReadonlySet<symbol>): Compil
   };
 }
 
-function checkFieldArithmetic(
+function checkFieldComputation(
   input: Record<string, unknown>,
   actual: unknown,
-  reference: ArithmeticReference,
+  reference: ComputationReference,
   fuel: Fuel,
   level: number,
 ): Pick<Diagnostic, "code" | "message"> | undefined {
-  const limit = "Validation field arithmetic work limit exceeded";
+  const limit = `Validation field ${reference.operation} work limit exceeded`;
   const budget = new Budget((units) => {
     fuel.remaining -= units;
     if (fuel.remaining < 0) fail("limit", limit, reference.span);
   });
   try {
-    const result = runArithmetic(
-      reference.plan,
-      (source) => {
-        const value = readFieldSource(input, source, fuel, level + 1);
-        if (value === fieldWorkLimit) fail("limit", limit, source.span);
+    const read = (source: PathReference): Scalar => {
+      const value = readFieldSource(input, source, fuel, level + 1);
+      if (value === fieldWorkLimit) fail("limit", limit, source.span);
 
-        if (value === missingFieldSource) fail("required", "Missing source field for CUE arithmetic", source.span);
+      if (value === missingFieldSource) {
+        fail("required", `Missing source field for CUE ${reference.operation}`, source.span);
+      }
 
-        if (isNumber(value)) return exactNumber(value, !Number.isInteger(value), undefined);
+      if (value === null || typeof value === "boolean" || isNumber(value)) return value;
 
-        if (typeof value === "string" && string(value, fuel)) return value;
+      if (typeof value === "string" && string(value, fuel)) return value;
 
-        if (fuel.text < 0) fail("limit", limit, source.span);
+      if (fuel.text < 0) fail("limit", limit, source.span);
 
-        return fail("type", "Invalid source value for CUE arithmetic", source.span);
-      },
-      budget,
-    );
+      if (reference.operation === "arithmetic") {
+        fail("type", "Invalid source value for CUE arithmetic", source.span);
+      }
 
-    if (typeof result === "string" && actual === result) return undefined;
+      return fail("unsupported", "A deferred CUE comparison needs a scalar source", source.span);
+    };
+    if (reference.operation === "comparison") {
+      const expected = runComparison(reference.plan, read, budget);
+      if (expected !== undefined && expected === actual) return undefined;
+    } else {
+      const result = runArithmetic(
+        reference.plan,
+        (source) => {
+          const value = read(source);
+          if (typeof value === "number") return exactNumber(value, !Number.isInteger(value), undefined);
 
-    if (typeof result === "object" && !("input" in result) && isNumber(actual)) {
-      const expected = roundTrip(result, reference.span);
-      if (actual === expected && result.float === !Number.isInteger(actual)) return undefined;
+          if (typeof value === "string") return value;
+
+          return fail("type", "Invalid source value for CUE arithmetic", source.span);
+        },
+        budget,
+      );
+      if (typeof result === "string" && actual === result) return undefined;
+
+      if (typeof result === "object" && !("input" in result) && isNumber(actual)) {
+        const expected = roundTrip(result, reference.span);
+        if (actual === expected && result.float === !Number.isInteger(actual)) return undefined;
+      }
     }
 
     return { code: "conflict", message: "Value does not satisfy the computed CUE field" };
@@ -391,7 +418,10 @@ function fieldLength(source: unknown, fuel: Fuel, level: number): number | typeo
 
 function withFieldRules(
   shape: Compiled,
-  rules: readonly { key: string; reference: AliasReference | BoundReference | LengthReference | ArithmeticReference }[],
+  rules: readonly {
+    key: string;
+    reference: AliasReference | BoundReference | LengthReference | ComputationReference;
+  }[],
 ): Compiled {
   const checkRules = (input: Record<string, unknown>, fuel: Fuel, level: number) => {
     for (const { key, reference } of rules) {
@@ -402,8 +432,8 @@ function withFieldRules(
 
       if (!Object.prototype.propertyIsEnumerable.call(input, key)) continue;
 
-      if (reference.operation === "arithmetic") {
-        const failure = checkFieldArithmetic(input, input[key], reference, fuel, level);
+      if (isComputationReference(reference)) {
+        const failure = checkFieldComputation(input, input[key], reference, fuel, level);
         if (failure) return { key, reference, ...failure };
 
         continue;
@@ -809,7 +839,7 @@ class Compiler {
         const required: string[] = [];
         const rulesByField: {
           key: string;
-          reference: AliasReference | BoundReference | LengthReference | ArithmeticReference;
+          reference: AliasReference | BoundReference | LengthReference | ComputationReference;
         }[] = [];
         for (const [key, field] of atom.fields) {
           const mandatory = field.presence !== "optional";
@@ -825,6 +855,17 @@ class Compiler {
 
                 if (step.kind === "read" && step.reference.scope !== undefined) {
                   this.liveScopes.add(step.reference.scope);
+                }
+              }
+            } else if (reference.operation === "comparison") {
+              const first = reference.plan.first;
+              if (scalarSource(first) && first.scope !== undefined) this.liveScopes.add(first.scope);
+
+              for (const term of reference.plan.terms) {
+                if (--this.remaining < 0) fail("limit", "CUE compiler work limit exceeded", term.span);
+
+                if ("right" in term && scalarSource(term.right) && term.right.scope !== undefined) {
+                  this.liveScopes.add(term.right.scope);
                 }
               }
             } else if (isBoundReference(reference) && reference.valueType === undefined) {

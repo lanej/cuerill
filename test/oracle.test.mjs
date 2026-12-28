@@ -1687,7 +1687,7 @@ test('comparisons distinguish definite conflicts from operands that require late
 
   const late = '#State: {ready: bool, label: ready == true}\nx: #State & {ready: true}';
   assert.equal(reference(late).status, 0);
-  assert.throws(() => load(late), (error) => error instanceof CueError && error.diagnostic.code === 'unsupported');
+  assert.deepEqual(JSON.parse(load(late).exportJson()), JSON.parse(reference(late).stdout));
   assert.throws(() => load('x: "abc" =~ "(?i)abc"'), (error) => error.diagnostic.code === 'unsupported');
 });
 
@@ -5629,4 +5629,91 @@ test('live lengths reject unresolved struct source alternatives and accept tagge
     const oracle = reference(source + '\nout: #D & ' + JSON.stringify(data), ['export','-e','out','-']);
     assert.equal(validator.check(data), oracle.status === 0, oracle.stderr);
   }
+});
+
+test('deferred scalar comparisons agree with CUE after authored and external unification', () => {
+  const cases = [
+    ['{score!: int, minimum!: int, eligible: score >= minimum}', [
+      {score: 7, minimum: 5}, {score: 7, minimum: 5, eligible: true},
+      {score: 3, minimum: 5, eligible: false}, {score: 3, minimum: 5, eligible: true},
+    ]],
+    ['{min!: int, entries!: [...{score!: number, eligible!: (score >= min) & bool}]}', [
+      {min: 5, entries: [{score: 5.25, eligible: true}, {score: 4.25, eligible: false}]},
+      {min: 5, entries: [{score: 5.25, eligible: false}, {score: 4.25, eligible: true}]},
+      {min: 5, entries: [{score: 5.25}]},
+    ]],
+    ['{policy!: {asOf!: string}, event!: {date!: string, valid: date <= policy.asOf}}', [
+      {policy: {asOf: '2025-12-31'}, event: {date: '2025-12-30'}},
+      {policy: {asOf: '2025-12-31'}, event: {date: '2025-12-30', valid: true}},
+      {policy: {asOf: '\uE000'}, event: {date: '😀', valid: false}},
+      {policy: {asOf: '\uE000'}, event: {date: '😀', valid: true}},
+    ]],
+    ['{state!: bool | null | string | int, ready?: state == true, absent?: state == null}', [
+      {state: false}, {state: false, ready: false}, {state: true, ready: true},
+      {state: 1, ready: false}, {state: 1, ready: true}, {state: null, absent: true},
+      {state: 'true', ready: false, absent: false},
+    ]],
+    ['{source?: {item?: "rill"}, match?: source.item == "rill"}', [
+      {}, {source: {}}, {source: {}, match: true}, {match: true},
+      {source: {item: 'rill'}, match: true}, {source: {item: 'rill'}, match: false},
+    ]],
+    ['{source!: {[string]: int}, match?: source["value"] != 0}', [
+      {source: {}}, {source: {}, match: false}, {source: {value: 0}, match: false},
+      {source: {value: 2}, match: true}, {source: {value: 2}, match: false},
+    ]],
+    ['{values!: [...int], match?: values[1] == 2}', [
+      {values: [1]}, {values: [1], match: false}, {values: [1,2], match: true},
+    ]],
+    ['{name!: string, internal: name =~ "^int-(api|job)$", external: name !~ "^int-(api|job)$"}', [
+      {name: 'int-api'}, {name: 'int-job', internal: true, external: false},
+      {name: 'web', internal: false, external: true}, {name: 'int-api', internal: false, external: true},
+    ]],
+    ['{score: *5 | int, min: 4, first: score > min, second: first != false}', [
+      {}, {score: 3}, {score: 3, min: 4, first: false, second: false},
+      {score: 3, min: 4, first: false, second: true},
+    ]],
+    ['{score!: int, flag: score > 4 == true}', [
+      {score: 5}, {score: 5, flag: true}, {score: 1, flag: false},
+    ]],
+  ];
+
+  for (const [shape, inputs] of cases) {
+    const source = '#D: ' + shape;
+    const program = load(source);
+    const validator = program.compile('#D');
+    for (const input of inputs) {
+      const unified = source + '\nout: #D & ' + JSON.stringify(input);
+      const official = reference(unified, ['export', '-e', 'out', '-']);
+      const completed = program.complete('#D', input);
+      const authored = load(unified).evaluate('out');
+      assert.equal(completed.ok, official.status === 0, unified + '\n' + official.stderr);
+      assert.equal(authored.ok, completed.ok, unified);
+      const checked = validator.validate(input);
+      assert.equal(validator.check(input), checked.ok, unified);
+      if (!completed.ok) {
+        assert.equal(checked.ok, false, unified);
+        continue;
+      }
+
+      const expected = JSON.parse(official.stdout);
+      assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected, unified);
+      assert.deepEqual(JSON.parse(JSON.stringify(authored.value)), expected, unified);
+      assert.equal(validator.check(completed.value), true, unified);
+      if (checked.ok) assert.deepEqual(input, expected, unified);
+      else assert.notDeepEqual(input, expected, unified);
+    }
+  }
+});
+
+test('deferred comparison preserves numeric kind rules and fails explicitly on dynamic patterns', () => {
+  const data = {n: 1};
+  const source = '#D: {n!: int, same: n == 1.0}';
+  const oracle = reference(source + '\nout: #D & {n:1}', ['export', '-e', 'out', '-']);
+  assert.equal(oracle.status, 0, oracle.stderr);
+  assert.equal(load(source).complete('#D', data).value.same, JSON.parse(oracle.stdout).same);
+  assert.equal(load(source).compile('#D').check({n: 1, same: true}), true);
+
+  const dynamic = '#D: {value!: string, pattern!: string, matched: value =~ pattern}';
+  assert.equal(reference(dynamic + '\nout: #D & {value:"abc",pattern:"^abc$"}', ['export', '-e', 'out', '-']).status, 0);
+  assert.throws(() => load(dynamic), error => error.diagnostic?.code === 'unsupported' && /fixed pattern/.test(error.message));
 });

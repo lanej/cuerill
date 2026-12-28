@@ -16,7 +16,8 @@ import type {
   Span,
 } from "./ast.js";
 import { builtinLength, builtinOperand, fixedLength, incompatibleElementKinds } from "./builtins.js";
-import { compare } from "./comparison.js";
+import { compare, regexComparison } from "./comparison.js";
+import type { ComparisonOperand, ComparisonTermPlan } from "./comparison.js";
 import { checkComprehension, checkNames } from "./comprehension.js";
 import { concreteOperand } from "./concrete.js";
 import { sameAlternative } from "./equivalence.js";
@@ -44,6 +45,7 @@ import {
   closeLabels,
   combineDefinitions,
   isBoundReference,
+  isComputationReference,
   joinSources,
   labelConstraint,
   meet,
@@ -60,8 +62,8 @@ import type {
   LabelRule,
   NestedDefinitions,
   AliasReference,
-  DirectReference,
   FieldReference,
+  PathReference,
   Struct,
 } from "./value.js";
 
@@ -664,12 +666,12 @@ class Analyzer {
         for (const reference of contribution.references ?? []) {
           this.budget.consume(reference.span);
           if (
-            reference.operation === "arithmetic" ||
+            isComputationReference(reference) ||
             reference.scope !== undefined ||
             (reference.operation === undefined && reference.packageReceiver === true) ||
             isBoundReference(reference)
           ) {
-            const steps = reference.operation === "arithmetic" ? 1 : 1 + (reference.selectors?.length ?? 0);
+            const steps = isComputationReference(reference) ? 1 : 1 + (reference.selectors?.length ?? 0);
             this.budget.consume(reference.span, references.length * steps);
             if (!references.some((existing) => sameFieldReference(existing, reference))) references.push(reference);
           } else {
@@ -779,6 +781,7 @@ class Analyzer {
       const operand = (value: Expr) =>
         this.fieldBound(value, scope, references) ??
         this.fieldArithmetic(value, scope, references) ??
+        this.fieldComparison(value, scope, references) ??
         this.fieldLength(value, scope, references) ??
         this.fieldAlias(value, scope, references) ??
         this.expr(value, scope.closed, scope, owner);
@@ -790,6 +793,7 @@ class Analyzer {
 
     return (
       this.fieldArithmetic(expr, scope, references) ??
+      this.fieldComparison(expr, scope, references) ??
       this.fieldLength(expr, scope, references) ??
       this.fieldAlias(expr, scope, references, declaration.presence === "regular") ??
       this.expr(expr, scope.closed, scope, owner)
@@ -882,6 +886,60 @@ class Analyzer {
     return value;
   }
 
+  private deferredOperand(expr: Expr, scope: Scope): PathReference | undefined {
+    if (expr.kind !== "reference") return undefined;
+
+    const direct = expr.selectors === undefined && scope.names.has(expr.name);
+    const source = direct ? { name: expr.name, span: expr.span } : this.scopedReference(expr, scope, false);
+    if (source === undefined) return undefined;
+
+    const placeholder = choice({ kind: "scalar", type: "any", sources: [expr.span] });
+    const selected = this.reference(expr, scope, false, { presence: "regular", value: placeholder });
+
+    return selected === placeholder ? source : undefined;
+  }
+
+  private fieldComparison(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
+    if (expr.kind !== "comparison" || scope.parent === undefined) return undefined;
+
+    const first = this.deferredOperand(expr.first, scope);
+    const sources = expr.terms.map(({ value }) => this.deferredOperand(value, scope));
+    if (first === undefined && sources.every((source) => source === undefined)) return undefined;
+
+    const operand = (node: Expr, source: PathReference | undefined): ComparisonOperand => {
+      if (source !== undefined) {
+        if (source.scope !== undefined) this.referencedScopes.add(source.scope);
+
+        return source;
+      }
+
+      const literal = concreteOperand(this.operandValue(node, scope), this.budget, node.span);
+      if (literal?.kind !== "scalar" || literal.labelKeys !== undefined) {
+        fail("unsupported", "A deferred CUE comparison needs a scalar operand", node.span);
+      }
+
+      return literal.literal;
+    };
+    const firstOperand = operand(expr.first, first);
+    const terms = expr.terms.map(({ op, span, value }, index): ComparisonTermPlan => {
+      const right = operand(value, sources[index]);
+      if (op === "=~" || op === "!~") {
+        if (typeof right !== "string") {
+          fail("unsupported", "A deferred CUE match needs a fixed pattern", value.span);
+        }
+
+        return regexComparison(op, right, span, this.budget);
+      }
+
+      return { op, right, span };
+    });
+
+    this.deferred = true;
+    references.push({ operation: "comparison", span: expr.span, plan: { first: firstOperand, terms } });
+
+    return choice({ kind: "scalar", type: "bool", sources: [expr.span] });
+  }
+
   private fieldArithmetic(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
     if (
       scope.parent === undefined ||
@@ -891,7 +949,7 @@ class Analyzer {
     }
 
     const plan: ArithmeticStep[] = [];
-    const reads: DirectReference[] = [];
+    const reads: PathReference[] = [];
     const append = (node: Expr, depth: number): boolean => {
       this.budget.consume(node.span);
       if (depth > limits.depth) fail("limit", "CUE arithmetic nesting limit exceeded", node.span);
@@ -918,18 +976,11 @@ class Analyzer {
           plan.push({ kind: "binary", op: term.op, span: term.span });
         }
       } else {
-        if (node.kind === "reference") {
-          const direct = node.selectors === undefined && scope.names.has(node.name);
-          const source = direct ? { name: node.name, span } : this.scopedReference(node, scope, false);
-          if (source !== undefined) {
-            const placeholder = choice({ kind: "scalar", type: "any", sources: [span] });
-            const selected = this.reference(node, scope, false, { presence: "regular", value: placeholder });
-            if (selected === placeholder) {
-              reads.push(source);
-              plan.push({ kind: "read", reference: source, span });
-              return true;
-            }
-          }
+        const source = this.deferredOperand(node, scope);
+        if (source !== undefined) {
+          reads.push(source);
+          plan.push({ kind: "read", reference: source, span });
+          return true;
         }
 
         const literal = arithmeticOperand(this.literalOperand(node, scope, "arithmetic operand"));

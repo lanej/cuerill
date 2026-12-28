@@ -1322,3 +1322,45 @@ test('compiled UTF-8 length work is bounded by the shared validation budget', ()
   assert.equal(validator.check(data), false);
   assert.equal(validator.validate(data).error.code, 'limit');
 });
+
+test('deferred comparison diagnostics and projections describe runtime equality', () => {
+  const schema = '#D: {state?: string, matches?: state == "ready"}';
+  const p = load([{file:'checks.cue',text:schema}]);
+  const validator = p.compile('#D');
+  for (const [input, code] of [
+    [{matches:true}, 'required'],
+    [{state:'waiting',matches:true}, 'conflict'],
+  ]) {
+    assert.equal(validator.check(input), false);
+    const result = validator.validate(input);
+    assert.equal(result.error.code, code);
+    assert.deepEqual(result.error.path, ['matches']);
+    assert.equal(result.error.sources[0].file, 'checks.cue');
+  }
+
+  const generated = p.types('#D');
+  assert.match(generated.declaration, /"matches"\?: boolean/);
+  assert.ok(generated.runtimeOnly.includes('computed field equality'));
+  assert.throws(() => p.jsonSchema('#D'), error => error.diagnostic?.code === 'unsupported');
+
+  const fixed = load('#D: {state!: "ready", matches: state == "ready"}');
+  assert.equal(fixed.jsonSchema('#D').properties.matches.const, true);
+  assert.match(fixed.types('#D').declaration, /"matches": true/);
+});
+
+test('compiled regex comparisons share the work budget', () => {
+  const v = load('#D: {value!: string, matched!: value =~ "^(a|b)+$"}').compile('#D');
+  assert.equal(v.check({value:'ab',matched:true}), true);
+  const input = {value:'ab'.repeat(160_000),matched:true};
+  assert.equal(v.check(input), false);
+  assert.equal(v.validate(input).error.code, 'limit');
+});
+
+test('preparation charges repeated comparison plans before specializing their operands', () => {
+  const source = '#Item: {x!: int, ok: x >= 0' + ' == true'.repeat(1024) + '}\n'
+    + '#Batch: [' + Array(300).fill('#Item').join(',') + ']';
+  const program = load(source);
+  for (const prepare of [() => program.types('#Batch'), () => program.compile('#Batch')]) {
+    assert.throws(prepare, error => error.diagnostic?.code === 'limit' && /semantic work limit/.test(error.message));
+  }
+});

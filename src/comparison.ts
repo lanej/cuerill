@@ -1,19 +1,18 @@
 import { present } from "./ast.js";
-import type { ComparisonOperator, Span } from "./ast.js";
+import type { ComparisonOperator, Scalar, Span } from "./ast.js";
 import type { Concrete } from "./concrete.js";
 import { compileRegex, regexWork } from "./regex.js";
-import { satisfiesOrder, stringOrder } from "./ordering.js";
-import type { Budget } from "./value.js";
+import type { RegexExpression } from "./regex.js";
+import { satisfiesOrder, stringOrder, stringOrderWork } from "./ordering.js";
+import type { Budget, PathReference } from "./value.js";
 
 export function equal(left: Concrete, right: Concrete, budget: Budget, span: Span, strictKind = false): boolean {
   budget.consume(span);
   if (left.kind === "scalar" && right.kind === "scalar") {
     // CUE v0.17 compares numeric kinds at corresponding list elements and struct fields.
-    if (typeof left.literal === "string" && typeof right.literal === "string") {
-      budget.consume(span, Math.ceil(Math.min(left.literal.length, right.literal.length) / 32));
-    }
+    if (strictKind && left.type !== right.type) return false;
 
-    return left.literal === right.literal && (!strictKind || left.type === right.type);
+    return compareScalar("==", left.literal, right.literal, budget, span) === true;
   }
 
   if (left.kind === "list" && right.kind === "list") {
@@ -37,6 +36,93 @@ export function equal(left: Concrete, right: Concrete, budget: Budget, span: Spa
   return true;
 }
 
+type RegexOperator = "=~" | "!~";
+type ScalarOperator = Exclude<ComparisonOperator, RegexOperator>;
+
+export type ComparisonOperand = Scalar | PathReference | undefined;
+export type ComparisonTermPlan =
+  | { readonly op: ScalarOperator; readonly right: ComparisonOperand; readonly span: Span }
+  | {
+      readonly op: RegexOperator;
+      readonly expression: RegexExpression;
+      readonly patternLength: number;
+      readonly span: Span;
+    };
+
+export interface ComparisonPlan {
+  readonly first: ComparisonOperand;
+  readonly terms: readonly ComparisonTermPlan[];
+}
+
+export function scalarSource(value: ComparisonOperand): value is PathReference {
+  return typeof value === "object" && value !== null;
+}
+
+export function regexComparison(op: RegexOperator, pattern: string, span: Span, budget: Budget): ComparisonTermPlan {
+  const { expression } = compileRegex(pattern, span, (units) => {
+    budget.consume(span, units);
+  });
+  return { op, expression, patternLength: pattern.length, span };
+}
+
+function match(
+  op: RegexOperator,
+  regex: RegexExpression,
+  patternLength: number,
+  text: string,
+  budget: Budget,
+  span: Span,
+): boolean {
+  budget.consume(span, 1 + Math.ceil(text.length / 32) * Math.max(1, patternLength) + regexWork(regex, text));
+
+  return regex.test(text) === (op === "=~");
+}
+
+function compareScalar(op: ScalarOperator, a: Scalar, b: Scalar, budget: Budget, span: Span): boolean | undefined {
+  if (op === "==" || op === "!=") {
+    if (typeof a === "string" && typeof b === "string") {
+      budget.consume(span, Math.ceil(Math.min(a.length, b.length) / 32));
+    }
+
+    return (a === b) === (op === "==");
+  }
+
+  if (typeof a === "number" && typeof b === "number") return satisfiesOrder(op, a - b);
+
+  if (typeof a === "string" && typeof b === "string") {
+    budget.consume(span, stringOrderWork(a, b));
+    return satisfiesOrder(op, stringOrder(a, b));
+  }
+
+  return undefined;
+}
+
+export function runComparison(
+  plan: ComparisonPlan,
+  read: (reference: PathReference) => Scalar | undefined,
+  budget: Budget,
+): boolean | undefined {
+  const resolve = (operand: ComparisonOperand): Scalar | undefined => (scalarSource(operand) ? read(operand) : operand);
+  let left = resolve(plan.first);
+  let result: boolean | undefined;
+  for (const term of plan.terms) {
+    const { span } = term;
+    budget.consume(span);
+    if ("right" in term) {
+      const right = resolve(term.right);
+      result =
+        left === undefined || right === undefined ? undefined : compareScalar(term.op, left, right, budget, span);
+    } else {
+      result =
+        typeof left === "string" ? match(term.op, term.expression, term.patternLength, left, budget, span) : undefined;
+    }
+
+    left = result;
+  }
+
+  return result;
+}
+
 export function compare(
   op: ComparisonOperator,
   left: Concrete | undefined,
@@ -51,12 +137,14 @@ export function compare(
       return (left === undefined && right === undefined) === (op === "==");
     }
 
+    if (left?.kind === "scalar" && right?.kind === "scalar") {
+      return compareScalar(op, left.literal, right.literal, budget, span);
+    }
+
     return left && right ? equal(left, right, budget, span) === (op === "==") : undefined;
   }
 
-  if (left?.kind !== "scalar" || right?.kind !== "scalar") {
-    return undefined;
-  }
+  if (left?.kind !== "scalar" || right?.kind !== "scalar") return undefined;
 
   const a = left.literal;
   const b = right.literal;
@@ -68,19 +156,8 @@ export function compare(
     const regex = compileRegex(b, span, (units) => {
       budget.consume(span, units);
     });
-    budget.consume(span, 1 + Math.ceil(a.length / 32) * Math.max(1, b.length) + regexWork(regex.expression, a));
-
-    return regex.expression.test(a) === (op === "=~");
+    return match(op, regex.expression, b.length, a, budget, span);
   }
 
-  let order: number;
-  if (typeof a === "number" && typeof b === "number") {
-    order = a - b;
-  } else if (typeof a === "string" && typeof b === "string") {
-    order = stringOrder(a, b);
-  } else {
-    return undefined;
-  }
-
-  return satisfiesOrder(op, order);
+  return compareScalar(op, a, b, budget, span);
 }

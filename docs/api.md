@@ -232,6 +232,12 @@ A computed field in a struct can read typed siblings, enclosing fields, and stat
 
 TypeScript lists live computed field equality in `runtimeOnly`, and JSON Schema export reports `unsupported` for it. Both project the literal when the operands are statically fixed. External JavaScript inputs represent integral numbers as CUE integers, so an integer input does not satisfy an integral-valued CUE float result. Live package-qualified paths, data-dependent selectors, operands without a uniform numeric or string source type in compiled validation, and deferred arithmetic in unresolved structural alternatives remain unsupported.
 
+## Computed comparisons
+
+A field such as `eligible: score >= minimum` fills a boolean during completion and checks the supplied boolean during compiled validation. Comparisons can read scalar siblings, enclosing fields, and static field or list paths. Equality supports strings, numbers, booleans, and null. Ordered comparisons use numeric or UTF-8 string order. A match such as `internal: name =~ "^int-"` uses the bounded regex engine with a fixed pattern.
+
+TypeScript projects a boolean and lists live computed field equality in `runtimeOnly`. JSON Schema projects a statically fixed result and reports `unsupported` for live comparisons. Comparisons of live composites or bottom, live regex patterns, dynamic selectors, live package-qualified sources, and comparisons inside other deferred expressions or unresolved structural alternatives remain unsupported.
+
 ## Limits
 
 The default limits are 64 source files, 1,000,000 UTF-16 code units across the load, including imported files, 100,000 tokens per file, 96 levels of syntax and semantic nesting, 128 alternatives per disjunction or conjunction product, and 250,000 work units per semantic operation. Compiled validators bound traversal, including depth, total work and string input. Completion bounds input by depth, work, and an aggregate limit of 1,000,000 UTF-16 code units for keys and strings. The caller controls file discovery, JSON decoding and I/O budgets. Limits can reject configurations within the supported grammar.
