@@ -201,17 +201,15 @@ class DeferredFields {
 
   private alternatives(value: Choice, path: Path, parent: StructFrame | undefined, depth: number): Choice {
     const span = present(value.sources[0]);
-    const untagged =
-      this.requireConcrete &&
-      discriminator(value.branches, () => {
-        this.budget.consume(span);
-      }) === undefined;
+    const untagged = discriminator(value.branches, () => {
+      this.budget.consume(span);
+    }) === undefined;
     if (untagged) this.untagged.push({ path, branches: value.branches });
 
     this.alternativeDepth++;
     const replacements = new Map<Atom, Atom>();
     const surviving: Atom[] = [];
-    let incomplete: IncompleteBound | IncompleteGuard | undefined;
+    let incomplete: CueError | undefined;
     let changed = false;
     try {
       for (const atom of value.branches) {
@@ -220,6 +218,22 @@ class DeferredFields {
           branch = this.atom(atom, path, parent, depth);
         } catch (error) {
           if (error instanceof IncompleteGuard) {
+            incomplete ??= error;
+            changed = true;
+            continue;
+          }
+
+          // A direct incomplete computation can invalidate its arm. Nested
+          // missing operands can instead remain visible in the selected struct.
+          if (
+            !this.requireConcrete &&
+            this.untagged.length === 0 &&
+            error instanceof CueError &&
+            !(error instanceof IncompleteBound) &&
+            error.diagnostic.code === "incomplete" &&
+            error.diagnostic.path.length === path.length + 1 &&
+            diagnosticPath(path).every((part, index) => error.diagnostic.path[index] === part)
+          ) {
             incomplete ??= error;
             changed = true;
             continue;
@@ -267,9 +281,8 @@ class DeferredFields {
       );
     }
 
-    // A disjunct that could not evaluate a bound is an error candidate. It
-    // cannot displace a surviving arm, but it still supplies a diagnostic
-    // when every arm fails.
+    // A disjunct with an incomplete deferred operand is an error candidate.
+    // Keep its diagnostic in case every arm fails.
     if (surviving.length === 0 && incomplete !== undefined) throw incomplete;
 
     return replaceBranches(value, surviving, replacements, this.budget);
@@ -375,9 +388,13 @@ class DeferredFields {
     let changed = false;
     for (const [name, field] of atom.fields) {
       let result = field;
-      const requiredBound =
-        this.alternativeDepth > 0 && field.presence === "required" && field.references?.some(isBoundReference) === true;
-      if (this.requireConcrete || field.presence === "regular" || requiredBound) {
+      const requiredConstraint =
+        this.alternativeDepth > 0 &&
+        field.presence === "required" &&
+        field.references?.some((reference) =>
+          isBoundReference(reference) || (this.untagged.length === 0 && isComputationReference(reference)),
+        ) === true;
+      if (this.requireConcrete || field.presence === "regular" || requiredConstraint) {
         result = this.field(frame, name, field);
         const value = this.resolve(result.value, [...path, name], frame, depth + 1);
         if (value !== result.value) result = { ...result, value };
@@ -418,7 +435,7 @@ class DeferredFields {
     const computations = references.some(isComputationReference);
     const path = [...frame.path, name];
     const sources = field.value.sources;
-    const unresolvedAlternative = this.alternativeDepth > 0 && (!this.requireConcrete || this.untagged.length > 0);
+    const unresolvedAlternative = this.untagged.length > 0;
     if (computations && unresolvedAlternative) {
       return reject(
         "unsupported",
@@ -943,6 +960,8 @@ class DeferredFields {
   }
 
   private checkAlternativeSource(reference: BoundReference, destination: Path, source: Source): void {
+    if (!this.requireConcrete) return;
+
     for (const alternative of this.untagged) {
       const prefix = alternative.path.length;
       if (destination.length === prefix + 1) continue;

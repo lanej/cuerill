@@ -7398,6 +7398,53 @@ test('live selectors traverse tagged receivers without losing the selected branc
   assert.throws(() => program.jsonSchema('#D'), (error) => error.diagnostic?.code === 'unsupported');
 });
 
+test('completion resolves live fields before selecting a tagged default', () => {
+  const schema = String.raw`#Task: *{kind: "repeat", n!: int, out: n * 2, valid: n > 0, text: "\(n)", duplicate: out} | {kind: "next", n!: int, out: n + 1, valid: n > 0, text: "\(n)", duplicate: out}`;
+  const program = load(schema);
+  const compiled = program.compile('#Task');
+  for (const input of [{n:3}, {n:3,out:4}, {n:3,out:8}, {kind:'next',n:2}, {kind:'repeat',n:2,out:2}, {}]) {
+    const source = schema + '\nx: #Task & ' + JSON.stringify(input);
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    const completed = program.complete('#Task', input);
+    assert.equal(completed.ok, oracle.status === 0, source + '\n' + oracle.stderr);
+    if (completed.ok) {
+      const expected = JSON.parse(oracle.stdout);
+      assert.deepEqual({ ...completed.value }, expected, source);
+      assert.deepEqual(JSON.parse(load(source).exportJson('x')), expected, source);
+      assert.equal(compiled.check(expected), true);
+      assert.equal(compiled.validate(expected).ok, true);
+      assert.equal(compiled.check({...expected, out: expected.out + 10}), false);
+    }
+  }
+});
+
+test('tagged alternatives distinguish incomplete operands from incomplete result fields', () => {
+  for (const preferred of [
+    'n: int, out: n + 1',
+    'n!: int, out: n + 1',
+    'n: int, out!: n + 1',
+    'n: 0, out: 1 / n',
+    'n: *2 | int, out: n + 1',
+    'n: *2 | int, inner: {out: n + 1}',
+    'n: [1,2], out: len(n)',
+    'n: 1, out: n + 1, required!: string',
+    'n: string, out: n',
+    'n!: int, inner: {out: n + 1}',
+  ]) {
+    const source = 'x: *{kind: "a", ' + preferred + '} | {kind: "b", n: 1, out: n+1}';
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    const plan = load(source);
+    const result = plan.evaluate('x');
+    assert.equal(result.ok, oracle.status === 0, source + '\n' + oracle.stderr);
+    if (result.ok) assert.deepEqual(JSON.parse(plan.exportJson('x')), JSON.parse(oracle.stdout), source);
+  }
+
+  const untagged = 'x: *{kind: "same", n: *2 | int, out: n+1} | {kind: "same", n: *5 | int, out: n+2}';
+  const oracle = reference(untagged, ['export', '-e', 'x', '-']);
+  assert.equal(oracle.status, 0, oracle.stderr);
+  assert.equal(load(untagged).evaluate('x').error.code, 'unsupported');
+});
+
 test('tagged deferred selects preserve optional source presence and reject ambiguous receivers', () => {
   const schema = '#D:{route!:({mode:true,value!:int}|{mode:false}),copy?:route.value,twice?:route.value*2}';
   const program = load(schema);
