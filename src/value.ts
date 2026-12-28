@@ -759,6 +759,10 @@ function permitsLabel(atom: Struct, key: string, budget: Budget): boolean {
   return !atom.closed || atom.pattern !== undefined || atom.fields.has(key);
 }
 
+// These definitions have passed standalone live-field analysis. Refinements
+// of their owning struct can require checking those definitions again.
+export const liveNestedDefinitions = new WeakSet<Choice>();
+
 export function combineDefinitions(
   a: NestedDefinitions,
   b: NestedDefinitions,
@@ -802,6 +806,10 @@ export function combineDefinitions(
     if (previous === undefined || previous === value) {
       definitions.set(name, value);
       continue;
+    }
+
+    if (liveNestedDefinitions.has(previous) || liveNestedDefinitions.has(value)) {
+      fail("unsupported", `Refining the live nested CUE definition ${name} requires reevaluation`, span);
     }
 
     const composite =

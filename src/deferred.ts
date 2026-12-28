@@ -169,6 +169,7 @@ class DeferredFields {
     private readonly finalValidation = false,
     private readonly budget = new Budget(),
     private readonly requireFields = finalValidation,
+    private readonly inspectingDefinition = false,
   ) {}
 
   resolve(value: Choice, path: Path, parent?: StructFrame, depth = 0): Choice {
@@ -394,7 +395,12 @@ class DeferredFields {
         field.references?.some((reference) =>
           isBoundReference(reference) || (this.untagged.length === 0 && isComputationReference(reference)),
         ) === true;
-      if (this.requireConcrete || field.presence === "regular" || requiredConstraint) {
+      if (
+        this.requireConcrete ||
+        field.presence === "regular" ||
+        requiredConstraint ||
+        (this.inspectingDefinition && field.presence === "required")
+      ) {
         result = this.field(frame, name, field);
         const value = this.resolve(result.value, [...path, name], frame, depth + 1);
         if (value !== result.value) result = { ...result, value };
@@ -487,6 +493,14 @@ class DeferredFields {
       frame.fields.set(name, result);
       return result;
     } catch (error) {
+      if (this.inspectingDefinition && error instanceof CueError && error.diagnostic.code === "incomplete") {
+        if (field.value.branches.length === 0) {
+          return reject("unsupported", "A conflicting nested CUE field requires an incomplete operand", path, sources);
+        }
+
+        return field;
+      }
+
       if (bounds && this.alternativeDepth > 0 && field.value.foldMayDefer && error instanceof IncompleteBound) {
         return reject(
           "unsupported",
@@ -1507,6 +1521,16 @@ class DeferredFields {
         ? this.resolve(source.value, source.path, source.parent, source.path.length)
         : source.value;
     const selected = builtinOperand(binding, this.budget, span);
+    if (
+      this.inspectingDefinition &&
+      ((selected === undefined && binding.branches.length > 0) ||
+        (selected?.kind === "scalar" &&
+          selected.literal === undefined &&
+          (selected.type === "any" || selected.type === "string")))
+    ) {
+      return reject("incomplete", "A deferred CUE length needs a concrete source", path, [span]);
+    }
+
     const live =
       this.requireConcrete &&
       binding.branches.length > 0 &&
@@ -1715,6 +1739,15 @@ class DeferredFields {
 
     return this.field(owner, name, field).value;
   }
+}
+
+/** Check a reusable nested definition without committing its defaults to later uses. */
+export function inspectNestedDefinition(value: Choice, budget: Budget): Choice {
+  // Prove that references resolve inside the definition without an enclosing receiver.
+  new DeferredFields(true, false, budget).resolve(value, []);
+  const defaults = new DeferredFields(false, false, budget, false, true).resolve(value, []);
+
+  return defaults.branches.some((branch) => viable(branch, budget)) ? value : { branches: [], sources: value.sources };
 }
 
 // A projection prepares the entry and each reachable recursive body under one budget.
