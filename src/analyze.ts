@@ -22,6 +22,7 @@ import { builtinLength, builtinOperand, fixedLength, incompatibleElementKinds } 
 import { compare, regexComparison } from "./comparison.js";
 import type { ComparisonOperand, ComparisonTermPlan } from "./comparison.js";
 import { checkComprehension, checkDeclarations, checkNames } from "./comprehension.js";
+import { conditionalDomain, conditionalGuard } from "./conditional.js";
 import { concreteOperand } from "./concrete.js";
 import { booleanValue, combineLogical } from "./predicate.js";
 import type { PredicatePlan } from "./predicate.js";
@@ -57,6 +58,7 @@ import {
   labelConstraint,
   meet,
   presentOperandBranches,
+  requireResolvedConditionalFields,
   sameFieldReference,
   viable,
   withPresence,
@@ -64,6 +66,7 @@ import {
 import type {
   Atom,
   Choice,
+  ConditionalGuard,
   Constraint,
   FieldValue,
   LabelRule,
@@ -2020,6 +2023,7 @@ class Analyzer {
       }
 
       if (label && atom.kind === "struct") {
+        requireResolvedConditionalFields(atom, span);
         if (label.definition) {
           const definition = atom.definitions?.get(label.name);
           if (definition !== undefined) {
@@ -3936,8 +3940,14 @@ class Analyzer {
   }
 
   private conditionalFields(expr: StructExpr, closed: boolean, scope: Scope, owner?: Binding): Choice | undefined {
-    const guarded: { node: Comprehension; clause: Extract<ComprehensionClause, { kind: "if" }> }[] = [];
-    let flag: string | undefined;
+    const guards = new Map<
+      Declaration,
+      {
+        clause: Extract<ComprehensionClause, { kind: "if" }>;
+        predicate: NonNullable<ReturnType<typeof conditionalGuard>>;
+      }
+    >();
+    let name: string | undefined;
     for (const declaration of expr.declarations) {
       this.budget.consume(declaration.span);
       if (declaration.kind === "field" || declaration.kind === "ellipsis") continue;
@@ -3947,77 +3957,85 @@ class Analyzer {
       const clause = declaration.clauses[0];
       if (clause?.kind !== "if") return undefined;
 
-      const condition = clause.condition.kind === "not" ? clause.condition.value : clause.condition;
-      if (condition.kind !== "reference" || condition.selectors !== undefined) return undefined;
+      const predicate = conditionalGuard(clause.condition, this.budget);
+      if (predicate === undefined || (name !== undefined && name !== predicate.name)) return undefined;
 
-      if (flag !== undefined && flag !== condition.name) return undefined;
-
-      flag = condition.name;
-      guarded.push({ node: declaration, clause });
+      name = predicate.name;
+      guards.set(declaration, { clause, predicate });
     }
 
-    if (flag === undefined) return undefined;
+    if (name === undefined) return undefined;
 
-    const fields = expr.declarations.filter((declaration) => declaration.kind === "field" && declaration.name === flag);
+    const fields = expr.declarations.filter((declaration) => declaration.kind === "field" && declaration.name === name);
     const field = fields[0];
-    if (
-      fields.length !== 1 ||
-      field?.kind !== "field" ||
-      field.quoted ||
-      field.presence !== "required" ||
-      field.value.kind !== "primitive" ||
-      field.value.type !== "bool"
-    ) {
+    if (fields.length !== 1 || field?.kind !== "field" || field.quoted || field.presence === "optional") {
       return undefined;
     }
 
-    const guards = new Map<Declaration, Extract<ComprehensionClause, { kind: "if" }>>();
-    for (const { node, clause } of guarded) {
+    const variants = conditionalDomain(field.value, this.budget);
+    if (variants === undefined) return undefined;
+
+    for (const node of guards.keys()) {
       if (
+        node.kind !== "comprehension" ||
         node.body.kind !== "struct" ||
         node.body.declarations.some(
-          (member) => member.kind !== "ellipsis" && (member.kind !== "field" || member.name === flag),
+          (member) => member.kind !== "ellipsis" && (member.kind !== "field" || member.name === name),
         )
       ) {
         return undefined;
       }
-
-      guards.set(node, clause);
     }
 
-    // Keeping the discriminator required prevents either branch from supplying it as data.
-    const branches = [false, true].map((enabled): Alternative => {
+    const guard: ConditionalGuard = {
+      name,
+      domain: {
+        branches: variants.flatMap((variant) => this.expr(variant, closed, scope).branches),
+        sources: [field.value.span],
+      },
+      regular: field.presence === "regular",
+    };
+    const branches: Alternative[] = [];
+    for (const variant of variants) {
+      const conditions = new Map<Declaration, Expr>();
+      for (const [node, { clause, predicate }] of guards) {
+        const result = predicate.test(variant.value);
+        if (result === undefined) return undefined;
+
+        conditions.set(node, { kind: "literal", value: result, span: clause.condition.span });
+      }
+
       const declarations = expr.declarations.map((declaration): Declaration => {
         this.budget.consume(declaration.span);
         if (declaration === field) {
-          return { ...field, value: { kind: "literal", value: enabled, span: field.value.span } };
+          // A synthetic branch narrows the guard but cannot supply its value as data.
+          return { ...field, presence: "required", value: variant };
         }
 
-        const guard = guards.get(declaration);
-        if (declaration.kind !== "comprehension" || guard === undefined) return declaration;
+        const condition = conditions.get(declaration);
+        if (declaration.kind !== "comprehension" || condition === undefined) return declaration;
 
-        const condition: Expr = {
-          kind: "literal",
-          span: guard.condition.span,
-          value: guard.condition.kind === "not" ? !enabled : enabled,
-        };
-        return { ...declaration, clauses: [{ ...guard, condition }] };
+        const clause = present(guards.get(declaration)).clause;
+        return { ...declaration, clauses: [{ ...clause, condition }] };
       });
       const branch: StructExpr = { ...expr, declarations };
-      const value = this.structValue(branch, this.structScope(branch, scope, closed, owner), flag);
-      return { marked: false, span: expr.span, value };
-    });
+      const value = this.structValue(branch, this.structScope(branch, scope, closed, owner), guard);
+      branches.push({ marked: false, span: expr.span, value });
+    }
 
     return this.combineAlternatives(branches, false, [expr.span]);
   }
 
-  private structValue(expr: StructExpr, child: Scope, conditionalGuard?: string): Choice {
+  private structValue(expr: StructExpr, child: Scope, conditionalGuard?: ConditionalGuard): Choice {
     const atom = this.struct(expr.declarations, child, expr.span);
     const failure = child.comprehensions?.failure;
 
-    return failure
-      ? { branches: [], sources: failure }
-      : this.structOperand(conditionalGuard === undefined ? atom : { ...atom, conditionalGuard });
+    if (failure) return { branches: [], sources: failure };
+
+    if (conditionalGuard === undefined) return this.structOperand(atom);
+
+    const deferred = this.deferred && this.containsDeferredValues(choice(atom));
+    return this.structOperand({ ...atom, conditionalGuard, ...(deferred ? { deferredConditionalFields: true } : {}) });
   }
 
   private expr(expr: Expr, closed: boolean, scope: Scope, owner?: Binding, allowStructReference = false): Choice {

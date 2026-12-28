@@ -1,7 +1,7 @@
 import { present } from "./ast.js";
 import type { Span } from "./ast.js";
 import { sameAlternative } from "./equivalence.js";
-import { choice, joinSources, presentOperandBranches } from "./value.js";
+import { choice, joinSources, presentOperandBranches, requireResolvedConditionalFields } from "./value.js";
 import type { Atom, Budget, Choice } from "./value.js";
 
 export function builtinOperand(
@@ -14,6 +14,7 @@ export function builtinOperand(
     budget.consume(span, units);
   });
   const first = candidates[0];
+  if (first?.kind === "struct") requireResolvedConditionalFields(first, span);
 
   if (!first || !candidates.every((candidate) => sameAlternative(first, candidate, budget, span, "constraints"))) {
     return undefined;
@@ -60,6 +61,7 @@ export function builtinLength(atom: Atom | undefined, span: Span, budget: Budget
   if (atom?.kind === "list" && atom.lengthBounds?.withoutShape !== true) {
     literal = atom.prefix.length;
   } else if (atom?.kind === "struct") {
+    requireResolvedConditionalFields(atom, span);
     literal = 0;
     for (const field of atom.fields.values()) {
       budget.consume(span);
@@ -82,7 +84,13 @@ export function fixedLength(atom: Atom | undefined, span: Span, budget: Budget):
   }
 
   if (atom?.kind === "struct") {
-    if (!atom.closed || atom.pattern !== undefined || atom.labelRules !== undefined) {
+    if (
+      !atom.closed ||
+      atom.pattern !== undefined ||
+      atom.labelRules !== undefined ||
+      atom.conditionalGuard !== undefined ||
+      atom.deferredConditionalFields === true
+    ) {
       return false;
     }
 

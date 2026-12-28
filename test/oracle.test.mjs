@@ -2218,10 +2218,11 @@ test('conditional fields follow open and nested struct semantics against CUE', (
   }
 });
 
-test('conditional fields reject live guards outside the required boolean subset', () => {
+test('conditional fields reject live guards outside the finite discriminator subset', () => {
   for (const schema of [
-    '#D: {enabled: bool, if enabled {port!: int}}',
     '#D: {enabled?: bool, if enabled {port!: int}}',
+    '#D: {kind: string, if kind == "tcp" {port!: int}}',
+    '#D: {kind: *"tcp" | "unix", if kind == "tcp" {port!: int}}',
     '#D: {enabled!: bool, if enabled {enabled: true}}',
     '#D: {enabled!: bool, admin!: bool, if enabled {port!: int}, if admin {key!: string}}',
   ]) {
@@ -2235,16 +2236,114 @@ test('conditional fields reject live guards outside the required boolean subset'
 
 test('conditional fields cannot infer a guard from an authored incomplete bool', () => {
   const schema = '#D: {enabled!: bool, if enabled {port!: int}}\n';
-  for (const [guard, exports] of [['bool', false], ['true | false', false], ['*false | bool', true]]) {
-    const source = schema + 'config: #D & {enabled: ' + guard + '}';
+  for (const guard of ['bool', 'true | false']) {
+    const source = schema + 'config: #D & {enabled: ' + guard + ', port: 80}';
     const official = reference(source, ['export', '-e', 'config', '-']);
-    assert.equal(official.status === 0, exports, official.stderr);
-    assert.throws(() => load(source), (error) => error instanceof CueError && error.diagnostic.code === 'unsupported', source);
+    assert.notEqual(official.status, 0, source);
+    assert.equal(load(source).evaluate('config').ok, false, source);
   }
-  const source = schema + 'config: #D & {enabled: bool, port: 80}';
+  const source = schema + 'config: #D & {enabled: *false | bool}';
   const official = reference(source, ['export', '-e', 'config', '-']);
-  assert.match(official.stderr, /incomplete bool/);
+  assert.equal(official.status, 0, official.stderr);
   assert.throws(() => load(source), (error) => error instanceof CueError && error.diagnostic.code === 'unsupported');
+});
+
+test('finite discriminators select conditional fields in completion and validation', async () => {
+  const schema = `
+#Endpoint: {
+  kind: "tcp" | "unix" | "tls"
+  if kind == "tcp" || "tls" == kind { port!: int & >0, host: *"localhost" | string }
+  if !(kind != "unix") { path!: string }
+  if kind == "tls" && kind != "unix" { cert!: string }
+}
+`;
+  const program = load(schema);
+  const { check } = program.compile('#Endpoint');
+  const { default: Ajv2020 } = await import('ajv/dist/2020.js');
+  const projected = program.jsonSchema('#Endpoint');
+  const checkJson = new Ajv2020({ strict: false, ownProperties: true }).compile(projected);
+  for (const input of [
+    { kind: 'tcp', port: 80 },
+    { kind: 'unix', path: '/tmp/socket' },
+    { kind: 'tls', port: 443, cert: 'example' },
+    { kind: 'tls', port: 443 },
+    { kind: 'tcp', port: 80, cert: 'inactive' },
+    { kind: 'unix', port: 80, path: '/tmp/socket' },
+    { kind: 'unknown', port: 80 },
+    { kind: 1, port: 80 },
+    { kind: ['tcp'], port: 80 },
+    { port: 80, host: 'localhost' },
+  ]) {
+    const data = JSON.stringify(input);
+    const official = reference(schema + '\nx: #Endpoint & ' + data, ['export', '-e', 'x', '-']);
+    const outcome = program.complete('#Endpoint', input);
+    assert.equal(outcome.ok, official.status === 0, data + '\n' + official.stderr);
+    if (outcome.ok) {
+      const completed = JSON.parse(official.stdout);
+      assert.deepEqual({ ...outcome.value }, completed, data);
+      assert.equal(check(completed), true, data);
+      assert.equal(checkJson(completed), true, data);
+    } else {
+      assert.equal(check(input), false, data);
+      assert.equal(checkJson(input), false, data);
+    }
+  }
+  assert.deepEqual(projected.anyOf.map((variant) => variant.properties.kind.const), ['tcp', 'unix', 'tls']);
+  assert.match(program.types('#Endpoint').declaration, /"kind": "unix"; "path": string/);
+});
+
+test('finite discriminator domains narrow through authored conjuncts without inferring a guard from shape', () => {
+  const cases = [
+    '#D:{kind!:"tcp"|"unix", if kind=="tcp" {port!:int}}\nx:#D & {kind:"tcp",port:80}',
+    '#D:{kind:"tcp"|"unix", if kind=="tcp" {port!:int}}\nx:#D & {port:80}',
+    '#D:{kind:"tcp"|"unix", if kind=="tcp" {port!:int}}\nx:#D & {kind:string,port:80}',
+    '#D:{kind:"tcp"|"unix", if kind=="tcp" {port!:int}}\nx:#D & {kind:"tcp"|"udp",port:80}',
+    '#D:{kind:"tcp"|"unix"|"local", if kind=="tcp" {port!:int}}\nx:#D & {kind:"tcp"|"unix",port:80} & {kind:"tcp"|"local"}',
+    '#D:{kind:"tcp"|"unix", if kind=="tcp" {port!:int}}\nx:#D & {kind!:"tcp",port:80}',
+    '#D:{kind!:"tcp"|"unix", if kind=="tcp" {port!:int}}\nx:#D & {kind!:"tcp",port:80}',
+    '#D:{enabled:bool, if enabled {port!:int}}\nx:#D & {enabled:false}',
+    '#D:{enabled:bool, if enabled {port!:int}}\nx:#D & {port:80}',
+    'x: {flag: bool, if flag {value: 1}} & {flag: true}',
+    '#D:{state:1|-1, if state == -1 {port!:int}}\nx:#D & {state:-1,port:80}',
+    '#D:{state:1|-1, if state == -1 {port!:int}}\nx:#D & {state:<0,port:80}',
+    '#D:{state:"enabled"|null, if state != null {port!:int}}\nx:#D & {state:null}',
+    '#D:{kind:"a"|"b",if kind=="a"{...}}\nx:#D & {kind:"a",extra:true}',
+    '#A:{kind:"tcp"|"unix", if kind=="tcp" {p:1}, ...}\n#B:{kind!:"tcp"|"tls", if kind=="tcp" {q:2}, ...}\nx:#A & #B',
+    '#A:{kind!:"tcp"|"unix", if kind=="tcp" {p:1}, ...}\n#B:{kind!:"tcp"|"tls", if kind=="tcp" {q:2}, ...}\nx:#A & #B',
+  ];
+  for (const source of cases) {
+    const official = reference(source, ['export', '-e', 'x', '-']);
+    const program = load(source);
+    assert.equal(program.evaluate('x').ok, official.status === 0, source + '\n' + official.stderr);
+    if (official.status === 0) assert.deepEqual(JSON.parse(program.exportJson('x')), JSON.parse(official.stdout), source);
+  }
+});
+
+test('selectors and builtin reads cannot observe a conditional arm before its receiver resolves', () => {
+  const pending = '#D:{k:"a"|"b", independent:9, if k=="a" {p!:int}}\nout:#D & {p:2}\n';
+  const conflicting = '#D:{k:"a"|"b", if k=="a" {p:k}}\nout:#D & {k:"a",p:"b"}\n';
+  for (const [schema, expressions] of [
+    [pending, ['out.p', 'out["independent"]', 'len(out)']],
+    [conflicting, ['out.k', 'len(out)']],
+  ]) {
+    for (const expression of expressions) {
+      const source = schema + 'x:' + expression;
+      assert.notEqual(reference(source, ['export', '-e', 'x', '-']).status, 0, source);
+      assert.throws(() => load(source), (error) => error instanceof CueError &&
+        error.diagnostic.code === 'unsupported' && /unresolved conditional fields/.test(error.message), source);
+    }
+  }
+
+  const source = '#D:{k:"a"|"b",if k=="a" {p!:int}}\nout:#D & {k!:"a",p:2}\nx:[out.k, out.p, len(out)]';
+  const official = reference(source, ['export', '-e', 'x', '-']);
+  assert.equal(official.status, 0, official.stderr);
+  assert.deepEqual(JSON.parse(load(source).exportJson('x')), JSON.parse(official.stdout));
+});
+
+test('finite conditional fields bound discriminator expansion', () => {
+  const values = Array.from({ length: 129 }, (_, n) => JSON.stringify('variant-' + n)).join(' | ');
+  const schema = '#D: {kind: ' + values + ', if kind == "variant-0" {p!: int}}';
+  assert.throws(() => load(schema), (error) => error instanceof CueError && error.diagnostic.code === 'limit');
 });
 
 test('struct comprehension checks inactive names and rejects unresolved expansion explicitly', () => {
@@ -2261,7 +2360,6 @@ test('struct comprehension checks inactive names and rejects unresolved expansio
   }
 
   for (const source of [
-    'x: {flag: bool, if flag {value: 1}} & {flag: true}',
     'x: {flag: true, if flag {flag: false}}',
     'x: {a: int, if true {a: 1}, if a > 0 {b: 2}}',
     'x: {if true {1}}',

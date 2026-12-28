@@ -105,7 +105,13 @@ function match(
   return regex.test(text) === (op === "=~");
 }
 
-function compareScalar(op: ScalarOperator, a: Scalar, b: Scalar, budget: Budget, span: Span): boolean | undefined {
+export function compareScalar(
+  op: ScalarOperator,
+  a: Scalar,
+  b: Scalar,
+  budget: Budget,
+  span: Span,
+): boolean | undefined {
   if (op === "==" || op === "!=") {
     if (typeof a === "string" && typeof b === "string") {
       budget.consume(span, Math.ceil(Math.min(a.length, b.length) / 32));

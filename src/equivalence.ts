@@ -186,7 +186,10 @@ export function sameAlternative(
     right.kind !== "struct" ||
     left.closed !== right.closed ||
     left.hasEllipsis !== right.hasEllipsis ||
-    left.conditionalGuard !== right.conditionalGuard ||
+    left.conditionalGuard?.name !== right.conditionalGuard?.name ||
+    left.conditionalGuard?.regular !== right.conditionalGuard?.regular ||
+    !sameChild(left.conditionalGuard?.domain, right.conditionalGuard?.domain) ||
+    left.deferredConditionalFields !== right.deferredConditionalFields ||
     left.fields.size !== right.fields.size ||
     !sameDefinitions(left, right, sameChild)
   ) {
