@@ -241,7 +241,6 @@ export function callStrings(name: string, args: readonly (Atom | undefined)[], s
 
   const bottom: Choice = { branches: [], sources };
   const scalar = (type: Kind, literal: Scalar) => choice({ kind: "scalar", type, literal, sources });
-  const list = (prefix: readonly Choice[]) => choice({ kind: "list", prefix, rest: undefined, sources });
   const first = args[0];
   const value = text(first);
   const separator = text(args[1]);
@@ -302,45 +301,70 @@ export function callStrings(name: string, args: readonly (Atom | undefined)[], s
     return scalar("string", parts.join(separator));
   }
 
-  if (name !== "Runes" && name !== "Split") {
+  if (!isStringListFunction(name)) {
     fail("unsupported", `Unsupported CUE strings function ${name}`, span);
   }
 
-  if (value === undefined) return bottom;
-
-  budget.consume(span, 1 + Math.ceil(value.length / 32));
-  if (name === "Runes") {
-    if (args.length !== 1) return bottom;
-
-    const runes: Choice[] = [];
-    for (const character of value) {
-      budget.consume(span);
-      runes.push(scalar("int", present(character.codePointAt(0))));
-    }
-
-    return list(runes);
+  if (value === undefined || (name === "Runes" ? args.length !== 1 : args.length !== 2 || separator === undefined)) {
+    return bottom;
   }
 
-  if (args.length !== 2 || separator === undefined) return bottom;
+  return stringListValue(name, value, separator ?? "", sources, budget);
+}
 
-  const pieces: Choice[] = [];
-  if (separator === "") {
+export type StringListFunction = "Runes" | "Split";
+
+export function isStringListFunction(name: string | undefined): name is StringListFunction {
+  return name === "Runes" || name === "Split";
+}
+
+export function stringListItemType(name: StringListFunction): "int" | "string" {
+  return name === "Runes" ? "int" : "string";
+}
+
+export function stringListValue(
+  name: StringListFunction,
+  value: string,
+  separator: string,
+  sources: readonly Span[],
+  budget: Budget,
+): Choice {
+  const prefix: Choice[] = [];
+  const type = stringListItemType(name);
+  visitStringList(name, value, separator, present(sources[0]), budget, (literal) => {
+    prefix.push(choice({ kind: "scalar", type, literal, sources }));
+    return true;
+  });
+  return choice({ kind: "list", prefix, rest: undefined, generatedStringList: true, sources });
+}
+
+export function visitStringList(
+  name: StringListFunction,
+  value: string,
+  separator: string,
+  span: Span,
+  budget: Budget,
+  visit: (item: string | number) => boolean,
+): boolean {
+  budget.consume(span, 1 + Math.ceil(value.length / 32));
+  if (name === "Runes" || separator === "") {
     for (const character of value) {
       budget.consume(span);
-      pieces.push(scalar("string", character));
+      if (!visit(name === "Runes" ? present(character.codePointAt(0)) : character)) return false;
     }
 
-    return list(pieces);
+    return true;
   }
 
   budget.consume(span, stringTestsWork(value, [{ kind: "contains", text: separator }]));
   let start = 0;
   for (let index = value.indexOf(separator); index >= 0; index = value.indexOf(separator, start)) {
     budget.consume(span);
-    pieces.push(scalar("string", value.slice(start, index)));
+    if (!visit(value.slice(start, index))) return false;
+
     start = index + separator.length;
   }
-  pieces.push(scalar("string", value.slice(start)));
 
-  return list(pieces);
+  budget.consume(span);
+  return visit(value.slice(start));
 }

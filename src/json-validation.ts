@@ -57,7 +57,9 @@ function checkFinalValidatorGroups(schema: Choice, budget: Budget, seen = new We
 
         if (
           field.value.branches.length > 1 &&
-          field.references.some((reference) => reference.operation === "listValidator") &&
+          field.references.some(
+            (reference) => reference.operation === "listValidator" || reference.operation === "stringList",
+          ) &&
           field.value.branches.some(hasListTests)
         ) {
           fail(

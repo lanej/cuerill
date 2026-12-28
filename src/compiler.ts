@@ -21,7 +21,7 @@ import { dataStringOrder } from "./string-list-order.js";
 import { readJsonText } from "./call-argument.js";
 import { arithmeticCallArgument, concreteScalarArguments, isNestedScalarCall, resolveScalarArgument, resolveScalarArguments, resolveScalarInvocation, visitScalarCallSources } from "./scalar-call.js";
 import type { NestedScalarCall, ScalarArgumentReaders, ScalarCallArgument } from "./scalar-call.js";
-import { runStringValidator } from "./stdlib-strings.js";
+import { runStringValidator, visitStringList } from "./stdlib-strings.js";
 import { regexConstraintsWork, regexWork, testRegex } from "./regex.js";
 import { stringTestsWork } from "./string-tests.js";
 import { dataMembership, dataUniqueness, listNeedle } from "./list-equality.js";
@@ -774,6 +774,31 @@ function checkFieldComputation(
       }
 
       return { code: "conflict", message: "List length does not satisfy its CUE bounds" };
+    } else if (reference.operation === "stringList") {
+      const { span, plan } = reference;
+      if (!Array.isArray(actual)) return { code: "type", message: "Expected a list produced by a CUE string function" };
+
+      const readers = compiledScalarArguments(read, budget);
+      const input = resolveScalarArgument(present(plan.arguments[0]), "string", budget, readers, false);
+      const separator = plan.name === "Split"
+        ? resolveScalarArgument(present(plan.arguments[1]), "string", budget, readers, false)
+        : "";
+      if (typeof input !== "string" || typeof separator !== "string") {
+        return { code: "type", message: "CUE string list generation needs concrete strings" };
+      }
+
+      let index = 0;
+      const matches = visitStringList(plan.name, input, separator, span, budget, (expected) => {
+        const item: unknown = readFieldKey(actual, index++);
+        if (typeof item === "string" && typeof expected === "string") {
+          budget.consume(span, stringOrderWork(item, expected));
+        }
+
+        return item === expected;
+      });
+      if (matches && index === actual.length) return undefined;
+
+      return { code: "conflict", message: "Value does not match the list produced by the CUE string function" };
     } else if (reference.operation === "listSlice") {
       const { plan, span } = reference;
       const source = fieldOperandValue(input, plan.source, fuel, level, operation, limit);
@@ -1663,7 +1688,7 @@ class Compiler {
               const { operand } = reference.plan;
               if (arithmeticSource(operand)) this.registerArithmeticScopes(operand.steps);
               else this.registerReferenceScopes(operand);
-            } else if (reference.operation === "scalarCall") {
+            } else if (reference.operation === "scalarCall" || reference.operation === "stringList") {
               this.registerScalarCallScopes(reference.plan.arguments, reference.span);
             } else if (reference.operation === "listSlice") {
               if (reference.needsListClosure) {

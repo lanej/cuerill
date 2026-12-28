@@ -13574,3 +13574,111 @@ test('live list slices report destination diagnostics and reject unresolved clos
     ',{src:[...int],out:src[:] & [..._]})';
   assert.throws(() => load(forFinal), error => error.diagnostic?.code === 'unsupported');
 });
+
+test('live Split and Runes agree in evaluation, completion and compiled validation', () => {
+  for (const [fields, inputs] of [
+    ['raw!:string,sep!:string,out:strings.Split(raw,sep)', [
+      {raw: 'a,β,,', sep: ','}, {raw: 'a::b::::', sep: '::'}, {raw: '', sep: ','}, {raw: '', sep: ''},
+      {raw: 'a💫e\u0301', sep: ''}, {raw: 'split me', sep: '\u0000'}, {raw: 'same', sep: 'same'},
+      {raw: 'a,b', sep: ',', out: ['a','b']}, {raw: 'a,b', sep: ',', out: ['b','a']},
+      {raw: 'a,b', sep: ',', out: ['a']}, {raw: 'a,b', sep: ',', out: ['a','b','']}, {raw: 'missing separator'},
+    ]],
+    ['raw!:string,out:strings.Runes(raw)', [
+      {raw: 'a💫é'}, {raw: ''}, {raw: '🇺🇳'}, {raw: 'a💫é', out: [97,128171,233]},
+      {raw: 'a💫é', out: [97,55357,233]}, {raw: 'a', out: ['a']},
+    ]],
+    ['raw:*"alpha,beta"|string,out:strings.Split(raw,",") & [string,...string]', [
+      {}, {raw: 'x,y'}, {raw: 'x,y', out: ['x','y']},
+    ]],
+    ['raw!:string,sep!:string,sub:{let Parts=strings.Split(strings.TrimSpace(raw),sep),out:Parts,first:out[0]}', [
+      {raw: ' a,b ', sep: ','}, {raw: '💫', sep: ''}, {raw: '', sep: ','},
+    ]],
+    ['raw!:string,suffix!:string,out:strings.Runes(raw+suffix)', [
+      {raw: 'a', suffix: '💫'}, {raw: '', suffix: '\u0000'}, {raw: 'raw', suffix: 1},
+    ]],
+  ]) {
+    const schema = 'import "strings"\n#Rule:{' + fields + '}';
+    const model = load(schema);
+    const compiled = model.compile('#Rule');
+    assert.ok(model.types('#Rule').runtimeOnly.includes('string list equality'));
+    assert.throws(() => model.jsonSchema('#Rule'), error => error.diagnostic?.code === 'unsupported');
+    for (const input of inputs) {
+      const source = schema + '\nx:#Rule & ' + JSON.stringify(input);
+      const oracle = reference(source, ['export', '-e', 'x', '-']);
+      const valid = oracle.status === 0;
+      const evaluated = load(source).evaluate('x');
+      const completed = model.complete('#Rule', input);
+      assert.equal(evaluated.ok, valid, source + '\n' + JSON.stringify(evaluated) + '\n' + oracle.stderr);
+      assert.equal(completed.ok, valid, source + '\n' + JSON.stringify(completed) + '\n' + oracle.stderr);
+      const data = valid ? JSON.parse(oracle.stdout) : input;
+      if (valid) {
+        assert.deepEqual(JSON.parse(JSON.stringify(evaluated.value)), data, source);
+        assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), data, source);
+      }
+
+      assert.equal(compiled.check(data), valid, source);
+      assert.equal(compiled.validate(data).ok, valid, source);
+    }
+  }
+});
+
+test('JSON Final distinguishes pending string lists, argument conflicts and invalid indexes', () => {
+  const cases = [
+    ['raw:_,sep:_,out:strings.Split(raw,sep)', [
+      {}, {out: true}, {raw: 'a', out: [42]}, {raw: 1}, {sep: 1},
+      {raw: 'a,b', sep: ',', out: ['a','b']}, {raw: 'a,b', sep: ',', out: ['b','a']},
+    ]],
+    ['raw:string,sep:int,out:strings.Split(raw,sep)', [{}, {raw: 'a'}, {sep: 1}]],
+    ['raw:_,out:strings.Runes(raw)', [{}, {out: true}, {raw: 1}, {raw: '💫', out: [128171]}, {raw: '💫', out: [1]}]],
+    ['raw:_,sep:_,out:strings.Split(strings.TrimSpace(raw),sep)', [
+      {}, {raw: 'x'}, {raw: 1}, {sep: 1}, {raw: 'x', sep: 1}, {raw: ' x ', sep: ',', out: ['x']},
+    ]],
+    ['raw:_,sep:_,out:strings.Split(raw,sep) & list.MinItems(2)', [
+      {}, {out: [1]}, {out: ['a']}, {raw: 'a', sep: ','}, {raw: 'a,b', sep: ','},
+    ]],
+    ['raw:_,sep:_,out:strings.Split(raw,sep) & list.UniqueItems()', [
+      {out: ['a','a']}, {raw: 'a,a', sep: ','}, {raw: 'a,b', sep: ','},
+    ]],
+    ['raw:string,sep:string,out:strings.Split(raw,sep) & list.Contains(sep),first:out[0]', [
+      {}, {raw: 'a'}, {sep: ','}, {raw: ',a', sep: ','}, {raw: 'a', sep: ''}, {raw: 'a,', sep: ','},
+    ]],
+    ['raw:*""|string,out:strings.Split(raw,""),first:out[0]', [{}, {raw: 'a'}, {raw: ''}]],
+    ['raw:*""|string,out:strings.Split(raw,""),alias:out,first:alias[0]', [{}, {raw: 'a'}, {raw: ''}]],
+    ['raw:*""|string,out:strings.Runes(raw),alias:out & [...int],first:alias[0]', [{}, {raw: 'a'}]],
+    ['raw!:string,sep!:string,out:strings.Split(raw,sep),first:out[0]', [
+      {raw: '', sep: ''}, {raw: '', sep: ','}, {raw: 'a', sep: '', first: 'a'}, {raw: 'a', sep: '', first: 'b'},
+    ]],
+  ];
+  for (const [fields, inputs] of cases) {
+    for (const named of [false, true]) {
+      const rule = '{' + fields + '}';
+      for (const input of inputs) {
+        const imports = 'import ("encoding/json"\n"strings"' + (fields.includes('list.') ? '\n"list"' : '') + ')\n';
+        const source = imports + (named ? '#Rule:' + rule + '\n' : '') +
+          'x:json.Validate(' + JSON.stringify(JSON.stringify(input)) + ',' + (named ? '#Rule' : rule) + ')';
+        const oracle = reference(source, ['export', '-e', 'x', '-']);
+        const actual = load(source).evaluate('x');
+        assert.equal(actual.ok, oracle.status === 0, source + '\n' + JSON.stringify(actual) + '\n' + oracle.stderr);
+      }
+    }
+  }
+});
+
+test('compiled string lists preserve destination diagnostics and share work limits', () => {
+  const schema = 'import "strings"\n#Rule:{raw!:string,out:strings.Split(raw,"")}';
+  const model = load(schema);
+  const validator = model.compile('#Rule');
+  const wrong = validator.validate({raw: 'ab', out: ['b','a']});
+  assert.equal(wrong.error.code, 'conflict');
+  assert.deepEqual(wrong.error.path, ['out']);
+  assert.ok(wrong.error.sources.some(span => schema.slice(span.start, span.end) === 'strings.Split(raw,"")'));
+
+  const count = 80000;
+  const data = {raw: 'a'.repeat(count), out: Array(count).fill('a')};
+  assert.equal(validator.check(data), false);
+  const exhausted = validator.validate(data);
+  assert.equal(exhausted.error.code, 'limit');
+  assert.deepEqual(exhausted.error.path, ['out']);
+  assert.match(exhausted.error.message, /stringList work limit/);
+  assert.equal(model.complete('#Rule', {raw: 'a'.repeat(300000)}).error.code, 'limit');
+});
