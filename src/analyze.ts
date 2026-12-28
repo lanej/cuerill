@@ -107,7 +107,7 @@ type FieldDecl = Extract<Declaration, { kind: "field" }>;
 type DynamicFieldDecl = Extract<Declaration, { kind: "dynamicField" }>;
 type PatternDecl = Extract<Declaration, { kind: "pattern" }>;
 type DefDecl = Extract<Declaration, { kind: "definition" }>;
-type EmbeddingDecl = Extract<Declaration, { kind: "embedding" | "fileEmbedding" }>;
+type EmbeddingDecl = Extract<Declaration, { kind: "embedding" | "fileEmbedding" | "structEmbedding" }>;
 type LetDecl = Extract<Declaration, { kind: "let" }>;
 interface LetBinding {
   readonly declaration: LetDecl;
@@ -143,6 +143,7 @@ interface NamedEmbeddings {
   readonly hasEllipsis: boolean;
   readonly hasStruct: boolean;
   readonly remaining: readonly Choice[];
+  readonly closure: EmbeddingClosure | undefined;
 }
 
 interface Scope {
@@ -265,7 +266,7 @@ function fieldScope(declarations: readonly Declaration[], closed: boolean, paren
   const fields = ordered.filter((field) => field.kind === "field");
   const comprehensions = declarations.filter((declaration) => declaration.kind === "comprehension");
   const embeddings = declarations.filter((declaration) =>
-    declaration.kind === "embedding" || declaration.kind === "fileEmbedding",
+    declaration.kind === "embedding" || declaration.kind === "fileEmbedding" || declaration.kind === "structEmbedding",
   );
   const definitionGroups = declarationsByName(declarations.filter((declaration) => declaration.kind === "definition"));
   let hiddenConstraints: Map<string, Exclude<Presence, "regular">> | undefined;
@@ -450,7 +451,7 @@ class Analyzer {
     const embeddings = this.root.embeddings?.value;
     const value = invalidDefinition ?? (this.root.comprehensions?.failure
       ? { branches: [], sources: this.root.comprehensions.failure }
-      : this.packageRoot(root, embeddings));
+      : this.embeddedStructValue(root, this.root, embeddings));
     const branch = value.branches.length === 1 ? value.branches[0] : undefined;
     let fields: ReadonlyMap<string, FieldValue> = root.fields;
     if (embeddings !== undefined && embeddings.remaining.length > 0) {
@@ -460,7 +461,7 @@ class Analyzer {
         const selected = branch?.kind === "struct" ? branch.fields.get(name) : undefined;
         if (selected) {
           projected.set(name, selected);
-        } else if (this.fileEmbeddingAffects(embeddings, name)) {
+        } else if (this.residualEmbeddingAffects(embeddings, name)) {
           projected.delete(name);
         }
       }
@@ -478,17 +479,20 @@ class Analyzer {
     };
   }
 
-  private packageRoot(root: Struct, embeddings: NamedEmbeddings | undefined): Choice {
+  private embeddedStructValue(root: Struct, scope: Scope, embeddings: NamedEmbeddings | undefined): Choice {
     const base = choice(root);
     if (embeddings === undefined || embeddings.remaining.length === 0) return base;
+
+    const span = present(root.sources[0]);
+    if (embeddings.closure?.recursive === true) this.checkResidualEmbeddingOverlap(root, embeddings.remaining);
 
     const combined = this.foldConjunction(embeddings.remaining);
     if (
       embeddings.hasStruct ||
-      this.root.comprehensions?.producedStruct === true ||
+      scope.comprehensions?.producedStruct === true ||
       [...root.fields.values()].some((field) => field.presence !== "optional")
     ) {
-      return this.meet(base, combined);
+      return this.finishEmbedding(this.meet(base, combined), embeddings.closure);
     }
 
     if (
@@ -496,16 +500,16 @@ class Analyzer {
       (missingHiddenRequirement(root, this.budget) || invalidDefinition(root, this.budget, 0))
     ) {
       if (combined.branches.some((branch) => branch.kind === "struct")) {
-        fail("unsupported", "A mixed-kind file embedding needs to resolve the package hidden constraints", this.span);
+        fail("unsupported", "A mixed-kind embedding needs to resolve the receiver's hidden constraints", span);
       }
 
       return base;
     }
 
-    // Optional fields and patterns only restrict struct arms of a file value.
+    // Optional fields and patterns only restrict struct arms of an embedded value.
     const replacements = new Map<Atom, Atom>();
     for (const branch of combined.branches) {
-      this.budget.consume(this.span);
+      this.budget.consume(span);
       if (branch.kind !== "struct") {
         replacements.set(branch, branch);
         continue;
@@ -515,10 +519,56 @@ class Analyzer {
       if (this.hasValue(merged)) replacements.set(branch, present(merged.branches[0]));
     }
 
-    return replaceBranches(combined, [...replacements.values()], replacements, this.budget);
+    const value = replaceBranches(combined, [...replacements.values()], replacements, this.budget);
+    return this.finishEmbedding(value, embeddings.closure);
   }
 
-  private fileEmbeddingAffects(embeddings: NamedEmbeddings, name: string): boolean {
+  private applyEmbeddingClosure(atom: Struct, closure: EmbeddingClosure): Struct {
+    const sourced = { ...atom, sources: joinSources(atom.sources, closure.sources) };
+    if (closure.recursive) return this.closeStructAtom(sourced, 0);
+
+    const result = closeLabels(sourced);
+    this.context.directStructs.add(result);
+    return result;
+  }
+
+  private finishEmbedding(value: Choice, closure: EmbeddingClosure | undefined): Choice {
+    if (!closure) return value;
+
+    const replacements = new Map<Atom, Atom>();
+    for (const branch of value.branches) {
+      this.budget.consume(present(branch.sources[0]));
+      replacements.set(branch, branch.kind === "struct" ? this.applyEmbeddingClosure(branch, closure) : branch);
+    }
+    return replaceBranches(value, [...replacements.values()], replacements, this.budget);
+  }
+
+  private checkResidualEmbeddingOverlap(root: Struct, values: readonly Choice[]): void {
+    const hasComposite = (field: FieldValue) => field.value.branches.some((atom) => atom.kind !== "scalar");
+    this.budget.consume(present(root.sources[0]), root.fields.size);
+    const seen = new Map([...root.fields].map(([name, field]) => [name, hasComposite(field)]));
+    for (const value of values) {
+      const span = present(value.sources[0]);
+      const contributed = new Map<string, boolean>();
+      for (const branch of value.branches) {
+        this.budget.consume(span);
+        if (branch.kind !== "struct") continue;
+
+        for (const [name, field] of branch.fields) {
+          this.budget.consume(span, 1 + Math.ceil(name.length / 32) + field.value.branches.length);
+          const composite = hasComposite(field);
+          if (seen.has(name) && (composite || seen.get(name) === true)) {
+            fail("unsupported", "An embedded struct alternative or pattern overlaps a composite field under recursive closure", span);
+          }
+
+          contributed.set(name, composite || contributed.get(name) === true);
+        }
+      }
+      for (const [name, composite] of contributed) seen.set(name, composite);
+    }
+  }
+
+  private residualEmbeddingAffects(embeddings: NamedEmbeddings, name: string): boolean {
     return embeddings.remaining.some((value) => value.branches.some((branch) => {
       this.budget.consume(present(branch.sources[0]));
       return branch.kind === "struct" && (branch.fields.has(name) || branch.pattern !== undefined || branch.labelRules !== undefined);
@@ -1127,12 +1177,12 @@ class Analyzer {
     });
   }
 
-  private field(scope: Scope, name: string, span: Span, assemblingPackage = false): FieldValue {
+  private field(scope: Scope, name: string, span: Span, assemblingStruct = false): FieldValue {
     this.materializeComprehensions(scope);
     const embeddings = this.namedEmbeddings(scope);
     const embedded = embeddings?.fields.get(name);
-    if (!assemblingPackage && embeddings && this.fileEmbeddingAffects(embeddings, name)) {
-      fail("unsupported", "Reading a field narrowed by a disjunctive or patterned file embedding requires branch-local evaluation", span);
+    if (!assemblingStruct && embeddings && this.residualEmbeddingAffects(embeddings, name)) {
+      fail("unsupported", "Reading a field narrowed by a disjunctive or patterned embedding requires branch-local evaluation", span);
     }
 
     this.materializeLabels(scope);
@@ -3382,7 +3432,10 @@ class Analyzer {
     }
 
     const first = present(state.declarations[0]);
-    if (scope.dynamic || (scope.embeddings !== undefined && scope !== this.root)) {
+    if (
+      scope.dynamic ||
+      scope.embeddings?.declarations.some((declaration) => declaration.kind === "embedding") === true
+    ) {
       fail(
         "unsupported",
         "Combining a CUE struct comprehension with computed labels or definition embeddings in the same scope is unsupported",
@@ -3491,7 +3544,7 @@ class Analyzer {
       }
 
       if (scope.embeddings && (closureSources !== undefined || generatedPatterns.length > 0)) {
-        fail("unsupported", "Combining file embeddings with generated closure or patterns requires shared evaluation", first.span);
+        fail("unsupported", "Combining embeddings with generated closure or patterns requires shared evaluation", first.span);
       }
 
       for (const [key, contributions] of fields) {
@@ -3596,12 +3649,13 @@ class Analyzer {
     let hasEllipsis = false;
     let hasStruct = false;
     let shallow = false;
+    let closure: EmbeddingClosure | undefined;
     state.reads = reads;
     try {
       for (const declaration of state.declarations) {
         this.budget.consume(declaration.span);
         let value: Choice;
-        if (declaration.kind === "fileEmbedding") {
+        if (declaration.kind !== "embedding") {
           value = this.operandValue(declaration.value, scope, true);
         } else {
           const origin = this.lexicalScope(scope, declaration.name, declaration.span);
@@ -3614,20 +3668,30 @@ class Analyzer {
           value = this.definition(origin, declaration.name, declaration.span);
         }
 
-        const atom = value.branches[0];
-        if (
-          value.branches.length !== 1 ||
-          atom?.kind !== "struct" ||
-          atom.conditionalGuards !== undefined ||
-          atom.pattern ||
-          atom.labelRules
-        ) {
-          if (declaration.kind === "fileEmbedding") {
-            remaining.push(this.openFileEmbedding(value));
-            continue;
+        const atom = value.branches.length === 1 ? value.branches[0] : undefined;
+        const nested = scope.parent !== undefined;
+        const shallowValue = nested && this.context.shallowClosed.has(value);
+        const shallowDefinition = shallowValue && declaration.kind === "embedding";
+        shallow ||= shallowValue;
+        if (nested && atom?.kind === "struct" && atom.closed) {
+          const recursive = declaration.kind === "embedding" || this.context.recursiveClosure.has(atom);
+          closure = {
+            sources: joinSources(closure?.sources ?? [], atom.sources),
+            recursive: closure?.recursive === true || recursive,
+          };
+          shallow ||= !recursive;
+        }
+
+        if (atom?.kind !== "struct" || atom.conditionalGuards !== undefined || atom.pattern || atom.labelRules) {
+          if (nested && value.branches.some((branch) =>
+            branch.kind === "struct" &&
+            (branch.conditionalGuards !== undefined || (branch.closed && (atom === undefined || branch.hasEllipsis || scope.hasEllipsis))),
+          )) {
+            fail("unsupported", "A struct embedding with unresolved conditional fields or branch-local closure needs shared evaluation", declaration.span);
           }
 
-          fail("unsupported", "Embedding requires an unambiguous named struct with explicit fields", declaration.span);
+          remaining.push(this.openEmbedding(value, scope));
+          continue;
         }
 
         hasStruct = true;
@@ -3635,8 +3699,6 @@ class Analyzer {
 
         this.checkEmbeddedClosures(atom);
         hasEllipsis ||= atom.hasEllipsis === true;
-        const shallowDefinition = scope.parent !== undefined && this.context.shallowClosed.has(value);
-        shallow ||= shallowDefinition;
 
         for (const token of atom.lexicalScopes ?? []) {
           this.budget.consume(declaration.span);
@@ -3660,10 +3722,10 @@ class Analyzer {
         );
       }
 
-      const result = { fields, definitions, lexicalScopes, hasEllipsis, hasStruct, remaining };
+      const result = { fields, definitions, lexicalScopes, hasEllipsis, hasStruct, remaining, closure };
       for (const name of reads) {
         const group = fields.get(name);
-        if (group || this.fileEmbeddingAffects(result, name)) {
+        if (group || this.residualEmbeddingAffects(result, name)) {
           fail(
             "unsupported",
             "A CUE embedding cannot change a receiver field it read before expansion",
@@ -3678,7 +3740,7 @@ class Analyzer {
     }
   }
 
-  private openFileEmbedding(value: Choice): Choice {
+  private openEmbedding(value: Choice, scope: Scope): Choice {
     const replacements = new Map<Atom, Atom>();
     for (const branch of value.branches) {
       const span = present(branch.sources[0]);
@@ -3689,9 +3751,9 @@ class Analyzer {
       }
 
       if ([...branch.fields].some(([name, field]) =>
-        this.root.groups.has(name) && field.value.branches.some((member) => member.kind !== "scalar"),
+        scope.groups.has(name) && field.value.branches.some((member) => member.kind !== "scalar"),
       )) {
-        fail("unsupported", "A closed file embedding with overlapping composite fields requires shared closure", span);
+        fail("unsupported", "A closed embedding with overlapping composite fields requires shared closure", span);
       }
 
       const structure = { ...branch, closed: false };
@@ -3878,7 +3940,15 @@ class Analyzer {
     }
 
     // The receiver supplies named fields and patterns before recursive closure.
-    const result = this.markClosedAliasDestination({ presence, value: scope === this.root ? value : this.close(value, 1) });
+    if (
+      scope.parent !== undefined &&
+      (scope.embeddings?.value?.closure?.recursive === true ||
+        embedded.some((field) => this.context.beforeInheritedClosure.has(field.value)))
+    ) {
+      value = this.close(value, 1);
+    }
+
+    const result = this.markClosedAliasDestination({ presence, value });
     scope.fields.set(name, result);
     return result;
   }
@@ -3900,22 +3970,22 @@ class Analyzer {
 
     for (const [name, group] of embeddings?.fields ?? []) {
       if (!scope.groups.has(name)) {
-        fields.set(name, this.field(scope, name, present(present(group[0]).value.sources[0]), scope === this.root));
+        fields.set(name, this.field(scope, name, present(present(group[0]).value.sources[0]), true));
       }
     }
     for (const [name, group] of scope.groups) {
       const first = present(group[0]);
-      fields.set(name, this.field(scope, name, first.span, scope === this.root));
+      fields.set(name, this.field(scope, name, first.span, true));
     }
     for (const [name, generated] of scope.comprehensions?.fields ?? []) {
       if (!fields.has(name)) {
-        fields.set(name, this.field(scope, name, present(present(generated[0]).value.sources[0]), scope === this.root));
+        fields.set(name, this.field(scope, name, present(present(generated[0]).value.sources[0]), true));
       }
     }
 
     const authoredFieldOrder = declarations.every(
       (declaration) =>
-        declaration.kind !== "embedding" && declaration.kind !== "fileEmbedding" &&
+        declaration.kind !== "embedding" && declaration.kind !== "fileEmbedding" && declaration.kind !== "structEmbedding" &&
         declaration.kind !== "dynamicField" && declaration.kind !== "comprehension",
     );
 
@@ -3953,25 +4023,18 @@ class Analyzer {
       sources: [span],
       ...(authoredFieldOrder ? { authoredFieldOrder: true } : {}),
     };
-    const embeddedClosure = scope.comprehensions?.embeddedClosure;
-    if (!scope.closed && scope.embeddings && scope.parent !== undefined) {
-      return this.closeStructAtom(atom, 0);
-    }
+    const embeddedClosure = (embeddings?.remaining.length ?? 0) > 0
+      ? undefined
+      : embeddings?.closure ?? scope.comprehensions?.embeddedClosure;
 
     if (!embeddedClosure) {
       this.context.directStructs.add(atom);
       return atom;
     }
 
-    const sourced = { ...atom, sources: joinSources(atom.sources, embeddedClosure.sources) };
-    // Package fields share declarations for lookup without inheriting one value's closure.
-    if (embeddedClosure.recursive && scope.parent !== undefined) {
-      return this.closeStructAtom(sourced, 0);
-    }
-
-    const result = closeLabels(sourced);
-    this.context.directStructs.add(result);
-    return result;
+    // At package scope an embedded closure applies only to the root labels.
+    const recursive = embeddedClosure.recursive && scope.parent !== undefined;
+    return this.applyEmbeddingClosure(atom, { ...embeddedClosure, recursive });
   }
 
   private *conjuncts(expressions: readonly Expr[]): Generator<Expr> {
@@ -5332,6 +5395,20 @@ class Analyzer {
     const failure = child.comprehensions?.failure;
 
     if (failure) return { branches: [], sources: failure };
+
+    const embeddings = child.embeddings?.value;
+    if (embeddings !== undefined && embeddings.remaining.length > 0) {
+      if (conditionalGuards !== undefined) {
+        fail("unsupported", "Combining a finite struct selector with residual embeddings requires branch-local evaluation", expr.span);
+      }
+
+      const value = this.embeddedStructValue(atom, child, embeddings);
+      if (value.branches.length === 1 && value.branches[0]?.kind === "struct") {
+        this.context.structOperands.add(value);
+      }
+
+      return value;
+    }
 
     if (conditionalGuards === undefined) return this.structOperand(atom);
 

@@ -45,6 +45,23 @@ A CUE file can embed an expression at its top level. A struct embedding contribu
 
 A field introduced by an embedding is available through the resulting package value. A bare reference inside a CUE declaration still needs a name bound in its lexical scope. Reading through an unresolved file-level alternative or combining embeddings that require shared closure can produce an unsupported diagnostic.
 
+## Expressions embedded inside structs
+
+An expression written inside braces can contribute fields or supply a scalar or list value. Struct embeddings unify with the receiver’s named fields. Fields declared in the receiver remain visible to its embedded expressions. Fields introduced only by an embedding are accessed through the resulting value.
+
+```cue
+server: {
+    {port: *8080 | uint16}
+    host: "localhost"
+}
+ports: {
+    [...uint16]
+    [80, 443]
+}
+```
+
+An open struct embedding leaves an open data receiver open. A direct `close({...})` embedding closes the receiver’s labels after its sibling fields have been added, and leaves its children with their own closure. A closed definition can also close its descendants. The [compatibility matrix](compatibility.md) lists the combinations that still require shared evaluation or closure.
+
 ## Hidden fields and definitions
 
 Use an unquoted `_field` as a package-private field and `_#Definition` as a package-private definition. They can supply authored CUE values and constraints. They stay out of JSON and generated public object properties. A quoted label such as `"_field"` remains a regular data field and can coexist with an unquoted `_field`.

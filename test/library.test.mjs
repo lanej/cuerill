@@ -17,6 +17,19 @@ test('struct ellipses retain source spans and remain distinct from quoted labels
   assert.throws(() => parse('options: {...int}'), (error) => error instanceof CueError && error.diagnostic.code === 'syntax');
 });
 
+test('struct embeddings retain their expressions and source spans', () => {
+  const source = '#D: {#Base, #Other & {nested: true}, [1, 2], ("dynamic"): 3, [string]: int}';
+  const [definition] = parse(source, 'embedding.cue').declarations;
+  const embedded = definition.value.declarations;
+  assert.deepEqual(embedded.map(({ kind }) => kind), [
+    'embedding', 'structEmbedding', 'structEmbedding', 'dynamicField', 'pattern',
+  ]);
+  assert.equal(embedded[1].value.kind, 'and');
+  assert.equal(embedded[2].value.kind, 'list');
+  assert.equal(embedded[1].span.file, 'embedding.cue');
+  assert.equal(source.slice(embedded[1].span.start, embedded[1].span.end), '#Other & {nested: true}');
+});
+
 const registry = String.raw`
 #ID: string & =~"^[a-z][a-z0-9-]*(\\.[a-z0-9][a-z0-9-]*)*$"
 #Base: {id!: #ID}
