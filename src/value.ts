@@ -452,6 +452,8 @@ export function recursiveBody(atom: RecursiveStruct): Choice {
 
 export class Budget {
   remaining: number = limits.work;
+  mergeAuthoredDefinitions?: (left: Choice, right: Choice, depth: number) => Choice | undefined;
+  retainScalarDefaultGroups = false;
 
   constructor(private readonly charge?: (units: number) => void) {}
 
@@ -1069,11 +1071,15 @@ export function combineDefinitions(
       previous.branches.some((branch) => branch.kind !== "scalar") &&
       value.branches.some((branch) => branch.kind !== "scalar");
     const namespaces = composite && isDefinitionNamespace(previous) && isDefinitionNamespace(value);
-    if (composite && !namespaces && fixed?.has(name) !== true && !isHiddenFieldKey(name)) {
-      fail("unsupported", `Combining the nested CUE definition ${memberName(name)} requires shared closure`, span);
+    let shared: Choice | undefined;
+    if (composite && fixed?.has(name) !== true && !isHiddenFieldKey(name)) {
+      shared = budget.mergeAuthoredDefinitions?.(previous, value, depth + 1);
+      if (shared === undefined && !namespaces) {
+        fail("unsupported", `Combining the nested CUE definition ${memberName(name)} requires shared closure`, span);
+      }
     }
 
-    const joined = meet(previous, value, budget, depth + 1);
+    const joined = shared ?? meet(previous, value, budget, depth + 1);
     if (composite && pendingDefinitionValidator(joined, budget)) {
       fail("unsupported", `Combining the nested CUE definition ${memberName(name)} requires deferred validator evaluation`, span);
     }
@@ -1613,7 +1619,12 @@ function literalDefault(value: Choice): Constraint | undefined {
   return undefined;
 }
 
-function flatStructDefaultGroups(value: Choice, budget: Budget, span: Span): readonly ReadonlySet<Atom>[] | undefined {
+function flatDefaultGroups(
+  value: Choice,
+  budget: Budget,
+  span: Span,
+  scalar: boolean,
+): readonly ReadonlySet<Atom>[] | undefined {
   if (
     value.patternDefaults !== undefined ||
     value.groupedDefaultMarks === true ||
@@ -1635,7 +1646,11 @@ function flatStructDefaultGroups(value: Choice, budget: Budget, span: Span): rea
     return [];
   }
 
-  if (!value.branches.every((atom) => atom.kind === "struct" && atom.conditionalGuards === undefined)) return undefined;
+  if (scalar) {
+    if (!value.branches.every((atom) => atom.kind === "scalar" && atom.labelTerms === undefined)) return undefined;
+  } else if (!value.branches.every((atom) => atom.kind === "struct" && atom.conditionalGuards === undefined)) {
+    return undefined;
+  }
 
   return value.defaults === undefined ? [] : [new Set(value.defaults)];
 }
@@ -1661,10 +1676,13 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPatter
   const trackGroups = !patternContext &&
     (a.conjunctDefaultGroups !== undefined || b.conjunctDefaultGroups !== undefined ||
       (hasAlternatives && (a.defaults !== undefined || b.defaults !== undefined)));
-  const leftGroups = trackGroups ? flatStructDefaultGroups(a, budget, span) : undefined;
-  const rightGroups = trackGroups ? flatStructDefaultGroups(b, budget, span) : undefined;
+  const scalarGroups = trackGroups &&
+    (budget.retainScalarDefaultGroups || a.conjunctDefaultGroups !== undefined || b.conjunctDefaultGroups !== undefined) &&
+    a.branches.every((atom) => atom.kind === "scalar") && b.branches.every((atom) => atom.kind === "scalar");
+  const leftGroups = trackGroups ? flatDefaultGroups(a, budget, span, scalarGroups) : undefined;
+  const rightGroups = trackGroups ? flatDefaultGroups(b, budget, span, scalarGroups) : undefined;
   const groupCount = (leftGroups?.length ?? 0) + (rightGroups?.length ?? 0);
-  const groups = leftGroups !== undefined && rightGroups !== undefined && groupCount > 0 && groupCount <= 2
+  const groups = leftGroups !== undefined && rightGroups !== undefined && groupCount > 0 && (scalarGroups || groupCount <= 2)
     ? Array.from({ length: groupCount }, () => new Set<Atom>())
     : undefined;
   const preferences: { result: Atom; left: boolean; right: boolean }[] = [];
@@ -1814,7 +1832,7 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPatter
     ...(patternDefaults !== undefined ? { patternDefaults } : {}),
     ...(nestedPattern ? { nestedDefaults: true } : {}),
     ...(a.groupedDefaultMarks || b.groupedDefaultMarks ? { groupedDefaultMarks: true } : {}),
-    ...(groups === undefined ? {} : { conjunctDefaultGroups: groups }),
+    ...(groups === undefined || (scalarGroups && groups.length > 2) ? {} : { conjunctDefaultGroups: groups }),
     ...(branches.length > 1 && conjunctCount > 1
       ? { disjunctiveConjuncts: { count: conjunctCount, marked, ...(commonDefault ? { commonDefault } : {}) } }
       : {}),
@@ -1822,6 +1840,23 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPatter
 
   if (resolvedDefaults !== undefined) {
     return resolvedDefaults.length > 0 ? { ...combined, defaults: resolvedDefaults } : combined;
+  }
+
+  if (scalarGroups && groups !== undefined) {
+    if (groups.length > 2) {
+      // Further preferences can interact in a different order. Keep the
+      // union available for validation or an explicit value at this field.
+      return { ...combined, unresolvedDefaults: true };
+    }
+
+    // Each preference is active only when one of its marked branches survives.
+    // Keep the groups after they disagree because a later constraint can prune one.
+    const active = groups.filter((group) => group.size > 0);
+    if (active.length === 0) return combined;
+
+    budget.consume(span, branches.length * active.length);
+    const defaults = branches.filter((branch) => active.every((group) => group.has(branch)));
+    return defaults.length === 0 ? combined : { ...combined, defaults };
   }
 
   // The most recent disjunction can keep a marked branch alive even when the

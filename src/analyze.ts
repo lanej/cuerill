@@ -327,6 +327,8 @@ export class AnalysisContext {
   readonly closed = new WeakMap<Choice, Choice>();
   /** Named embeddings can recombine a shape before inherited recursive closure. */
   readonly beforeInheritedClosure = new WeakMap<Choice, Choice>();
+  // Direct definition bodies can share one closure across authored layers.
+  readonly authoredDefinitionBodies = new WeakMap<Choice, Choice>();
   // Struct closure and pattern provenance must travel with imported choices.
   readonly structOperands = new WeakSet<Choice>();
   readonly marshalFieldOrders = new WeakMap<Struct, FieldOrders>();
@@ -651,6 +653,7 @@ class Analyzer {
         result = this.meet(result, this.expr(declaration.value, closed, scope, declarations));
       }
 
+      const body = result;
       if (closed) result = this.close(result, 0);
 
       const nestedLive = scope.parent !== undefined && this.deferred && this.containsDeferredValues(result);
@@ -690,9 +693,89 @@ class Analyzer {
         this.context.hasDefinitionCaptures = true;
       }
 
+      if (
+        closed && scope.parent !== undefined && !isHiddenName(name) && !nestedLive && recursive === undefined &&
+        declarations.every(({ value }) => this.directDefinitionBody(value, 0))
+      ) {
+        this.context.authoredDefinitionBodies.set(result, body);
+      }
+
       scope.definitions.set(key, result);
       return result;
     });
+  }
+
+  private directDefinitionBody(expr: Expr, depth: number): boolean {
+    this.budget.consume(expr.span);
+    if (depth > limits.depth) fail("limit", "CUE definition nesting limit exceeded", expr.span);
+
+    if (expr.kind === "and") return expr.values.every((value) => this.directDefinitionBody(value, depth + 1));
+
+    return expr.kind === "struct" || expr.kind === "list" || expr.kind === "close";
+  }
+
+  private plainDefinitionBody(value: Choice, depth: number, withinEmbedding = false): boolean {
+    const span = present(value.sources[0]);
+    this.budget.consume(span, 1 + value.branches.length);
+    if (depth > limits.depth) fail("limit", "CUE definition closure nesting limit exceeded", span);
+
+    const atom = value.branches[0];
+    if (value.branches.length !== 1 || atom?.kind === "scalar") {
+      return value.groupedDefaultMarks !== true && value.nestedDefaults !== true && value.unresolvedDefaults !== true &&
+        (value.conjoinedDefaults === undefined || value.conjunctDefaultGroups !== undefined || value.branches.length === 1) &&
+        value.branches.every((branch) => branch.kind === "scalar" && branch.labelTerms === undefined);
+    }
+
+    if (!atom) return false;
+
+    const plain = (child: Choice) => this.plainDefinitionBody(child, depth + 1, withinEmbedding);
+    if (atom.kind === "list") {
+      return !hasListTests(atom) && atom.sliceOrigin === undefined &&
+        atom.prefix.every(plain) && (atom.rest === undefined || plain(atom.rest));
+    }
+
+    if (
+      atom.kind !== "struct" || (withinEmbedding && atom.closed) ||
+      atom.pattern !== undefined || atom.labelRules !== undefined ||
+      atom.hiddenConstraints !== undefined || atom.lexicalScopes !== undefined ||
+      atom.recursivelyScopedDefinitions !== undefined ||
+      atom.conditionalGuards !== undefined || atom.deferredConditionalFields === true
+    ) {
+      return false;
+    }
+
+    for (const field of atom.fields.values()) {
+      if (field.references !== undefined || field.defaultedGuard !== undefined || !plain(field.value)) return false;
+    }
+
+    for (const definition of atom.definitions?.values() ?? []) {
+      const child = this.context.authoredDefinitionBodies.get(definition) ?? definition;
+      if (liveNestedDefinitions.has(definition) || !plain(child)) return false;
+    }
+
+    return true;
+  }
+
+  mergeAuthoredDefinitions(left: Choice, right: Choice, depth: number): Choice | undefined {
+    const before = this.context.authoredDefinitionBodies;
+    const a = before.get(left);
+    const b = before.get(right);
+    if (!a || !b) return undefined;
+
+    if (!this.plainDefinitionBody(a, depth) || !this.plainDefinitionBody(b, depth)) {
+      fail("unsupported", "The nested CUE definition bodies require shared closure with unsupported constraints", present(a.sources[0]));
+    }
+
+    const retain = this.budget.retainScalarDefaultGroups;
+    this.budget.retainScalarDefaultGroups = true;
+    try {
+      const body = this.meet(a, b, false, depth);
+      const result = this.close(body, 0);
+      before.set(result, body);
+      return result;
+    } finally {
+      this.budget.retainScalarDefaultGroups = retain;
+    }
   }
 
   private registerRecursiveDefinitions(scope: Scope, span: Span): void {
@@ -4841,6 +4924,9 @@ class Analyzer {
 
     this.budget.consume(span, atom.definitions.size);
     for (const definition of atom.definitions.values()) {
+      const body = this.context.authoredDefinitionBodies.get(definition);
+      if (body && this.plainDefinitionBody(body, depth + 1, true)) continue;
+
       if (!this.plainEmbeddingNamespace(definition, depth + 1)) return false;
     }
 
@@ -5103,8 +5189,8 @@ class Analyzer {
     return value;
   }
 
-  private meet(left: Choice, right: Choice, fromPattern = false): Choice {
-    const result = meet(left, right, this.budget, 0, fromPattern);
+  private meet(left: Choice, right: Choice, fromPattern = false, depth = 0): Choice {
+    const result = meet(left, right, this.budget, depth, fromPattern);
     const leftDisjunction = this.context.closeDisjunctions.has(left);
     const rightDisjunction = this.context.closeDisjunctions.has(right);
     if (this.context.structOperands.has(left) && this.context.structOperands.has(right)) {
@@ -6873,6 +6959,14 @@ export function analyze(
     declarations.push(...file.declarations.filter((declaration) => declaration.kind !== "let"));
   }
   const analyzer = new Analyzer(declarations, first.span, imports, context);
-  analyzer.checkBindings(files);
-  return analyzer.model();
+  const budget = context.budget;
+  const previous = budget.mergeAuthoredDefinitions;
+  budget.mergeAuthoredDefinitions = (left, right, depth) => analyzer.mergeAuthoredDefinitions(left, right, depth);
+  try {
+    analyzer.checkBindings(files);
+    return analyzer.model();
+  } finally {
+    if (previous === undefined) delete budget.mergeAuthoredDefinitions;
+    else budget.mergeAuthoredDefinitions = previous;
+  }
 }
