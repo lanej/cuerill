@@ -4,21 +4,10 @@ import { builtinOperand, utf8Length } from "./builtins.js";
 import { violatesPresentListConstraints } from "./list-constraints.js";
 import { matchesStringTests, runeCount, stringTestsWork } from "./string-tests.js";
 import type { ContentTest } from "./string-tests.js";
+import { readCallArgument, readTextArgument as text } from "./call-argument.js";
+import type { CallArgument, CallArgumentKind } from "./call-argument.js";
 import { choice } from "./value.js";
-import type { Atom, Budget, Choice, Kind, OperandReference } from "./value.js";
-
-function text(atom: Atom | undefined): string | undefined {
-  return atom?.kind === "scalar" && typeof atom.literal === "string" ? atom.literal : undefined;
-}
-
-function integer(atom: Atom | undefined): number | undefined {
-  if (atom?.kind !== "scalar" || atom.type !== "int") return undefined;
-  if (typeof atom.literal === "bigint") {
-    fail("unsupported", "CUE standard-library count exceeds the supported JavaScript range", present(atom.sources[0]));
-  }
-
-  return typeof atom.literal === "number" ? atom.literal : undefined;
-}
+import type { Atom, Budget, Choice, Kind } from "./value.js";
 
 function whitespace(code: number): boolean {
   // Go's unicode.IsSpace includes NEL and excludes the byte-order mark.
@@ -119,32 +108,18 @@ export function createStringTest(kind: ContentTest["kind"], argument: Scalar | u
   return typeof argument === "string" ? { kind, text: argument } : undefined;
 }
 
-type ArgumentKind = "string" | "int";
-
 export interface ScalarStringCall {
   readonly name: string;
-  readonly parameters: readonly ArgumentKind[];
-  readonly result: ArgumentKind | "bool";
+  readonly parameters: readonly CallArgumentKind[];
+  readonly result: CallArgumentKind | "bool";
   readonly test?: ContentTest["kind"];
 }
-
-export const invalidStringArgument = Symbol("invalid CUE string argument kind");
-export const pendingStringArgument = Symbol("incomplete CUE string argument");
-export const unresolvedStringArgument = Symbol("unresolved CUE string argument expression");
-
-type StringArgumentState =
-  | string
-  | number
-  | typeof invalidStringArgument
-  | typeof pendingStringArgument
-  | typeof unresolvedStringArgument
-  | undefined;
 
 export type StringCallPlan =
   | {
       readonly call: ScalarStringCall;
       readonly validator?: ContentTest["kind"];
-      readonly arguments: readonly (StringArgumentState | OperandReference)[];
+      readonly arguments: readonly CallArgument[];
       readonly fixed?: never;
     }
   | {
@@ -157,7 +132,7 @@ export type StringCallPlan =
 const scalarCalls = new Map<string, ScalarStringCall>();
 function defineScalarCalls(
   names: readonly string[],
-  parameters: readonly ArgumentKind[],
+  parameters: readonly CallArgumentKind[],
   result: ScalarStringCall["result"],
 ): void {
   for (const name of names) {
@@ -176,22 +151,6 @@ defineScalarCalls(["MinRunes", "MaxRunes"], ["string", "int"], "bool");
 
 export function scalarStringCall(name: string): ScalarStringCall | undefined {
   return scalarCalls.get(name);
-}
-
-export function readStringArgument(kind: ArgumentKind, argument: Atom | undefined): number | string | undefined {
-  return kind === "string" ? text(argument) : integer(argument);
-}
-
-export function classifyStringArgument(kind: ArgumentKind, argument: Atom): StringArgumentState {
-  if (argument.kind !== "scalar") return invalidStringArgument;
-
-  if (argument.literal === undefined) {
-    return argument.type === "any" || argument.type === kind || (kind === "int" && argument.type === "number")
-      ? pendingStringArgument
-      : invalidStringArgument;
-  }
-
-  return readStringArgument(kind, argument) ?? invalidStringArgument;
 }
 
 export function runStringValidator(
@@ -300,7 +259,7 @@ export function callStrings(name: string, args: readonly (Atom | undefined)[], s
   const separator = text(args[1]);
   const kind = testName(name);
   if (kind !== undefined && args.length === 1) {
-    const argument = readStringArgument(kind === "minRunes" || kind === "maxRunes" ? "int" : "string", args[0]);
+    const argument = readCallArgument(kind === "minRunes" || kind === "maxRunes" ? "int" : "string", args[0]);
     const test = createStringTest(kind, argument);
 
     return test === undefined ? bottom : choice({ kind: "scalar", type: "string", stringTests: [test], sources });
@@ -312,7 +271,7 @@ export function callStrings(name: string, args: readonly (Atom | undefined)[], s
 
     const result = runScalarStringCall(
       call,
-      call.parameters.map((parameter, index) => readStringArgument(parameter, args[index])),
+      call.parameters.map((parameter, index) => readCallArgument(parameter, args[index])),
       span,
       budget,
     );

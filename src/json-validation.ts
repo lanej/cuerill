@@ -3,6 +3,7 @@ import type { Span } from "./ast.js";
 import { inspectFinalDeferred, resolveFinalDeferred } from "./deferred.js";
 import { finalValidationBudget, isFinalValidationBudget, validFinal } from "./final-validation.js";
 import { jsonDocumentValue, parseJsonDocument } from "./json-document.js";
+import { hasListTests } from "./list-constraints.js";
 import { validJson } from "./json-text.js";
 import { RegexCompileError } from "./re2-syntax.js";
 import { activateConditionalDefaults, joinSources, meet, viable } from "./value.js";
@@ -16,12 +17,7 @@ export interface JsonSchemaTest {
   readonly needsBranchCheck?: true;
 }
 
-function checkFinalStringValidatorGroups(
-  schema: Choice,
-  budget: Budget,
-  seen = new WeakSet<Choice>(),
-  depth = 0,
-): void {
+function checkFinalValidatorGroups(schema: Choice, budget: Budget, seen = new WeakSet<Choice>(), depth = 0): void {
   const span = present(schema.sources[0]);
   budget.consume(span);
   if (depth > limits.depth) fail("limit", "CUE JSON schema inspection depth limit exceeded", span);
@@ -30,7 +26,7 @@ function checkFinalStringValidatorGroups(
 
   seen.add(schema);
   const check = (child: Choice) => {
-    checkFinalStringValidatorGroups(child, budget, seen, depth + 1);
+    checkFinalValidatorGroups(child, budget, seen, depth + 1);
   };
   for (const atom of schema.branches) {
     budget.consume(span);
@@ -45,8 +41,20 @@ function checkFinalStringValidatorGroups(
     if (atom.kind !== "struct") continue;
 
     for (const field of atom.fields.values()) {
-      if (field.references !== undefined && field.references.length > 1) {
+      if (field.references !== undefined) {
         budget.consume(span, field.references.length);
+        if (
+          field.value.branches.length > 1 &&
+          field.references.some((reference) => reference.operation === "listLength") &&
+          field.value.branches.some(hasListTests)
+        ) {
+          fail(
+            "unsupported",
+            "CUE JSON validation needs branch-local checks for a live list bound and a fixed list test in a disjunction",
+            present(field.value.sources[0]),
+          );
+        }
+
         const validators = field.references.filter(
           (reference) => reference.operation === "stringCall" && reference.plan.validator !== undefined,
         );
@@ -78,7 +86,7 @@ export function checkJsonSchemaBeforeData(
   budget: Budget,
   named: boolean,
 ): "conflict" | "unsupported" | undefined {
-  checkFinalStringValidatorGroups(schema, budget);
+  checkFinalValidatorGroups(schema, budget);
   if (!named && schema.branches.length < 2) return undefined;
 
   const validation = finalValidationBudget(budget, span);

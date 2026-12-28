@@ -2,7 +2,7 @@ import { compareByteInput, CueBytes, isByteInput } from "./bytes.js";
 // See NOTICE for attribution.
 import { authoredNumber, chargeArithmetic, exactNumber, roundTrip } from "./arithmetic.js";
 import { compareNumeric, sameScalar } from "./numeric.js";
-import { arithmeticIndexKey, arithmeticSource, runArithmetic, scalarArithmeticOperand } from "./arithmetic-plan.js";
+import { arithmeticIndexKey, arithmeticSource, integerArithmeticCount, runArithmetic, scalarArithmeticOperand } from "./arithmetic-plan.js";
 import type { ArithmeticStep } from "./arithmetic-plan.js";
 import { CueError, fail, limits, wellFormed, present } from "./ast.js";
 import type { Diagnostic, Path, Scalar, Span } from "./ast.js";
@@ -16,7 +16,7 @@ import { discriminator, guardDiscriminator } from "./discriminator.js";
 import { labelRegexWork, labelSteps, testLabel } from "./label.js";
 import type { LabelMatcher } from "./label.js";
 import { satisfiesOrder, stringOrder, stringOrderWork } from "./ordering.js";
-import { listLengthRange } from "./list-length.js";
+import { listLengthRange, satisfiesListLength } from "./list-length.js";
 import { dataStringOrder } from "./string-list-order.js";
 import { runScalarStringCall, runStringValidator } from "./stdlib-strings.js";
 import { regexConstraintsWork, regexWork, testRegex } from "./regex.js";
@@ -668,6 +668,19 @@ function checkFieldComputation(
         budget,
       );
       if (expected !== undefined && actual === expected) return undefined;
+    } else if (reference.operation === "listLength") {
+      const { operand, operator } = reference.plan;
+      const count = arithmeticSource(operand)
+        ? integerArithmeticCount(
+            runArithmetic(operand.steps, (source) => scalarArithmeticOperand(read(source)), budget), operand.span,
+          )
+        : read(operand);
+      if (Array.isArray(actual) && typeof count === "number" && Number.isSafeInteger(count) &&
+        satisfiesListLength(operator, actual.length, count)) {
+        return undefined;
+      }
+
+      return { code: "conflict", message: "List length does not satisfy its CUE bounds" };
     } else if (reference.operation === "stringCall") {
       const { call, validator, arguments: operands } = reference.plan;
       if (call === undefined) fail("unsupported", "A fixed CUE string constraint must be resolved before compilation", reference.span);
@@ -1458,6 +1471,10 @@ class Compiler {
                 if (arithmeticSource(part)) this.registerArithmeticScopes(part.steps);
                 else if (typeof part === "object") this.registerReferenceScopes(part);
               }
+            } else if (reference.operation === "listLength") {
+              const { operand } = reference.plan;
+              if (arithmeticSource(operand)) this.registerArithmeticScopes(operand.steps);
+              else this.registerReferenceScopes(operand);
             } else if (reference.operation === "stringCall") {
               for (const operand of reference.plan.arguments) {
                 if (--this.remaining < 0) fail("limit", "CUE compiler work limit exceeded", reference.span);

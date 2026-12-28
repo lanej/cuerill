@@ -12162,3 +12162,160 @@ test('JSON Final reports validator groups requiring unmodeled branch-local check
     }
   }
 });
+
+test('live list length validators constrain authored and supplied lists', () => {
+  const cases = [
+    ['min!:int,xs!:L.MinItems(min)', [
+      {min: 2, xs: []}, {min: 2, xs: [1, 'a']}, {min: -1, xs: []}, {min: 2, xs: 2}, {xs: []}, {min: 2},
+    ]],
+    ['max!:int,xs!:L.MaxItems(max)', [
+      {max: 0, xs: []}, {max: 0, xs: [1]}, {max: -1, xs: []}, {max: 2, xs: [1, 2]},
+    ]],
+    ['limits!: {min!:int, max!:int}, node!: {xs!: [...string] & L.MinItems(limits.min) & L.MaxItems(limits.max)}', [
+      {limits: {min: 1, max: 2}, node: {xs: ['a']}},
+      {limits: {min: 1, max: 2}, node: {xs: []}},
+      {limits: {min: 1, max: 2}, node: {xs: ['a', 'b', 'c']}},
+      {limits: {min: 1, max: 2}, node: {xs: [1]}},
+    ]],
+    ['key!:string, limits!:{[string]:int}, let Cap = L.MaxItems(limits[key]), xs!:Cap', [
+      {key: 'cap', limits: {cap: 1}, xs: [7]}, {key: 'cap', limits: {cap: 1}, xs: [7, 8]},
+      {key: 'missing', limits: {cap: 1}, xs: []},
+    ]],
+    ['parts!: [...int], xs!: L.MinItems(len(parts)+1)', [
+      {parts: [1, 2], xs: ['a', 'b', 'c']}, {parts: [1, 2], xs: ['a', 'b']},
+    ]],
+    ['max: *2|int, xs: (*[1, 2]|[...int]) & L.MaxItems(max)', [
+      {}, {xs: [1, 2, 3]}, {max: 3, xs: [1, 2, 3]}, {max: 1, xs: [1]},
+    ]],
+    ['max?:int,xs?:L.MaxItems(max)', [
+      {}, {max: -1}, {xs: []}, {max: 0, xs: []}, {max: 0, xs: [1]},
+    ]],
+    ['n!:int,xs!:L.MinItems(div(n,2)) & L.MaxItems(2)', [
+      {n: 4, xs: [1, 2]}, {n: 4, xs: [1]}, {n: 4, xs: [1, 2, 3]}, {n: 6, xs: [1, 2]},
+    ]],
+    ['n!:int,xs!:L.MinItems(n/2)', [{n: 2, xs: [1]}, {n: 3, xs: [1, 2]}]],
+  ];
+  for (const [fields, inputs] of cases) {
+    const schema = 'import L "list"\n#Rule: {' + fields + '}';
+    const program = load(schema);
+    const validator = program.compile('#Rule');
+    const types = program.types('#Rule');
+    assert.match(types.declaration, /"xs"\??:/);
+    assert.ok(types.runtimeOnly.includes('list length bounds'));
+    assert.throws(() => program.jsonSchema('#Rule'), error => error.diagnostic?.code === 'unsupported');
+    for (const input of inputs) {
+      const source = schema + '\nx:#Rule & ' + JSON.stringify(input);
+      const official = reference(source, ['export', '-e', 'x', '-']);
+      const valid = official.status === 0;
+      const result = program.complete('#Rule', input);
+      const evaluated = load(source).evaluate('x');
+      assert.equal(evaluated.ok, valid, source + '\n' + official.stderr);
+      assert.equal(result.ok, valid, source + '\n' + JSON.stringify(result));
+      const concrete = valid ? JSON.parse(official.stdout) : input;
+      if (valid) {
+        assert.deepEqual(JSON.parse(JSON.stringify(result.value)), concrete, source);
+        assert.deepEqual(JSON.parse(JSON.stringify(evaluated.value)), concrete, source);
+      }
+
+      assert.equal(validator.check(concrete), valid, source + '\n' + JSON.stringify(validator.validate(concrete)));
+      assert.equal(validator.validate(concrete).ok, valid, source);
+    }
+  }
+});
+
+test('JSON Final distinguishes list shape from live count completeness', () => {
+  const cases = [
+    ['n:int,xs:list.MinItems(n)', [
+      ['{}', true], ['{"xs":[]}', true], ['{"xs":1}', false], ['{"n":2}', true],
+      ['{"n":2,"xs":[1]}', false], ['{"n":2,"xs":[1,2]}', true],
+    ]],
+    ['n?:int,xs:list.MinItems(n)', [
+      ['{"xs":1}', true], ['{"n":-1,"xs":[]}', true], ['{"n":1,"xs":[]}', false],
+    ]],
+    ['n:int,xs:[1,...int] & list.MinItems(n)', [
+      ['{"n":2}', true], ['{"n":2,"xs":[1]}', false], ['{"n":2,"xs":[1,2]}', true],
+    ]],
+    ['n:number,xs:list.MinItems(n)', [
+      ['{"n":1.0}', true], ['{"n":1.0,"xs":[]}', false],
+    ]],
+    ['n:string,xs:[...int] & list.MinItems(n)', [
+      ['{}', false], ['{"n":"x"}', false], ['{"n":"x","xs":[1]}', false],
+    ]],
+    ['n:int,xs:list.MaxItems(n)', [['{"n":-1}', true], ['{"n":-1,"xs":[]}', false]]],
+    ['n?:int,xs:[...int]&list.MinItems(2)&list.MaxItems(n)', [
+      ['{"xs":[]}', true], ['{"n":1,"xs":[]}', false], ['{"n":3,"xs":[1,2]}', true],
+    ]],
+    ['n:int,m?:int,xs:list.MinItems(n)&list.MaxItems(m)', [
+      ['{"n":2,"xs":[]}', true], ['{"n":2,"m":0}', true], ['{"n":2,"m":0,"xs":[]}', false],
+    ]],
+    ['n:int,xs:list.MinItems(n),observed:len(xs)', [
+      ['{"n":2}', true], ['{"n":2,"observed":1}', true], ['{"n":2,"xs":[1,2],"observed":2}', true],
+      ['{"n":2,"xs":[1,2],"observed":1}', false],
+    ]],
+  ];
+  for (const [fields, inputs] of cases) {
+    const schema = 'import ("list"\n"encoding/json")\n#Rule:{' + fields + '}\n#Doc:{text!:json.Validate(#Rule)}';
+    const program = load(schema);
+    const compiled = program.compile('#Doc');
+    for (const [text, valid] of inputs) {
+      const data = {text};
+      const source = schema + '\nx:#Doc & ' + JSON.stringify(data);
+      const official = reference(source, ['export', '-e', 'x', '-']);
+      assert.equal(official.status === 0, valid, source + '\n' + official.stderr);
+      assert.equal(program.complete('#Doc', data).ok, valid, source);
+      assert.equal(compiled.check(data), valid, source);
+      assert.equal(compiled.validate(data).ok, valid, source);
+    }
+  }
+});
+
+test('JSON Final keeps fixed list tests provisional beside unresolved live counts', () => {
+  for (const [test, items] of [
+    ['list.UniqueItems()', [1,1]],
+    ['list.IsSortedStrings()', ['z','a']],
+    ['list.Contains(1)', [2,3]],
+    ['list.MatchN(2,int)', [1]],
+  ]) {
+    for (const count of ['n?:int', 'n:int']) {
+      const schema = 'import ("list"\n"encoding/json")\n#Rule: {' + count +
+        ',xs:list.MinItems(n) & ' + test + '}\n#Doc:{text!:json.Validate(#Rule)}';
+      const program = load(schema);
+      const compiled = program.compile('#Doc');
+      for (const [data, valid] of [[{xs:items}, count.includes('?')], [{n:1,xs:items}, false]]) {
+        const input = {text: JSON.stringify(data)};
+        const source = schema + '\nx:#Doc & ' + JSON.stringify(input);
+        const expected = reference(source, ['export', '-e', 'x', '-']);
+        assert.equal(expected.status === 0, valid, source + '\n' + expected.stderr);
+        assert.equal(program.complete('#Doc', input).ok, valid, source);
+        assert.equal(compiled.check(input), valid, source);
+        assert.equal(compiled.validate(input).ok, valid, source);
+      }
+    }
+  }
+
+  const schema = 'import ("list"\n"encoding/json")\n' +
+    '#Rule:{n?:int,xs:[1,1] & list.MinItems(n) & list.UniqueItems()}';
+  for (const [text, valid] of [['{}', true], ['{"n":2}', false]]) {
+    const source = schema + '\nx:json.Validate(' + JSON.stringify(text) + ',#Rule)';
+    assert.equal(reference(source, ['export', '-e', 'x', '-']).status === 0, valid, source);
+    assert.equal(load(source).evaluate('x').ok, valid, source);
+  }
+});
+
+test('live list bounds report unsupported when fixed tests can prune a provisional list alternative', () => {
+  const shapes = [
+    '{xs:list.UniqueItems() | [1,2]} & {n?:int,xs:list.MinItems(n)}',
+    '{n?:int,xs:([1,1]|[2]) & list.UniqueItems() & list.MaxItems(n)}',
+    '{n?:int,xs:((list.UniqueItems() & [1,1]) | [1,2]) & list.MinItems(n)}',
+  ];
+  for (const shape of shapes) {
+    for (const argument of [shape, '#Rule']) {
+      const text = JSON.stringify('{"xs":[1,1]}');
+      const source = 'import ("list"\n"encoding/json")\n#Rule:' + shape +
+        '\nx:json.Validate(' + text + ',' + argument + ')';
+      const oracle = reference(source, ['export', '-e', 'x', '-']);
+      assert.equal(oracle.status, 0, source + '\n' + oracle.stderr);
+      assert.throws(() => load(source), error => error.diagnostic?.code === 'unsupported', source);
+    }
+  }
+});

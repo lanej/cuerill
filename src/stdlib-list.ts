@@ -1,22 +1,15 @@
 import { fail, limits, present } from "./ast.js";
 import type { Span } from "./ast.js";
+import { readIntegerArgument as integer } from "./call-argument.js";
 import { builtinOperand } from "./builtins.js";
 import { conflictsAtPresentListConstraints, violatesPresentListConstraints } from "./list-constraints.js";
+import { isListLengthOperator, listLengthConstraint, satisfiesListLength } from "./list-length.js";
 import { matchesList } from "./list-match.js";
 import { numericListRange, reduceNumericList } from "./stdlib-list-numeric.js";
 import { authoredStringOrder, compareListStrings } from "./string-list-order.js";
 import { authoredMembership, authoredUniqueness, listNeedle } from "./list-equality.js";
 import { choice, joinSources, viable } from "./value.js";
 import type { Atom, Budget, Choice, Constraint, List } from "./value.js";
-
-function integer(atom: Atom | undefined): number | undefined {
-  if (atom?.kind !== "scalar" || atom.type !== "int") return undefined;
-  if (typeof atom.literal === "bigint") {
-    fail("unsupported", "CUE standard-library count exceeds the supported JavaScript range", present(atom.sources[0]));
-  }
-
-  return typeof atom.literal === "number" ? atom.literal : undefined;
-}
 
 function flatten(
   prefix: readonly Choice[],
@@ -185,21 +178,10 @@ export function callList(name: string, args: readonly (Atom | undefined)[], span
     return args.length === arity ? (numericListRange(args, sources, span, budget) ?? bottom) : bottom;
   }
 
-  if ((name === "MinItems" || name === "MaxItems") && args.length === 1) {
-    const bound = integer(first);
-    if (bound === undefined) return bottom;
+  if (isListLengthOperator(name) && args.length === 1) {
+    const count = integer(first);
 
-    return choice({
-      kind: "list",
-      prefix: [],
-      rest: choice({ kind: "scalar", type: "any", sources }),
-      lengthBounds: {
-        minimum: name === "MinItems" ? Math.max(0, bound) : 0,
-        maximum: name === "MaxItems" ? bound : Infinity,
-        withoutShape: true,
-      },
-      sources,
-    });
+    return count === undefined ? bottom : choice(listLengthConstraint(sources, name, count));
   }
 
   if (
@@ -234,9 +216,8 @@ export function callList(name: string, args: readonly (Atom | undefined)[], span
     case "Sum":
       return reduceNumericList(name, prefix, sources, span, budget) ?? bottom;
     case "MinItems":
-      return count === undefined ? bottom : boolean(prefix.length >= count);
     case "MaxItems":
-      return count === undefined ? bottom : boolean(prefix.length <= count);
+      return count === undefined ? bottom : boolean(satisfiesListLength(name, prefix.length, count));
     case "Take":
     case "Drop": {
       if (count === undefined || count < 0) return bottom;

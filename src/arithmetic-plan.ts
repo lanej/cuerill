@@ -95,6 +95,15 @@ export function arithmeticIndexKey(value: ArithmeticInput | undefined): string |
   return typeof index === "number" && Number.isSafeInteger(index) && index >= 0 ? index : undefined;
 }
 
+export function integerArithmeticCount(value: ArithmeticInput | undefined, span: Span): number | undefined {
+  if (typeof value !== "object" || value instanceof CueBytes || "input" in value || value.float) return undefined;
+
+  const count = authoredNumber(value);
+  if (typeof count === "bigint") fail("unsupported", "CUE standard-library count exceeds the supported JavaScript range", span);
+
+  return typeof count === "number" && Number.isSafeInteger(count) ? count : undefined;
+}
+
 export function arithmeticResult(result: ArithmeticValue, span: Span): Constraint {
   const sources = [span];
   if (typeof result === "string") return { kind: "scalar", type: "string", literal: result, sources };
