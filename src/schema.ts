@@ -280,6 +280,9 @@ export function generateSchema(value: Choice): { [key: string]: Json } {
         const required: string[] = [];
         const entries = fields.map(([key, field]) => {
           spend(key.length * 2, depth);
+          const reference = field.references?.[0];
+          if (reference) fail("unsupported", "JSON Schema cannot express live CUE field references", reference.span);
+
           if (field.presence !== "optional") required.push(key);
 
           return [key, choice(field.value, depth + 1)] as const;

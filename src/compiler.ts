@@ -1,6 +1,6 @@
 // See NOTICE for attribution.
 import { CueError, fail, limits, wellFormed, present } from "./ast.js";
-import type { Diagnostic, Path } from "./ast.js";
+import type { Bound, Diagnostic, Path } from "./ast.js";
 import { labelRegexWork, labelSteps, testLabel } from "./label.js";
 import type { LabelMatcher } from "./label.js";
 import { listLengthRange } from "./list-length.js";
@@ -10,8 +10,8 @@ import { stringTestsWork } from "./string-tests.js";
 import { dataMembership, dataUniqueness } from "./list-equality.js";
 import { DataReader } from "./data.js";
 import { matchesList } from "./list-match.js";
-import { acceptsScalar, Budget, invalidDefinition, isNumber } from "./value.js";
-import type { Atom, Choice, Constraint, Struct } from "./value.js";
+import { acceptsScalar, Budget, invalidDefinition, isBoundReference, isNumber } from "./value.js";
+import type { Atom, BoundReference, Choice, Constraint, Struct } from "./value.js";
 
 interface Fuel {
   remaining: number;
@@ -216,6 +216,72 @@ function dispatchKey(values: readonly Atom[]): string | undefined {
     }
   }
   return undefined;
+}
+
+function withinBound(value: number, op: Bound, boundary: number): boolean {
+  switch (op) {
+    case "<":
+      return value < boundary;
+    case "<=":
+      return value <= boundary;
+    case ">":
+      return value > boundary;
+    case ">=":
+      return value >= boundary;
+  }
+}
+
+function withFieldBounds(shape: Compiled, rules: readonly { key: string; reference: BoundReference }[]): Compiled {
+  const checkBounds = (input: Record<string, unknown>, fuel: Fuel, level: number) => {
+    for (const { key, reference } of rules) {
+      if (!spend(fuel, level + 1)) {
+        return { key, reference, code: "limit", message: "Validation numeric bound work limit exceeded" } as const;
+      }
+
+      if (!Object.prototype.propertyIsEnumerable.call(input, key)) continue;
+
+      if (!Object.prototype.propertyIsEnumerable.call(input, reference.name)) {
+        return { key, reference, code: "required", message: "Missing source field for a CUE numeric bound" } as const;
+      }
+
+      const actual = input[key];
+      const boundary = input[reference.name];
+      if (!isNumber(actual) || !isNumber(boundary)) {
+        return { key, reference, code: "type", message: "Expected numbers for a CUE numeric bound" } as const;
+      }
+
+      if (!withinBound(actual, reference.operation, boundary)) {
+        return {
+          key,
+          reference,
+          code: "conflict",
+          message: "Value does not satisfy the cross-field CUE numeric bound",
+        } as const;
+      }
+    }
+
+    return undefined;
+  };
+
+  return {
+    check: (input, fuel, level) =>
+      record(input) && shape.check(input, fuel, level) && checkBounds(input, fuel, level) === undefined,
+    explain: (input, fuel, path) => {
+      const failure = shape.explain(input, fuel, path);
+      if (failure || !record(input)) return failure;
+
+      const bound = checkBounds(input, fuel, path.length);
+
+      return (
+        bound && {
+          code: bound.code,
+          message: bound.message,
+          path: [...path, bound.key],
+          sources: [bound.reference.span],
+        }
+      );
+    },
+  };
 }
 
 class Compiler {
@@ -509,20 +575,33 @@ class Compiler {
           };
         }
 
-        const fields = new Map(
-          [...atom.fields].map(([key, field]) => [
-            key,
-            { ...this.choice(field.value, depth + 1), required: field.presence !== "optional" },
-          ]),
-        );
-        const required = [...fields].filter(([, field]) => field.required).map(([key]) => key);
+        const fields = new Map<string, Compiled & { readonly required: boolean }>();
+        const required: string[] = [];
+        const bounds: { key: string; reference: BoundReference }[] = [];
+        for (const [key, field] of atom.fields) {
+          const mandatory = field.presence !== "optional";
+          if (mandatory) required.push(key);
+
+          fields.set(key, { ...this.choice(field.value, depth + 1), required: mandatory });
+          if (field.references === undefined) continue;
+
+          for (const reference of field.references) {
+            if (!isBoundReference(reference) || reference.scope !== undefined || reference.selectors !== undefined) {
+              fail("unsupported", "A compiled CUE numeric bound must read a sibling field", reference.span);
+            }
+
+            if (--this.remaining < 0) fail("limit", "CUE compiler work limit exceeded", reference.span);
+
+            bounds.push({ key, reference });
+          }
+        }
+
         const pattern = atom.pattern && this.choice(atom.pattern, depth + 1);
         const rules = atom.labelRules?.map(({ matcher, value }) => ({
           matcher,
           shape: this.choice(value, depth + 1),
         }));
-
-        return {
+        const shape: Compiled = {
           check: (input, fuel, level) => {
             if (!spend(fuel, level) || !record(input)) {
               return false;
@@ -663,6 +742,8 @@ class Compiler {
             return undefined;
           },
         };
+
+        return bounds.length > 0 ? withFieldBounds(shape, bounds) : shape;
       }
     }
   }

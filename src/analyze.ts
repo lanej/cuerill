@@ -48,6 +48,7 @@ import {
   choice,
   closeLabels,
   combineDefinitions,
+  isBoundReference,
   joinSources,
   labelConstraint,
   meet,
@@ -635,13 +636,15 @@ class Analyzer {
         value = this.meet(value, contribution.value, groupedDefaults);
         for (const reference of contribution.references ?? []) {
           this.budget.consume(reference.span);
-          const names = seen[reference.operation ?? "alias"];
-          if (reference.scope !== undefined) {
+          if (reference.scope !== undefined || isBoundReference(reference)) {
             this.budget.consume(reference.span, references.length * (1 + (reference.selectors?.length ?? 0)));
             if (!references.some((existing) => sameFieldReference(existing, reference))) references.push(reference);
-          } else if (!names.has(reference.name)) {
-            names.add(reference.name);
-            references.push(reference);
+          } else {
+            const names = reference.operation === "length" ? seen.length : seen.alias;
+            if (!names.has(reference.name)) {
+              names.add(reference.name);
+              references.push(reference);
+            }
           }
         }
       }
@@ -806,7 +809,46 @@ class Analyzer {
       }
     }
 
+    if (scope.parent !== undefined && (expr.kind === "and" || expr.kind === "bound")) {
+      const operand = (value: Expr) =>
+        this.fieldBound(value, scope, references) ?? this.expr(value, scope.closed, scope, owner);
+      if (expr.kind === "bound") return operand(expr);
+
+      this.budget.consume(expr.span);
+      return this.conjunction(expr.values, operand);
+    }
+
     return this.expr(expr, scope.closed, scope, owner);
+  }
+
+  private fieldBound(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
+    if (
+      expr.kind !== "bound" ||
+      typeof expr.value === "number" ||
+      expr.value.kind !== "reference" ||
+      expr.value.selectors !== undefined ||
+      !scope.names.has(expr.value.name) ||
+      expr.value.name.startsWith("#")
+    ) {
+      return undefined;
+    }
+
+    const placeholder = choice({ kind: "scalar", type: "any", sources: [expr.span] });
+    const late: FieldValue = { presence: "regular", value: placeholder };
+    const value = this.reference(expr.value, scope, false, late);
+    if (value === placeholder) {
+      this.deferred = true;
+      references.push({ name: expr.value.name, span: expr.span, operation: expr.op });
+
+      return placeholder;
+    }
+
+    const literal = value.branches[0];
+    if (literal?.kind === "scalar" && typeof literal.literal === "number") {
+      return choice(bound(expr.op, literal.literal, expr.span));
+    }
+
+    return undefined;
   }
 
   private scopedReference(

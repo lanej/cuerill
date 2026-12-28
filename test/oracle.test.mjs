@@ -4566,3 +4566,124 @@ test('compiling a scoped alias cannot freeze the default of a live receiver', ()
     assert.throws(() => generate('#Config'), (error) => error.diagnostic.code === 'unsupported');
   }
 });
+
+
+test('deferred sibling bounds agree with CUE completion and both compiled validation paths', () => {
+  const cases = [
+    ['#Window: {start!: number, end!: number & >=start}', [
+      {start: 2, end: 3}, {start: 2, end: 2}, {start: 2, end: 1},
+      {start: 0.25, end: 0.5}, {start: 0.25, end: 0.2}, {start: 2}, {end: 2},
+    ]],
+    ['#Window: {upper!: number, middle!: number & <upper & >=lower, lower!: int}', [
+      {lower: -2, middle: -2, upper: 1.25},
+      {lower: -2, middle: 1.25, upper: 1.25},
+      {lower: -2, middle: -2.5, upper: 1.25},
+    ]],
+    ['#Window: {start!: number & <=end, end!: number & >=start}', [
+      {start: 1, end: 2}, {start: 1, end: 1}, {start: 2, end: 1},
+    ]],
+    ['#Window: {lower?: 2, middle?: >lower, upper?: >=middle}', [
+      {}, {lower: 2}, {middle: 3}, {lower: 2, middle: 2}, {lower: 2, middle: 3},
+      {lower: 2, upper: 3}, {lower: 2, middle: 3, upper: 3}, {lower: 2, middle: 3, upper: 2},
+    ]],
+    ['#Bounds: {start!: number, end!: <=start}\n#Window: {rows!: [...#Bounds]}', [
+      {rows: [{start: 1, end: 1}, {start: 4, end: 3}]},
+      {rows: [{start: 1, end: 1}, {start: 3, end: 4}]},
+      {rows: [{start: 0.6, end: 0.2}]},
+    ]],
+  ];
+  for (const [schema, data] of cases) {
+    const model = load(schema);
+    const validator = model.compile('#Window');
+    for (const input of data) {
+      const source = schema + '\nx: #Window & ' + JSON.stringify(input);
+      const official = reference(source, ['export', '-e', 'x', '-']);
+      const label = schema + ' with ' + JSON.stringify(input);
+      assert.equal(validator.check(input), official.status === 0, label);
+      assert.equal(validator.validate(input).ok, official.status === 0, label);
+      const completed = model.complete('#Window', input);
+      assert.equal(completed.ok, official.status === 0, label);
+      if (completed.ok) assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), JSON.parse(official.stdout), label);
+    }
+  }
+
+  const text = '#Window: {rows!: [...{start!: number, end!: >=start}]}';
+  const model = load([{file: 'window.cue', text}]);
+  const invalid = {rows: [{start: 2.5, end: 1.5}]};
+  for (const result of [model.compile('#Window').validate(invalid), model.complete('#Window', invalid)]) {
+    assert.equal(result.ok, false);
+    assert.equal(result.error.code, 'conflict');
+    assert.deepEqual(result.error.path, ['rows', 0, 'end']);
+    assert.ok(result.error.sources.some(span =>
+      span.file === 'window.cue' && text.slice(span.start, span.end) === '>=start'));
+  }
+});
+
+test('sibling bounds narrow defaults after supplied values and keep live constraints out of JSON Schema', () => {
+  const schema = '#Window: {start: *1|3, end: (*2|4) & >=start}';
+  const model = load(schema);
+  for (const input of [{}, {start: 3}, {start: 3, end: 2}, {start: 3, end: 4}]) {
+    const official = reference(schema + '\nx: #Window & ' + JSON.stringify(input), ['export', '-e', 'x', '-']);
+    const result = model.complete('#Window', input);
+    assert.equal(result.ok, official.status === 0, JSON.stringify(input));
+    if (result.ok) assert.deepEqual({...result.value}, JSON.parse(official.stdout));
+  }
+  const types = model.types('#Window');
+  assert.match(types.declaration, /"start": 1 \| 3/);
+  assert.match(types.declaration, /"end": 2 \| 4/);
+  assert.ok(types.runtimeOnly.includes('cross-field numeric bounds'));
+
+  assert.throws(() => model.jsonSchema('#Window'), (error) =>
+    error instanceof CueError && error.diagnostic.code === 'unsupported' &&
+    error.diagnostic.message.includes('live CUE field references'));
+
+  const patterned = '#Window: {[=~"^row"]: {start!: number, end!: >=start}}';
+  assert.ok(load(patterned).types('#Window').runtimeOnly.includes('cross-field numeric bounds'));
+  for (const input of [{row: {start: 2, end: 3}}, {row: {start: 2, end: 1}}]) {
+    const oracle = reference(patterned + '\nx: #Window & ' + JSON.stringify(input), ['export', '-e', 'x', '-']);
+    const program = load(patterned);
+    assert.equal(program.compile('#Window').check(input), oracle.status === 0);
+    assert.equal(program.complete('#Window', input).ok, oracle.status === 0);
+  }
+
+  const staticSource = '#Window: {start!: 3, end!: >=start}';
+  const fixed = load(staticSource).jsonSchema('#Window');
+  assert.equal(fixed.properties.end.minimum, 3);
+  const official = reference(staticSource + '\nx: #Window & {start:3, end:2}', ['export', '-e', 'x', '-']);
+  assert.notEqual(official.status, 0);
+  assert.equal(load(staticSource).compile('#Window').check({start: 3, end: 2}), false);
+});
+
+test('deferred numeric bounds fail explicitly for cyclic, nonnumeric, and incomplete sources', () => {
+  const cases = [
+    ['#Window: {start: >=end, end: <=start}', {}, 'cycle'],
+    ['#Window: {start: string, end: >=start}', {start: 'a', end: 'b'}, 'unsupported'],
+    ['#Window: {start!: number, end: >=start}', {end: 2}, 'incomplete'],
+    ['#Window: {start: 1|3, end: >=start}', {end: 2}, 'incomplete'],
+  ];
+  for (const [schema, input, code] of cases) {
+    const oracle = reference(schema + '\nx: #Window & ' + JSON.stringify(input), ['export', '-e', 'x', '-']);
+    assert.equal(oracle.status === 0, code === 'unsupported', schema + ': ' + oracle.stderr);
+    const native = load(schema).complete('#Window', input);
+    assert.equal(native.ok, false, schema);
+    assert.equal(native.error.code, code, schema);
+  }
+});
+
+
+test('a structural disjunction needs a selected branch before resolving sibling bounds', () => {
+  const schema = '#Window: *{start: int, end: <=start} | {start: 10, end: 0}';
+  const model = load(schema);
+  const official = reference(schema + '\nx: #Window', ['export', '-e', 'x', '-']);
+  assert.equal(official.status, 0, official.stderr);
+  const unresolved = model.complete('#Window', {});
+  assert.equal(unresolved.ok, false);
+  assert.equal(unresolved.error.code, 'unsupported');
+
+  // Supplying values can eliminate the competing structural alternative.
+  const narrowed = reference(schema + '\nx: #Window & {start: 4, end: 1}', ['export', '-e', 'x', '-']);
+  assert.equal(narrowed.status, 0, narrowed.stderr);
+  const completed = model.complete('#Window', {start: 4, end: 1});
+  assert.equal(completed.ok, true);
+  assert.deepEqual({...completed.value}, JSON.parse(narrowed.stdout));
+});

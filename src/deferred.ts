@@ -1,11 +1,24 @@
 import { CueError, limits, present } from "./ast.js";
 import type { ErrorCode, Path, Span } from "./ast.js";
 import { builtinLength, builtinOperand, fixedLength } from "./builtins.js";
-import { Budget, meet, presentOperandBranches, sameFieldReference, viable } from "./value.js";
-import type { Atom, Choice, FieldReference, FieldValue, Struct } from "./value.js";
+import {
+  bound,
+  Budget,
+  choice,
+  isBoundReference,
+  meet,
+  presentOperandBranches,
+  sameFieldReference,
+  viable,
+} from "./value.js";
+import type { Atom, BoundReference, Choice, FieldReference, FieldValue, Struct } from "./value.js";
 
 function reject(code: ErrorCode, message: string, path: Path, sources: readonly Span[]): never {
   throw new CueError({ code, message, path, sources });
+}
+
+function numericBranch(atom: Atom): boolean {
+  return atom.kind === "scalar" && (atom.type === "int" || atom.type === "float" || atom.type === "number");
 }
 
 class Occurrence {
@@ -34,6 +47,7 @@ class DeferredFields {
   private readonly viability = new WeakMap<Atom, boolean>();
   private readonly occurrences = new Occurrence();
   private activeFields = 0;
+  private alternativeDepth = 0;
 
   constructor(private readonly requireConcrete: boolean) {}
 
@@ -52,7 +66,13 @@ class DeferredFields {
       return { branches: [], sources: value.sources };
     }
 
+    const alternatives = value.branches.length > 1;
+    if (alternatives) this.alternativeDepth++;
+
     const branches = value.branches.map((atom) => this.atom(atom, path, parent, depth));
+
+    if (alternatives) this.alternativeDepth--;
+
     if (!branches.some((atom, i) => atom !== value.branches[i])) return value;
 
     if (branches.length > 1) {
@@ -185,8 +205,86 @@ class DeferredFields {
     frame.active.add(name);
     const span = reference.span;
     this.budget.consume(span, field.references.length * (1 + (reference.selectors?.length ?? 0)));
-    const sameSource = field.references.every((other) => sameFieldReference(reference, other));
-    if (!sameSource || field.value.branches.length > 1) {
+    const result = field.references.some(isBoundReference)
+      ? this.bounds(frame, field, field.references, path)
+      : this.alias(frame, field, reference, path);
+    frame.active.delete(name);
+    this.activeFields--;
+    frame.fields.set(name, result);
+    return result;
+  }
+
+  private bounds(frame: StructFrame, field: FieldValue, references: readonly FieldReference[], path: Path): FieldValue {
+    if (this.alternativeDepth > 0) {
+      return reject(
+        "unsupported",
+        "Deferred numeric bounds inside unresolved CUE structural alternatives are unsupported",
+        path,
+        field.value.sources,
+      );
+    }
+
+    let value = field.value;
+    const live: BoundReference[] = [];
+    for (const reference of references) {
+      if (!isBoundReference(reference)) {
+        return reject(
+          "unsupported",
+          "Combining a deferred numeric bound with a field alias or length is unsupported",
+          path,
+          [reference.span],
+        );
+      }
+
+      const { span, operation } = reference;
+      const source = this.source(frame, reference, path).value;
+      const candidates = this.requireConcrete
+        ? source.branches
+        : presentOperandBranches(source, (units) => {
+            this.budget.consume(span, units);
+          });
+      if (candidates.length === 0) {
+        return { presence: field.presence, value: { branches: [], sources: source.sources } };
+      }
+
+      this.budget.consume(span, candidates.length);
+      const first = present(candidates[0]);
+      const optionalSource = frame.atom.fields.get(reference.name)?.presence === "optional";
+      if (
+        !optionalSource &&
+        first.kind === "scalar" &&
+        typeof first.literal === "number" &&
+        candidates.every((atom) => atom.kind === "scalar" && atom.type === first.type && atom.literal === first.literal)
+      ) {
+        value = meet(value, choice(bound(operation, first.literal, span)), this.budget, path.length);
+        continue;
+      }
+
+      const numeric = candidates.every(numericBranch);
+      if (!numeric) {
+        return reject("unsupported", "A deferred CUE numeric bound requires a numeric source", path, [span]);
+      }
+
+      if (!this.requireConcrete) {
+        return reject("incomplete", "A deferred CUE numeric bound needs a concrete source", path, [span]);
+      }
+
+      const numericValue = choice({ kind: "scalar", type: "number", sources: [span] });
+      value = meet(value, numericValue, this.budget, path.length);
+      live.push(reference);
+    }
+
+    return {
+      presence: field.presence,
+      value,
+      ...(live.length > 0 && value.branches.length > 0 ? { references: live } : {}),
+    };
+  }
+
+  private alias(frame: StructFrame, field: FieldValue, reference: FieldReference, path: Path): FieldValue {
+    const span = reference.span;
+    const sameSource = field.references?.every((other) => sameFieldReference(reference, other));
+    if (sameSource !== true || field.value.branches.length > 1) {
       return reject(
         "unsupported",
         "Deferred field references require a single source and no destination disjunction",
@@ -231,11 +329,7 @@ class DeferredFields {
     }
 
     const value = meet(constraint, field.value, this.budget, path.length);
-    frame.active.delete(name);
-    this.activeFields--;
-    const result = { presence: field.presence, value };
-    frame.fields.set(name, result);
-    return result;
+    return { presence: field.presence, value };
   }
 
   private source(frame: StructFrame, reference: FieldReference, destination: Path): Source {
@@ -256,16 +350,30 @@ class DeferredFields {
       owner = parent;
     }
 
+    const acceptBoundSource = this.requireConcrete && isBoundReference(reference);
     const acceptRequired = this.requireConcrete && (scope !== undefined || reference.operation === "length");
     const available = (field: FieldValue | undefined): field is FieldValue =>
-      field !== undefined && (field.presence === "regular" || (acceptRequired && field.presence === "required"));
+      field !== undefined &&
+      (field.presence === "regular" || acceptBoundSource || (acceptRequired && field.presence === "required"));
     const sourcePath = [...owner.path, name];
     const target = owner.atom.fields.get(name);
     if (!available(target)) {
       return reject("incomplete", `CUE field ${name} has no supplied value`, destination, [span]);
     }
 
-    let value = this.field(owner, name, target).value;
+    // A numeric bound can read a supplied literal without resolving the
+    // source's own constraints first. The same receiver checks those separately.
+    const raw = target.value;
+    const first = raw.branches[0];
+    let useRaw = false;
+    if (isBoundReference(reference)) {
+      this.budget.consume(span, raw.branches.length);
+      useRaw = this.requireConcrete
+        ? raw.branches.every(numericBranch)
+        : raw.branches.length === 1 && first?.kind === "scalar" && typeof first.literal === "number";
+    }
+
+    let value = useRaw ? raw : this.field(owner, name, target).value;
     let path: Path = sourcePath;
     for (const key of reference.selectors ?? []) {
       const choices = this.requireConcrete

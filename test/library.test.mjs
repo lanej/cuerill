@@ -1115,3 +1115,18 @@ test('string computations and compiled content predicates bound their work', () 
   assert.equal(diagnostic.error.code, 'limit');
   assert.deepEqual(diagnostic.error.path, ['word']);
 });
+
+
+test('compiled sibling bounds charge the same work in checks and diagnostics', () => {
+  const validator = load('#Windows: [...{start!: int, end!: >=start}]').compile('#Windows');
+  const row = {start: 1, end: 2};
+  const fits = Array(60_000).fill(row);
+  assert.equal(validator.check(fits), true);
+  assert.deepEqual(validator.validate(fits), {ok: true});
+
+  const large = Array(63_000).fill(row);
+  assert.equal(validator.check(large), false);
+  const failure = validator.validate(large);
+  assert.equal(failure.ok, false);
+  assert.equal(failure.error.code, 'limit');
+});
