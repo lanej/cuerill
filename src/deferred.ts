@@ -1160,15 +1160,15 @@ class DeferredFields {
         return reject("incomplete", "A live CUE index needs a concrete key", path, [span]);
       }
 
-      const receiver = this.source(frame, reference, path, "alias");
-      if (receiver.value.branches.length > 1) {
-        return reject("unsupported", "A live CUE index needs an unambiguous receiver", path, [reference.span]);
-      }
+      const receiver = this.source(frame, reference, path, "indexReceiver");
+      if (receiver.projected !== true) this.checkIndexedReceivers(receiver.value, path, reference.span);
 
-      const container = receiver.value.branches[0];
-      if (!container) return undefined;
+      if (receiver.value.branches.length === 0) return undefined;
 
-      const value = this.inspectIndexedReceiver(container, index.suffix, path, reference.span);
+      const shapes = receiver.value.branches.map((container) =>
+        this.inspectIndexedReceiver(container, index.suffix, path, reference.span),
+      );
+      const value = this.uniformIndexedChoice(shapes, reference.span);
       return value === undefined ? { pending: true } : { pending: true, value };
     }
 
@@ -1182,6 +1182,43 @@ class DeferredFields {
     if (typeof key === "string") this.budget.consume(span, Math.ceil(key.length / 32));
 
     return { ...reference, selectors: [...(reference.selectors ?? []), key, ...index.suffix] };
+  }
+
+  private checkIndexedReceivers(value: Choice, path: Path, span: Span, suffix = false): void {
+    if (
+      (suffix && value.pendingListDefaults !== undefined) ||
+      (value.branches.length > 1 &&
+        discriminator(value.branches, () => {
+          this.budget.consume(span);
+        }) === undefined)
+    ) {
+      return reject(
+        "unsupported",
+        suffix
+          ? "A live CUE index needs an unambiguous receiver along its suffix"
+          : "A live CUE index needs an unambiguous receiver",
+        path,
+        [span],
+      );
+    }
+  }
+
+  private uniformIndexedChoice(values: readonly (Choice | undefined)[], span: Span): Choice | undefined {
+    const first = values[0];
+    const atom = first?.branches[0];
+    if (first?.branches.length !== 1 || atom === undefined) return undefined;
+
+    for (const value of values.slice(1)) {
+      this.budget.consume(span);
+      if (
+        value?.branches.length !== 1 ||
+        !sameAlternative(atom, present(value.branches[0]), this.budget, span, "constraints")
+      ) {
+        return undefined;
+      }
+    }
+
+    return first;
   }
 
   private inspectIndexedReceiver(
@@ -1285,12 +1322,15 @@ class DeferredFields {
   ): Choice | undefined {
     let current: Choice | undefined = source;
     let provable = true;
-    for (const key of suffix) {
+    for (const [index, key] of suffix.entries()) {
       if (!current) return undefined;
 
       this.budget.consume(span, 1 + current.branches.length);
-      if (current.branches.length > 1 || current.pendingListDefaults !== undefined) {
-        reject("unsupported", "A live CUE index needs an unambiguous receiver along its suffix", path, [span]);
+      this.checkIndexedReceivers(current, path, span, true);
+      if (current.branches.length > 1) {
+        const remaining = suffix.slice(index);
+        const leaves = current.branches.map((atom) => this.inspectIndexedSuffix(choice(atom), remaining, path, span));
+        return provable ? this.uniformIndexedChoice(leaves, span) : undefined;
       }
 
       const atom: Atom | undefined = current.branches[0];
@@ -1376,7 +1416,7 @@ class DeferredFields {
     frame: StructFrame,
     reference: DirectReference,
     destination: Path,
-    preparePath?: "alias" | "arithmetic" | "interpolation" | "length" | "predicate",
+    preparePath?: "alias" | "arithmetic" | "indexReceiver" | "interpolation" | "length" | "predicate",
   ): Source {
     const { scope, span, name } = reference;
     let owner = frame;
@@ -1501,6 +1541,10 @@ class DeferredFields {
       // Different tagged receivers may project structurally different length sources.
       // Within each receiver, the selected leaf must still be independently unambiguous.
       if (projecting && preparePath === "length") this.checkLengthAlternatives(value, destination, span);
+
+      if (projecting && preparePath === "indexReceiver") {
+        this.checkIndexedReceivers(value, destination, span);
+      }
 
       return { value, path, parent, mayBeAbsent };
     };
