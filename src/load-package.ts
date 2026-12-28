@@ -104,7 +104,8 @@ export function loadPackage(source: string | readonly Source[], options: LoadOpt
       const bindings = new Map<string, ImportBinding>();
       for (const spec of file.imports) {
         context.budget.consume(spec.span, 1 + Math.ceil(spec.path.length / 32));
-        const standard = spec.path === "strings" || spec.path === "list" ? spec.path : undefined;
+        const standard =
+          spec.path === "strings" || spec.path === "list" || spec.path === "time" ? spec.path : undefined;
         const request = standard !== undefined ? { location: standard, packageName: standard } : importRequest(spec);
         const alias = spec.alias ?? request.packageName;
         if (localNames.has(alias) || bindings.has(alias)) {

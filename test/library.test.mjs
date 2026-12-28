@@ -1148,3 +1148,16 @@ test('live string bounds charge shared comparison work to compiled checks and di
   assert.equal(rejected.error.code, 'limit');
   assert.deepEqual(rejected.error.path, ['end']);
 });
+
+
+test('compiled timestamp checks bound work over fractional seconds', () => {
+  const temporal = Array(280).fill('time.Time').join(' & ');
+  const validator = load('import "time"\n#T: ' + temporal).compile('#T');
+  assert.equal(validator.check('2024-02-29T00:00:00.123Z'), true);
+
+  const value = '2024-02-29T00:00:00.' + '1'.repeat(32_000) + 'Z';
+  assert.equal(validator.check(value), false);
+  const failure = validator.validate(value);
+  assert.equal(failure.ok, false);
+  assert.equal(failure.error.code, 'limit');
+});

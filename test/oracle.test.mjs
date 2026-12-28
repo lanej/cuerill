@@ -4802,3 +4802,148 @@ test('string bound equivalence accounts for unmaterialized field constraints', (
   assert.equal(oracle.status, 0, oracle.stderr);
   assert.deepEqual(JSON.parse(load(equivalent).exportJson()), JSON.parse(oracle.stdout));
 });
+
+
+test('CUE calendar dates match the oracle across completion and both compiled paths', () => {
+  const schema = 'import clock "time"\n#Date: clock.Format(clock.RFC3339Date)';
+  const program = load(schema, {
+    resolveImport() { throw Error('The built-in time package must not call the host resolver'); },
+  });
+  const validator = program.compile('#Date');
+  for (const input of [
+    '0000-02-29', '0001-01-01', '1900-02-29', '2000-02-29', '2024-02-29', '2023-02-29',
+    '2024-04-31', '2024-06-30', '2024-00-04', '2024-13-04', '2024-01-00',
+    '2024-1-01', '2024-01-1', '2024-01-01\n', ' 2024-01-01', '２０２４-01-01',
+    '-001-01-01', '10000-01-01', '9999-12-31', 20240229, null,
+  ]) {
+    const source = schema + '\nx: #Date & ' + JSON.stringify(input);
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    const result = program.complete('#Date', input);
+    assert.equal(result.ok, oracle.status === 0, source);
+    assert.equal(validator.check(input), oracle.status === 0, source);
+    assert.equal(validator.validate(input).ok, oracle.status === 0, source);
+    if (result.ok) assert.equal(result.value, JSON.parse(oracle.stdout), source);
+  }
+});
+
+test('CUE time layouts preserve the oracle timestamp grammar rather than normalizing it', () => {
+  const inputs = [
+    '0000-02-29T0:00:00Z', '2023-02-29T23:59:59Z', '2024-02-29T23:59:59Z',
+    '2024-02-29T24:00:00Z', '2024-02-29T23:60:00Z', '2024-02-29T23:59:60Z',
+    '2024-02-29T9:20:30,12345678901+24:60', '2024-02-29T09:20:30.12345678901-24:60',
+    '2024-02-29T00:00:00+25:00', '2024-02-29T00:00:00-00:61',
+    '2024-02-29T00:00:00+00:01', '2024-02-29T08:05:02.5+00:00',
+    '2024-02-29T08:5:02Z', '2024-02-29T08:05:2Z', '2024-02-29T08:05:02Z\n',
+    '2024-02-29t08:05:02Z', '2024-02-29 08:05:02Z', '2024-02-29T08:05:02z',
+    '2024-02-29T08:05:02', '2024-02-29T08:05:02.Z', '2024-02-29T08:05:02,ZA',
+    '2024-02-29T08:05:02+0100', '2024-02-29T08:05:02Z+00:00', '2024-02-29T08:05:02+0:00',
+    '2024-02-29T08:05:02Z ', '2024-02-29', null,
+  ];
+  for (const constraint of ['time.Time', 'time.Time()', 'time.Format(time.RFC3339)', 'time.Format(time.RFC3339Nano)']) {
+    const schema = 'import "time"\n#Time: ' + constraint;
+    const program = load(schema);
+    const validator = program.compile('#Time');
+    for (const input of inputs) {
+      const source = schema + '\nx: #Time & ' + JSON.stringify(input);
+      const oracle = reference(source, ['export', '-e', 'x', '-']);
+      const result = program.complete('#Time', input);
+      assert.equal(result.ok, oracle.status === 0, source);
+      assert.equal(validator.check(input), oracle.status === 0, source);
+      assert.equal(validator.validate(input).ok, oracle.status === 0, source);
+      if (result.ok) assert.equal(result.value, JSON.parse(oracle.stdout), source);
+    }
+  }
+});
+
+test('time calls distinguish successful predicates from bottom and reject unsupported layouts explicitly', () => {
+  for (const expression of [
+    'time.Time(and(["2024-02-29T00:00:00Z"]))',
+    'time.Format(and(["2024-02-29"]), time.RFC3339Date)',
+    'time.Format("2024-02-29", and([time.RFC3339Date]))',
+    'time.Format(and([time.RFC3339Date])) & "2024-02-29"',
+    'time.Time("2024-02-29T00:00:00Z")',
+    'time.Format("2024-02-29", time.RFC3339Date)',
+    'time.Time("bad") | false',
+    'time.Format("2023-02-29", time.RFC3339Date) | false',
+    'time.Time(7) | false',
+    'time.Time(string) | false',
+    'time.Format(string, time.RFC3339Date) | false',
+    'time.Format() | false',
+    'time["Time"] & "2026-12-27T01:02:03Z"',
+    'time.RFC3339Date',
+    'time.RFC3339Nano',
+  ]) {
+    const source = 'import "time"\nx: ' + expression;
+    const oracle = reference(source);
+    assert.equal(oracle.status, 0, oracle.stderr);
+    assert.deepEqual(JSON.parse(load(source).exportJson()), JSON.parse(oracle.stdout), source);
+  }
+
+  for (const expression of [
+    'time.Format("2006-1-2") & "2024-2-9"',
+    'time.Format("15:04") & "17:23"',
+    'time.Parse(time.RFC3339Date, "2026-12-27")',
+  ]) {
+    const source = 'import "time"\nx: ' + expression;
+    const oracle = reference(source);
+    assert.equal(oracle.status, 0, oracle.stderr);
+    assert.throws(() => load(source), (error) => error instanceof CueError && error.diagnostic.code === 'unsupported', source);
+  }
+
+  const ambiguous = 'import "time"\nx: time.Time(and(["2024-02-29T00:00:00Z"])) | 9';
+  const oracle = reference(ambiguous);
+  assert.notEqual(oracle.status, 0, oracle.stderr);
+  assert.match(oracle.stderr, /incomplete value/);
+  const evaluated = load(ambiguous).evaluate();
+  assert.equal(evaluated.ok, false);
+  assert.equal(evaluated.error.code, 'incomplete');
+
+  for (const layout of ['string', '7']) {
+    const source = 'import "time"\nx: time.Format(' + layout + ') | false';
+    const oracle = reference(source);
+    assert.notEqual(oracle.status, 0, source);
+    assert.match(oracle.stderr, /incomplete value/);
+    assert.throws(() => load(source), (error) => error instanceof CueError && error.diagnostic.code === 'unsupported');
+  }
+});
+
+test('time validators compose with defaults, sibling bounds, and projection contracts', () => {
+  const schema = `import "time"
+#Window: {
+  start: (*"2023-02-29" | "2024-02-29" | string) & time.Format(time.RFC3339Date)
+  end!: time.Format(time.RFC3339Date) & >=start
+  recorded!: time.Time
+}`;
+  const program = load([{file: 'window.cue', text: schema}]);
+  const validator = program.compile('#Window');
+  const saved = '2025-01-01T12:34:56Z';
+  for (const input of [
+    {end: '2024-03-01', recorded: saved},
+    {end: '2024-02-28', recorded: saved},
+    {start: '2024-02-28', end: '2024-02-29', recorded: saved},
+    {start: '2024-02-29', end: '2024-02-30', recorded: saved},
+    {start: '2024-02-29', end: '2024-03-01', recorded: '2025-01-01T12:60:56Z'},
+  ]) {
+    const source = schema + '\nx: #Window & ' + JSON.stringify(input);
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    const result = program.complete('#Window', input);
+    assert.equal(result.ok, oracle.status === 0, source);
+    assert.equal(validator.check(input), Object.hasOwn(input, 'start') && oracle.status === 0, source);
+    if (result.ok) assert.deepEqual({...result.value}, JSON.parse(oracle.stdout), source);
+  }
+
+  const failure = validator.validate({start: '2024-02-29', end: '2024-03-01', recorded: 'invalid'});
+  assert.equal(failure.ok, false);
+  assert.deepEqual(failure.error.path, ['recorded']);
+  assert.ok(failure.error.sources.some(span => span.file === 'window.cue' && schema.slice(span.start, span.end) === 'time.Time'));
+
+  const hidden = load('import "time"\n#Window: {[=~"^date"]: time.Format(time.RFC3339Date), stamp!: time.Time}');
+  for (const marker of ['calendar date validation', 'timestamp validation']) {
+    assert.ok(program.types('#Window').runtimeOnly.includes(marker));
+    assert.ok(hidden.types('#Window').runtimeOnly.includes(marker));
+  }
+  assert.throws(() => hidden.jsonSchema('#Window'), (error) => error instanceof CueError && error.diagnostic.code === 'unsupported');
+  const fixed = load('import "time"\n#Date: time.Time & "2025-01-01T12:34:56Z"');
+  assert.equal(fixed.jsonSchema('#Date').const, saved);
+  assert.deepEqual(fixed.types('#Date').runtimeOnly, []);
+});

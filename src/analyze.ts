@@ -41,6 +41,7 @@ import { violatesPresentListLength } from "./list-length.js";
 import { compileRegex } from "./regex.js";
 import { callList, callMatchN } from "./stdlib-list.js";
 import { callStrings } from "./stdlib-strings.js";
+import { callTime, timeMember } from "./stdlib-time.js";
 import { authoredUniqueness, keyStability } from "./list-equality.js";
 import {
   bound,
@@ -214,7 +215,7 @@ function fieldScope(declarations: readonly Declaration[], closed: boolean, paren
 
 export type ImportBinding = { readonly spec: ImportDeclaration } & (
   | { readonly model: ProgramModel }
-  | { readonly standard: "strings" | "list" }
+  | { readonly standard: "strings" | "list" | "time" }
 );
 
 export type FileImports = ReadonlyMap<string, ImportBinding>;
@@ -1613,6 +1614,8 @@ class Analyzer {
             return callList(member.name, [], span, this.budget);
           }
 
+          if (binding.standard === "time" && member) return timeMember(member.name, span, this.budget);
+
           fail("unsupported", "CUE standard-library members are supported only as calls", span);
         }
 
@@ -2818,6 +2821,11 @@ class Analyzer {
       if (member.name === "UniqueItems" && expr.arguments.length === 0) this.context.hasUniqueItems = true;
 
       return result.branches[0]?.kind === "list" ? this.markFoldMaterialization(result) : result;
+    }
+
+    if (binding.standard === "time") {
+      const values = expr.arguments.map((argument) => this.operandValue(argument, scope, true));
+      return callTime(member.name, values, span, this.budget);
     }
 
     const values = expr.arguments.map((argument, index) => {

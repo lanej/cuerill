@@ -7,6 +7,8 @@ import {
   permanentStringConflict,
   sortedListElements,
 } from "./string-list-order.js";
+import { isTimeTest } from "./string-tests.js";
+import type { TimeTest } from "./string-tests.js";
 import { Budget, invalidDefinition, isBoundReference, viable } from "./value.js";
 import type { Choice, FieldValue } from "./value.js";
 
@@ -130,6 +132,10 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
     }
   }
 
+  function noteTimeTest(test: TimeTest): void {
+    runtimeOnly.add(test.kind === "calendarDate" ? "calendar date validation" : "timestamp validation");
+  }
+
   const inspectedPatterns = new WeakSet<Choice>();
   function notePatternBounds(value: Choice, depth: number): void {
     consume(value, depth);
@@ -148,6 +154,11 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
         for (const rule of atom.labelRules ?? []) notePatternBounds(rule.value, depth + 1);
       } else if (atom.kind === "scalar") {
         if (atom.stringLower || atom.stringUpper) runtimeOnly.add("string ordering bounds");
+
+        for (const test of atom.stringTests ?? []) {
+          consume(value, depth);
+          if (isTimeTest(test)) noteTimeTest(test);
+        }
       } else {
         for (const item of atom.prefix) notePatternBounds(item, depth + 1);
         if (atom.rest) notePatternBounds(atom.rest, depth + 1);
@@ -197,7 +208,12 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
           }
 
           for (const test of atom.stringTests ?? []) {
-            runtimeOnly.add("count" in test ? "string rune bounds" : "string content constraints");
+            if (isTimeTest(test)) {
+              consume(choice, depth);
+              noteTimeTest(test);
+            } else {
+              runtimeOnly.add("count" in test ? "string rune bounds" : "string content constraints");
+            }
           }
 
           if (atom.stringLower || atom.stringUpper) runtimeOnly.add("string ordering bounds");

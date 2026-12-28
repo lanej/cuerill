@@ -37,7 +37,7 @@ const service = load(
 service.complete("#Service", {}); // { ok: true, value: { port: 8080 } }
 ```
 
-Each alias belongs to its source file, so files in one package can use different aliases for the same imported package. The default alias is its package name. Use dot selectors for definitions such as `limits.#Port`, and dot or string-index selection for regular fields. Missing packages, cycles, duplicate aliases and unused imports raise diagnostics. Give each file a distinct source name within any package that declares imports. A missing or nonregular selector is bottom and can be eliminated by a disjunction. The built-in `strings` and `list` imports are resolved internally. Other standard-library packages, package namespace values, and projections that require re-expanding copied closed definitions remain outside the current subset.
+Each alias belongs to its source file, so files in one package can use different aliases for the same imported package. The default alias is its package name. Use dot selectors for definitions such as `limits.#Port`, and dot or string-index selection for regular fields. Missing packages, cycles, duplicate aliases and unused imports raise diagnostics. Give each file a distinct source name within any package that declares imports. A missing or nonregular selector is bottom and can be eliminated by a disjunction. The built-in `strings`, `list`, and `time` imports are resolved internally. Other standard-library packages, package namespace values, and projections that require re-expanding copied closed definitions remain outside the current subset.
 
 ## String constraints and functions
 
@@ -51,6 +51,24 @@ parts: strings.Split("one,two", ",")
 ```
 
 The supported concrete calls also include trimming, conversion to code points, joining, repeating, replacing, counting, and indexing. `Index` and `LastIndex` return UTF-8 byte offsets. Output size and analysis work are bounded. See the [compatibility matrix](compatibility.md) for supported names.
+
+## Calendar dates and timestamps
+
+Import `"time"` to validate a calendar date with `time.Format(time.RFC3339Date)`. Use `time.Time` or `time.Time()` for timestamp validation. `time.Format` also accepts `time.RFC3339` and `time.RFC3339Nano`, or the corresponding literal layouts.
+
+```cue
+import "time"
+
+#Window: {
+    start!: time.Format(time.RFC3339Date)
+    end!: time.Format(time.RFC3339Date) & >=start
+    recorded!: time.Time
+}
+```
+
+The validators preserve the original string. The timestamp forms follow CUE v0.17's parsing behavior, including comma fractions, variable fraction width, and some permissive hour and offset spellings. They reject leap seconds. Compare date-only values lexically for chronological order. Comparing two timestamp strings with different offsets does not compare instants.
+
+Use `time.Time(value)` or `time.Format(value, layout)` for a concrete call. A valid argument yields `true`. An invalid one produces a conflict. TypeScript lists unresolved date and timestamp checks in `runtimeOnly`. JSON Schema export reports `unsupported` for these checks and can export a concrete validated string as a literal. Other layouts and time operations remain outside this subset.
 
 ## List functions
 

@@ -3,7 +3,7 @@ import type { Scalar, Span } from "./ast.js";
 import { builtinOperand, utf8Length } from "./builtins.js";
 import { violatesPresentListConstraints } from "./list-constraints.js";
 import { matchesStringTests, runeCount, stringTestsWork } from "./string-tests.js";
-import type { StringTest } from "./string-tests.js";
+import type { ContentTest } from "./string-tests.js";
 import { choice } from "./value.js";
 import type { Atom, Budget, Choice, Kind } from "./value.js";
 
@@ -89,7 +89,7 @@ function replace(
   return parts.join("");
 }
 
-function testName(name: string): StringTest["kind"] | undefined {
+function testName(name: string): ContentTest["kind"] | undefined {
   switch (name) {
     case "MinRunes":
       return "minRunes";
@@ -106,7 +106,7 @@ function testName(name: string): StringTest["kind"] | undefined {
   }
 }
 
-function createTest(kind: StringTest["kind"], argument: Atom | undefined): StringTest | undefined {
+function createTest(kind: ContentTest["kind"], argument: Atom | undefined): ContentTest | undefined {
   if (kind === "minRunes" || kind === "maxRunes") {
     const count = integer(argument);
     return count === undefined ? undefined : { kind, count };
