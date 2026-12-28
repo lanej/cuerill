@@ -36,12 +36,16 @@ function includes(ranges: Extract<Instruction, { kind: "rune" }>["ranges"], code
   return false;
 }
 
-function anchored(anchor: Anchor, start: boolean, end: boolean, boundary: boolean): boolean {
+function anchored(anchor: Anchor, previous: number, code: number, boundary: boolean): boolean {
   switch (anchor) {
     case "start":
-      return start;
+      return previous === -1;
     case "end":
-      return end;
+      return code === -1;
+    case "lineStart":
+      return previous === -1 || previous === 10;
+    case "lineEnd":
+      return code === -1 || code === 10;
     case "word":
       return boundary;
     case "notWord":
@@ -134,7 +138,7 @@ export function compileRegexProgram(node: RegexNode, span: Span, charge: (units:
               pending.push(instruction.left, instruction.right);
               break;
             case "anchor":
-              if (anchored(instruction.anchor, offset === 0, code === -1, boundary)) pending.push(instruction.next);
+              if (anchored(instruction.anchor, previous, code, boundary)) pending.push(instruction.next);
 
               break;
             case "rune":

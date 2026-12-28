@@ -2,7 +2,7 @@ import { fail, present } from "./ast.js";
 import type { Span } from "./ast.js";
 
 type Range = readonly [low: number, high: number];
-export type Anchor = "start" | "end" | "word" | "notWord";
+export type Anchor = "start" | "end" | "lineStart" | "lineEnd" | "word" | "notWord";
 
 export type RegexNode =
   | { readonly kind: "rune"; readonly ranges: readonly Range[] }
@@ -131,6 +131,8 @@ function repeatSize(node: RegexNode): number {
 
 class Parser {
   private offset = 0;
+  private multiline = false;
+  private dotAll = false;
 
   constructor(
     private readonly pattern: string,
@@ -179,11 +181,14 @@ class Parser {
   private sequence(depth: number): RegexNode {
     const nodes: RegexNode[] = [];
     while (this.current() !== undefined && this.current() !== "|" && this.current() !== ")") {
-      const atom = this.atom(depth);
       const bounds = this.repetition();
       if (bounds === undefined) {
-        nodes.push(atom);
+        const atom = this.atom(depth);
+        if (atom !== undefined) nodes.push(atom);
       } else {
+        const atom = nodes.pop();
+        if (atom === undefined) this.invalid();
+
         const [minimum, maximum] = bounds;
         if (Number.isFinite(maximum) && maximum < minimum) this.invalid();
 
@@ -225,16 +230,41 @@ class Parser {
     return [minimum, maximum];
   }
 
-  private group(depth: number): RegexNode {
-    if (!this.take("?:") && this.current() === "?") this.invalid();
+  private group(depth: number): RegexNode | undefined {
+    const { multiline, dotAll } = this;
+    if (this.take("?") && !this.take(":")) {
+      let enabled = true;
+      let cleared = false;
+      for (;;) {
+        if (this.take("m")) {
+          this.multiline = enabled;
+        } else if (this.take("s")) {
+          this.dotAll = enabled;
+        } else if (this.take("U")) {
+          // Greediness changes capture selection, never boolean matching.
+        } else if (enabled && this.take("-")) {
+          enabled = false;
+          continue;
+        } else {
+          break;
+        }
+        cleared ||= !enabled;
+      }
+
+      if (!enabled && !cleared) this.invalid();
+      if (this.take(")")) return undefined;
+      if (!this.take(":")) this.invalid();
+    }
 
     const node = this.alternation(depth + 1);
     if (!this.take(")")) this.invalid();
 
+    this.multiline = multiline;
+    this.dotAll = dotAll;
     return node;
   }
 
-  private atom(depth: number): RegexNode {
+  private atom(depth: number): RegexNode | undefined {
     if (this.take("(")) return this.group(depth);
 
     if (this.take("[")) return { kind: "rune", ranges: this.characterClass() };
@@ -242,16 +272,13 @@ class Parser {
     if (this.take(".")) {
       return {
         kind: "rune",
-        ranges: [
-          [0, 9],
-          [11, maxRune],
-        ],
+        ranges: this.dotAll ? [[0, maxRune]] : [[0, 9], [11, maxRune]],
       };
     }
 
-    if (this.take("^")) return { kind: "anchor", anchor: "start" };
+    if (this.take("^")) return { kind: "anchor", anchor: this.multiline ? "lineStart" : "start" };
 
-    if (this.take("$")) return { kind: "anchor", anchor: "end" };
+    if (this.take("$")) return { kind: "anchor", anchor: this.multiline ? "lineEnd" : "end" };
 
     if (this.take("\\")) {
       const anchor = anchors.get(this.current() ?? "");
@@ -263,8 +290,6 @@ class Parser {
       const ranges = this.perlClass();
       return ranges ? { kind: "rune", ranges } : single(this.escape());
     }
-
-    if (this.repetition() !== undefined) this.invalid();
 
     return single(this.rune());
   }
@@ -366,7 +391,14 @@ export function parseRegex(pattern: string, span: Span): RegexNode {
   return new Parser(pattern, span).parse();
 }
 
-const anchorSource: Record<Anchor, string> = { start: "^", end: "(?![\\s\\S])", word: "\\b", notWord: "\\B" };
+const anchorSource: Record<Anchor, string> = {
+  start: "^",
+  end: "(?![\\s\\S])",
+  lineStart: "(?:^|(?<=\\n))",
+  lineEnd: "(?=\\n|(?![\\s\\S]))",
+  word: "\\b",
+  notWord: "\\B",
+};
 
 function codePoint(rune: number): string {
   return "\\u{" + rune.toString(16) + "}";
