@@ -7,7 +7,7 @@ import { isListLengthOperator, listLengthConstraint, satisfiesListLength } from 
 import { matchesList } from "./list-match.js";
 import { numericListRange, reduceNumericList } from "./stdlib-list-numeric.js";
 import { authoredStringOrder, compareListStrings } from "./string-list-order.js";
-import { authoredMembership, authoredUniqueness, listNeedle } from "./list-equality.js";
+import { authoredMembership, authoredUniqueness, listMembershipConstraint, listNeedle } from "./list-equality.js";
 import { choice, joinSources, viable } from "./value.js";
 import type { Atom, Budget, Choice, Constraint, List } from "./value.js";
 
@@ -153,14 +153,7 @@ export function callList(name: string, args: readonly (Atom | undefined)[], span
   if (name === "Contains" && args.length === 1) {
     if (!first) return bottom;
 
-    return choice({
-      kind: "list",
-      prefix: [],
-      rest: choice({ kind: "scalar", type: "any", sources }),
-      lengthBounds: { minimum: 0, maximum: Infinity, withoutShape: true },
-      contains: [listNeedle(first, span, spend)],
-      sources,
-    });
+    return choice(listMembershipConstraint(first, span, spend));
   }
 
   if ((name === "UniqueItems" || name === "IsSortedStrings") && args.length === 0) {

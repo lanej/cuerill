@@ -45,12 +45,12 @@ function checkFinalValidatorGroups(schema: Choice, budget: Budget, seen = new We
         budget.consume(span, field.references.length);
         if (
           field.value.branches.length > 1 &&
-          field.references.some((reference) => reference.operation === "listLength") &&
+          field.references.some((reference) => reference.operation === "listValidator") &&
           field.value.branches.some(hasListTests)
         ) {
           fail(
             "unsupported",
-            "CUE JSON validation needs branch-local checks for a live list bound and a fixed list test in a disjunction",
+            "CUE JSON validation needs branch-local checks for a live list validator and a fixed list test in a disjunction",
             present(field.value.sources[0]),
           );
         }

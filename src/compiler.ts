@@ -2,7 +2,7 @@ import { compareByteInput, CueBytes, isByteInput } from "./bytes.js";
 // See NOTICE for attribution.
 import { authoredNumber, chargeArithmetic, exactNumber, roundTrip } from "./arithmetic.js";
 import { compareNumeric, sameScalar } from "./numeric.js";
-import { arithmeticIndexKey, arithmeticSource, integerArithmeticCount, runArithmetic, scalarArithmeticOperand } from "./arithmetic-plan.js";
+import { arithmeticIndexKey, arithmeticResult, arithmeticSource, integerArithmeticCount, runArithmetic, scalarArithmeticOperand } from "./arithmetic-plan.js";
 import type { ArithmeticStep } from "./arithmetic-plan.js";
 import { CueError, fail, limits, wellFormed, present } from "./ast.js";
 import type { Diagnostic, Path, Scalar, Span } from "./ast.js";
@@ -21,7 +21,7 @@ import { dataStringOrder } from "./string-list-order.js";
 import { runScalarStringCall, runStringValidator } from "./stdlib-strings.js";
 import { regexConstraintsWork, regexWork, testRegex } from "./regex.js";
 import { stringTestsWork } from "./string-tests.js";
-import { dataMembership, dataUniqueness } from "./list-equality.js";
+import { dataMembership, dataUniqueness, listNeedle } from "./list-equality.js";
 import { DataReader } from "./data.js";
 import { evaluateExternal } from "./evaluate.js";
 import { changesFieldName, isHiddenFieldKey, memberName } from "./field-name.js";
@@ -668,8 +668,45 @@ function checkFieldComputation(
         budget,
       );
       if (expected !== undefined && actual === expected) return undefined;
-    } else if (reference.operation === "listLength") {
+    } else if (reference.operation === "listValidator") {
       const { operand, operator } = reference.plan;
+      if (operator === "Contains") {
+        if (!Array.isArray(actual)) return { code: "type", message: "Expected a list" };
+
+        let atom;
+        if (arithmeticSource(operand)) {
+          const result = runArithmetic(operand.steps, (source) => scalarArithmeticOperand(read(source)), budget);
+          if (result !== undefined && !(typeof result === "object" && "input" in result)) {
+            atom = arithmeticResult(result, operand.span);
+          }
+        } else {
+          const member = operand.operation === "length"
+            ? read(operand)
+            : fieldOperandValue(input, operand, fuel, level, operation, limit);
+          if (member !== undefined) {
+            const reader = new DataReader(budget, level + 1, (size) => {
+              fuel.text -= size;
+              return fuel.text >= 0;
+            });
+            atom = reader.read(member, []).branches[0];
+          }
+        }
+
+        if (atom !== undefined) {
+          const spend = (units: number, depth: number) => {
+            budget.consume(reference.span, units);
+            return level + depth + 1 <= limits.depth;
+          };
+          const needle = listNeedle(atom, operand.span, spend);
+          const membership = dataMembership(actual, [needle], spend);
+          if (membership === "match") return undefined;
+
+          if (membership === "limit") fail("limit", limit, reference.span);
+        }
+
+        return { code: "conflict", message: "List does not contain its required value" };
+      }
+
       const count = arithmeticSource(operand)
         ? integerArithmeticCount(
             runArithmetic(operand.steps, (source) => scalarArithmeticOperand(read(source)), budget), operand.span,
@@ -1471,7 +1508,7 @@ class Compiler {
                 if (arithmeticSource(part)) this.registerArithmeticScopes(part.steps);
                 else if (typeof part === "object") this.registerReferenceScopes(part);
               }
-            } else if (reference.operation === "listLength") {
+            } else if (reference.operation === "listValidator") {
               const { operand } = reference.plan;
               if (arithmeticSource(operand)) this.registerArithmeticScopes(operand.steps);
               else this.registerReferenceScopes(operand);

@@ -136,11 +136,11 @@ export interface StringCallReference {
   readonly plan: StringCallPlan;
 }
 
-export interface ListLengthReference {
-  readonly operation: "listLength";
+export interface ListValidatorReference {
+  readonly operation: "listValidator";
   readonly span: Span;
   readonly plan: {
-    readonly operator: ListLengthOperator;
+    readonly operator: ListLengthOperator | "Contains";
     readonly operand: OperandReference | ArithmeticExpression;
   };
 }
@@ -150,7 +150,7 @@ export type ComputationReference =
   | InterpolationReference
   | PredicateReference
   | StringCallReference
-  | ListLengthReference;
+  | ListValidatorReference;
 export type FieldReference = DirectReference | ComputationReference;
 
 export function isComputationReference(reference: FieldReference): reference is ComputationReference {
@@ -159,7 +159,7 @@ export function isComputationReference(reference: FieldReference): reference is 
     reference.operation === "interpolation" ||
     reference.operation === "predicate" ||
     reference.operation === "stringCall" ||
-    reference.operation === "listLength"
+    reference.operation === "listValidator"
   );
 }
 
