@@ -2473,7 +2473,7 @@ class Analyzer {
           }
 
           const atom = present(value.branches[0]);
-          if (value.branches.length !== 1 || atom.kind !== "struct") {
+          if (value.branches.length !== 1 || atom.kind !== "struct" || atom.conditionalGuard !== undefined) {
             fail("unsupported", "A CUE struct comprehension must yield an unambiguous struct", node.body.span);
           }
 
@@ -2652,7 +2652,13 @@ class Analyzer {
 
         const value = this.definition(origin, declaration.name, declaration.span);
         const atom = value.branches[0];
-        if (value.branches.length !== 1 || atom?.kind !== "struct" || atom.pattern || atom.labelRules) {
+        if (
+          value.branches.length !== 1 ||
+          atom?.kind !== "struct" ||
+          atom.conditionalGuard !== undefined ||
+          atom.pattern ||
+          atom.labelRules
+        ) {
           fail("unsupported", "Embedding requires an unambiguous named struct with explicit fields", declaration.span);
         }
 
@@ -3551,6 +3557,89 @@ class Analyzer {
     }
   }
 
+  private conditionalFields(expr: StructExpr, closed: boolean, scope: Scope, owner?: Binding): Choice | undefined {
+    const guarded: { node: Comprehension; clause: Extract<ComprehensionClause, { kind: "if" }> }[] = [];
+    let flag: string | undefined;
+    for (const declaration of expr.declarations) {
+      this.budget.consume(declaration.span);
+      if (declaration.kind === "field") continue;
+
+      if (declaration.kind !== "comprehension" || declaration.clauses.length !== 1) return undefined;
+
+      const clause = declaration.clauses[0];
+      if (clause?.kind !== "if") return undefined;
+
+      const condition = clause.condition.kind === "not" ? clause.condition.value : clause.condition;
+      if (condition.kind !== "reference" || condition.selectors !== undefined) return undefined;
+
+      if (flag !== undefined && flag !== condition.name) return undefined;
+
+      flag = condition.name;
+      guarded.push({ node: declaration, clause });
+    }
+
+    if (flag === undefined) return undefined;
+
+    const fields = expr.declarations.filter((declaration) => declaration.kind === "field" && declaration.name === flag);
+    const field = fields[0];
+    if (
+      fields.length !== 1 ||
+      field?.kind !== "field" ||
+      field.quoted ||
+      field.presence !== "required" ||
+      field.value.kind !== "primitive" ||
+      field.value.type !== "bool"
+    ) {
+      return undefined;
+    }
+
+    const guards = new Map<Declaration, Extract<ComprehensionClause, { kind: "if" }>>();
+    for (const { node, clause } of guarded) {
+      if (
+        node.body.kind !== "struct" ||
+        node.body.declarations.some((member) => member.kind !== "field" || member.name === flag)
+      ) {
+        return undefined;
+      }
+
+      guards.set(node, clause);
+    }
+
+    // Keeping the discriminator required prevents either branch from supplying it as data.
+    const branches = [false, true].map((enabled): Alternative => {
+      const declarations = expr.declarations.map((declaration): Declaration => {
+        this.budget.consume(declaration.span);
+        if (declaration === field) {
+          return { ...field, value: { kind: "literal", value: enabled, span: field.value.span } };
+        }
+
+        const guard = guards.get(declaration);
+        if (declaration.kind !== "comprehension" || guard === undefined) return declaration;
+
+        const condition: Expr = {
+          kind: "literal",
+          span: guard.condition.span,
+          value: guard.condition.kind === "not" ? !enabled : enabled,
+        };
+        return { ...declaration, clauses: [{ ...guard, condition }] };
+      });
+      const branch: StructExpr = { ...expr, declarations };
+      const value = this.structValue(branch, this.structScope(branch, scope, closed, owner), flag);
+      return { marked: false, span: expr.span, value };
+    });
+
+    return this.combineAlternatives(branches, false, [expr.span]);
+  }
+
+  private structValue(expr: StructExpr, child: Scope, conditionalGuard?: string): Choice {
+    const atom = this.struct(expr.declarations, child, expr.span);
+    const failure = child.comprehensions?.failure;
+
+    return failure
+      ? { branches: [], sources: failure }
+      : this.structOperand(conditionalGuard === undefined ? atom : { ...atom, conditionalGuard });
+  }
+
   private expr(expr: Expr, closed: boolean, scope: Scope, owner?: Binding, allowStructReference = false): Choice {
     this.budget.consume(expr.span);
     const sources = [expr.span];
@@ -3677,10 +3766,8 @@ class Analyzer {
       }
       case "struct": {
         const child = this.structScope(expr, scope, closed, owner);
-        const atom = this.struct(expr.declarations, child, expr.span);
-        const failure = child.comprehensions?.failure;
-
-        return failure ? { branches: [], sources: failure } : this.structOperand(atom);
+        const conditional = child.comprehensions && this.conditionalFields(expr, closed, scope, owner);
+        return conditional ?? this.structValue(expr, child);
       }
       case "close":
         return this.closeStruct(expr, closed, scope, owner);

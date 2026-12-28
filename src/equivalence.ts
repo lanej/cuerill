@@ -185,6 +185,7 @@ export function sameAlternative(
     left.kind !== "struct" ||
     right.kind !== "struct" ||
     left.closed !== right.closed ||
+    left.conditionalGuard !== right.conditionalGuard ||
     left.fields.size !== right.fields.size ||
     !sameDefinitions(left, right, sameChild)
   ) {
