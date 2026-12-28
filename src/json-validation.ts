@@ -45,6 +45,16 @@ function checkFinalValidatorGroups(schema: Choice, budget: Budget, seen = new We
     for (const field of atom.fields.values()) {
       if (field.references !== undefined) {
         budget.consume(span, field.references.length);
+        const slice = field.references.find((reference) => {
+          if (reference.operation !== "listSlice") return false;
+
+          const bounds = [reference.plan.start, reference.plan.end].filter((bound) => typeof bound === "object");
+          return !reference.plan.explicitList || bounds.length === 0 || bounds.some((bound) => "plan" in bound);
+        });
+        if (slice !== undefined) {
+          fail("unsupported", "CUE JSON Final needs deferred list slice closure before applying its input", slice.span);
+        }
+
         if (
           field.value.branches.length > 1 &&
           field.references.some((reference) => reference.operation === "listValidator") &&

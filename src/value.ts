@@ -165,6 +165,18 @@ export interface JsonMarshalReference {
   readonly needsSourceRepresentation?: true;
 }
 
+export interface ListSliceReference {
+  readonly operation: "listSlice";
+  readonly span: Span;
+  readonly plan: {
+    readonly source: AliasReference;
+    readonly start: number | IndexKey;
+    readonly end: number | IndexKey | undefined;
+    readonly explicitList: boolean;
+  };
+  readonly needsListClosure?: true;
+}
+
 export type ComputationReference =
   | ArithmeticReference
   | InterpolationReference
@@ -172,7 +184,8 @@ export type ComputationReference =
   | ScalarCallReference
   | ListValidatorReference
   | JsonDecodeReference
-  | JsonMarshalReference;
+  | JsonMarshalReference
+  | ListSliceReference;
 export type FieldReference = DirectReference | ComputationReference;
 
 export function isComputationReference(reference: FieldReference): reference is ComputationReference {
@@ -183,7 +196,8 @@ export function isComputationReference(reference: FieldReference): reference is 
     reference.operation === "scalarCall" ||
     reference.operation === "listValidator" ||
     reference.operation === "jsonDecode" ||
-    reference.operation === "jsonMarshal"
+    reference.operation === "jsonMarshal" ||
+    reference.operation === "listSlice"
   );
 }
 

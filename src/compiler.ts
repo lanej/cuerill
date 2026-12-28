@@ -57,6 +57,7 @@ import type {
   LengthReference,
   OperandReference,
   PathReference,
+  IndexKey,
   RecursiveDefinition,
   Struct,
 } from "./value.js";
@@ -773,6 +774,56 @@ function checkFieldComputation(
       }
 
       return { code: "conflict", message: "List length does not satisfy its CUE bounds" };
+    } else if (reference.operation === "listSlice") {
+      const { plan, span } = reference;
+      const source = fieldOperandValue(input, plan.source, fuel, level, operation, limit);
+      if (isByteInput(source)) return { code: "unsupported", message: "Live CUE slicing needs a list source" };
+
+      if (!Array.isArray(source) || !Array.isArray(actual)) {
+        return { code: "type", message: "CUE list slicing needs a source and destination list" };
+      }
+
+      const bound = (index: number | IndexKey): unknown => {
+        if (typeof index === "number") return index;
+
+        if ("plan" in index) {
+          const result = runArithmetic(index.plan, (operand) => scalarArithmeticOperand(read(operand)), budget);
+          if (typeof result === "object" && "float" in result && result.float) {
+            fail("unsupported", "Floating-point CUE slice bounds are unsupported", index.span);
+          }
+
+          return integerArithmeticCount(result, index.span);
+        }
+
+        const value = fieldOperandValue(input, index, fuel, level, operation, limit);
+        if (typeof value === "number" && Number.isFinite(value) && !Number.isInteger(value)) {
+          fail("unsupported", "Floating-point CUE slice bounds are unsupported", index.span);
+        }
+
+        return value;
+      };
+      const start = bound(plan.start);
+      const end = plan.end === undefined ? source.length : bound(plan.end);
+      if (typeof start !== "number" || typeof end !== "number" || !Number.isSafeInteger(start) ||
+        !Number.isSafeInteger(end) || start < 0 || start > end || end > source.length) {
+        return { code: "conflict", message: "CUE list slice bounds are out of range" };
+      }
+
+      if (actual.length !== end - start) return { code: "conflict", message: "Value does not match the CUE list slice length" };
+
+      for (let offset = 0; offset < actual.length; offset++) {
+        budget.consume(span);
+        const match = matchesAliasedValue(source[start + offset], actual[offset], fuel, level + 1, false);
+        if (match === fieldWorkLimit) fail("limit", limit, span);
+
+        if (match === unsupportedAlias) {
+          return { code: "unsupported", message: "Live CUE slices of struct elements need copied list closure" };
+        }
+
+        if (!match) return { code: "conflict", message: "Value does not match the CUE list slice" };
+      }
+
+      return undefined;
     } else if (reference.operation === "jsonMarshal") {
       const { plan: { operand, stream }, span } = reference;
       const value = fieldOperandValue(input, operand, fuel, level, operation, limit);
@@ -1614,6 +1665,18 @@ class Compiler {
               else this.registerReferenceScopes(operand);
             } else if (reference.operation === "scalarCall") {
               this.registerScalarCallScopes(reference.plan.arguments, reference.span);
+            } else if (reference.operation === "listSlice") {
+              if (reference.needsListClosure) {
+                fail("unsupported", "A live CUE slice in a definition needs an explicit destination list", reference.span);
+              }
+
+              this.registerReferenceScopes(reference.plan.source);
+              for (const bound of [reference.plan.start, reference.plan.end]) {
+                if (typeof bound === "object") {
+                  if ("plan" in bound) this.registerArithmeticScopes(bound.plan);
+                  else this.registerReferenceScopes(bound);
+                }
+              }
             } else if (reference.operation === "jsonMarshal") {
               if (reference.needsSourceRepresentation) {
                 fail("unsupported", "Compiled CUE JSON marshaling needs a source with unambiguous input order and number spelling", reference.span);
