@@ -25,6 +25,7 @@ import type {
   DirectReference,
   FieldReference,
   FieldValue,
+  LengthReference,
   PathReference,
   Struct,
 } from "./value.js";
@@ -600,43 +601,65 @@ class DeferredFields {
       ]);
     }
 
-    const source = this.source(frame, reference, path, reference.operation === undefined ? "alias" : undefined);
-    let constraint = source.value;
-    let live = false;
-    if (reference.operation === "length") {
-      const binding = this.resolve(source.value, source.path, source.parent, source.path.length);
-      const selected = builtinOperand(binding, this.budget, span);
+    if (reference.operation === "length") return this.length(frame, field, reference, path);
+
+    const source = this.source(frame, reference, path, "alias");
+    const constraint = source.value;
+    this.budget.consume(span, constraint.branches.length);
+    if (constraint.branches.some((branch) => branch.kind !== "scalar")) {
+      return reject("unsupported", "Deferred field references require a scalar source", path, [span]);
+    }
+
+    const first = constraint.branches[0];
+    const live =
+      this.requireConcrete &&
+      first !== undefined &&
+      (source.mayBeAbsent ||
+        constraint.branches.length !== 1 ||
+        first.kind !== "scalar" ||
+        first.labelKeys !== undefined ||
+        !("literal" in first));
+    const value = meet(constraint, field.value, this.budget, path.length);
+
+    return {
+      presence: field.presence,
+      value,
+      ...(live && value.branches.length > 0 ? { references: [reference] } : {}),
+    };
+  }
+
+  private length(frame: StructFrame, field: FieldValue, reference: LengthReference, path: Path): FieldValue {
+    const { span } = reference;
+    const source = this.source(frame, reference, path, "length");
+    // Counting a concrete container's fields or items doesn't read their values.
+    const binding =
+      !this.requireConcrete && source.value.branches.length > 1
+        ? this.resolve(source.value, source.path, source.parent, source.path.length)
+        : source.value;
+    const selected = builtinOperand(binding, this.budget, span);
+    const live =
+      this.requireConcrete &&
+      binding.branches.length > 0 &&
+      (source.mayBeAbsent || binding.branches.length !== 1 || !fixedLength(selected, span, this.budget));
+    if (live && binding.branches.length > 1) {
+      this.budget.consume(span, binding.branches.length);
+      const records = binding.branches.filter(
+        (atom) => atom.kind === "struct" || (atom.kind === "scalar" && atom.type === "any"),
+      );
       if (
-        this.requireConcrete &&
-        binding.branches.length > 0 &&
-        (binding.branches.length !== 1 || !fixedLength(selected, span, this.budget))
+        records.length > 1 &&
+        records.some((atom) => atom.kind === "struct") &&
+        dispatchKey(records, () => {
+          this.budget.consume(span);
+        }) === undefined
       ) {
-        return reject(
-          "unsupported",
-          "A deferred CUE length needs a fixed size for compilation or type generation",
-          path,
-          [span],
-        );
-      }
-
-      constraint = builtinLength(selected, span, this.budget);
-    } else {
-      this.budget.consume(span, constraint.branches.length);
-      if (constraint.branches.some((branch) => branch.kind !== "scalar")) {
-        return reject("unsupported", "Deferred field references require a scalar source", path, [span]);
-      }
-
-      if (this.requireConcrete && constraint.branches.length > 0) {
-        const first = present(constraint.branches[0]);
-        live =
-          source.mayBeAbsent ||
-          constraint.branches.length !== 1 ||
-          first.kind !== "scalar" ||
-          first.labelKeys !== undefined ||
-          !("literal" in first);
+        return reject("unsupported", "A live CUE length needs unambiguous struct source alternatives", path, [span]);
       }
     }
 
+    const constraint = live
+      ? choice({ kind: "scalar", type: "int", sources: [span] })
+      : builtinLength(selected, span, this.budget);
     const value = meet(constraint, field.value, this.budget, path.length);
 
     return {
@@ -650,7 +673,7 @@ class DeferredFields {
     frame: StructFrame,
     reference: DirectReference,
     destination: Path,
-    preparePath?: "alias" | "arithmetic",
+    preparePath?: "alias" | "arithmetic" | "length",
   ): Source {
     const { scope, span, name } = reference;
     let owner = frame;
@@ -669,7 +692,7 @@ class DeferredFields {
       owner = parent;
     }
 
-    const prepareAlias = this.requireConcrete && preparePath === "alias";
+    const prepareSelector = this.requireConcrete && (preparePath === "alias" || preparePath === "length");
     const acceptShape = this.requireConcrete && (preparePath !== undefined || isBoundReference(reference));
     const acceptRequired = this.requireConcrete && (scope !== undefined || reference.operation === "length");
     const available = (field: FieldValue | undefined): field is FieldValue =>
@@ -710,7 +733,7 @@ class DeferredFields {
       if (atom.kind === "struct" && typeof key === "string") {
         owner = this.frame(atom, path, owner);
         const field =
-          atom.fields.get(key) ?? (prepareAlias ? this.aliasPatternSource(atom, key, path.length, span) : undefined);
+          atom.fields.get(key) ?? (prepareSelector ? this.patternSource(atom, key, path.length, span) : undefined);
         if (!available(field)) return unavailable(`CUE field ${key} has no supplied value`);
 
         mayBeAbsent ||= field.presence === "optional";
@@ -718,7 +741,7 @@ class DeferredFields {
       } else if (atom.kind === "list" && typeof key === "number") {
         const [minimum, maximum] = listLengthRange(atom);
         const item = atom.prefix[key] ?? (acceptShape && key < maximum ? atom.rest : undefined);
-        if (item === undefined && prepareAlias && key >= maximum) {
+        if (item === undefined && prepareSelector && key >= maximum) {
           return { value: { branches: [], sources: [span] }, path: [...path, key], parent: owner, mayBeAbsent: true };
         }
 
@@ -736,7 +759,7 @@ class DeferredFields {
     return { value, path, parent: owner, mayBeAbsent };
   }
 
-  private aliasPatternSource(atom: Struct, key: string, depth: number, span: Span): FieldValue {
+  private patternSource(atom: Struct, key: string, depth: number, span: Span): FieldValue {
     const value =
       labelConstraint(key, atom.pattern, atom.labelRules, this.budget, depth + 1) ??
       (atom.closed ? { branches: [], sources: [span] } : choice({ kind: "scalar", type: "any", sources: [span] }));

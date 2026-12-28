@@ -2885,7 +2885,7 @@ test('core builtins match CUE for sizes, list folds, defaults and bottom', () =>
   }
 });
 
-test('direct sibling lengths resolve through completion and compile for fixed sizes', async () => {
+test('direct sibling lengths resolve through completion and compiled checks', async () => {
   const cases = [
     [
       '#Config: {data: [1,...int], count: len(data), count: len(data)}',
@@ -2919,15 +2919,12 @@ test('direct sibling lengths resolve through completion and compile for fixed si
   const { default: Ajv2020 } = await import('ajv/dist/2020.js');
   const ajv = new Ajv2020({ strict: true, ownProperties: true, strictTuples: false });
   try {
-    for (const [schema, inputs, compilable] of cases) {
+    for (const [schema, inputs, projects] of cases) {
       writeFileSync(schemaPath, schema);
       const program = load([{ file: 'schema.cue', text: schema }]);
-      if (!compilable) {
-        assert.throws(() => program.compile('#Config'), (error) =>
-          error.diagnostic.code === 'unsupported' || error.diagnostic.code === 'incomplete', schema);
-      }
-      const validator = compilable ? program.compile('#Config') : undefined;
-      const json = compilable ? ajv.compile(program.jsonSchema('#Config')) : undefined;
+      const validator = program.compile('#Config');
+      if (!projects) assert.throws(() => program.jsonSchema('#Config'), error => error.diagnostic.code === 'unsupported');
+      const json = projects ? ajv.compile(program.jsonSchema('#Config')) : undefined;
       for (const [input, expected] of inputs) {
         writeFileSync(dataPath, JSON.stringify(input));
         const official = reference(undefined, ['export', '-d', '#Config', schemaPath, dataPath]);
@@ -2937,9 +2934,9 @@ test('direct sibling lengths resolve through completion and compile for fixed si
         assert.equal(result.ok, expected, label);
         if (result.ok) {
           assert.deepEqual(JSON.parse(JSON.stringify(result.value)), JSON.parse(official.stdout), label);
-          if (validator) assert.equal(validator.check(result.value), true, label);
+          assert.equal(validator.check(result.value), true, label);
           if (json) assert.equal(json(result.value), true, label);
-        } else if (validator) {
+        } else {
           assert.equal(validator.check(input), false, label);
         }
       }
@@ -2972,7 +2969,6 @@ test('nested live builtin calls requiring reevaluation fail explicitly', () => {
   for (const source of [
     'x: {s: [1,...int], count: len(s)+1} & {s:[1,2]}',
     'x: {s: [int], answer: or(s)} & {s:[2]}',
-    'x: {s: {a:1}, n!:len(s)} & {s:{b:2}, n:2}',
   ]) {
     const official = reference(source, ['export', '-e', 'x', '-']);
     assert.equal(official.status, 0, source + '\n' + official.stderr);
@@ -5531,5 +5527,106 @@ test('an optional alias of an impossible selector can remain absent', () => {
       assert.equal(program.complete('#D', input).ok, official.status === 0, source);
     }
     assert.match(program.types('#D').declaration, /"copy"\?: never/);
+  }
+});
+
+test('live length checks match CUE on lexical paths and field presence', () => {
+  const cases = [
+    ['{policy!: {items!: [...int]}, count: len(policy.items)}', [
+      {policy: {items: []}}, {policy: {items: [1,2]}, count: 2}, {policy: {items: [1,2]}, count: 1},
+    ]],
+    ['{data!: {n!: int, count: len(data)}}', [
+      {data: {n:1}}, {data: {n:1,count:2}}, {data: {n:1,count:1}},
+    ]],
+    ['{items?: [...int], count?: len(items)}', [
+      {}, {count: 0}, {items: []}, {items: [], count: 0}, {items: [1,2], count: 2},
+    ]],
+    ['{items?: [1], count?: len(items)}', [
+      {}, {count: 1}, {items: [1], count: 1}, {items: [1], count: 2},
+    ]],
+    ['{items!: [...int], count!: len(items) & >=1}', [
+      {items: [1]}, {items: [1], count: 1}, {items: [], count: 0}, {items: [1,2], count: 2},
+    ]],
+    ['{options!: {[string]: string}, size?: len(options.name)}', [
+      {options: {}}, {options: {}, size: 0}, {options: {name: 'é🙂'}, size: 6},
+      {options: {name: 'é🙂'}, size: 3},
+    ]],
+    ['{groups!: [...[...int]], count?: len(groups[1])}', [
+      {groups: [[1]], count: 1}, {groups: [[1]]}, {groups: [[1],[1,2]], count: 2},
+    ]],
+    ['{items!: [1], count?: len(items[1])}', [{items:[1]}, {items:[1], count:1}]],
+    ['{items!: [...{text!: string, size: len(text)}]}', [
+      {items: [{text:'é',size:2},{text:'🙂',size:4},{text:'',size:0}]},
+      {items: [{text:'é',size:4},{text:'🙂',size:2}]},
+    ]],
+    ['{data!: {[string]: int}, size: len(data)}', [
+      {data: {}}, {data: {own:1}, size:1},
+      JSON.parse('{"data":{"__proto__":1,"constructor":2},"size":2}'),
+    ]],
+    ['{data!: {#Hidden: 1, "#Visible": 2, item!: int}, count: len(data)}', [
+      {data: {item: 3}}, {data: {'#Visible':2,item:3}, count:2}, {data: {'#Visible':2,item:3}, count:3},
+    ]],
+    ['{v!: [...int] | string, count: len(v)}', [
+      {v: [1,2]}, {v: [1,2], count: 2}, {v: '🌲', count: 4}, {v: '🌲', count: 1},
+    ]],
+  ];
+  for (const [shape, inputs] of cases) {
+    const source = '#D: ' + shape;
+    const program = load(source);
+    const validator = program.compile('#D');
+    for (const input of inputs) {
+      const unified = source + '\nout: #D & ' + JSON.stringify(input);
+      const official = reference(unified, ['export', '-e', 'out', '-']);
+      const completed = program.complete('#D', input);
+      assert.equal(completed.ok, official.status === 0, unified + '\n' + official.stderr);
+      const authored = load(unified).evaluate('out');
+      assert.equal(authored.ok, completed.ok, unified);
+      const checked = validator.validate(input);
+      assert.equal(validator.check(input), checked.ok, unified);
+      if (completed.ok) {
+        const expected = JSON.parse(official.stdout);
+        assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected, unified);
+        assert.deepEqual(JSON.parse(JSON.stringify(authored.value)), expected, unified);
+        assert.equal(validator.check(completed.value), true, unified);
+        if (checked.ok) assert.deepEqual(input, expected, unified);
+        else assert.notDeepEqual(input, expected, unified);
+      } else {
+        assert.equal(checked.ok, false, unified);
+      }
+    }
+  }
+});
+
+test('generated length fields cannot discard an enclosing source with the same name', () => {
+  const source = '#D: {a!: [...int], nested!: {b: len(a), if true {a: [...int], b: len(a)}}}';
+  const input = {a:[1], nested:{a:[1,2], b:1}};
+  const official = reference(source + '\nout: #D & ' + JSON.stringify(input), ['export','-e','out','-']);
+  assert.notEqual(official.status, 0);
+  assert.match(official.stderr, /conflicting values/);
+
+  const program = load(source);
+  const completed = program.complete('#D', input);
+  assert.equal(completed.ok, false);
+  assert.equal(completed.error.code, 'unsupported');
+  assert.throws(() => program.compile('#D'), error => error.diagnostic?.code === 'unsupported');
+});
+
+test('live lengths reject unresolved struct source alternatives and accept tagged sources', () => {
+  const input = {data:{}, count:0};
+  for (const type of ['*{x:1} | {[string]:int}', '{x:1} | {}', '*{x:1} | _', '*{x!:1} | {}']) {
+    const source = '#D: {data: ' + type + ', count: len(data)}';
+    const oracle = reference(source + '\nout: #D & ' + JSON.stringify(input), ['export','-e','out','-']);
+    assert.notEqual(oracle.status, 0, source);
+    assert.throws(() => load(source).compile('#D'), error =>
+      error.diagnostic?.code === 'unsupported' && /unambiguous struct source/.test(error.message), source);
+  }
+
+  const source = '#D: {data!: *{kind!: "one", x: 1} | {kind!: "two", x!: int, y!: int}, count: len(data)}';
+  const validator = load(source).compile('#D');
+  for (const data of [
+    {data:{kind:'one',x:1},count:2}, {data:{kind:'two',x:1,y:2},count:3}, {data:{kind:'two',x:1,y:2},count:2},
+  ]) {
+    const oracle = reference(source + '\nout: #D & ' + JSON.stringify(data), ['export','-e','out','-']);
+    assert.equal(validator.check(data), oracle.status === 0, oracle.stderr);
   }
 });

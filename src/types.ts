@@ -123,10 +123,12 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
     }
   }
 
-  function noteFieldBounds(field: FieldValue, depth: number): void {
+  function noteFieldReferences(field: FieldValue, depth: number): void {
     for (const reference of field.references ?? []) {
       consume(field.value, depth);
       if (reference.operation === "arithmetic") runtimeOnly.add("computed field equality");
+
+      if (reference.operation === "length") runtimeOnly.add("field length equality");
 
       if (reference.operation === undefined) runtimeOnly.add("field alias equality");
 
@@ -150,7 +152,7 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
       consume(value, depth);
       if (atom.kind === "struct") {
         for (const field of atom.fields.values()) {
-          noteFieldBounds(field, depth);
+          noteFieldReferences(field, depth);
           notePatternBounds(field.value, depth + 1);
         }
         if (atom.pattern) notePatternBounds(atom.pattern, depth + 1);
@@ -279,7 +281,7 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
               continue;
             }
 
-            noteFieldBounds(field, depth);
+            noteFieldReferences(field, depth);
 
             const type = render(field.value, depth + 1);
             parts.push(`${JSON.stringify(key)}${field.presence === "optional" ? "?" : ""}: ${type}`);

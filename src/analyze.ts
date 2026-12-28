@@ -648,7 +648,7 @@ class Analyzer {
       for (const reference of references) {
         if (reference.operation === undefined && reference.scope === undefined && reference.packageReceiver !== true) {
           seen.alias.add(reference.name);
-        } else if (reference.operation === "length") {
+        } else if (reference.operation === "length" && reference.scope === undefined) {
           seen.length.add(reference.name);
         }
       }
@@ -775,40 +775,11 @@ class Analyzer {
 
   private fieldConstraint(declaration: FieldDecl, scope: Scope, owner: Binding, references: FieldReference[]): Choice {
     const expr = declaration.value;
-    if (
-      expr.kind === "builtin" &&
-      expr.name === "len" &&
-      expr.arguments.length === 1 &&
-      declaration.presence === "regular" &&
-      scope.parent !== undefined &&
-      !this.builtinShadowed(expr, scope)
-    ) {
-      const operand = expr.arguments[0];
-      // Qualified selectors can keep reading the original value after named completion.
-      const target =
-        operand?.kind === "reference" && operand.selectors === undefined ? this.sibling(operand, scope) : undefined;
-      if (target) {
-        const known = this.field(scope, target.name, target.span);
-        if (known.presence === "regular" && known.references === undefined) {
-          const source = builtinOperand(known.value, this.budget, expr.span);
-          if (
-            known.value.branches.length === 0 ||
-            (known.value.branches.length === 1 && fixedLength(source, expr.span, this.budget))
-          ) {
-            return builtinLength(source, expr.span, this.budget);
-          }
-        }
-
-        this.deferred = true;
-        references.push({ ...target, operation: "length", span: expr.span });
-        return choice({ kind: "scalar", type: "int", sources: [expr.span] });
-      }
-    }
-
     if (scope.parent !== undefined && (expr.kind === "and" || expr.kind === "bound")) {
       const operand = (value: Expr) =>
         this.fieldBound(value, scope, references) ??
         this.fieldArithmetic(value, scope, references) ??
+        this.fieldLength(value, scope, references) ??
         this.fieldAlias(value, scope, references) ??
         this.expr(value, scope.closed, scope, owner);
       if (expr.kind === "bound") return operand(expr);
@@ -819,9 +790,48 @@ class Analyzer {
 
     return (
       this.fieldArithmetic(expr, scope, references) ??
+      this.fieldLength(expr, scope, references) ??
       this.fieldAlias(expr, scope, references, declaration.presence === "regular") ??
       this.expr(expr, scope.closed, scope, owner)
     );
+  }
+
+  private fieldLength(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
+    if (
+      expr.kind !== "builtin" ||
+      expr.name !== "len" ||
+      expr.arguments.length !== 1 ||
+      scope.parent === undefined ||
+      this.builtinShadowed(expr, scope)
+    ) {
+      return undefined;
+    }
+
+    const operand = expr.arguments[0];
+    if (operand?.kind !== "reference") return undefined;
+
+    const sibling = operand.selectors === undefined ? this.sibling(operand, scope) : undefined;
+    const source = sibling ?? this.scopedReference(operand, scope, false);
+    if (source === undefined) return undefined;
+
+    if (sibling) {
+      const known = this.field(scope, sibling.name, sibling.span);
+      if (known.presence === "regular" && known.references === undefined) {
+        const binding = builtinOperand(known.value, this.budget, expr.span);
+        if (
+          known.value.branches.length === 0 ||
+          (known.value.branches.length === 1 && fixedLength(binding, expr.span, this.budget))
+        ) {
+          return builtinLength(binding, expr.span, this.budget);
+        }
+      }
+    }
+
+    if (source.scope !== undefined) this.referencedScopes.add(source.scope);
+
+    this.deferred = true;
+    references.push({ ...source, operation: "length", span: expr.span });
+    return choice({ kind: "scalar", type: "int", sources: [expr.span] });
   }
 
   private fieldAlias(
