@@ -1,10 +1,10 @@
-import { fail, limits } from "./ast.js";
+import { CueError, fail, limits } from "./ast.js";
 import type { Span } from "./ast.js";
 import type { ImportRequest, ModulePackage, ModulePackages, Source } from "./load-package.js";
 import { isBuildTag, packageIdentifier, readModuleHeader } from "./module-header.js";
 import type { PackageFile } from "./module-header.js";
-import { compareModuleVersion, readModuleManifest } from "./module-manifest.js";
-import type { ModuleDependency, ModuleManifest } from "./module-manifest.js";
+import { compareModuleVersion, readLocalManifest, readModuleManifest } from "./module-manifest.js";
+import type { DirectoryReplacement, ModuleDependency, ModuleManifest } from "./module-manifest.js";
 import { stringOrder, stringOrderWork } from "./ordering.js";
 import { Budget } from "./value.js";
 
@@ -23,9 +23,18 @@ export interface ModuleRequest {
   readonly version: string;
 }
 
+export interface LocalModuleRequest {
+  /** The CUE module path being replaced, including its major version. */
+  readonly module: string;
+  /** The authored replacement directory. Relative paths are relative to the root module. */
+  readonly directory: string;
+}
+
 export interface ModuleHost extends ModuleFiles {
   /** Open an exact dependency snapshot. The host owns storage and registry access. */
   readonly resolveModule?: (request: ModuleRequest) => ModuleFiles | undefined;
+  /** Open an authorized local replacement. The host interprets the directory and owns all I/O. */
+  readonly resolveLocalModule?: (request: LocalModuleRequest) => ModuleFiles | undefined;
 }
 
 export interface ModuleOptions {
@@ -41,6 +50,7 @@ interface MountedModule {
   readonly manifest: ModuleManifest;
   readonly files: ModuleFiles;
   readonly identity: string;
+  readonly sourcePrefix?: string;
   readonly sources: Map<string, Source | undefined>;
   readonly directories: Map<string, PackageDirectory>;
 }
@@ -70,6 +80,7 @@ function directoryParts(path: string, span: Span): string[] {
 class ModuleReader {
   private readonly budget = new Budget();
   private readonly snapshots = new Map<string, MountedModule>();
+  private readonly localSnapshots = new Map<string, MountedModule | CueError>();
   private graph: readonly (MountedModule | ModuleDependency)[] | undefined;
   private readonly instances = new Map<string, ModulePackage | undefined>();
   private readonly owners = new Map<ModulePackage, MountedModule>();
@@ -80,13 +91,12 @@ class ModuleReader {
   private sourceCount = 0;
 
   constructor(private readonly host: ModuleHost) {
-    this.root = this.mount(host);
-    if (host.readFile(localManifestPath) !== undefined) {
-      fail(
-        "unsupported",
-        "CUE module discovery does not support local manifest overrides",
-        moduleSpan(localManifestPath),
-      );
+    const root = this.mount(host);
+    const local = this.read(host, localManifestPath);
+    this.root = local === undefined ? root : { ...root, manifest: readLocalManifest(local, root.manifest) };
+    for (const [module, replacement] of this.root.manifest.replacements) {
+      const mounted = this.localSnapshot(module, replacement);
+      if (mounted !== undefined) this.localSnapshots.set(module, mounted);
     }
   }
 
@@ -145,20 +155,71 @@ class ModuleReader {
     }
 
     const manifest = readModuleManifest(source);
-    if (dependency !== undefined && manifest.path !== dependency.path) {
-      fail("conflict", `Expected CUE module ${dependency.path}, got ${manifest.path}`, manifest.span);
-    }
+    this.checkModuleIdentity(manifest, dependency?.path);
+    return this.mounted(files, manifest, qualified ?? manifest.path, qualified);
+  }
 
+  private checkModuleIdentity(manifest: ModuleManifest, expected: string | undefined): void {
+    if (expected !== undefined && manifest.path !== expected) {
+      fail("conflict", `Expected CUE module ${expected}, got ${manifest.path}`, manifest.span);
+    }
+  }
+
+  private mounted(
+    files: ModuleFiles,
+    manifest: ModuleManifest,
+    identity: string,
+    sourcePrefix: string | undefined,
+  ): MountedModule {
     return {
       manifest,
       files,
-      identity: qualified ?? manifest.path,
+      identity,
+      ...(sourcePrefix === undefined ? {} : { sourcePrefix }),
       sources: new Map(),
       directories: new Map(),
     };
   }
 
+  private localSnapshot(module: string, replacement: DirectoryReplacement): MountedModule | CueError | undefined {
+    const { directory } = replacement;
+    const files = this.host.resolveLocalModule?.({ module, directory });
+    if (files === undefined) return undefined;
+
+    const prefix = directory.endsWith("/") ? directory.slice(0, -1) : directory;
+    const source = this.read(files, manifestPath, prefix);
+    if (source === undefined) return undefined;
+
+    let manifest: ModuleManifest;
+    try {
+      manifest = readModuleManifest(source);
+    } catch (error) {
+      // An unused replacement's invalid manifest does not affect the root.
+      if (error instanceof CueError && error.diagnostic.code !== "limit") return error;
+
+      throw error;
+    }
+
+    this.checkModuleIdentity(manifest, module);
+    return this.mounted(files, manifest, `${module}:local`, prefix);
+  }
+
   private dependencySnapshot(dependency: ModuleDependency): MountedModule {
+    const replacement = this.root.manifest.replacements.get(dependency.path);
+    if (replacement !== undefined) {
+      const local = this.localSnapshots.get(dependency.path);
+      if (local instanceof CueError) throw local;
+
+      return (
+        local ??
+        fail(
+          "reference",
+          `Unable to open CUE replacement ${replacement.directory} for ${dependency.path}`,
+          replacement.span,
+        )
+      );
+    }
+
     const id = `${dependency.path}:${dependency.version}`;
     const cached = this.snapshots.get(id);
     if (cached !== undefined) return cached;
@@ -236,7 +297,7 @@ class ModuleReader {
   private sourceFile(module: MountedModule, path: string): Source | undefined {
     if (module.sources.has(path)) return module.sources.get(path);
 
-    const source = this.read(module.files, path, module === this.root ? undefined : module.identity);
+    const source = this.read(module.files, path, module.sourcePrefix);
     module.sources.set(path, source);
     return source;
   }
@@ -380,7 +441,13 @@ class ModuleReader {
       const { base } = identity;
       if (!(path === base || path.startsWith(`${base}/`))) continue;
 
-      const selected = major ?? importer.manifest.defaultMajors.get(base);
+      // A replacement-only entry supplies files without a version that could qualify a self-import.
+      const unpinnedSelf =
+        !("manifest" in candidate) &&
+        candidate.version === "" &&
+        importer !== this.root &&
+        importer.manifest.path === identity.path;
+      const selected = major ?? (unpinnedSelf ? undefined : importer.manifest.defaultMajors.get(base));
       if (selected === undefined) {
         if (importer === this.root && omittedMajor.has(base)) {
           fail("conflict", `Multiple CUE major versions for ${base}. Select a major version`, span);

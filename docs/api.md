@@ -84,7 +84,9 @@ The host returns module-relative POSIX files and lists immediate file basenames.
 
 Pass `buildTags: ["prod"]` to enable tags in the root module. Files with `@if(prod && !debug)` are selected when that expression holds. Tags are unset by default and stay unset in dependency snapshots, matching official CUE. `@ignore()` excludes a file. Selection runs before files contribute to the package, including inherited files from ancestor directories. The host may supply tags that no loaded file uses. Excluded files still need valid syntax in Cuerill’s supported parser subset. Build tags select files only. Field-value injection with `@tag`, automatic system tags, and other file attributes are unsupported.
 
-The host owns I/O, trust, and snapshot retrieval. The adapter supports named packages and canonical module metadata. It reports unsupported manifest field unification, local manifest overrides, and legacy vendored packages. For a nested module, supply a host rooted at that module. Hidden, test, and tool files are skipped under normal package loading.
+If the root host supplies `cue.mod/local-module.cue`, its dependency list takes precedence over `module.cue`. Omitted pins and explicit defaults are inherited for matching entries. A directory replacement such as `deps: "example.test/lib@v1": replaceWith: "../lib"` is resolved by the optional `resolveLocalModule({ module, directory })` host callback. The callback receives the authored path and returns a read-only `ModuleFiles` snapshot whose manifest declares the replaced module. A replacement without a pin can be imported by explicit major version. Dependency snapshots use their published manifests.
+
+The host owns I/O, trust, and snapshot retrieval. The adapter supports named packages and canonical module metadata. Replacement by a different registry module, manifest field unification, and legacy vendored packages remain unsupported. For a nested module, supply a host rooted at that module. Hidden, test, and tool files are skipped under normal package loading.
 
 ## File embeddings and root values
 

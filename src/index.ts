@@ -50,7 +50,7 @@ export type {
   Source,
 } from "./load-package.js";
 
-export type { ModuleFiles, ModuleHost, ModuleOptions, ModuleRequest } from "./module-loader.js";
+export type { LocalModuleRequest, ModuleFiles, ModuleHost, ModuleOptions, ModuleRequest } from "./module-loader.js";
 
 const qualifiedDefinition = /^(?:#?[A-Za-z_][A-Za-z0-9_]*\.)+#[A-Za-z_][A-Za-z0-9_]*$/;
 

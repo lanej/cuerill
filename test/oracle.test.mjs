@@ -16100,7 +16100,7 @@ test('module adapter agrees with CUE on inherited package instances and a pinned
   const temp = mkdtempSync(join(tmpdir(), 'cuerill-modules-'));
   const files = new Map([
     ['cue.mod/module.cue','module:"example.test/app@v0"\nlanguage: version:"v0.17.0"\ndeps: {"dep.test/net@v1": v:"v1.2.0", "dep.test/shared@v1": {v:"v1.0.0",default:true}, "dep.test/shared@v2": v:"v2.0.0"}'],
-    ['cue.mod/local-module.cue','deps: {"dep.test/net@v1": {v:"v1.2.0",replaceWith:"./net"}, "dep.test/shared@v1": {v:"v1.0.0",replaceWith:"./shared1"}, "dep.test/shared@v2": {v:"v2.0.0",replaceWith:"./shared2"}}'],
+    ['cue.mod/local-module.cue','deps: {"dep.test/net@v1": replaceWith:"./net", "dep.test/shared@v1": replaceWith:"./shared1", "dep.test/shared@v2": replaceWith:"./shared2"}'],
     ['defaults.cue','package app\n#Config:{port!:int,name:*"app"|string}\nregion:"default"'],
     ['env/policy.cue','package app\nlayer:"inherited"'],
     ['prod.cue','@if(prod &&\n (!audit || inspect))\npackage app\nmode:"prod"'],
@@ -16145,15 +16145,16 @@ test('module adapter agrees with CUE on inherited package instances and a pinned
     });
     const root = disk(temp);
     const packages = {...root,
-      readFile: path => path === 'cue.mod/local-module.cue' ? undefined : root.readFile(path),
-      resolveModule: ({module,version}) => {
-        const path = new Map([
-          ['dep.test/net@v1:v1.2.0','net'],
-          ['dep.test/shared@v1:v1.0.0','shared1'],
-          ['dep.test/shared@v2:v2.0.0','shared2'],
-        ]).get(module+':'+version);
-        return path === undefined ? undefined : disk(join(temp,path));
+      resolveLocalModule: ({module,directory}) => {
+        const roots = new Map([
+          ['dep.test/net@v1','./net'],
+          ['dep.test/shared@v1','./shared1'],
+          ['dep.test/shared@v2','./shared2'],
+        ]);
+        assert.equal(directory,roots.get(module));
+        return disk(join(temp,directory));
       },
+      resolveModule: () => assert.fail('a local replacement must resolve through the local host'),
     };
     for (const [name, buildTags, mode] of [
       ['app',[],'local'], ['app',['prod'],'prod'], ['app',['prod','audit'],'local'],
@@ -16221,6 +16222,85 @@ test('build attributes preserve official CUE package discovery and syntax errors
       } else {
         assert.throws(() => loadModule(host,options),err =>
           ['syntax','conflict','reference'].includes(err.diagnostic?.code),leaf);
+      }
+    }
+  } finally {
+    rmSync(temp,{recursive:true,force:true});
+  }
+});
+
+
+test('local module manifests retain selected pins and replace module instances as in official CUE', () => {
+  const temp = mkdtempSync(join(tmpdir(), 'cuerill-local-module-'));
+  const source = 'module:"example.test/app@v0"\nlanguage:version:"v0.17.0"';
+  const fixture = new Map([
+    ['replacement/cue.mod/module.cue','module:"dep.test/lib@v1"\nlanguage:version:"v0.17.0"'],
+    ['replacement/lib.cue','package lib\nimport "dep.test/lib/sub@v1"\nx:sub.x'],
+    ['replacement/sub/sub.cue','package sub\nx:42'],
+  ]);
+  try {
+    const writeFixture = (files) => {
+      for (const [relative,text] of files) {
+        mkdirSync(join(temp,relative,'..'),{recursive:true});
+        writeFileSync(join(temp,relative),text);
+      }
+    };
+    const basePin = 'deps:"dep.test/lib@v1":v:"v1.2.0"';
+    const replacement = 'deps:"dep.test/lib@v1":replaceWith:"./replacement"';
+    writeFixture(fixture);
+    for (const [base, local, location, accepted, selfMajor = "@v1"] of [
+      [basePin,replacement,'dep.test/lib',true],
+      [basePin,'deps:"dep.test/lib@v1":{v:null,replaceWith:"./replacement"}','dep.test/lib',false],
+      [basePin,'deps:"dep.test/lib@v1":{v:"",replaceWith:"./replacement"}','dep.test/lib',false],
+      ['', 'deps:{"dep.test/lib@v1":{v:"v1.0.0",default:true,replaceWith:"./replacement"}, "dep.test/lib@v2":{default:true,replaceWith:"./other"}}','dep.test/lib@v1',false],
+      ['',replacement,'dep.test/lib@v1',true],
+      ['',replacement,'dep.test/lib@v1',false,''],
+      [basePin,replacement,'dep.test/lib@v1',true,''],
+      ['',replacement,'dep.test/lib',false],
+      [basePin,'','dep.test/lib',false],
+      ['', 'deps:"dep.test/lib":{v:"v1.3.0",replaceWith:"./replacement"}','dep.test/lib',true],
+      [basePin,'module:"wrong.test/root@v0"\n'+replacement,'dep.test/lib',false],
+    ]) {
+      const files = new Map([
+        ['cue.mod/module.cue',source+'\n'+base],
+        ['cue.mod/local-module.cue',local],
+        ['app.cue','package app\nimport '+JSON.stringify(location)+'\nvalue:lib.x'],
+      ]);
+      writeFixture(files);
+      writeFileSync(join(temp,'replacement/lib.cue'), 'package lib\nimport "dep.test/lib/sub'+selfMajor+'"\nx:sub.x');
+      const expected = spawnSync(cue,['export','.'],{
+        cwd:temp,encoding:'utf8',timeout:10_000,env:{...process.env,CUE_REGISTRY:'none'},
+      });
+      assert.equal(expected.status === 0,accepted,expected.stderr);
+      const tree = (root) => ({
+        readFile(path) {
+          try {
+            return readFileSync(join(root,path),'utf8');
+          } catch (error) {
+            if (error.code === 'ENOENT') return undefined;
+            throw error;
+          }
+        },
+        listFiles(path) {
+          try {
+            return readdirSync(join(root,path),{withFileTypes:true}).filter(item => item.isFile()).map(item => item.name);
+          } catch (error) {
+            if (error.code === 'ENOENT') return undefined;
+            throw error;
+          }
+        },
+      });
+      const host = {...tree(temp),resolveLocalModule: ({module,directory}) => {
+        assert.equal(module,'dep.test/lib@v1');
+        assert.equal(directory,'./replacement');
+        return tree(join(temp,directory));
+      }};
+      if (accepted) {
+        const loaded = loadModule(host);
+        assert.deepEqual(JSON.parse(loaded.exportJson()),JSON.parse(expected.stdout));
+        assert.equal(loaded.exportJson(),loadModule(host).exportJson());
+      } else {
+        assert.throws(() => loadModule(host),error => ['reference','conflict','type'].includes(error.diagnostic?.code));
       }
     }
   } finally {

@@ -11,6 +11,13 @@ export interface ModulePath {
 
 export interface ModuleDependency extends ModulePath {
   readonly version: string;
+  readonly name: string;
+  readonly default?: true;
+  readonly span: Span;
+}
+
+export interface DirectoryReplacement {
+  readonly directory: string;
   readonly span: Span;
 }
 
@@ -18,6 +25,7 @@ export interface ModuleManifest extends ModulePath {
   readonly language: ModuleLanguageVersion;
   readonly dependencies: readonly ModuleDependency[];
   readonly defaultMajors: ReadonlyMap<string, string>;
+  readonly replacements: ReadonlyMap<string, DirectoryReplacement>;
   readonly span: Span;
 }
 
@@ -62,7 +70,7 @@ function stringValue(value: Expr): string {
   return value.value;
 }
 
-function modulePath(value: string, span: Span): ModulePath {
+function modulePath(value: string, span: Span, inferredMajor = "v0"): ModulePath {
   const match = /^([^@]+)(?:@(v(?:0|[1-9][0-9]*)))?$/.exec(value);
   const base = match?.[1];
   if (
@@ -73,7 +81,7 @@ function modulePath(value: string, span: Span): ModulePath {
     fail("unsupported", "Expected a supported absolute CUE module path", span);
   }
 
-  const major = match?.[2] ?? "v0";
+  const major = match?.[2] ?? inferredMajor;
   return { base, major, path: `${base}@${major}` };
 }
 
@@ -90,6 +98,10 @@ function readVersion(version: string, span: Span): string {
 
 export function compareModuleVersion(left: string, right: string): number {
   if (left === right) return 0;
+
+  if (left === "") return -1;
+
+  if (right === "") return 1;
 
   const l = present(semanticVersion.exec(left) ?? undefined);
   const r = present(semanticVersion.exec(right) ?? undefined);
@@ -128,19 +140,107 @@ export function compareModuleVersion(left: string, right: string): number {
   return a.length - b.length;
 }
 
-export function readModuleManifest(source: Source): ModuleManifest {
+function dataFields(source: Source): { fields: ReadonlyMap<string, Field>; span: Span } {
   const file = parse(source.text, source.file);
   if (file.packageName !== undefined || file.imports.length > 0 || file.languageVersion !== undefined) {
     fail("unsupported", "Expected standalone CUE module manifest data", file.span);
   }
 
-  const fields = manifestFields(file.declarations);
-  for (const [name, field] of fields) {
-    if (!["module", "language", "deps", "description", "source", "custom"].includes(name)) {
-      fail("unsupported", `Unsupported CUE module field ${name}`, field.span);
+  return { fields: manifestFields(file.declarations), span: file.span };
+}
+
+function readDependencies(
+  identity: ModulePath,
+  deps: Field | undefined,
+  base?: ModuleManifest,
+): Pick<ModuleManifest, "dependencies" | "defaultMajors" | "replacements"> {
+  const dependencies: ModuleDependency[] = [];
+  const paths = new Set<string>();
+  const defaultMajors = new Map([[identity.base, identity.major]]);
+  const inferred = new Map<string, string | undefined>();
+  const replacements = new Map<string, DirectoryReplacement>();
+  const original = new Map(base?.dependencies.map((dependency) => [dependency.name, dependency]));
+  for (const [name, entry] of deps === undefined ? [] : structFields(deps)) {
+    const fields = structFields(entry);
+    const versionField = fields.get("v");
+    const inherited = original.get(name);
+    const version = versionField === undefined ? (inherited?.version ?? "") : stringValue(versionField.value);
+    const versionSpan = versionField?.value.span ?? inherited?.span ?? entry.span;
+    const major = versionField === undefined && version === "" ? undefined : readVersion(version, versionSpan);
+    const path = modulePath(name, entry.span, major);
+    if (paths.has(path.path)) fail("conflict", `Duplicate CUE dependency ${path.path}`, entry.span);
+
+    paths.add(path.path);
+    if (major !== undefined && major !== path.major) {
+      fail("conflict", `CUE dependency version ${version} does not match ${path.path}`, versionSpan);
     }
+
+    const defaultField = fields.get("default");
+    const replaceField = base === undefined ? undefined : fields.get("replaceWith");
+    if (
+      fields.size !==
+      Number(versionField !== undefined) + Number(defaultField !== undefined) + Number(replaceField !== undefined)
+    ) {
+      fail("unsupported", `Unsupported CUE dependency metadata for ${path.path}`, entry.span);
+    }
+
+    const replacement = replaceField === undefined ? "" : stringValue(replaceField.value);
+    if (replacement !== "") {
+      const span = present(replaceField).value.span;
+      if (!/^(?:[./]|[A-Za-z]:|\\[\\/][^\\/.][^\\/]*[\\/][^\\/.])/.test(replacement)) {
+        fail("unsupported", "CUE replacement by another versioned module is unsupported", span);
+      }
+
+      if (replacement.includes("\0")) fail("syntax", "Invalid CUE replacement directory", span);
+
+      replacements.set(path.path, { directory: replacement, span });
+    }
+
+    if (version === "" && replacement === "") {
+      fail("required", `Missing CUE dependency version for ${path.path}`, versionSpan);
+    }
+
+    if (version === "" && !name.includes("@")) {
+      fail("required", "A CUE replacement without a version requires an explicit module major", entry.span);
+    }
+
+    const preference = defaultField?.value;
+    if (preference !== undefined && (preference.kind !== "literal" || typeof preference.value !== "boolean")) {
+      fail("type", "Expected a boolean CUE dependency default", preference.span);
+    }
+
+    const preferred = inherited?.default === true || (preference?.kind === "literal" && preference.value === true);
+    inferred.set(path.base, inferred.has(path.base) || version === "" ? undefined : path.major);
+    if (preferred) {
+      if (defaultMajors.has(path.base)) {
+        fail("conflict", `Multiple default versions for ${path.base}`, preference?.span ?? entry.span);
+      }
+
+      defaultMajors.set(path.base, major ?? "");
+    }
+
+    dependencies.push({ ...path, name, version, span: versionSpan, ...(preferred ? { default: true } : {}) });
   }
 
+  for (const [base, major] of inferred) {
+    if (major !== undefined && !defaultMajors.has(base)) defaultMajors.set(base, major);
+  }
+
+  return { dependencies, defaultMajors, replacements };
+}
+
+function readLanguage(field: Field): ModuleLanguageVersion {
+  const fields = structFields(field);
+  const languageVersion = requiredField(fields, "version", field.span);
+  if (fields.size !== 1) fail("unsupported", "Unknown CUE module language metadata", field.span);
+
+  const span = languageVersion.value.span;
+  const version = stringValue(languageVersion.value);
+  readVersion(version, span);
+  return { version, span };
+}
+
+function validateMetadata(fields: ReadonlyMap<string, Field>): void {
   const description = fields.get("description");
   if (description !== undefined) stringValue(description.value);
 
@@ -157,68 +257,55 @@ export function readModuleManifest(source: Source): ModuleManifest {
   if (custom !== undefined) {
     for (const entry of structFields(custom).values()) structFields(entry);
   }
+}
 
-  const module = requiredField(fields, "module", file.span);
-  const identity = modulePath(stringValue(module.value), module.value.span);
-  const languageField = requiredField(fields, "language", file.span);
-  const languageFields = structFields(languageField);
-  const languageVersion = requiredField(languageFields, "version", languageField.span);
-  if (languageFields.size !== 1) fail("unsupported", "Unknown CUE module language metadata", languageField.span);
-
-  const version = stringValue(languageVersion.value);
-  readVersion(version, languageVersion.value.span);
-  const deps = fields.get("deps");
-  const dependencies: ModuleDependency[] = [];
-  const paths = new Set<string>();
-  const defaultMajors = new Map([[identity.base, identity.major]]);
-  const inferred = new Map<string, string | undefined>();
-  if (deps !== undefined) {
-    for (const [name, entry] of structFields(deps)) {
-      const path = modulePath(name, entry.span);
-      if (paths.has(path.path)) fail("conflict", `Duplicate CUE dependency ${path.path}`, entry.span);
-
-      paths.add(path.path);
-      const fields = structFields(entry);
-      const versionField = requiredField(fields, "v", entry.span);
-      const version = stringValue(versionField.value);
-      if (readVersion(version, versionField.value.span) !== path.major) {
-        fail("conflict", `CUE dependency version ${version} does not match ${path.path}`, versionField.value.span);
-      }
-
-      const defaultField = fields.get("default");
-      if (fields.size !== (defaultField === undefined ? 1 : 2)) {
-        fail("unsupported", `Unsupported CUE dependency metadata for ${path.path}`, entry.span);
-      }
-
-      inferred.set(path.base, inferred.has(path.base) ? undefined : path.major);
-      if (defaultField !== undefined) {
-        const value = defaultField.value;
-        if (value.kind !== "literal" || typeof value.value !== "boolean") {
-          fail("type", "Expected a boolean CUE dependency default", value.span);
-        }
-
-        if (value.value) {
-          if (defaultMajors.has(path.base)) {
-            fail("conflict", `Multiple default versions for ${path.base}`, defaultField.span);
-          }
-
-          defaultMajors.set(path.base, path.major);
-        }
-      }
-
-      dependencies.push({ ...path, version, span: versionField.value.span });
+export function readModuleManifest(source: Source): ModuleManifest {
+  const { fields, span } = dataFields(source);
+  for (const [name, field] of fields) {
+    if (!["module", "language", "deps", "description", "source", "custom"].includes(name)) {
+      fail("unsupported", `Unsupported CUE module field ${name}`, field.span);
     }
   }
 
-  for (const [base, major] of inferred) {
-    if (major !== undefined && !defaultMajors.has(base)) defaultMajors.set(base, major);
+  validateMetadata(fields);
+
+  const module = requiredField(fields, "module", span);
+  const identity = modulePath(stringValue(module.value), module.value.span);
+  const language = readLanguage(requiredField(fields, "language", span));
+  return { ...identity, language, ...readDependencies(identity, fields.get("deps")), span };
+}
+
+export function readLocalManifest(source: Source, base: ModuleManifest): ModuleManifest {
+  const { fields } = dataFields(source);
+  for (const [name, field] of fields) {
+    if (!["module", "language", "deps", "description", "source", "custom"].includes(name)) {
+      fail("unsupported", `Unsupported CUE local module field ${name}`, field.span);
+    }
   }
 
-  return {
-    ...identity,
-    language: { version, span: languageVersion.value.span },
-    dependencies,
-    defaultMajors,
-    span: file.span,
-  };
+  validateMetadata(fields);
+  const module = fields.get("module");
+  if (module !== undefined) {
+    const name = stringValue(module.value);
+    if (name !== "") {
+      const identity = modulePath(name, module.value.span);
+      if (identity.path !== base.path) {
+        fail("conflict", `Expected CUE local module ${base.path}, got ${identity.path}`, module.value.span);
+      }
+    }
+  }
+
+  const language = fields.get("language");
+  if (language !== undefined && structFields(language).size > 0) {
+    const declared = readLanguage(language);
+    if (compareModuleVersion(declared.version, base.language.version) > 0) {
+      fail(
+        "unsupported",
+        `CUE local module language ${declared.version} exceeds ${base.language.version}`,
+        language.span,
+      );
+    }
+  }
+
+  return { ...base, ...readDependencies(base, fields.get("deps"), base) };
 }
