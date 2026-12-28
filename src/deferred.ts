@@ -417,6 +417,11 @@ class DeferredFields {
         mapPredicateOperands(ref.plan, (operand) => {
           if (arithmeticSource(operand)) inspectArithmetic(operand.steps);
           else if (scalarSource(operand)) inspectPath(operand);
+          else if (isNestedScalarCall(operand)) {
+            visitScalarCallSources(operand.arguments, () => {
+              this.budget.consume(operand.span);
+            }, inspectPath, inspectArithmetic);
+          }
 
           return operand;
         }, (span, units) => {
@@ -1647,8 +1652,10 @@ class DeferredFields {
     const resolve = (operand: ComparisonOperand, structural = false): ComparisonOperand => {
       if (arithmeticSource(operand)) {
         const result = this.finalValidation
-          ? runFinalArithmetic(operand.steps, (source) => this.finalArithmeticInput(frame, source, path), this.budget)
-          : runArithmetic(operand.steps, (source) => this.arithmeticInput(frame, source, path), this.budget);
+          ? runFinalArithmetic(operand.steps, (source) => this.finalArithmeticInput(frame, source, path), this.budget,
+              (call) => this.finalArithmeticCall(frame, call, path))
+          : runArithmetic(operand.steps, (source) => this.arithmeticInput(frame, source, path), this.budget,
+              (call) => this.arithmeticCall(frame, call, path));
         if (result === incompleteArithmetic || (typeof result === "object" && "input" in result)) {
           state.pending = true;
           return operand;
@@ -1656,6 +1663,21 @@ class DeferredFields {
 
         state.impossible ||= result === undefined;
         return arithmeticScalar(result, operand.span);
+      }
+
+      if (isNestedScalarCall(operand)) {
+        const result = resolveScalarInvocation(operand, this.budget, this.scalarArgumentReaders(frame, path), this.finalValidation);
+        if (typeof result === "symbol" || isNestedScalarCall(result)) {
+          if (!this.finalValidation && typeof result === "symbol") {
+            return reject("incomplete", "A CUE predicate needs a concrete scalar call result", path, [operand.span]);
+          }
+
+          state.pending = true;
+          return operand;
+        }
+
+        state.impossible ||= result === undefined;
+        return result;
       }
 
       if (!scalarSource(operand)) return operand;

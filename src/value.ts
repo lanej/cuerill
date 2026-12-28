@@ -121,6 +121,7 @@ export interface PredicateReference {
   readonly operation: "predicate";
   readonly span: Span;
   readonly plan: PredicatePlan;
+  readonly hasScalarCalls?: true;
 }
 
 export interface InterpolationReference {

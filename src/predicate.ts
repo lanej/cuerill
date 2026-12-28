@@ -1,8 +1,10 @@
 import { present } from "./ast.js";
 import type { Span } from "./ast.js";
+import { isNestedScalarCall } from "./scalar-call.js";
 import { arithmeticSource } from "./arithmetic-plan.js";
 import { resolveComparisonOperand, runComparison, scalarSource } from "./comparison.js";
 import type {
+  ComparisonCallReader,
   ComparisonOperand,
   ComparisonPlan,
   ComparisonReader,
@@ -32,8 +34,13 @@ export function combineLogical(op: LogicalOperator, left: boolean | undefined, r
 
 export const incompletePredicate = Symbol("incomplete CUE predicate");
 
-export function runPredicate(plan: PredicatePlan, read: ComparisonReader, budget: Budget): boolean | undefined {
-  return booleanValue(evaluatePredicate(plan, read, budget));
+export function runPredicate(
+  plan: PredicatePlan,
+  read: ComparisonReader,
+  budget: Budget,
+  readCall?: ComparisonCallReader,
+): boolean | undefined {
+  return booleanValue(evaluatePredicate(plan, read, budget, undefined, readCall));
 }
 
 /** Remaining references in a predicate lowered during Final have incomplete operands. */
@@ -51,14 +58,18 @@ function evaluatePredicate(
   read: ComparisonReader,
   budget: Budget,
   nonBoolean?: (operand: ComparisonOperand) => boolean,
+  readCall?: ComparisonCallReader,
 ): ComparisonValue | typeof incompletePredicate | undefined {
   const final = nonBoolean !== undefined;
-  const pending = (operand: ComparisonOperand) => scalarSource(operand) || arithmeticSource(operand);
+  const pending = (operand: ComparisonOperand) =>
+    scalarSource(operand) || arithmeticSource(operand) || isNestedScalarCall(operand);
   function evaluate(node: PredicatePlan): ComparisonValue | typeof incompletePredicate | undefined {
     budget.consume(node.span);
     switch (node.kind) {
       case "operand":
-        return final && pending(node.value) ? incompletePredicate : resolveComparisonOperand(node.value, read, budget);
+        return final && pending(node.value)
+          ? incompletePredicate
+          : resolveComparisonOperand(node.value, read, budget, false, readCall);
       case "comparison": {
         if (final) {
           const { first, terms } = node.comparison;
@@ -90,7 +101,7 @@ function evaluatePredicate(
           }
         }
 
-        return runComparison(node.comparison, read, budget);
+        return runComparison(node.comparison, read, budget, readCall);
       }
       case "not": {
         if (node.value.kind === "operand" && nonBoolean?.(node.value.value) === true) return undefined;

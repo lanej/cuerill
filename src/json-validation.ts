@@ -67,6 +67,8 @@ function checkFinalValidatorGroups(schema: Choice, budget: Budget, seen = new We
               );
             }
 
+            if (reference.operation === "predicate") return reference.hasScalarCalls === true;
+
             return (
               reference.operation === "arithmetic" &&
               reference.plan.some((step) => {
