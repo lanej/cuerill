@@ -1,4 +1,4 @@
-import type { ComparisonPlan } from "./comparison.js";
+import type { PredicatePlan } from "./predicate.js";
 import type { ArithmeticStep } from "./arithmetic-plan.js";
 import { fail, limits, present } from "./ast.js";
 import type { Bound, Presence, Scalar, Span } from "./ast.js";
@@ -88,17 +88,17 @@ export interface ArithmeticReference {
   readonly plan: readonly ArithmeticStep[];
 }
 
-export interface ComparisonReference {
-  readonly operation: "comparison";
+export interface PredicateReference {
+  readonly operation: "predicate";
   readonly span: Span;
-  readonly plan: ComparisonPlan;
+  readonly plan: PredicatePlan;
 }
 
-export type ComputationReference = ArithmeticReference | ComparisonReference;
+export type ComputationReference = ArithmeticReference | PredicateReference;
 export type FieldReference = DirectReference | ComputationReference;
 
 export function isComputationReference(reference: FieldReference): reference is ComputationReference {
-  return reference.operation === "arithmetic" || reference.operation === "comparison";
+  return reference.operation === "arithmetic" || reference.operation === "predicate";
 }
 
 export type BoundReference = PathReference & {

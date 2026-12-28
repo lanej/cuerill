@@ -3,8 +3,9 @@ import { exactNumber, roundTrip } from "./arithmetic.js";
 import { runArithmetic } from "./arithmetic-plan.js";
 import { CueError, fail, limits, wellFormed, present } from "./ast.js";
 import type { Diagnostic, Path, Scalar } from "./ast.js";
-import { runComparison, scalarSource } from "./comparison.js";
+import { scalarSource } from "./comparison.js";
 import { utf8ByteCount } from "./builtins.js";
+import { mapPredicateOperands, runPredicate } from "./predicate.js";
 import { dispatchKey } from "./discriminator.js";
 import { labelRegexWork, labelSteps, testLabel } from "./label.js";
 import type { LabelMatcher } from "./label.js";
@@ -334,7 +335,9 @@ function checkFieldComputation(
   fuel: Fuel,
   level: number,
 ): Pick<Diagnostic, "code" | "message"> | undefined {
-  const limit = `Validation field ${reference.operation} work limit exceeded`;
+  const operation =
+    reference.operation === "predicate" && reference.plan.kind === "comparison" ? "comparison" : reference.operation;
+  const limit = `Validation field ${operation} work limit exceeded`;
   const budget = new Budget((units) => {
     fuel.remaining -= units;
     if (fuel.remaining < 0) fail("limit", limit, reference.span);
@@ -345,7 +348,7 @@ function checkFieldComputation(
       if (value === fieldWorkLimit) fail("limit", limit, source.span);
 
       if (value === missingFieldSource) {
-        fail("required", `Missing source field for CUE ${reference.operation}`, source.span);
+        fail("required", `Missing source field for CUE ${operation}`, source.span);
       }
 
       if (value === null || typeof value === "boolean" || isNumber(value)) return value;
@@ -358,10 +361,10 @@ function checkFieldComputation(
         fail("type", "Invalid source value for CUE arithmetic", source.span);
       }
 
-      return fail("unsupported", "A deferred CUE comparison needs a scalar source", source.span);
+      return fail("unsupported", "A deferred CUE predicate needs a scalar source", source.span);
     };
-    if (reference.operation === "comparison") {
-      const expected = runComparison(reference.plan, read, budget);
+    if (reference.operation === "predicate") {
+      const expected = runPredicate(reference.plan, read, budget);
       if (expected !== undefined && expected === actual) return undefined;
     } else {
       const result = runArithmetic(
@@ -857,17 +860,19 @@ class Compiler {
                   this.liveScopes.add(step.reference.scope);
                 }
               }
-            } else if (reference.operation === "comparison") {
-              const first = reference.plan.first;
-              if (scalarSource(first) && first.scope !== undefined) this.liveScopes.add(first.scope);
+            } else if (reference.operation === "predicate") {
+              mapPredicateOperands(
+                reference.plan,
+                (operand) => {
+                  if (scalarSource(operand) && operand.scope !== undefined) this.liveScopes.add(operand.scope);
 
-              for (const term of reference.plan.terms) {
-                if (--this.remaining < 0) fail("limit", "CUE compiler work limit exceeded", term.span);
-
-                if ("right" in term && scalarSource(term.right) && term.right.scope !== undefined) {
-                  this.liveScopes.add(term.right.scope);
-                }
-              }
+                  return operand;
+                },
+                (span, units) => {
+                  this.remaining -= units;
+                  if (this.remaining < 0) fail("limit", "CUE compiler work limit exceeded", span);
+                },
+              );
             } else if (isBoundReference(reference) && reference.valueType === undefined) {
               fail("unsupported", "A compiled CUE bound needs an ordered source field", reference.span);
             } else if (reference.scope !== undefined) {

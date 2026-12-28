@@ -236,7 +236,13 @@ TypeScript lists live computed field equality in `runtimeOnly`, and JSON Schema 
 
 A field such as `eligible: score >= minimum` fills a boolean during completion and checks the supplied boolean during compiled validation. Comparisons can read scalar siblings, enclosing fields, and static field or list paths. Equality supports strings, numbers, booleans, and null. Ordered comparisons use numeric or UTF-8 string order. A match such as `internal: name =~ "^int-"` uses the bounded regex engine with a fixed pattern.
 
-TypeScript projects a boolean and lists live computed field equality in `runtimeOnly`. JSON Schema projects a statically fixed result and reports `unsupported` for live comparisons. Comparisons of live composites or bottom, live regex patterns, dynamic selectors, live package-qualified sources, and comparisons inside other deferred expressions or unresolved structural alternatives remain unsupported.
+TypeScript projects a boolean and lists live computed field equality in `runtimeOnly`. JSON Schema projects a statically fixed result and reports `unsupported` for live comparisons. Comparisons of live composites or bottom, live regex patterns, dynamic selectors, live package-qualified sources, and comparisons inside deferred expressions other than logical predicates, and comparisons in unresolved structural alternatives remain unsupported.
+
+## Deferred logical predicates
+
+Combine boolean fields and comparisons with `!`, `&&`, and `||`. For example, `eligible: enabled && !paused && (score >= minimum)` uses the supplied flags and scores during completion. Compiled validation requires a supplied `eligible` to match the boolean result.
+
+CUE v0.17 resolves both operands before applying a logical operator. Even `true || flag` requires `flag` to resolve when the result field is supplied. A concrete non-boolean on the right is allowed when the operator does not use its value. TypeScript records live predicate equality as a runtime constraint. JSON Schema can project a fixed boolean result and reports `unsupported` for live predicates. Live composite operands, nested live calls, and unresolved structural alternatives remain outside the supported subset.
 
 ## Limits
 

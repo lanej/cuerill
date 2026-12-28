@@ -126,7 +126,7 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
   function noteFieldReferences(field: FieldValue, depth: number): void {
     for (const reference of field.references ?? []) {
       consume(field.value, depth);
-      if (reference.operation === "arithmetic" || reference.operation === "comparison") {
+      if (reference.operation === "arithmetic" || reference.operation === "predicate") {
         runtimeOnly.add("computed field equality");
       }
 

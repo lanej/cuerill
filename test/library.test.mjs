@@ -1364,3 +1364,40 @@ test('preparation charges repeated comparison plans before specializing their op
     assert.throws(prepare, error => error.diagnostic?.code === 'limit' && /semantic work limit/.test(error.message));
   }
 });
+
+test('deferred logical predicates preserve eager reads and report the destination', () => {
+  const p = load([{file:'rules.cue', text:'#D: {enabled!: bool, paused?: bool, allowed?: enabled || !paused}'}]);
+  const v = p.compile('#D');
+  const input = {enabled:true, allowed:true};
+  assert.equal(v.check(input), false);
+  const result = v.validate(input);
+  assert.equal(result.error.code, 'required');
+  assert.deepEqual(result.error.path, ['allowed']);
+  assert.equal(result.error.sources[0].file, 'rules.cue');
+  assert.equal(v.check({...input, paused:true}), true);
+  assert.equal(v.check({enabled:true}), true);
+
+  const types = p.types('#D');
+  assert.match(types.declaration, /"allowed"\?: boolean/);
+  assert.ok(types.runtimeOnly.includes('computed field equality'));
+  assert.throws(() => p.jsonSchema('#D'), error => error.diagnostic?.code === 'unsupported');
+
+  const fixed = load('#D: {enabled!: true, paused!: false, allowed: enabled && !paused}');
+  assert.equal(fixed.jsonSchema('#D').properties.allowed.const, true);
+  assert.match(fixed.types('#D').declaration, /"allowed": true/);
+});
+
+test('reused deferred logical chains share preparation and validation budgets', () => {
+  const rules = '#Row: {enabled!: bool, allowed: enabled' + ' && true'.repeat(700) + '}\n';
+  const limited = load(rules + '#D: [' + Array(400).fill('#Row').join(',') + ']');
+  for (const prepare of [() => limited.types('#D'), () => limited.compile('#D')]) {
+    assert.throws(prepare, error => error.diagnostic?.code === 'limit');
+  }
+
+  const check = load(rules + '#D: [...#Row]').compile('#D');
+  const row = {enabled:true, allowed:true};
+  assert.equal(check.check([row]), true);
+  const input = Array(400).fill(row);
+  assert.equal(check.check(input), false);
+  assert.equal(check.validate(input).error.code, 'limit');
+});
