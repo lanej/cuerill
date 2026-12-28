@@ -6153,6 +6153,131 @@ test('deferred arithmetic reports cycles, unrepresentable results and unsupporte
   assert.throws(() => load(alternative).compile('#D'), error => error.diagnostic?.code === 'unsupported');
 });
 
+test('compiled computations and references dispatch within tagged CUE alternatives', () => {
+  const schema = String.raw`
+#Job: {
+  kind: "batch"
+  count!: int
+  values!: [...string]
+  details!: { name!: string }
+  total: count * 2
+  positive: total > 0
+  summary: "batch \(details.name)"
+  name: details.name
+  size: len(values)
+} | {
+  kind: "range"
+  start!: int
+  end!: int
+  settings: { width: end - start }
+}
+#Queue: {
+  factor!: int
+  jobs!: [...(#Job | {
+    kind: "scaled"
+    input!: int
+    output: input * factor
+  })]
+}
+`;
+  const program = load(schema);
+  const validator = program.compile('#Queue');
+  const supplied = {
+    factor: 3,
+    jobs: [
+      {kind: 'batch', count: 2, values: ['item'], details: {name: 'north'}},
+      {kind: 'range', start: 3, end: 10},
+      {kind: 'scaled', input: 5},
+      {kind: 'scaled', input: 2},
+    ],
+  };
+  const compare = (input) => {
+    const source = schema + '\nout: #Queue & ' + JSON.stringify(input);
+    const official = reference(source, ['export', '-e', 'out', '-']);
+    const completed = program.complete('#Queue', input);
+    assert.equal(completed.ok, official.status === 0, source + '\n' + official.stderr);
+    assert.equal(validator.check(input), validator.validate(input).ok);
+    if (!completed.ok) {
+      assert.equal(validator.check(input), false);
+      return;
+    }
+
+    const expected = JSON.parse(official.stdout);
+    assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected);
+    assert.deepEqual(JSON.parse(load(source).exportJson('out')), expected);
+    assert.equal(validator.check(expected), true);
+    assert.equal(validator.validate(expected).ok, true);
+    return expected;
+  };
+  const full = compare(supplied);
+  assert.ok(full, 'The official CUE fixture must export before mutations');
+  assert.equal(validator.check(supplied), false);
+  assert.deepEqual(compare(full), full);
+  for (const [index, field, value] of [
+    [0, 'total', 3],
+    [0, 'positive', false],
+    [0, 'summary', 'batch south'],
+    [0, 'name', 'south'],
+    [0, 'size', 2],
+    [1, 'settings', {width: 8}],
+    [2, 'output', 6],
+    [3, 'output', 15],
+    [3, 'kind', 'unknown'],
+  ]) {
+    const bad = structuredClone(full);
+    bad.jobs[index][field] = value;
+    compare(bad);
+    const checked = validator.validate(bad);
+    assert.equal(checked.ok, false);
+    assert.deepEqual(checked.error.path, ['jobs', index, field, ...(field === 'settings' ? ['width'] : [])]);
+    assert.ok(checked.error.sources.length > 0);
+  }
+  const types = program.types('#Queue');
+  assert.match(types.declaration, /"kind": "batch"/);
+  assert.match(types.declaration, /"output": number/);
+  assert.ok(types.runtimeOnly.length > 0);
+  assert.throws(() => program.jsonSchema('#Queue'), (error) => error.diagnostic?.code === 'unsupported');
+});
+
+test('untagged or overlapping ancestor alternatives still reject live computations explicitly', () => {
+  for (const schema of [
+    '#D: {kind?: "a", n!: int, total: n * 2} | {kind?: "b", n!: int}',
+    '#D: {kind: "same", n!: int, total: n * 2} | {kind: "same", text!: string}',
+    '#D: {job: ({kind:"a", n!:int, total:n*2} | {kind:"b"})} | {other!:bool}',
+    '#D: {kind:"a", job: ({n!:int, total:n*2} | {text!:string})} | {kind:"b"}',
+  ]) {
+    assert.throws(() => load(schema).compile('#D'), (error) => error.diagnostic?.code === 'unsupported', schema);
+  }
+});
+
+test('tagged alternatives preserve list equality and struct copy contracts', () => {
+  const schema = '#D: {kind:"record", source!: {a!:int,b?:int}, copy: source} | ' +
+    '{kind:"list", source!: [...int], copy: source}';
+  const program = load(schema);
+  const validator = program.compile('#D');
+  for (const [input, valid, complete] of [
+    [{kind:'record', source:{a:1,b:2}, copy:{a:1,b:2}}, true, true],
+    [{kind:'record', source:{a:1,b:2}, copy:{a:1}}, false, true],
+    [{kind:'record', source:{a:1}, copy:{a:1,b:2}}, true, true],
+    [{kind:'record', source:{a:1}, copy:{a:2}}, false, false],
+    [{kind:'list', source:[1,2], copy:[1,2]}, true, true],
+    [{kind:'list', source:[1,2], copy:[1]}, false, false],
+    [{kind:'list', source:[1,2], copy:[2,1]}, false, false],
+  ]) {
+    const source = schema + '\nout: #D & ' + JSON.stringify(input);
+    const oracle = reference(source, ['export', '-e', 'out', '-']);
+    assert.equal(oracle.status === 0, complete, oracle.stderr);
+    assert.equal(validator.check(input), valid, source);
+    assert.equal(validator.validate(input).ok, valid, source);
+    const completed = program.complete('#D', input);
+    assert.equal(completed.ok, complete, source);
+    if (completed.ok) {
+      assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), JSON.parse(oracle.stdout));
+      assert.equal(validator.check(completed.value), true, source);
+    }
+  }
+});
+
 test('compiled scalar aliases honor presence and lexical paths against CUE', () => {
   const cases = [
     ['{source!: int | string | bool | null, copy!: source}', [

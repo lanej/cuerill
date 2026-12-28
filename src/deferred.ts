@@ -401,7 +401,8 @@ class DeferredFields {
     const computations = references.some(isComputationReference);
     const path = [...frame.path, name];
     const sources = field.value.sources;
-    if (computations && this.alternativeDepth > 0) {
+    const unresolvedAlternative = this.alternativeDepth > 0 && (!this.requireConcrete || this.untagged.length > 0);
+    if (computations && unresolvedAlternative) {
       return reject(
         "unsupported",
         "Deferred computations inside unresolved CUE alternatives are unsupported",
@@ -410,7 +411,7 @@ class DeferredFields {
       );
     }
 
-    if (!bounds && !computations && this.alternativeDepth > 0) {
+    if (!bounds && !computations && unresolvedAlternative) {
       return reject(
         "unsupported",
         "Deferred aliases and lengths inside unresolved CUE structural alternatives are unsupported",

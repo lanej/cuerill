@@ -264,6 +264,14 @@ Combine boolean fields and comparisons with `!`, `&&`, and `||`. For example, `e
 
 CUE v0.17 resolves both operands before applying a logical operator. Even `true || flag` requires `flag` to resolve when the result field is supplied. A concrete non-boolean on the right is allowed when the operator does not use its value. TypeScript records live predicate equality as a runtime constraint. JSON Schema can project a fixed boolean result and reports `unsupported` for live predicates. Live composite operands, nested live calls, and unresolved structural alternatives remain outside the supported subset.
 
+## Live fields in tagged alternatives
+
+Compiled validators can check live aliases, lengths, arithmetic, predicates, and interpolation inside a struct disjunction when every enclosing disjunction has a common tag field with a different string literal in each alternative. The tag must be a regular or required field. The validator reads the supplied tag and checks that alternative’s expressions within its own lexical scope, including fields in enclosing structs and list elements.
+
+For example, `#Job: {kind: "batch", count!: int, total: count * 2} | {kind: "single", label!: string}` checks `total` only for a batch. `complete()` can fill `total` when the supplied data selects the batch variant. Compilation needs the tag and every regular or required result in concrete input. TypeScript records live relationships in `runtimeOnly`. JSON Schema projects fixed results and reports live ones as unsupported.
+
+An enclosing disjunction with overlapping, optional, or missing tags still needs branch-local evaluation for live aliases and computations. Existing bounds support for overlapping alternatives is described under [Bounds from related fields](#bounds-from-related-fields).
+
 ## Limits
 
 The default limits are 64 source files, 1,000,000 UTF-16 code units across the load, including imported files, 100,000 tokens per file, 96 levels of syntax and semantic nesting, 128 alternatives per disjunction or conjunction product, and 250,000 work units per semantic operation. Compiled validators bound traversal, including depth, total work and string input. Completion bounds input by depth, work, and an aggregate limit of 1,000,000 UTF-16 code units for keys and strings. The caller controls file discovery, JSON decoding and I/O budgets. Limits can reject configurations within the supported grammar.
