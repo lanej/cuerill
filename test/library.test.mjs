@@ -1766,3 +1766,18 @@ test('computed interpolation uses the spelling of supplied JavaScript numbers', 
   assert.equal(compiled.check({n: 1.2, text: '1.4'}), true);
   assert.equal(compiled.check({n: 1.2, text: '1.40'}), false);
 });
+
+test('live string calls charge their output and report the associated field', () => {
+  const source = 'import "strings"\n#Rule: {raw!:string, n!:int, text: strings.Repeat(raw,n)}';
+  const program = load([{file: 'strings.cue', text: source}]);
+  const compiled = program.compile('#Rule');
+  assert.equal(compiled.check({raw: 'abc', n: 2, text: 'abcabc'}), true);
+  const data = {raw: 'éé', n: 500_001, text: ''};
+  assert.equal(compiled.check(data), false);
+  for (const outcome of [compiled.validate(data), program.complete('#Rule', data)]) {
+    assert.equal(outcome.ok, false);
+    assert.equal(outcome.error.code, 'limit');
+    assert.deepEqual(outcome.error.path, ['text']);
+    assert.ok(outcome.error.sources.some(source => source.file === 'strings.cue'));
+  }
+});

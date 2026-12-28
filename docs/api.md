@@ -89,6 +89,8 @@ parts: strings.Split("one,two", ",")
 
 The supported concrete calls also include trimming, conversion to code points, joining, repeating, replacing, counting, and indexing. `Index` and `LastIndex` return UTF-8 byte offsets. Output size and analysis work are bounded. See the [compatibility matrix](compatibility.md) for supported names.
 
+Full scalar-returning calls also accept values supplied later to struct fields. For example, `#Input: {raw!: string, name: strings.TrimSpace(raw)}` derives a name during completion, and compiled validation checks that the supplied name matches. Arguments can use lexical fields, supported selectors, or supported `len` calls. JSON Schema projects resolved results and rejects live string calls. Partial validators and calls taking or returning a list require resolved arguments.
+
 ## Calendar dates and timestamps
 
 Import `"time"` to validate a calendar date with `time.Format(time.RFC3339Date)`. Use `time.Time` or `time.Time()` for timestamp validation. `time.Format` also accepts `time.RFC3339` and `time.RFC3339Nano`, or the corresponding literal layouts.

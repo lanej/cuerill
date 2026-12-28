@@ -18,6 +18,7 @@ import type { LabelMatcher } from "./label.js";
 import { satisfiesOrder, stringOrder, stringOrderWork } from "./ordering.js";
 import { listLengthRange } from "./list-length.js";
 import { dataStringOrder } from "./string-list-order.js";
+import { runScalarStringCall } from "./stdlib-strings.js";
 import { regexConstraintsWork, regexWork, testRegex } from "./regex.js";
 import { stringTestsWork } from "./string-tests.js";
 import { dataMembership, dataUniqueness } from "./list-equality.js";
@@ -667,6 +668,17 @@ function checkFieldComputation(
         budget,
       );
       if (expected !== undefined && actual === expected) return undefined;
+    } else if (reference.operation === "stringCall") {
+      const { call, arguments: operands } = reference.plan;
+      const args = operands.map((operand) => {
+        budget.consume(reference.span);
+
+        if (typeof operand === "object") return read(operand);
+
+        return typeof operand === "symbol" ? undefined : operand;
+      });
+      const expected = runScalarStringCall(call, args, reference.span, budget);
+      if (expected !== undefined && expected === actual) return undefined;
     } else {
       const result = runArithmetic(
         reference.plan,
@@ -1435,6 +1447,12 @@ class Compiler {
 
                 if (arithmeticSource(part)) this.registerArithmeticScopes(part.steps);
                 else if (typeof part === "object") this.registerReferenceScopes(part);
+              }
+            } else if (reference.operation === "stringCall") {
+              for (const operand of reference.plan.arguments) {
+                if (--this.remaining < 0) fail("limit", "CUE compiler work limit exceeded", reference.span);
+
+                if (typeof operand === "object") this.registerReferenceScopes(operand);
               }
             } else if (reference.operation === "predicate") {
               mapPredicateOperands(

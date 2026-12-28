@@ -11864,3 +11864,108 @@ test('already concrete interpolation arithmetic preserves authored decimal spell
     assert.deepEqual(JSON.parse(load(source).exportJson('x')), JSON.parse(expected.stdout), source);
   }
 });
+
+test('live scalar strings calls share authored evaluation, completion, and compiled validation', () => {
+  const cases = [
+    ['raw!:string, value: s.TrimSpace(raw)', [{raw: '\u0085 \u2002hello\t'}, {raw: '\uFEFFa '}, {raw: ''}]],
+    ['raw!:string, prefix!:string, value: s.TrimPrefix(raw,prefix)', [{raw: 'πhello', prefix: 'π'}, {raw: 'ab', prefix: 'z'}]],
+    ['raw!:string, suffix!:string, value: s.TrimSuffix(raw,suffix)', [{raw: 'hello🙂', suffix: '🙂'}, {raw: 'a', suffix: ''}]],
+    ['raw!:string, n!:int, value: s.Repeat(raw,n)', [{raw: 'é', n: 3}, {raw: '🙂', n: 0}, {raw: 'a', n: -1}]],
+    ['raw!:string, old!:string, new!:string, n!:int, value: s.Replace(raw,old,new,n)', [
+      {raw: '🙂é🙂', old: '', new: '|', n: -1}, {raw: 'aaab', old: 'a', new: 'Ω', n: 2},
+    ]],
+    ['raw!:string, sub!:string, value: s.Count(raw,sub)', [{raw: 'aaaa', sub: 'aa'}, {raw: '🙂é', sub: ''}]],
+    ['raw!:string, sub!:string, value: s.Index(raw,sub)', [{raw: '🙂éa', sub: 'a'}, {raw: 'aa', sub: 'z'}]],
+    ['raw!:string, sub!:string, value: s.LastIndex(raw,sub)', [{raw: 'x🙂xé', sub: 'x'}, {raw: 'x🙂xé', sub: ''}]],
+    ['raw!:string, sub!:string, value: s.Contains(raw,sub)', [{raw: 'a🙂', sub: '🙂'}, {raw: 'z', sub: 'a'}]],
+    ['raw!:string, sub!:string, value: s.HasPrefix(raw,sub)', [{raw: 'a🙂', sub: 'a'}, {raw: 'a🙂', sub: '🙂'}]],
+    ['raw!:string, sub!:string, value: s.HasSuffix(raw,sub)', [{raw: 'a🙂', sub: '🙂'}, {raw: 'a🙂', sub: 'a'}]],
+    ['raw!:string, n!:int, value: s.MinRunes(raw,n)', [{raw: '🙂é', n: 2}, {raw: '🙂é', n: 3}]],
+    ['raw!:string, n!:int, value: s.MaxRunes(raw,n)', [{raw: '🙂é', n: 2}, {raw: '🙂é', n: 1}]],
+    ['raw: *" default "|string, let Clean = s.TrimSpace(raw), value: Clean', [{}, {raw: ' custom '}]],
+    ['raw!:string, parts!: [...string], value: s.Repeat(raw,len(parts))', [{raw: 'a', parts: ['x','y']}]],
+    ['key!:string, texts!:{[string]:string}, value: s.TrimSpace(texts[key])', [
+      {key: 'id', texts: {id: ' value '}}, {key: 'missing', texts: {id: ' value '}},
+    ]],
+  ];
+  for (const [fields, inputs] of cases) {
+    const schema = 'import s "strings"\n#Rule: {' + fields + '}';
+    const program = load(schema);
+    const compiled = program.compile('#Rule');
+    assert.match(program.types('#Rule').declaration, /"value": (string|number|boolean)/);
+    assert.throws(() => program.jsonSchema('#Rule'), error => error.diagnostic?.code === 'unsupported');
+    for (const input of inputs) {
+      const data = JSON.stringify(input).replaceAll('\u0085', '\\u0085').replaceAll('\uFEFF', '\\uFEFF');
+      const source = schema + '\nx:#Rule & ' + data;
+      const official = reference(source, ['export', '-e', 'x', '-']);
+      const completed = program.complete('#Rule', input);
+      const evaluated = load(source).evaluate('x');
+      const valid = official.status === 0;
+      assert.equal(completed.ok, valid, source + '\n' + official.stderr);
+      assert.equal(evaluated.ok, valid, source + '\n' + official.stderr);
+      if (!valid) {
+        assert.equal(compiled.check({...input, value: ''}), false, source);
+        continue;
+      }
+
+      const value = JSON.parse(official.stdout);
+      assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), value, source);
+      assert.deepEqual(JSON.parse(JSON.stringify(evaluated.value)), value, source);
+      assert.equal(compiled.check(value), true, source);
+      const bad = {...value};
+      if (typeof value.value === 'string') bad.value += '!';
+      else if (typeof value.value === 'number') bad.value += 1;
+      else bad.value = !value.value;
+
+      assert.equal(compiled.check(bad), false, source);
+      assert.deepEqual(compiled.validate(bad).error.path, ['value'], source);
+    }
+  }
+});
+
+test('JSON Final handles partial strings calls, argument kinds, and intrinsic default errors', () => {
+  const statements = [
+    ['raw:string, n:number, value: strings.Repeat(raw,n)', [
+      ['{}', true], ['{"n":-1}', true], ['{"n":1.0}', false], ['{"value":false}', true],
+      ['{"n":-1,"raw":"x"}', false], ['{"raw":"é","n":2,"value":"éé"}', true],
+      ['{"raw":"é","n":2,"value":"é"}', false],
+    ]],
+    ['raw:int, value: strings.TrimSpace(raw)', [['{}', false], ['{"raw":1}', false]]],
+    ['raw?:string, value?: strings.TrimSpace(raw)', [
+      ['{}', true], ['{"value":"x"}', true], ['{"raw":" x ","value":"x"}', true],
+    ]],
+    ['raw: *"x"|string, n: *-1|int, value: strings.Repeat(raw,n)', [
+      ['{"n":2,"value":"xx"}', false],
+    ]],
+    ['raw:string, value: strings.Repeat(raw,int)', [
+      ['{}', true], ['{"raw":"x"}', true], ['{"raw":"x","value":false}', true],
+    ]],
+    ['raw:string, value: strings.Repeat(raw,1|2)', [['{"raw":"x","value":false}', true]]],
+    ['raw:string, value: strings.TrimPrefix(raw,string)', [['{}', true], ['{"value":false}', true]]],
+    ['raw:string, value: strings.TrimPrefix(raw,1)', [['{}', false]]],
+    ['raw:int, n:string, value: strings.Repeat(raw,len(n))', [['{}', true], ['{"n":"x"}', false]]],
+    ['n:string, value: strings.TrimSpace(len(n))', [['{}', true], ['{"n":"x"}', false]]],
+    ['raw:string|int, n:number, value: strings.Repeat(raw,n)', [
+      ['{"n":1.0}', true], ['{"raw":"x","n":1.0}', false], ['{"raw":1,"n":1.0}', false],
+    ]],
+    ['raw:string|int, value: strings.Repeat(raw,1&2)', [['{}', false]]],
+    ['raw?:string, n:number, value: strings.Repeat(raw,n)', [['{"n":1.0}', true], ['{"raw":"x","n":1.0}', false]]],
+    ['index:int, items:[...string], value: strings.TrimSpace(items[index])', [
+      ['{"items":[" a "]}', true], ['{"index":1,"items":[" a "]}', false],
+    ]],
+  ];
+  for (const [fields, cases] of statements) {
+    const schema = 'import ("strings"\n"encoding/json")\n#Rule: {' + fields + '}\n#Doc:{text!:json.Validate(#Rule)}';
+    for (const [text, valid] of cases) {
+      const input = {text};
+      const source = schema + '\nx:#Doc & ' + JSON.stringify(input);
+      const official = reference(source, ['export', '-e', 'x', '-']);
+      assert.equal(official.status === 0, valid, source + '\n' + official.stderr);
+      const program = load(schema);
+      const compiled = program.compile('#Doc');
+      assert.equal(program.complete('#Doc', input).ok, valid, source);
+      assert.equal(compiled.check(input), valid, source);
+      assert.equal(compiled.validate(input).ok, valid, source);
+    }
+  }
+});

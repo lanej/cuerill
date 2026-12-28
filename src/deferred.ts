@@ -25,6 +25,14 @@ import type { Diagnostic, ErrorCode, Path, RegexOperator, Span } from "./ast.js"
 import { incompletePredicate, mapPredicateOperands, runFinalPredicate, runPredicate } from "./predicate.js";
 import { sameAlternative } from "./equivalence.js";
 import { discriminator, guardDiscriminator } from "./discriminator.js";
+import {
+  classifyStringArgument,
+  invalidStringArgument,
+  pendingStringArgument,
+  runScalarStringCall,
+  unresolvedStringArgument,
+} from "./stdlib-strings.js";
+import type { StringCallPlan } from "./stdlib-strings.js";
 import { RegexCompileError } from "./re2-syntax.js";
 import { listLengthRange } from "./list-length.js";
 import { stringOrderWork } from "./ordering.js";
@@ -68,6 +76,7 @@ import type {
   Kind,
   LengthReference,
   OperandReference,
+  StringCallReference,
   Struct,
 } from "./value.js";
 
@@ -375,6 +384,11 @@ class DeferredFields {
           this.budget.consume(ref.span);
           if (arithmeticSource(part)) inspectArithmetic(part.steps);
           else if (typeof part === "object") inspectPath(part);
+        }
+      } else if (ref.operation === "stringCall") {
+        for (const argument of ref.plan.arguments) {
+          this.budget.consume(ref.span);
+          if (typeof argument === "object") inspectPath(argument);
         }
       } else if (ref.operation === "predicate") {
         mapPredicateOperands(ref.plan, (operand) => {
@@ -965,10 +979,8 @@ class DeferredFields {
       }
 
       try {
-        if (reference.operation === "predicate" || reference.operation === "interpolation") {
-          const { constraint, pending } = reference.operation === "predicate"
-            ? this.predicate(frame, reference, path)
-            : this.interpolation(frame, reference, path);
+        if (reference.operation !== "arithmetic") {
+          const { constraint, pending } = this.scalarComputation(frame, reference, path);
           value = meet(value, constraint, this.budget, path.length);
           if (pending) {
             if (this.finalValidation) waiting = true;
@@ -1038,6 +1050,118 @@ class DeferredFields {
       value,
       ...(live.length > 0 && value.branches.length > 0 ? { references: live } : {}),
     };
+  }
+
+  private scalarComputation(
+    frame: StructFrame,
+    reference: InterpolationReference | PredicateReference | StringCallReference,
+    path: Path,
+  ) {
+    switch (reference.operation) {
+      case "predicate":
+        return this.predicate(frame, reference, path);
+      case "interpolation":
+        return this.interpolation(frame, reference, path);
+      case "stringCall":
+        return this.stringCall(frame, reference, path);
+    }
+  }
+
+  private stringCall(
+    frame: StructFrame,
+    reference: StringCallReference,
+    path: Path,
+  ): { constraint: Choice; pending?: StringCallReference } {
+    const { span, plan } = reference;
+    const sources = [span];
+    const bottom: Choice = { branches: [], sources };
+    const args = plan.arguments.map((operand, index) => {
+      this.budget.consume(span);
+      if (typeof operand !== "object") return operand;
+
+      try {
+        return this.stringArgument(frame, operand, path, present(plan.call.parameters[index]));
+      } catch (error) {
+        if (this.finalValidation && error instanceof CueError && error.diagnostic.code === "incomplete") {
+          return unresolvedStringArgument;
+        }
+
+        throw error;
+      }
+    });
+    if (args.includes(undefined)) return { constraint: bottom };
+
+    // CUE waits for unresolved expressions before checking parameter kinds.
+    // A plain typed value still exposes its kind while it is incomplete.
+    if (this.finalValidation && args.includes(unresolvedStringArgument)) {
+      return { constraint: choice({ kind: "scalar", type: "any", sources }), pending: reference };
+    }
+
+    if (args.includes(invalidStringArgument)) return { constraint: bottom };
+
+    if (args.some((arg) => typeof arg === "symbol")) {
+      if (this.requireConcrete) {
+        return reject("unsupported", "A compiled CUE strings call needs a concrete or live argument", path, sources);
+      }
+
+      if (!this.finalValidation) {
+        return reject("incomplete", "A CUE strings call needs a concrete argument", path, sources);
+      }
+
+      return { constraint: choice({ kind: "scalar", type: "any", sources }), pending: reference };
+    }
+
+    if (!args.every((arg) => typeof arg === "string" || typeof arg === "number")) {
+      const constraint = choice({ kind: "scalar", type: this.finalValidation ? "any" : plan.call.result, sources });
+
+      return { constraint, pending: { ...reference, plan: { call: plan.call, arguments: args } } };
+    }
+
+    const value = runScalarStringCall(plan.call, args, span, this.budget);
+
+    return {
+      constraint: value === undefined ? bottom : choice({ kind: "scalar", type: plan.call.result, literal: value, sources }),
+    };
+  }
+
+  private stringArgument(
+    frame: StructFrame,
+    operand: OperandReference,
+    path: Path,
+    kind: "int" | "string",
+  ): StringCallPlan["arguments"][number] {
+    if (operand.operation === "length") {
+      const value = this.lengthOperand(frame, operand, path, this.finalValidation);
+      if (value === "live" && this.finalValidation) return unresolvedStringArgument;
+
+      if (value === undefined) return undefined;
+
+      if (kind !== "int") return invalidStringArgument;
+
+      return value === "live" ? operand : value;
+    }
+
+    const source = this.source(frame, operand, path, this.finalValidation ? "bound" : "predicate");
+    if (source.value.branches.length === 0) return undefined;
+
+    if (source.mayBeAbsent) return this.requireConcrete ? operand : unresolvedStringArgument;
+
+    const candidates = this.requireConcrete
+      ? source.value.branches
+      : presentOperandBranches(source.value, (units) => {
+          this.budget.consume(operand.span, units);
+        });
+    const first = candidates[0];
+    if (first === undefined) return undefined;
+
+    if (candidates.length > 1 && !candidates.every((atom) =>
+      sameAlternative(first, atom, this.budget, operand.span, "constraints"),
+    )) {
+      return this.requireConcrete ? operand : unresolvedStringArgument;
+    }
+
+    const value = classifyStringArgument(kind, first);
+    return value === pendingStringArgument && this.requireConcrete ? operand : value;
   }
 
   private regexComputation(value: Choice, op: RegexOperator, pattern: ArithmeticValue, span: Span, depth: number): Choice {
