@@ -1,4 +1,6 @@
-import { limits, present } from "./ast.js";
+import { fail, limits, present } from "./ast.js";
+import type { Span } from "./ast.js";
+import { authoredStringOrder } from "./string-list-order.js";
 import { violatesPresentListLength } from "./list-length.js";
 import { presentOperandBranches } from "./value.js";
 import type { Atom, Choice, Constraint, List } from "./value.js";
@@ -15,7 +17,7 @@ const exhausted: Uniqueness = { kind: "limit" };
 
 export const keyStability = { provisional: 0, final: 1, fixedScalar: 2 } as const;
 type Stability = (typeof keyStability)[keyof typeof keyStability];
-const keyWorkStopped = new Error("Uniqueness work stopped");
+const keyWorkStopped = new Error("List equality work stopped");
 
 interface Key {
   readonly text: string;
@@ -69,12 +71,16 @@ function itemUniqueness<T>(items: readonly T[], read: (item: T) => Key | undefin
 interface AuthoredParts {
   readonly parts: string[];
   concrete: boolean;
+  problem?: "invalid" | "incomplete";
 }
 
 class KeyWork {
   exceeded = false;
 
-  constructor(private readonly spend: Spend) {}
+  constructor(
+    private readonly spend: Spend,
+    readonly membership = false,
+  ) {}
 
   charge(units: number, depth: number): boolean {
     if (this.exceeded || depth > limits.depth || !this.spend(units, depth)) {
@@ -103,7 +109,13 @@ function authoredScalar(atom: Constraint, work: KeyWork, parts: string[], depth:
     return true;
   }
 
-  if (atom.lower || atom.upper || atom.regex || atom.stringTests) return undefined;
+  if (atom.lower || atom.upper || atom.regex || atom.stringTests) {
+    if (!work.membership) return undefined;
+
+    // Supported needles cannot contain this unresolved symbolic constraint.
+    parts.push("!symbolic");
+    return false;
+  }
 
   parts.push("kind:", fieldToken(atom.type));
   return false;
@@ -179,6 +191,11 @@ function authoredKey(value: Choice, work: KeyWork, item: AuthoredParts, depth: n
   return final && value.branches.length === 1 ? keyStability.final : keyStability.provisional;
 }
 
+function listProblem(depth: number, kind: "invalid" | "incomplete"): "invalid" | "incomplete" {
+  // A shaped composite can be compared even if a descendant is incomplete.
+  return depth > 0 ? "invalid" : kind;
+}
+
 function authoredComposite(
   atom: Exclude<Atom, Constraint>,
   work: KeyWork,
@@ -188,9 +205,47 @@ function authoredComposite(
   const { parts } = item;
   // CUE can defer the equality of composite entries, even when the present entries are concrete.
   if (atom.kind === "list") {
-    if (atom.lengthBounds?.withoutShape === true || violatesPresentListLength(atom)) return undefined;
+    if (atom.lengthBounds?.withoutShape === true) {
+      item.problem = listProblem(depth, "incomplete");
+      return undefined;
+    }
 
-    if (atom.uniqueItems === true && checkAuthored(atom, work, depth + 1).kind !== "unique") return undefined;
+    if (violatesPresentListLength(atom)) {
+      const couldGrow = atom.rest !== undefined && atom.prefix.length < (atom.lengthBounds?.minimum ?? 0);
+      item.problem = listProblem(depth, couldGrow ? "incomplete" : "invalid");
+      return undefined;
+    }
+
+    if (atom.sortedStrings === true) {
+      const order = authoredStringOrder(atom, (units) => work.charge(units, depth));
+      if (order.kind === "limit") return undefined;
+
+      if (order.kind !== "sorted") {
+        item.problem = listProblem(depth, order.kind === "incomplete" ? "incomplete" : "invalid");
+        return undefined;
+      }
+    }
+
+    if (atom.uniqueItems === true) {
+      const unique = checkAuthored(atom, new KeyWork((units, level) => work.charge(units, level)), depth + 1);
+      if (unique.kind === "duplicate") {
+        const final = unique.concrete && unique.stability !== keyStability.provisional;
+        item.problem = listProblem(depth, final ? "invalid" : "incomplete");
+        return undefined;
+      }
+
+      if (unique.kind !== "unique") return undefined;
+    }
+
+    if (atom.contains !== undefined) {
+      const contains = matchItems(atom.prefix, atom.contains, work, (entry) => authoredItem(entry, work, depth + 1));
+      if (contains === "missing" || contains === "incomplete") {
+        item.problem = listProblem(depth, contains === "missing" ? "invalid" : "incomplete");
+        return undefined;
+      }
+
+      if (contains !== "match") return undefined;
+    }
 
     parts.push("[");
     for (const entry of atom.prefix) {
@@ -229,15 +284,21 @@ function authoredComposite(
   return final;
 }
 
+function authoredItem(item: Choice, work: KeyWork, depth: number): Key | undefined {
+  const key: AuthoredParts = { parts: [], concrete: true };
+  const stability = authoredKey(item, work, key, depth);
+
+  if (work.membership && key.problem === "invalid") {
+    return { text: "!invalid value", stability: keyStability.provisional, concrete: false };
+  }
+
+  return stability === undefined ? undefined : { text: key.parts.join(""), stability, concrete: key.concrete };
+}
+
 function checkAuthored(list: List, work: KeyWork, depth: number): Uniqueness {
   return itemUniqueness(
     list.prefix,
-    (item) => {
-      const key: AuthoredParts = { parts: [], concrete: true };
-      const stability = authoredKey(item, work, key, depth);
-
-      return stability === undefined ? undefined : { text: key.parts.join(""), stability, concrete: key.concrete };
-    },
+    (item) => authoredItem(item, work, depth),
     () => work.exceeded,
   );
 }
@@ -308,4 +369,120 @@ export function dataUniqueness(items: readonly unknown[], spend: Spend): Uniquen
     },
     () => work.exceeded,
   );
+}
+
+export interface ListNeedle {
+  readonly text: string | undefined;
+  readonly invalid?: true;
+  readonly concrete: boolean;
+  readonly atom: Atom;
+}
+
+export function listNeedle(atom: Atom, span: Span, spend: Spend): ListNeedle {
+  // The builtin requires a concrete scalar, but accepts a shaped list or struct.
+  if (atom.kind === "scalar" && !("literal" in atom)) return { atom, text: undefined, concrete: false };
+
+  const work = new KeyWork(spend);
+  const key: AuthoredParts = { parts: [], concrete: true };
+  const stability = authoredKey({ branches: [atom], sources: atom.sources }, work, key, 0);
+  if (work.exceeded) fail("limit", "CUE membership work limit exceeded", span);
+
+  if (key.problem === "invalid") return { atom, text: undefined, invalid: true, concrete: false };
+
+  if (key.problem === "incomplete") return { atom, text: undefined, concrete: false };
+
+  if (stability === undefined) {
+    fail("unsupported", "Cannot establish CUE equality for this list.Contains argument", span);
+  }
+
+  return { atom, text: key.parts.join(""), concrete: key.concrete };
+}
+
+type Membership = "match" | "missing" | "incomplete" | "unknown" | "limit";
+
+function matchItems<T>(
+  items: readonly T[],
+  needles: readonly ListNeedle[],
+  work: KeyWork,
+  read: (item: T) => Key | undefined,
+): Membership {
+  const remaining = new Set<string>();
+  let unresolvedNeedle = false;
+  for (const needle of needles) {
+    if (needle.invalid) return "missing";
+
+    if (needle.text === undefined) {
+      unresolvedNeedle = true;
+      continue;
+    }
+
+    if (!work.charge(1 + Math.ceil(needle.text.length / 32), 0)) return "limit";
+
+    remaining.add(needle.text);
+  }
+
+  const matched = unresolvedNeedle ? "incomplete" : "match";
+  if (remaining.size === 0) return matched;
+
+  let uncertain = false;
+  for (let index = 0; index < items.length; index++) {
+    const key = read(present(items[index]));
+    if (work.exceeded) return "limit";
+
+    if (key) {
+      remaining.delete(key.text);
+      if (remaining.size === 0) return matched;
+    } else {
+      uncertain = true;
+    }
+  }
+
+  return uncertain ? "unknown" : "missing";
+}
+
+export function authoredMembership(list: List, needles: readonly ListNeedle[], spend: Spend): Membership {
+  const work = new KeyWork(spend, true);
+
+  return matchItems(list.prefix, needles, work, (item) => authoredItem(item, work, 0));
+}
+
+export function dataMembership(items: readonly unknown[], needles: readonly ListNeedle[], spend: Spend): Membership {
+  if (needles.some((needle) => !needle.concrete)) return "missing";
+
+  const work = new KeyWork(spend);
+
+  return matchItems(items, needles, work, (item) => {
+    const parts: string[] = [];
+
+    return dataKey(item, work, parts, 0)
+      ? { text: parts.join(""), stability: keyStability.fixedScalar, concrete: true }
+      : undefined;
+  });
+}
+
+export function needleIdentity(needle: ListNeedle): string {
+  if (needle.invalid) return "!invalid needle";
+
+  return needle.text ?? "!incomplete needle";
+}
+
+export function sameListNeedles(
+  a: readonly ListNeedle[] | undefined,
+  b: readonly ListNeedle[] | undefined,
+  spend: (units: number) => void,
+): boolean {
+  if (a === b) return true;
+
+  if (!a || !b || a.length !== b.length) return false;
+
+  const keys = new Set<string>();
+  for (const needle of a) {
+    spend(1 + Math.ceil((needle.text?.length ?? 0) / 32));
+    keys.add(needleIdentity(needle));
+  }
+
+  return b.every((needle) => {
+    spend(1 + Math.ceil((needle.text?.length ?? 0) / 32));
+    return keys.has(needleIdentity(needle));
+  });
 }

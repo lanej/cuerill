@@ -4,7 +4,7 @@ import { resolveDeferred } from "./deferred.js";
 import { sameListLength, violatesPresentListLength } from "./list-length.js";
 import { authoredStringOrder } from "./string-list-order.js";
 import { sameStringTests } from "./string-tests.js";
-import { authoredUniqueness } from "./unique-items.js";
+import { authoredMembership, authoredUniqueness, sameListNeedles } from "./list-equality.js";
 import { presentOperandBranches } from "./value.js";
 import type { Atom, Choice, Limit } from "./value.js";
 
@@ -197,6 +197,10 @@ class Exporter {
         sameListLength(left.lengthBounds, right.lengthBounds) &&
         left.uniqueItems === right.uniqueItems &&
         left.sortedStrings === right.sortedStrings &&
+        sameListNeedles(left.contains, right.contains, (units) => {
+          this.remaining -= units;
+          if (this.remaining < 0) throw issue("limit", "CUE export work limit exceeded", path, left.sources);
+        }) &&
         left.prefix.length === right.prefix.length &&
         left.prefix.every((item, index) => this.sameChoice(item, present(right.prefix[index]), [...path, index]))
       );
@@ -228,6 +232,25 @@ class Exporter {
 
         if (violatesPresentListLength(atom)) {
           throw issue("conflict", "List length does not satisfy its CUE bounds", path, atom.sources);
+        }
+
+        if (atom.contains !== undefined) {
+          const result = authoredMembership(atom, atom.contains, (units) => (this.remaining -= units) >= 0);
+          if (result === "missing") {
+            throw issue("conflict", "List does not contain every required value", path, atom.sources);
+          }
+
+          if (result === "incomplete") {
+            throw issue("incomplete", "List membership needs a concrete scalar argument", path, atom.sources);
+          }
+
+          if (result === "limit") {
+            throw issue("limit", "CUE membership work limit exceeded", path, atom.sources);
+          }
+
+          if (result === "unknown") {
+            throw issue("unsupported", "Cannot establish equality for one or more list items", path, atom.sources);
+          }
         }
 
         if (atom.sortedStrings === true) {
