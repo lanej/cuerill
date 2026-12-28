@@ -14388,3 +14388,76 @@ test('reducers of transformed lists preserve exact export and charge intermediat
   assert.equal(validator.check({...huge,out:3}), false);
   assert.equal(validator.validate({...huge,out:3}).error.code, 'limit');
 });
+
+test('language-version loading preserves v0.17 CUE reducer, division, and embedding behavior', () => {
+  const source = [
+    'import "list"',
+    '#Base:{enabled:bool}',
+    '#Rule:{sum:int & list.Sum([1.5,2.5]), feature:{#Base,enabled:true,label:"rollout"}}',
+    'ratio: float & (10/5)',
+    'x: #Rule & {}',
+  ].join('\n');
+  const result = reference(source, ['export', '-e', 'x', '-']);
+  assert.equal(result.status, 0, result.stderr);
+  const data = JSON.parse(result.stdout);
+  const ratio = reference(source, ['export', '-e', 'ratio', '-']);
+  assert.equal(ratio.status, 0, ratio.stderr);
+  const baseline = load(source);
+  for (const program of [
+    baseline,
+    load('@version(v0.17.0)\n' + source),
+    load(source, {languageVersion:'v0.17.0'}),
+    load(source, {moduleLanguageVersion:{version:'v0.17.0'}}),
+  ]) {
+    assert.equal(program.languageVersion, 'v0.17.0');
+    assert.deepEqual(JSON.parse(program.exportJson('x')), data);
+    assert.equal(JSON.parse(program.exportJson('ratio')), JSON.parse(ratio.stdout));
+    assert.deepEqual(JSON.parse(JSON.stringify(program.complete('#Rule', {}).value)), data);
+    assert.equal(program.compile('#Rule').check(data), true);
+    assert.deepEqual(program.types('#Rule'), baseline.types('#Rule'));
+    assert.deepEqual(program.jsonSchema('#Rule'), baseline.jsonSchema('#Rule'));
+  }
+});
+
+const versionOracle = process.env.CUE_VERSION_ORACLE;
+test('standalone version metadata selects older semantics in the official v0.18 loader', {skip: !versionOracle}, () => {
+  const directory = mkdtempSync(join(tmpdir(), 'cuerill-language-version-'));
+  const run = (source, args = [], file = '-') => {
+    const result = spawnSync(versionOracle, ['export', ...args, file], {
+      cwd: directory, input: source, encoding: 'utf8', timeout: 10000,
+    });
+    if (result.error) throw result.error;
+    return result;
+  };
+  const source = '#Base:{a:int}\nx:{#Base, a:1,b:2}';
+  try {
+    for (const declaration of [
+      '@version(v0.17.0)\n', '@version(\nv0.17.0\n), ', '@version("v0.17.0")\n',
+      "@version('v0.17.0')\n", '@version(#"v0.17.0"#)\n', String.raw`@version("\u00760.17.0")` + '\n',
+    ]) {
+      const official = run(declaration + source, ['--language-version=v0.18.0']);
+      assert.equal(official.status, 0, official.stderr);
+      assert.deepEqual(JSON.parse(load(declaration + source, {languageVersion:'v0.18.0'}).exportJson()), JSON.parse(official.stdout));
+    }
+    const changed = run('@version(v0.18.0)\n' + source);
+    assert.notEqual(changed.status, 0);
+    assert.match(changed.stderr, /field not allowed/);
+    assert.throws(() => load('@version(v0.18.0)\n' + source), err => err.diagnostic?.code === 'unsupported');
+
+    mkdirSync(join(directory, 'cue.mod'));
+    writeFileSync(join(directory, 'cue.mod/module.cue'), 'module: "example.test/app@v0"\nlanguage: version: "v0.17.0"');
+    writeFileSync(join(directory, 'app.cue'), source);
+    const officialModule = run('', ['--language-version=v0.18.0'], 'app.cue');
+    assert.equal(officialModule.status, 0, officialModule.stderr);
+    const opts = {languageVersion:'v0.18.0',moduleLanguageVersion:{version:'v0.17.0'}};
+    assert.deepEqual(JSON.parse(load(source, opts).exportJson()), JSON.parse(officialModule.stdout));
+
+    writeFileSync(join(directory, 'app.cue'), '@version(v0.17.0)\n' + source);
+    const conflicting = run('', [], 'app.cue');
+    assert.notEqual(conflicting.status, 0);
+    assert.match(conflicting.stderr, /@version.*module/);
+    assert.throws(() => load('@version(v0.17.0)\n' + source, opts), err => err.diagnostic?.code === 'conflict');
+  } finally {
+    rmSync(directory, {recursive:true,force:true});
+  }
+});

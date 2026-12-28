@@ -150,6 +150,7 @@ export interface ImportDeclaration extends Located {
 }
 
 export interface CueFile extends Located {
+  readonly languageVersion?: { readonly version: string; readonly span: Span };
   readonly packageName: string | undefined;
   readonly imports: readonly ImportDeclaration[];
   readonly declarations: readonly Declaration[];

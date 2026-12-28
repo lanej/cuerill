@@ -1819,3 +1819,80 @@ test('live list length validation shares the arithmetic work budget', () => {
     assert.ok(result.error.sources.some(source => source.file === 'list.cue'));
   }
 });
+
+test('language version selection preserves the existing fallback and tracks file source locations', () => {
+  const source = '// Configuration\r\n@version(\r\n  v0.17.0\r\n), package app\r\nx: 1';
+  const file = parse(source, 'app.cue');
+  assert.equal(file.packageName, 'app');
+  assert.equal(file.languageVersion.version, 'v0.17.0');
+  const { span } = file.languageVersion;
+  assert.equal(span.file, 'app.cue');
+  assert.equal(span.line, 2);
+  assert.equal(span.column, 1);
+  assert.equal(source.slice(span.start, span.end), '@version(\r\n  v0.17.0\r\n)');
+  const explicit = load([{file: 'app.cue',text: source}], {languageVersion:'v0.18.0'});
+  assert.equal(explicit.languageVersion, 'v0.17.0');
+  assert.deepEqual(explicit.evaluate('x'), {ok: true, value: 1});
+  assert.equal(load('x:1').languageVersion, 'v0.17.0');
+  assert.equal(parse('x:"@version(v0.18.0)"').languageVersion, undefined);
+
+  for (const malformed of [
+    '@version()\nx:1',
+    '@version (v0.17.0)\nx:1',
+    '@version(v0.17)\nx:1',
+    '@version(v0.17.0-alpha.01)\nx:1',
+    '@version(// comment\n v0.17.0)\nx:1',
+    '@version("v0.17.0" // comment\n)\nx:1',
+    '@version(v0.17.0) x:1',
+    '@version(v0.17.0)\n@version(v0.17.0)\nx:1',
+    'package p\n@version(v0.17.0)\nx:1',
+  ]) {
+    assert.throws(() => parse(malformed), error => error.diagnostic?.code === 'syntax', malformed);
+  }
+
+  assert.throws(() => load('@version(v0.17.0\u00a0)\nx:1'), error => error.diagnostic?.code === 'unsupported');
+  assert.throws(() => load('x:1', {languageVersion:'v0.18.0'}), error =>
+    error.diagnostic?.code === 'unsupported' && /v0\.18\.0/.test(error.diagnostic.message));
+  assert.throws(() => load([{file:'future.cue',text:'@version(v0.18.0)\nx:1'}]), error =>
+    error.diagnostic?.code === 'unsupported' && error.diagnostic.sources[0].file === 'future.cue');
+});
+
+test('module language version is authoritative for the root and each resolved import', () => {
+  const range = {file:'dep/cue.mod/module.cue',start:27,end:36,line:2,column:18};
+  const source = 'package app\nimport "example.test/dep"\nx:dep.value';
+  const sources = [{file:'dep/config.cue',text:'package dep\nvalue:3'}];
+  const moduleLanguageVersion = {version:'v0.17.0',span:range};
+  const loaded = load(source, {
+    languageVersion:'v0.18.0',
+    moduleLanguageVersion: {version:'v0.17.0'},
+    resolveImport: () => ({sources,moduleLanguageVersion}),
+  });
+  assert.equal(loaded.languageVersion, 'v0.17.0');
+  assert.deepEqual(loaded.evaluate('x'), {ok:true,value:3});
+  assert.deepEqual(load(source, {resolveImport: () => sources}).evaluate('x'), loaded.evaluate('x'));
+
+  const checkModuleError = error => {
+    assert.equal(error.diagnostic?.code, 'unsupported');
+    assert.deepEqual(error.diagnostic.sources, [range]);
+    return true;
+  };
+  assert.throws(() => load(source, {
+    resolveImport: () => ({sources,moduleLanguageVersion:{version:'v0.18.0',span:range}}),
+  }), checkModuleError);
+  assert.throws(() => load('x:1', {moduleLanguageVersion:{version:'v0.18.0',span:range}}), checkModuleError);
+
+  const marked = {file:'dep/config.cue',text:'@version(v0.17.0)\npackage dep\nvalue:3'};
+  for (const run of [
+    () => load([marked], {moduleLanguageVersion}),
+    () => load(source, {resolveImport: () => ({sources:[marked],moduleLanguageVersion})}),
+  ]) {
+    assert.throws(run, error =>
+      error.diagnostic?.code === 'conflict' && error.diagnostic.sources[0].file === marked.file);
+  }
+
+  assert.throws(() => load([
+    {file:'ready.cue',text:'@version(v0.17.0)\npackage app\nx:1'},
+    {file:'future.cue',text:'package app\ny:2'},
+  ], {languageVersion: 'v0.18.0'}), error =>
+    error.diagnostic?.code === 'unsupported' && error.diagnostic.sources[0].file === 'future.cue');
+});

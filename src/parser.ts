@@ -59,7 +59,7 @@ const definition = /^_?#[A-Za-z_][A-Za-z_0-9]*$/;
 const hiddenField = /^_[A-Za-z0-9][A-Za-z_0-9]*$/;
 
 const lexeme =
-  /[ \t\r\n]+|\/\/[^\r\n]*|_\|_|_?#[A-Za-z_][A-Za-z_0-9]*|[A-Za-z_][A-Za-z_0-9]*|(?:0(?:[xX][0-9a-fA-F_]*|[bo][\d_]*)|(?:\d[\d_]*(?:\.(?!\.)[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?[\d_]+|[KMGTP]i?)?)|\.\.\.|&&|\|\||==|=~|!~|!=|>=|<=|<-|[{}[\]():,!?&|<>=*+./-]/gy;
+  /[ \t\r\n]+|\/\/[^\r\n]*|@version\b|_\|_|_?#[A-Za-z_][A-Za-z_0-9]*|[A-Za-z_][A-Za-z_0-9]*|(?:0(?:[xX][0-9a-fA-F_]*|[bo][\d_]*)|(?:\d[\d_]*(?:\.(?!\.)[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?[\d_]+|[KMGTP]i?)?)|\.\.\.|&&|\|\||==|=~|!~|!=|>=|<=|<-|[{}[\]():,!?&|<>=*+./-]/gy;
 
 function isScopedMember(name: string): boolean {
   return definition.test(name) || hiddenField.test(name);
@@ -231,8 +231,58 @@ class Parser {
     return token.value ?? fail("syntax", "Expected a quoted string", token.span);
   }
 
-  file(): CueFile {
+  private fileLanguageVersion(source: string): CueFile["languageVersion"] {
+    const token = this.peek();
+    if (token.text !== "@version") return undefined;
+
+    this.take();
+    const opening = this.expect("(");
+    if (opening.span.start !== token.span.end) {
+      fail("syntax", "Expected '(' immediately after CUE @version", opening.span);
+    }
+
+    const argument = this.take();
+    let end = argument.span.end;
+    let version = argument.value ?? argument.bytes?.data;
+    if (version === undefined) {
+      const parts = [argument.text];
+      while (this.peek().text !== ")") {
+        const part = this.take();
+        if (part.span.start !== end) fail("syntax", "Whitespace inside a CUE language version", part.span);
+
+        parts.push(part.text);
+        end = part.span.end;
+      }
+
+      version = parts.join("");
+    }
+
+    const closing = this.expect(")");
+    const span = this.span(token.span);
+    const whitespace = /^[ \t\r\n]*$/;
+    if (
+      !whitespace.test(source.slice(opening.span.end, argument.span.start)) ||
+      !whitespace.test(source.slice(end, closing.span.start))
+    ) {
+      fail("syntax", "Only whitespace may surround the CUE @version argument", span);
+    }
+
+    const canonical =
+      /^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/.exec(
+        version,
+      );
+    if (canonical === null || canonical[1]?.split(".").some((part) => /^0[0-9]+$/.test(part)) === true) {
+      fail("syntax", "Expected a CUE language version in @version(vMAJOR.MINOR.PATCH)", span);
+    }
+
+    this.separator("");
+
+    return { version, span };
+  }
+
+  file(source: string): CueFile {
     const start = this.peek().span;
+    const languageVersion = this.fileLanguageVersion(source);
     let packageName: string | undefined;
     if (this.accept("package")) {
       const name = this.take();
@@ -267,6 +317,7 @@ class Parser {
     return {
       span: this.span(start),
       packageName,
+      ...(languageVersion === undefined ? {} : { languageVersion }),
       imports,
       declarations,
       ...(this.hasLetDeclarations ? { hasLetDeclarations: true } : {}),
@@ -693,6 +744,8 @@ class Parser {
   private operand(): Expr {
     const token = this.take();
     const { text, span } = token;
+    if (text.startsWith("@version")) fail("syntax", "CUE @version must appear once, at the start of the file", span);
+
     switch (text) {
       case "{": {
         const declarations = this.declarations("}");
@@ -1044,5 +1097,5 @@ class Parser {
 
 /** Parse source text with source coordinates. This stage performs no evaluation. */
 export function parse(source: string, file = "<input>"): CueFile {
-  return new Parser(tokenize(source, file)).file();
+  return new Parser(tokenize(source, file)).file(source);
 }
