@@ -2965,15 +2965,41 @@ test('list folds project the same reusable runtime and TypeScript contracts', ()
   assert.equal(program.jsonSchema('#Switch').properties.count.maximum, 3);
 });
 
-test('nested live builtin calls requiring reevaluation fail explicitly', () => {
-  for (const source of [
-    'x: {s: [1,...int], count: len(s)+1} & {s:[1,2]}',
-    'x: {s: [int], answer: or(s)} & {s:[2]}',
-  ]) {
-    const official = reference(source, ['export', '-e', 'x', '-']);
-    assert.equal(official.status, 0, source + '\n' + official.stderr);
-    assert.throws(() => load(source), (error) => error.diagnostic.code === 'unsupported', source);
-  }
+test('fixed length operands stay available to other expressions during analysis', () => {
+  const source = '#D: {a: [1], payload: {text: "é"}, n: len(a)+1, ready: len(payload.text)>0, '
+    + 'message: "\\(n) \\(ready)", bottom: len(a)==_|_}\nout: #D';
+  const official = reference(source, ['export', '-e', 'out', '-']);
+  assert.equal(official.status, 0, official.stderr);
+  const program = load(source);
+  const result = program.evaluate('out');
+  assert.equal(result.ok, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.value)), JSON.parse(official.stdout));
+  assert.equal(program.compile('#D').check(result.value), true);
+  assert.equal(program.jsonSchema('#D').properties.n.const, 2);
+
+  const text = 'a'.repeat(130_000);
+  const long = 'x: {text: ' + JSON.stringify(text) + ', count: len(text) + 1}';
+  const longOfficial = reference(long, ['export', '-e', 'x', '-']);
+  assert.equal(longOfficial.status, 0, longOfficial.stderr);
+  const longResult = load(long).evaluate('x');
+  assert.equal(longResult.ok, true);
+  assert.equal(longResult.value.count, JSON.parse(longOfficial.stdout).count);
+
+  const fields = Array.from({length: 1500}, (_, index) => 'k' + index + ':0').join(',');
+  const projections = Array.from({length: 55}, (_, index) => 'n' + index + ':len(a)+1').join(',');
+  const largeStruct = 'x:{a:close({' + fields + '}),' + projections + '}';
+  const structOfficial = reference(largeStruct, ['export', '-e', 'x', '-']);
+  assert.equal(structOfficial.status, 0, structOfficial.stderr);
+  const structResult = load(largeStruct).evaluate('x');
+  assert.equal(structResult.ok, true);
+  assert.equal(structResult.value.n54, JSON.parse(structOfficial.stdout).n54);
+});
+
+test('live list folds requiring reevaluation fail explicitly', () => {
+  const source = 'x: {s: [int], answer: or(s)} & {s:[2]}';
+  const official = reference(source, ['export', '-e', 'x', '-']);
+  assert.equal(official.status, 0, source + '\n' + official.stderr);
+  assert.throws(() => load(source), (error) => error.diagnostic.code === 'unsupported', source);
 });
 
 test('qualified live length sources remain outside direct sibling completion', () => {
@@ -5530,8 +5556,37 @@ test('an optional alias of an impossible selector can remain absent', () => {
   }
 });
 
-test('live length checks match CUE on lexical paths and field presence', () => {
+test('direct and composed live length checks match CUE on lexical paths and field presence', () => {
   const cases = [
+    ['{items!: [1,...int], base!: int, total: base + len(items), present: len(items) > 1}', [
+      {items:[1], base:1}, {items:[1,2], base:1, total:3, present:true},
+      {items:[1,2], base:1, total:2, present:true}, {items:[1,2], base:1, total:3, present:false},
+    ]],
+    ['{name!: string, peer!: string, same: len(name) == len(peer), extra: -len(name) + 1}', [
+      {name:'🙂', peer:'éé'}, {name:'🙂', peer:'éé', same:true, extra:-3},
+      {name:'🙂', peer:'é', same:true, extra:-3}, {name:'é', peer:'ab', same:true, extra:-1},
+    ]],
+    ['{groups!: [...[...int]], count?: len(groups[1]) * 2}', [
+      {groups:[[1]]}, {groups:[[1]], count:0}, {groups:[[1],[3,4]], count:4},
+    ]],
+    ['{options!: {[string]: string}, ready?: true || (len(options.name) > 0)}', [
+      {options:{}}, {options:{}, ready:true}, {options:{name:''}, ready:true}, {options:{name:'é'}, ready:false},
+    ]],
+    ['{items?: [1], present?: len(items) == 1}', [
+      {}, {present:true}, {items:[1]}, {items:[1], present:true}, {items:[1], present:false},
+    ]],
+    ['{base!: int, data!: [...{text!: string, score: base + len(text)}]}', [
+      {base:3, data:[{text:'é'}]}, {base:3, data:[{text:'é', score:5}, {text:'', score:3}]},
+      {base:3, data:[{text:'é', score:4}]},
+    ]],
+    ['{v!: [...int] | string | int, count?: len(v) + 1, ok?: true || len(v) > 0}', [
+      {v:3}, {v:3, count:1}, {v:3, ok:true}, {v:[1,2], count:3, ok:true}, {v:'é', count:3, ok:true},
+    ]],
+    ['{v!: 1, ok?: true || len(v) > 0}', [{v:1}, {v:1, ok:true}]],
+    ['{data: *{kind!: "one", x: 1} | {kind!: "two", x!: int, y!: int}, count: len(data) + 1}', [
+      {data:{kind:'one', x:1}, count:3}, {data:{kind:'two', x:1, y:2}, count:4},
+      {data:{kind:'two', x:1, y:2}, count:3},
+    ]],
     ['{policy!: {items!: [...int]}, count: len(policy.items)}', [
       {policy: {items: []}}, {policy: {items: [1,2]}, count: 2}, {policy: {items: [1,2]}, count: 1},
     ]],
@@ -5615,6 +5670,15 @@ test('live lengths reject unresolved struct source alternatives and accept tagge
   const input = {data:{}, count:0};
   for (const type of ['*{x:1} | {[string]:int}', '{x:1} | {}', '*{x:1} | _', '*{x!:1} | {}']) {
     const source = '#D: {data: ' + type + ', count: len(data)}';
+    const oracle = reference(source + '\nout: #D & ' + JSON.stringify(input), ['export','-e','out','-']);
+    assert.notEqual(oracle.status, 0, source);
+    assert.throws(() => load(source).compile('#D'), error =>
+      error.diagnostic?.code === 'unsupported' && /unambiguous struct source/.test(error.message), source);
+  }
+
+  for (const expression of ['len(data) + 1', 'len(data) == 0']) {
+    const source = '#D: {data: *{x:1} | {}, count: ' + expression + '}';
+    const input = {data:{}, count:expression.endsWith('1') ? 1 : true};
     const oracle = reference(source + '\nout: #D & ' + JSON.stringify(input), ['export','-e','out','-']);
     assert.notEqual(oracle.status, 0, source);
     assert.throws(() => load(source).compile('#D'), error =>

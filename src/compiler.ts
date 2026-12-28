@@ -34,6 +34,7 @@ import type {
   Choice,
   Constraint,
   LengthReference,
+  OperandReference,
   PathReference,
   Struct,
 } from "./value.js";
@@ -343,12 +344,21 @@ function checkFieldComputation(
     if (fuel.remaining < 0) fail("limit", limit, reference.span);
   });
   try {
-    const read = (source: PathReference): Scalar => {
+    const read = (source: OperandReference): Scalar => {
       const value = readFieldSource(input, source, fuel, level + 1);
       if (value === fieldWorkLimit) fail("limit", limit, source.span);
 
       if (value === missingFieldSource) {
         fail("required", `Missing source field for CUE ${operation}`, source.span);
+      }
+
+      if (source.operation === "length") {
+        const size = fieldLength(value, fuel, level + 1);
+        if (size === fieldWorkLimit) fail("limit", limit, source.span);
+
+        if (size === undefined) fail("type", "A CUE length source must be a string, list, or struct", source.span);
+
+        return size;
       }
 
       if (value === null || typeof value === "boolean" || isNumber(value)) return value;

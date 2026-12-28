@@ -2,7 +2,7 @@ import { present } from "./ast.js";
 import type { Scalar, Span } from "./ast.js";
 import { runComparison, scalarSource } from "./comparison.js";
 import type { ComparisonOperand, ComparisonPlan, ComparisonTermPlan } from "./comparison.js";
-import type { Budget, PathReference } from "./value.js";
+import type { Budget, OperandReference } from "./value.js";
 
 export type LogicalOperator = "logicalAnd" | "logicalOr";
 export type PredicatePlan =
@@ -25,7 +25,7 @@ export function combineLogical(op: LogicalOperator, left: boolean | undefined, r
 
 export function runPredicate(
   plan: PredicatePlan,
-  read: (reference: PathReference) => Scalar | undefined,
+  read: (reference: OperandReference) => Scalar | undefined,
   budget: Budget,
 ): boolean | undefined {
   function evaluate(node: PredicatePlan): Scalar | undefined {

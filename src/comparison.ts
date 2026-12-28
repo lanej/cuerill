@@ -4,7 +4,7 @@ import type { Concrete } from "./concrete.js";
 import { compileRegex, regexWork } from "./regex.js";
 import type { RegexExpression } from "./regex.js";
 import { satisfiesOrder, stringOrder, stringOrderWork } from "./ordering.js";
-import type { Budget, PathReference } from "./value.js";
+import type { Budget, OperandReference } from "./value.js";
 
 export function equal(left: Concrete, right: Concrete, budget: Budget, span: Span, strictKind = false): boolean {
   budget.consume(span);
@@ -39,7 +39,7 @@ export function equal(left: Concrete, right: Concrete, budget: Budget, span: Spa
 type RegexOperator = "=~" | "!~";
 type ScalarOperator = Exclude<ComparisonOperator, RegexOperator>;
 
-export type ComparisonOperand = Scalar | PathReference | undefined;
+export type ComparisonOperand = Scalar | OperandReference | undefined;
 export type ComparisonTermPlan =
   | { readonly op: ScalarOperator; readonly right: ComparisonOperand; readonly span: Span }
   | {
@@ -54,7 +54,7 @@ export interface ComparisonPlan {
   readonly terms: readonly ComparisonTermPlan[];
 }
 
-export function scalarSource(value: ComparisonOperand): value is PathReference {
+export function scalarSource(value: ComparisonOperand): value is OperandReference {
   return typeof value === "object" && value !== null;
 }
 
@@ -99,7 +99,7 @@ function compareScalar(op: ScalarOperator, a: Scalar, b: Scalar, budget: Budget,
 
 export function runComparison(
   plan: ComparisonPlan,
-  read: (reference: PathReference) => Scalar | undefined,
+  read: (reference: OperandReference) => Scalar | undefined,
   budget: Budget,
 ): boolean | undefined {
   const resolve = (operand: ComparisonOperand): Scalar | undefined => (scalarSource(operand) ? read(operand) : operand);

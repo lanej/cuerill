@@ -2,7 +2,7 @@ import { checkLabelBinding } from "./label-binding.js";
 import { negate } from "./arithmetic.js";
 import { applyArithmetic, arithmeticOperand, arithmeticResult, runArithmetic } from "./arithmetic-plan.js";
 import type { ArithmeticStep, ArithmeticValue } from "./arithmetic-plan.js";
-import { fail, limits, present } from "./ast.js";
+import { CueError, fail, limits, present } from "./ast.js";
 import type {
   Comprehension,
   ComprehensionClause,
@@ -65,7 +65,8 @@ import type {
   NestedDefinitions,
   AliasReference,
   FieldReference,
-  PathReference,
+  LengthReference,
+  OperandReference,
   Struct,
 } from "./value.js";
 
@@ -242,6 +243,7 @@ export class AnalysisContext {
 class Analyzer {
   private readonly budget: Budget;
   private readonly viability = new WeakMap<Choice, boolean>();
+  private staticLengthArguments: Map<BuiltinCall, { readonly scope: Scope; readonly value: Choice }> | undefined;
   private readonly pendingProjections = new Map<Binding, ProjectionCheck>();
   private readonly active = new Set<Binding | Expr | ComprehensionClause>();
   private readonly referencedScopes = new Set<symbol>();
@@ -778,31 +780,37 @@ class Analyzer {
   }
 
   private fieldConstraint(declaration: FieldDecl, scope: Scope, owner: Binding, references: FieldReference[]): Choice {
-    const expr = declaration.value;
-    if (scope.parent !== undefined && (expr.kind === "and" || expr.kind === "bound")) {
-      const operand = (value: Expr) =>
-        this.fieldBound(value, scope, references) ??
-        this.fieldArithmetic(value, scope, references) ??
-        this.fieldPredicate(value, scope, references) ??
-        this.fieldLength(value, scope, references) ??
-        this.fieldAlias(value, scope, references) ??
-        this.expr(value, scope.closed, scope, owner);
-      if (expr.kind === "bound") return operand(expr);
+    const previous = this.staticLengthArguments;
+    this.staticLengthArguments = undefined;
+    try {
+      const expr = declaration.value;
+      if (scope.parent !== undefined && (expr.kind === "and" || expr.kind === "bound")) {
+        const operand = (value: Expr) =>
+          this.fieldBound(value, scope, references) ??
+          this.fieldArithmetic(value, scope, references) ??
+          this.fieldPredicate(value, scope, references) ??
+          this.fieldLength(value, scope, references) ??
+          this.fieldAlias(value, scope, references) ??
+          this.expr(value, scope.closed, scope, owner);
+        if (expr.kind === "bound") return operand(expr);
 
-      this.budget.consume(expr.span);
-      return this.conjunction(expr.values, operand);
+        this.budget.consume(expr.span);
+        return this.conjunction(expr.values, operand);
+      }
+
+      return (
+        this.fieldArithmetic(expr, scope, references) ??
+        this.fieldPredicate(expr, scope, references) ??
+        this.fieldLength(expr, scope, references) ??
+        this.fieldAlias(expr, scope, references, declaration.presence === "regular") ??
+        this.expr(expr, scope.closed, scope, owner)
+      );
+    } finally {
+      this.staticLengthArguments = previous;
     }
-
-    return (
-      this.fieldArithmetic(expr, scope, references) ??
-      this.fieldPredicate(expr, scope, references) ??
-      this.fieldLength(expr, scope, references) ??
-      this.fieldAlias(expr, scope, references, declaration.presence === "regular") ??
-      this.expr(expr, scope.closed, scope, owner)
-    );
   }
 
-  private fieldLength(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
+  private lengthSource(expr: Expr, scope: Scope): LengthReference | undefined {
     if (
       expr.kind !== "builtin" ||
       expr.name !== "len" ||
@@ -818,10 +826,16 @@ class Analyzer {
 
     const sibling = operand.selectors === undefined ? this.sibling(operand, scope) : undefined;
     const source = sibling ?? this.scopedReference(operand, scope, false);
-    if (source === undefined) return undefined;
 
-    if (sibling) {
-      const known = this.field(scope, sibling.name, sibling.span);
+    return source && { ...source, operation: "length", span: expr.span };
+  }
+
+  private fieldLength(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
+    const source = this.lengthSource(expr, scope);
+    if (!source) return undefined;
+
+    if (source.scope === undefined) {
+      const known = this.field(scope, source.name, source.span);
       if (known.presence === "regular" && known.references === undefined) {
         const binding = builtinOperand(known.value, this.budget, expr.span);
         if (
@@ -836,7 +850,7 @@ class Analyzer {
     if (source.scope !== undefined) this.referencedScopes.add(source.scope);
 
     this.deferred = true;
-    references.push({ ...source, operation: "length", span: expr.span });
+    references.push(source);
     return choice({ kind: "scalar", type: "int", sources: [expr.span] });
   }
 
@@ -888,7 +902,34 @@ class Analyzer {
     return value;
   }
 
-  private deferredOperand(expr: Expr, scope: Scope): PathReference | undefined {
+  private deferredOperand(expr: Expr, scope: Scope): OperandReference | undefined {
+    if (expr.kind === "builtin") {
+      const source = this.lengthSource(expr, scope);
+      const argument = expr.arguments[0];
+      if (!source || argument?.kind !== "reference") return undefined;
+
+      // Check whether the source resolves without measuring its length twice.
+      try {
+        const value = this.builtinArgument("len", argument, scope, expr.span);
+        this.staticLengthArguments ??= new Map();
+        this.staticLengthArguments.set(expr, { scope, value });
+        return undefined;
+      } catch (error) {
+        if (!(error instanceof CueError)) throw error;
+
+        const { code, sources } = error.diagnostic;
+        const at = sources[0];
+        if (
+          (code !== "unsupported" && code !== "reference") ||
+          (at !== expr.span && at !== argument.span && argument.selectors?.some(({ span }) => span === at) !== true)
+        ) {
+          throw error;
+        }
+
+        return source;
+      }
+    }
+
     if (expr.kind !== "reference") return undefined;
 
     const direct = expr.selectors === undefined && scope.names.has(expr.name);
@@ -909,7 +950,7 @@ class Analyzer {
       return undefined;
     }
 
-    const sources = new Map<Expr, PathReference>();
+    const sources = new Map<Expr, OperandReference>();
     const liveNodes = new Set<Expr>();
     const detect = (node: Expr, depth: number, comparisonOperand = false): boolean => {
       this.budget.consume(node.span);
@@ -923,7 +964,7 @@ class Analyzer {
         live = detect(node.value, depth + 1);
       } else if (!comparisonOperand && (node.kind === "logicalAnd" || node.kind === "logicalOr")) {
         for (const value of node.values) live = detect(value, depth + 1) || live;
-      } else if (node.kind === "reference") {
+      } else {
         const source = this.deferredOperand(node, scope);
         if (source !== undefined) {
           sources.set(node, source);
@@ -1000,7 +1041,7 @@ class Analyzer {
     }
 
     const plan: ArithmeticStep[] = [];
-    const reads: PathReference[] = [];
+    const reads: OperandReference[] = [];
     const append = (node: Expr, depth: number): boolean => {
       this.budget.consume(node.span);
       if (depth > limits.depth) fail("limit", "CUE arithmetic nesting limit exceeded", node.span);
@@ -3162,7 +3203,8 @@ class Analyzer {
       return bottom;
     }
 
-    const binding = this.builtinArgument(name, argument, scope, span);
+    const probed = this.staticLengthArguments?.get(expr);
+    const binding = probed?.scope === scope ? probed.value : this.builtinArgument(name, argument, scope, span);
     const source = builtinOperand(binding, this.budget, span);
     if (name === "len") {
       return builtinLength(source, span, this.budget);

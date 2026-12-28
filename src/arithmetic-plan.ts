@@ -10,14 +10,14 @@ import {
 import type { ExactNumber } from "./arithmetic.js";
 import { fail, limits } from "./ast.js";
 import type { ArithmeticOperator, IntegerOperator, Span } from "./ast.js";
-import type { Atom, Budget, Constraint, PathReference } from "./value.js";
+import type { Atom, Budget, Constraint, OperandReference } from "./value.js";
 
 export type ArithmeticValue = ExactNumber | string;
 export type ArithmeticInput = ArithmeticValue | { readonly input: "number" | "string" };
 
 export type ArithmeticStep =
   | { readonly kind: "literal"; readonly value: ArithmeticValue; readonly span: Span }
-  | { readonly kind: "read"; readonly reference: PathReference; readonly span: Span }
+  | { readonly kind: "read"; readonly reference: OperandReference; readonly span: Span }
   | { readonly kind: "sign"; readonly op: "+" | "-"; readonly span: Span }
   | { readonly kind: "binary"; readonly op: ArithmeticOperator | IntegerOperator; readonly span: Span };
 
@@ -111,7 +111,7 @@ function inputType(input: ArithmeticInput): "number" | "string" {
 
 export function runArithmetic(
   plan: readonly ArithmeticStep[],
-  read: (reference: PathReference) => ArithmeticInput | undefined,
+  read: (reference: OperandReference) => ArithmeticInput | undefined,
   budget: Budget,
 ): ArithmeticInput | undefined {
   const stack: (ArithmeticInput | undefined)[] = [];

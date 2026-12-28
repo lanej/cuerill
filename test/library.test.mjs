@@ -1316,11 +1316,19 @@ test('compiled live length checks expose destination diagnostics and projection 
 });
 
 test('compiled UTF-8 length work is bounded by the shared validation budget', () => {
-  const validator = load('#D: {text!: string, bytes!: len(text)}').compile('#D');
-  assert.equal(validator.check({text: 'é'.repeat(100), bytes: 200}), true);
-  const data = {text: 'é'.repeat(300_000), bytes: 600_000};
-  assert.equal(validator.check(data), false);
-  assert.equal(validator.validate(data).error.code, 'limit');
+  for (const [expression, small, large] of [
+    ['len(text)', 200, 600_000],
+    ['len(text) + 1', 201, 600_001],
+    ['len(text) > 0', true, true],
+  ]) {
+    const validator = load(`#D: {text!: string, size!: ${expression}}`).compile('#D');
+    assert.equal(validator.check({text: 'é'.repeat(100), size: small}), true, expression);
+    const data = {text: 'é'.repeat(300_000), size: large};
+    assert.equal(validator.check(data), false, expression);
+    const diagnosed = validator.validate(data);
+    assert.equal(diagnosed.error.code, 'limit', expression);
+    assert.deepEqual(diagnosed.error.path, ['size']);
+  }
 });
 
 test('deferred comparison diagnostics and projections describe runtime equality', () => {
