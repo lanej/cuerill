@@ -4,6 +4,19 @@ import fc from 'fast-check';
 import ts from 'typescript';
 import { compileCueValidator, CueError, load, parse } from 'cuerill';
 
+test('struct ellipses retain source spans and remain distinct from quoted labels and list tails', () => {
+  const source = 'options: {..., "...": 1, values: [...int]}';
+  const [declaration] = parse(source, 'config.cue').declarations;
+  const [ellipsis, quoted, values] = declaration.value.declarations;
+  assert.equal(ellipsis.kind, 'ellipsis');
+  assert.equal(ellipsis.span.file, 'config.cue');
+  assert.equal(source.slice(ellipsis.span.start, ellipsis.span.end), '...');
+  assert.equal(quoted.kind, 'field');
+  assert.equal(quoted.name, '...');
+  assert.equal(values.value.rest.type, 'int');
+  assert.throws(() => parse('options: {...int}'), (error) => error instanceof CueError && error.diagnostic.code === 'syntax');
+});
+
 const registry = String.raw`
 #ID: string & =~"^[a-z][a-z0-9-]*(\\.[a-z0-9][a-z0-9-]*)*$"
 #Base: {id!: #ID}

@@ -2596,6 +2596,129 @@ test('repeated generated defaults cannot replace an eliminated field default amb
   assert.deepEqual(JSON.parse(load(single).exportJson()), JSON.parse(official.stdout));
 });
 
+test('struct ellipses admit additional keys only at the marked receiver', async () => {
+  const schema = String.raw`
+#Config: {
+  port!: int
+  mode: *"local" | string
+  closed!: {count!: int}
+  open!: {count!: int, ...}
+  entries!: [...{count!: int, ...}]
+  [=~"^metric"]: int
+  ...
+}
+`;
+  const program = load(schema);
+  const { check } = program.compile('#Config');
+  const projected = program.jsonSchema('#Config');
+  const { default: Ajv2020 } = await import('ajv/dist/2020.js');
+  const checkJson = new Ajv2020({ strict: false, ownProperties: true }).compile(projected);
+  const base = { port: 80, closed: {count: 1}, open: {count: 2}, entries: [] };
+  for (const input of [
+    base,
+    { ...base, extra: { nested: [true, null] }, metric1: 3 },
+    { ...base, open: { count: 2, extra: 'ok' }, entries: [{ count: 3, extra: true }] },
+    { ...base, closed: { count: 1, stray: true } },
+    { ...base, metric1: 'invalid' },
+    { ...base, open: { stray: true } },
+    { ...base, entries: [{ count: 'invalid' }] },
+    { ...base, port: 'invalid' },
+  ]) {
+    const data = JSON.stringify(input);
+    const official = reference(schema + '\nx: #Config & ' + data, ['export', '-e', 'x', '-']);
+    const actual = program.complete('#Config', input);
+    assert.equal(actual.ok, official.status === 0, data + '\n' + official.stderr);
+    assert.equal(check({ mode: 'local', ...input }), actual.ok, data);
+    assert.equal(checkJson({ mode: 'local', ...input }), actual.ok, data);
+    if (actual.ok) assert.deepEqual(JSON.parse(JSON.stringify(actual.value)), JSON.parse(official.stdout), data);
+  }
+
+  assert.notEqual(projected.additionalProperties, false);
+  assert.equal(projected.properties.closed.additionalProperties, false);
+  assert.notEqual(projected.properties.open.additionalProperties, false);
+  assert.match(program.types('#Config').declaration, /"open": \{ "count": number; \[key: string\]: unknown \}/);
+});
+
+test('struct ellipses preserve separate closure and travel through embeddings', () => {
+  for (const source of [
+    '#D:{...}\n#D:{port!:int}\nx:#D & {port:80,extra:true}',
+    '#D:{port!:int,...} & {name!:string}\nx:#D & {port:80,name:"a",extra:true}',
+    '#A:{port!:int,...}\n#B:{port!:int}\nx:#A & #B & {port:80,extra:true}',
+    '#A:{port!:int,...}\n#B:{port!:int}\n#D:#A & #B\n#E:{#D}\nx:#E & {port:80,extra:true}',
+    '#A:{port!:int,...}\n#B:{port!:int}\n#D:{#A,#B}\nx:#D & {port:80,extra:true}',
+    '#A:{port!:int}\nx:{#A,port:80,...} & {extra:true}',
+    '#A:{p:{a:1,...}}\n#B:{p:{b:2}}\n#D:{#A,#B}\nx:#D & {p:{extra:3}}',
+    '#A:close({p:{a:1},...})\nx:#A & {p:{extra:2},extra:3}',
+    '#A:close({p:{a:1},...})\nx:{#A} & {p:{extra:2},extra:3}',
+    '#D:{...} & close({a:1})\nx:#D & {b:2}',
+    '#D:{items:[...{port!:int}],...}\nx:#D & {items:[{port:80,extra:true}]}',
+    '#D:*{n:1}|{n:1,...}\nx:#D & {extra:2}',
+  ]) {
+    const official = reference(source, ['export', '-e', 'x', '-']);
+    const program = load(source);
+    assert.equal(program.evaluate('x').ok, official.status === 0, source + '\n' + official.stderr);
+    if (official.status === 0) assert.deepEqual(JSON.parse(program.exportJson('x')), JSON.parse(official.stdout), source);
+  }
+});
+
+test('struct comprehensions contribute ellipses only when their guards are selected', () => {
+  for (const source of [
+    '#D:{if true {..., x:1}}\nx:#D & {extra:true}',
+    '#D:{if false {...}}\nx:#D & {extra:true}',
+    '#D:{for n in [1,2] {if n==2 {...}}}\nx:#D & {extra:true}',
+    '#D:{for n in [1,2] {if n==3 {...}}}\nx:#D & {extra:true}',
+    '#A:{...}\nx:{if true {#A}} & {extra:true}',
+    '#D:{enabled!:bool, if enabled {...}}\nx:#D & {enabled:true,extra:true}',
+    '#D:{enabled!:bool, if enabled {...}}\nx:#D & {enabled:false,extra:true}',
+  ]) {
+    const official = reference(source, ['export', '-e', 'x', '-']);
+    const program = load(source);
+    assert.equal(program.evaluate('x').ok, official.status === 0, source + '\n' + official.stderr);
+    if (official.status === 0) assert.deepEqual(JSON.parse(program.exportJson('x')), JSON.parse(official.stdout), source);
+  }
+
+  const program = load('#D:{enabled!:bool, if !enabled {...}}');
+  const { check } = program.compile('#D');
+  for (const input of [{enabled:true}, {enabled:true,extra:true}, {enabled:false,extra:true}, {extra:true}]) {
+    const data = JSON.stringify(input);
+    const official = reference('#D:{enabled!:bool, if !enabled {...}}\nx:#D & '+data, ['export', '-e', 'x', '-']);
+    assert.equal(program.complete('#D', input).ok, official.status === 0, data + '\n' + official.stderr);
+    assert.equal(check(input), official.status === 0, data);
+  }
+});
+
+test('ellipsis embeddings reject closure interactions they cannot preserve', () => {
+  const composed = '#Closed:{a:1}\n#Integers:{[string]:int,...}\n#Both:#Closed & #Integers\n';
+  const referenceShape = reference(composed + 'x: #Both & {a:1}', ['export', '-e', 'x', '-']);
+  assert.equal(referenceShape.status, 0, referenceShape.stderr);
+  const plain = load(composed);
+  assert.equal(plain.compile('#Both').check({a: 1}), true);
+  assert.equal(plain.compile('#Both').check({a: 1, extra: 2}), false);
+  assert.equal(plain.complete('#Both', {a: 1, extra: 'bad'}).ok, false);
+
+  const embedded = composed + '#D:{#Both}\nx:#D & {extra:"bad"}';
+  const invalid = reference(embedded, ['export', '-e', 'x', '-']);
+  assert.match(invalid.stderr, /mismatched types string and int/);
+  assert.throws(() => load(embedded), (error) => error instanceof CueError && error.diagnostic.code === 'unsupported');
+  const locallyOpen = '#Closed:{a:1}\n#Integers:{[string]:int}\n#Both:#Closed & #Integers\n#D:{#Both,...}\nx:#D & {extra:"bad"}';
+  assert.match(reference(locallyOpen, ['export', '-e', 'x', '-']).stderr, /mismatched types string and int/);
+  assert.throws(() => load(locallyOpen), (error) => error instanceof CueError && error.diagnostic.code === 'unsupported');
+
+  for (const source of [
+    '#A:close({a:1,...})\n#D:{#A,p:{a:1}}\nx:#D & {p:{extra:3}}',
+    '#A:{...}\n#B:close({p:{a:1}})\n#D:{#A,#B}\nx:#D & {p:{extra:3}}',
+    '#A:close({a:1})\n#D:{#A,...} & {p:{a:1}}\nx:#D & {p:{extra:3}}',
+    '#D:{if true {close({a:1,...})},p:{a:1}}\nx:#D & {p:{extra:3}}',
+    '#D:{if true {close({a:1})},if true {...},p:{a:1}}\nx:#D & {p:{extra:3}}',
+    '#A:{p:{a:1,...}}\n#B:{p:{a:1}}\n#C:#A & #B\n#D:{#C}\nx:#D & {p:{extra:3}}',
+    '#A:{p:[{a:1,...}],...}\n#B:{p:[{b:2}],...}\n#D:{if true {#A},if true {#B}}\nx:#D',
+  ]) {
+    const official = reference(source, ['export', '-e', 'x', '-']);
+    assert.equal(official.status, 0, source + '\n' + official.stderr);
+    assert.throws(() => load(source), (error) => error instanceof CueError && error.diagnostic.code === 'unsupported', source);
+  }
+});
+
 test('overlapping named embeddings share closure inside one receiver', () => {
   const schema = `
 #Base: {
@@ -4724,6 +4847,41 @@ test('inconsistent nested definitions reject invisible configurations in all pro
   assert.match(program.types('#Bad').declaration, /"inner": never/);
   const {default: Ajv2020} = await import('ajv/dist/2020.js');
   assert.equal(new Ajv2020({strict: true}).compile(program.jsonSchema('#Bad'))(data), false);
+});
+
+test('imported definitions retain an ellipsis through completion and projection', () => {
+  const fixture = importFixture();
+  const library = {
+    file: 'profile/open.cue',
+    text: 'package service\n#Open: {meta!: {name!: string}, ...}',
+  };
+  const files = [{
+    file: 'main.cue',
+    text: 'package root\nimport defs "example.test/app/profile:service"\n#App: defs.#Open',
+  }];
+  writeFileSync(join(fixture.directory, library.file), library.text);
+  try {
+    const program = load(files, {
+      resolveImport(request) {
+        const loaded = fixture.resolveImport(request);
+        return request.packageName === 'service' && loaded ? [...loaded, library] : loaded;
+      },
+    });
+    const { check } = program.compile('#App');
+    for (const input of [
+      {meta: {name: 'app'}, extra: true},
+      {meta: {name: 'app', extra: true}},
+    ]) {
+      const official = fixture.exportRoot(files, '#App', input);
+      const result = program.complete('#App', input);
+      assert.equal(result.ok, official.status === 0, JSON.stringify(input) + '\n' + official.stderr);
+      assert.equal(check(input), result.ok, JSON.stringify(input));
+      if (result.ok) assert.deepEqual(JSON.parse(JSON.stringify(result.value)), JSON.parse(official.stdout));
+    }
+    assert.notEqual(program.jsonSchema('#App').additionalProperties, false);
+  } finally {
+    rmSync(fixture.directory, { recursive: true, force: true });
+  }
 });
 
 test('imported package namespaces retain reusable nested definitions', () => {

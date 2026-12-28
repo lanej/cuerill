@@ -309,6 +309,8 @@ class Parser {
 
     const token = this.take();
     const { text, span } = token;
+    if (text === "...") return { kind: "ellipsis", span };
+
     if (text === "let" && token.value === undefined) {
       this.sameLine("let binding");
       const name = this.comprehensionBinding();
@@ -905,7 +907,13 @@ class Parser {
     const embeddings: Expr[] = [];
     while (this.peek().text !== "}") {
       const token = this.peek();
-      if (token.text === "for" || token.text === "if" || token.text === "let" || this.isComprehensionField()) {
+      if (
+        token.text === "for" ||
+        token.text === "if" ||
+        token.text === "let" ||
+        token.text === "..." ||
+        this.isComprehensionField()
+      ) {
         declarations.push(this.declaration());
       } else {
         embeddings.push(this.expression());
