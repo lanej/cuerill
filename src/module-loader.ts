@@ -1,10 +1,15 @@
 import { CueError, fail, limits } from "./ast.js";
 import type { Span } from "./ast.js";
-import type { ImportRequest, ModulePackage, ModulePackages, Source } from "./load-package.js";
+import type { ImportRequest, ModulePackage, ModulePackages, ModuleResolution, Source } from "./load-package.js";
 import { isBuildTag, packageIdentifier, readModuleHeader } from "./module-header.js";
 import type { PackageFile } from "./module-header.js";
 import { compareModuleVersion, readLocalManifest, readModuleManifest } from "./module-manifest.js";
-import type { DirectoryReplacement, ModuleDependency, ModuleManifest } from "./module-manifest.js";
+import type {
+  DirectoryReplacement,
+  ModuleDependency,
+  ModuleManifest,
+  VersionedReplacement,
+} from "./module-manifest.js";
 import { stringOrder, stringOrderWork } from "./ordering.js";
 import { Budget } from "./value.js";
 
@@ -51,6 +56,7 @@ interface MountedModule {
   readonly files: ModuleFiles;
   readonly identity: string;
   readonly sourcePrefix?: string;
+  readonly replacementFor?: string;
   readonly sources: Map<string, Source | undefined>;
   readonly directories: Map<string, PackageDirectory>;
 }
@@ -81,6 +87,8 @@ class ModuleReader {
   private readonly budget = new Budget();
   private readonly snapshots = new Map<string, MountedModule>();
   private readonly localSnapshots = new Map<string, MountedModule | CueError>();
+  private readonly aliasSnapshots = new Map<string, MountedModule>();
+  private readonly aliases = new Map<string, string | null>();
   private graph: readonly (MountedModule | ModuleDependency)[] | undefined;
   private readonly instances = new Map<string, ModulePackage | undefined>();
   private readonly owners = new Map<ModulePackage, MountedModule>();
@@ -95,8 +103,15 @@ class ModuleReader {
     const local = this.read(host, localManifestPath);
     this.root = local === undefined ? root : { ...root, manifest: readLocalManifest(local, root.manifest) };
     for (const [module, replacement] of this.root.manifest.replacements) {
-      const mounted = this.localSnapshot(module, replacement);
-      if (mounted !== undefined) this.localSnapshots.set(module, mounted);
+      if (replacement.kind === "directory") {
+        const mounted = this.localSnapshot(module, replacement);
+        if (mounted !== undefined) this.localSnapshots.set(module, mounted);
+      } else {
+        const base = replacement.target.base;
+        const original = module.slice(0, module.lastIndexOf("@"));
+        const prior = this.aliases.get(base);
+        this.aliases.set(base, prior === undefined || prior === original ? original : null);
+      }
     }
   }
 
@@ -130,7 +145,26 @@ class ModuleReader {
       fail("reference", `No matching CUE package in ${directory}`, span);
     }
 
-    return { root, resolve: (request, from, at) => this.resolve(request, from, at) };
+    const packages: ModulePackages = { root, resolve: (request, from, at) => this.resolve(request, from, at) };
+    if (this.aliases.size === 0) return packages;
+
+    return {
+      ...packages,
+      canonicalize: (request, from, span, phase) => {
+        const importer = this.owners.get(from);
+        if (phase === "discover" && importer?.replacementFor === undefined) return request;
+
+        const [path, major] = request.location.split("@");
+        if (path === undefined) return request;
+
+        directoryParts(path, span);
+        const canonical = this.canonicalReplacementPath(path, span);
+
+        return canonical === path
+          ? request
+          : { ...request, location: major === undefined ? canonical : `${canonical}@${major}` };
+      },
+    };
   }
 
   private read(files: ModuleFiles, path: string, prefix?: string): Source | undefined {
@@ -201,12 +235,39 @@ class ModuleReader {
     }
 
     this.checkModuleIdentity(manifest, module);
-    return this.mounted(files, manifest, `${module}:local`, prefix);
+    return { ...this.mounted(files, manifest, `${module}:local`, prefix), replacementFor: module };
+  }
+
+  private aliasSnapshot(original: string, replacement: VersionedReplacement): MountedModule {
+    const cached = this.aliasSnapshots.get(original);
+    if (cached !== undefined) return cached;
+
+    const target = replacement.target;
+    const files = this.host.resolveModule?.({ module: target.path, version: target.version });
+    if (files === undefined) {
+      fail(
+        "reference",
+        `Unable to open CUE replacement ${target.path} at ${target.version} for ${original}`,
+        replacement.span,
+      );
+    }
+
+    const prefix = `${target.base}@${target.version}`;
+    const source = this.read(files, manifestPath, prefix);
+    if (source === undefined) fail("reference", "Missing cue.mod/module.cue for CUE replacement", replacement.span);
+
+    const manifest = readModuleManifest(source);
+    this.checkModuleIdentity(manifest, target.path);
+    const mounted = { ...this.mounted(files, manifest, `${original}:replacement`, prefix), replacementFor: original };
+    this.aliasSnapshots.set(original, mounted);
+    return mounted;
   }
 
   private dependencySnapshot(dependency: ModuleDependency): MountedModule {
     const replacement = this.root.manifest.replacements.get(dependency.path);
-    if (replacement !== undefined) {
+    if (replacement?.kind === "module") return this.aliasSnapshot(dependency.path, replacement);
+
+    if (replacement?.kind === "directory") {
       const local = this.localSnapshots.get(dependency.path);
       if (local instanceof CueError) throw local;
 
@@ -388,7 +449,7 @@ class ModuleReader {
     }
   }
 
-  private resolve(request: ImportRequest, from: ModulePackage, span: Span): ModulePackage | undefined {
+  private resolve(request: ImportRequest, from: ModulePackage, span: Span): ModuleResolution | undefined {
     const importer = this.owners.get(from);
     if (importer === undefined) fail("reference", "Unknown importing CUE package instance", span);
 
@@ -408,10 +469,28 @@ class ModuleReader {
     // A missing package leaves the original import for the root defaults to resolve.
     const contextual =
       major === undefined && importer !== this.root ? this.lookup(path, undefined, importer, span) : undefined;
-    const location = contextual ?? this.lookup(path, major, this.root, span);
+    const location = contextual?.major === undefined ? this.lookup(path, major, this.root, span) : contextual;
     if (location === undefined) return undefined;
 
-    return this.packageInstance(location.module, location.parts, request.packageName, span);
+    const instance = this.packageInstance(location.module, location.parts, request.packageName, span);
+    if (instance === undefined) return undefined;
+
+    const qualified = contextual?.major;
+    return { instance, request: qualified === undefined ? request : { ...request, location: `${path}@${qualified}` } };
+  }
+
+  private canonicalReplacementPath(path: string, span: Span): string {
+    if (this.aliases.size === 0) return path;
+
+    for (let end = path.length; end > 0; end = path.lastIndexOf("/", end - 1)) {
+      this.budget.consume(span, 1 + Math.ceil(end / 32));
+      const original = this.aliases.get(path.slice(0, end));
+      if (original === null) fail("unsupported", `Ambiguous CUE replacement import ${path}`, span);
+
+      if (original !== undefined) return original + path.slice(end);
+    }
+
+    return path;
   }
 
   private lookup(path: string, major: string | undefined, importer: MountedModule, span: Span) {
@@ -430,8 +509,8 @@ class ModuleReader {
     major: string | undefined,
     importer: MountedModule,
     span: Span,
-  ): { module: MountedModule; parts: string[] } | undefined {
-    let found: { module: MountedModule; parts: string[] } | undefined;
+  ): { module: MountedModule; parts: string[]; major?: string } | undefined {
+    let found: { module: MountedModule; parts: string[]; major?: string } | undefined;
     const omittedMajor = new Set<string>();
     for (const candidate of candidates) {
       this.budget.consume(span);
@@ -468,7 +547,8 @@ class ModuleReader {
 
       if (found !== undefined) fail("conflict", `Ambiguous CUE package import ${path}`, span);
 
-      found = { module, parts };
+      const pinned = !("manifest" in candidate) && candidate.version !== "";
+      found = { module, parts, ...(pinned ? { major: identity.major } : {}) };
     }
 
     return found;

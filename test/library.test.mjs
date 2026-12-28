@@ -2076,7 +2076,7 @@ test('local module overlays change pins through the host and validate replacemen
     return dep('dep.test/lib@v1');
   },resolveModule: () => assert.fail('registry resolution must not bypass a local replacement')}).exportJson('out'),'8');
   assert.throws(() => loadModule(root('deps:"dep.test/lib@v1": replaceWith:"alt.test/lib@v1.2.0"')),error =>
-    error.diagnostic?.code === 'unsupported' && error.diagnostic.sources[0].file === 'cue.mod/local-module.cue');
+    error.diagnostic?.code === 'reference' && error.diagnostic.sources[0].file === 'cue.mod/local-module.cue');
 });
 
 test('module lookup tries root pins before the transitive minimum version graph', () => {

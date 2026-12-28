@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -16304,6 +16304,181 @@ test('local module manifests retain selected pins and replace module instances a
       }
     }
   } finally {
+    rmSync(temp,{recursive:true,force:true});
+  }
+});
+
+test('versioned module replacements agree with official CUE on pins and package identity', async () => {
+  const temp = mkdtempSync(join(tmpdir(), 'cuerill-replacement-registry-'));
+  const snapshots = new Map();
+  const images = new Map();
+  const original = 'example.test/original@v1';
+  const physical = 'example.test/snapshot@v1';
+  const rootFiles = new Map([
+    ['cue.mod/module.cue','module:"example.test/app@v0"\nlanguage:version:"v0.17.0"\ndeps:"'+original+'":v:"v1.0.0"'],
+    ['app.cue','package app\nimport ("example.test/original@v1:lib"\n"example.test/original/sub@v1")\nresult:lib.#Item & sub.#Defaults\nselected:lib.version'],
+  ]);
+  let registry;
+  try {
+    const write = (root, files) => {
+      for (const [name,text] of files) {
+        mkdirSync(join(root,name,'..'),{recursive:true});
+        writeFileSync(join(root,name),text);
+      }
+    };
+    for (const [repo, version, value] of [['snapshot','v1.1.0',11],['snapshot','v1.4.0',14],['bridge','v1.1.0',11]]) {
+      const module = 'example.test/'+repo+'@v1';
+      const files = new Map([
+        ['cue.mod/module.cue','module:"'+module+'"\nlanguage:version:"v0.17.0"\nsource:kind:"self"'],
+        ['lib.cue','package lib\nimport "example.test/'+repo+'/sub@v1"\n#Item: sub.#Item\nversion:'+value],
+        ['sub/sub.cue','package sub\n#Item:{_n:int,value:_n}\n#Defaults:{_n:42,...}\nn:'+value],
+      ]);
+      snapshots.set(module+':'+version,files);
+      const moduleRoot = join(temp,repo+'-'+version);
+      const image = join(temp,repo+'-'+version+'-oci');
+      write(moduleRoot,files);
+      const published = spawnSync(cue,['mod','publish',version,'--out',image],{
+        cwd:moduleRoot,encoding:'utf8',timeout:10_000,env:{...process.env,CUE_REGISTRY:'127.0.0.1:1+insecure'},
+      });
+      assert.equal(published.status,0,published.stderr);
+      const descriptor = JSON.parse(readFileSync(join(image,'index.json'),'utf8')).manifests[0];
+      images.set(repo+':'+version,{repo,image,descriptor});
+    }
+
+    registry = Bun.serve({
+      hostname:'127.0.0.1',
+      port:0,
+      fetch(request) {
+        const path = new URL(request.url).pathname;
+        if (path === '/v2/') return new Response();
+        const match = /^\/v2\/example\.test\/(snapshot|bridge)\/(manifests|blobs)\/([A-Za-z0-9:.]+)$/.exec(path);
+        if (!match) return new Response(null,{status:404});
+
+        const [,repo,kind,reference] = match;
+        const isManifest = kind === 'manifests';
+        const tagged = images.get(repo+':'+reference);
+        const digest = tagged?.descriptor.digest ?? reference;
+        if (!/^sha256:[a-f0-9]{64}$/.test(digest)) return new Response(null,{status:404});
+        const candidates = tagged ? [tagged] : [...images.values()].filter(image => image.repo === repo);
+        for (const {image,descriptor} of candidates) {
+          if (isManifest && descriptor.digest !== digest) continue;
+          try {
+            const bytes = readFileSync(join(image,'blobs',digest.replace(':','/')));
+            return new Response(request.method === 'HEAD' ? null : bytes,{
+              headers:{
+                'Content-Type':isManifest ? descriptor.mediaType : 'application/octet-stream',
+                'Content-Length':String(bytes.length),
+                'Docker-Content-Digest':digest,
+              },
+            });
+          } catch (error) {
+            if (error.code !== 'ENOENT') throw error;
+          }
+        }
+        return new Response(null,{status:404});
+      },
+    });
+    const tree = (files) => ({
+      readFile: path => files.get(path),
+      listFiles: directory => [...files.keys()].flatMap(path => {
+        const end = path.lastIndexOf('/');
+        return (end < 0 ? '.' : path.slice(0,end)) === directory ? [path.slice(end+1)] : [];
+      }),
+    });
+    const bridge = new Map([
+      ['cue.mod/module.cue','module:"example.test/ctx@v1"\nlanguage:version:"v0.17.0"\ndeps:"'+original+'":{v:"v1.0.0",default:true}'],
+      ['ctx.cue','package ctx\nimport "example.test/snapshot/sub"\n#Item:sub.#Item\nout:sub.n'],
+    ]);
+    const host = {...tree(rootFiles),resolveLocalModule: ({module,directory}) => {
+      assert.equal(module,'example.test/ctx@v1');
+      assert.equal(directory,'./ctx');
+      return tree(bridge);
+    },resolveModule: ({module,version}) => {
+      const snapshot = snapshots.get(module+':'+version);
+      assert.ok(snapshot,module+':'+version);
+      return tree(snapshot);
+    }};
+    const root = join(temp,'root');
+    write(join(root,'ctx'),bridge);
+    const app = rootFiles.get('app.cue');
+    const bridgeProgram = bridge.get('ctx.cue');
+    const manifest = rootFiles.get('cue.mod/module.cue');
+    const extraImports = 'physical "example.test/snapshot@v1:lib"\nphysicalSub "example.test/snapshot/sub@v1"';
+    const withDirect = app.replace('"example.test/original/sub@v1")','"example.test/original/sub@v1"\n'+extraImports+')');
+    for (const [target, targetPin, selected, direct] of [
+      ['example.test/snapshot@v1.1.0','',11],
+      ['example.test/snapshot@v1.1.0',',"'+physical+'":v:"v1.4.0"',14],
+      ['example.test/snapshot@v1.4.0',',"'+physical+'":v:"v1.1.0"',11],
+      ['example.test/snapshot@v1',',"'+physical+'":v:"v1.4.0"',14],
+      ['example.test/snapshot',',"'+physical+'":{v:"v1.4.0",default:true}',14],
+      ['example.test/snapshot@v1.1.0',',"'+physical+'":v:"v1.4.0"',14,'separate'],
+      ['example.test/snapshot@v1.1.0',',"'+physical+'":v:"v1.4.0"',14,'mixed'],
+      ['example.test/snapshot@v1.1.0',',"'+physical+'":v:"v1.4.0"',undefined,'physical-only'],
+      ['example.test/snapshot@v1.1.0',',"'+physical+'":v:"v1.4.0"',14,'contextual'],
+      ['example.test/snapshot@v1.1.0',',"'+physical+'":v:"v1.4.0"',undefined,'contextual-bare'],
+      ['example.test/snapshot@v1.1.0',',"'+physical+'":v:"v1.4.0"',undefined,'contextual-unpinned'],
+      ['example.test/snapshot',',"'+physical+'":v:"v1.4.0"',undefined],
+      ['example.test/snapshot@v1','',undefined],
+      ['example.test/bridge@v1.1.0',',"'+physical+'":v:"v1.4.0","example.test/bridge@v1":{v:"v1.1.0",replaceWith:"example.test/snapshot@v1.4.0"}',11,'chain'],
+    ]) {
+      const contextual = direct?.startsWith('contextual');
+      const chain = direct === 'chain';
+      bridge.set('ctx.cue',chain ?
+        'package ctx\nimport (b "example.test/bridge/sub@v1"\nc "example.test/snapshot/sub@v1")\nout:[b.n,c.n]' :
+        bridgeProgram);
+      write(join(root,'ctx'),bridge);
+      rootFiles.set('cue.mod/module.cue',direct === 'contextual-unpinned' ? manifest.split('\ndeps:')[0] : manifest);
+      const local = contextual || chain ? ',"example.test/ctx@v1":replaceWith:"./ctx"' : '';
+      rootFiles.set('cue.mod/local-module.cue','deps:{"'+original+'":replaceWith:'+JSON.stringify(target)+targetPin+local+'}');
+      if (direct === 'physical-only') {
+        rootFiles.set('app.cue','package app\nimport physical "example.test/snapshot@v1:lib"\nout:physical.version');
+      } else if (direct === 'contextual-unpinned' || chain) {
+        rootFiles.set('app.cue','package app\nimport "example.test/ctx@v1"\nresult:ctx.out');
+      } else if (contextual) {
+        const major = direct === 'contextual' ? '@v1' : '';
+        rootFiles.set('app.cue','package app\nimport ("example.test/ctx@v1"\nphysicalSub "example.test/snapshot/sub'+major+'")\nresult:ctx.#Item & physicalSub.#Defaults');
+      } else {
+        rootFiles.set('app.cue',direct === undefined ? app :
+          withDirect+'\ndirect:physical.version\nseparate:physical.#Item & physicalSub.#Defaults'+
+          (direct === 'mixed' ? '\nmixed:lib.#Item & physicalSub.#Defaults' : ''));
+      }
+      write(root,rootFiles);
+      const processHandle = Bun.spawn([cue,'export','.'],{
+        cwd:root,stdout:'pipe',stderr:'pipe',
+        env:{...process.env,CUE_REGISTRY:'127.0.0.1:'+registry.port+'+insecure',CUE_CACHE_DIR:join(temp,'cache')},
+      });
+      const timer = setTimeout(() => processHandle.kill(),10_000);
+      try {
+        const [status,stdout,stderr] = await Promise.all([
+          processHandle.exited, new Response(processHandle.stdout).text(), new Response(processHandle.stderr).text(),
+        ]);
+        if (selected === undefined) {
+          assert.notEqual(status,0,stderr);
+          assert.throws(() => loadModule(host).exportJson(),target);
+        } else {
+          assert.equal(status,0,JSON.stringify({target,targetPin,direct})+"\n"+stderr);
+          const expected = JSON.parse(stdout);
+          const separately = direct === undefined ? {} : {direct:selected,separate:{value:42}};
+          const mixed = direct === 'mixed' ? {mixed:{value:42}} : {};
+          if (chain) assert.deepEqual(expected,{result:[selected,selected]});
+          else assert.deepEqual(expected,contextual ? {result:{value:42}} : {result:{value:42},selected,...separately,...mixed});
+          assert.deepEqual(JSON.parse(loadModule(host).exportJson()),expected);
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+  } finally {
+    registry?.stop(true);
+    // The official loader makes downloaded modules read-only.
+    const restoreDirectoryWrites = (root) => {
+      chmodSync(root,0o700);
+      for (const entry of readdirSync(root,{withFileTypes:true})) {
+        if (entry.isDirectory()) restoreDirectoryWrites(join(root,entry.name));
+      }
+    };
+    restoreDirectoryWrites(temp);
     rmSync(temp,{recursive:true,force:true});
   }
 });

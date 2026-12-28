@@ -86,7 +86,9 @@ Pass `buildTags: ["prod"]` to enable tags in the root module. Files with `@if(pr
 
 If the root host supplies `cue.mod/local-module.cue`, its dependency list takes precedence over `module.cue`. Omitted pins and explicit defaults are inherited for matching entries. A directory replacement such as `deps: "example.test/lib@v1": replaceWith: "../lib"` is resolved by the optional `resolveLocalModule({ module, directory })` host callback. The callback receives the authored path and returns a read-only `ModuleFiles` snapshot whose manifest declares the replaced module. A replacement without a pin can be imported by explicit major version. Dependency snapshots use their published manifests.
 
-The host owns I/O, trust, and snapshot retrieval. The adapter supports named packages and canonical module metadata. Replacement by a different registry module, manifest field unification, and legacy vendored packages remain unsupported. For a nested module, supply a host rooted at that module. Hidden, test, and tool files are skipped under normal package loading.
+A replacement can also name a versioned module such as `example.test/fork@v1.2.0`. A pin for that target in the local dependency list takes precedence over the version in `replaceWith`. A major-only target needs a pin, and a bare target also needs a declared default major. The existing `resolveModule({ module, version })` callback supplies that snapshot. Imports under the replacement target link through the original namespace, including its subpackages. If a direct import of the target has no corresponding original package in the discovered graph, the loader reports a reference error.
+
+The host owns I/O, trust, and snapshot retrieval. The adapter supports named packages and canonical module metadata. Manifest field unification and legacy vendored packages remain unsupported. For a nested module, supply a host rooted at that module. Hidden, test, and tool files are skipped under normal package loading.
 
 ## File embeddings and root values
 
