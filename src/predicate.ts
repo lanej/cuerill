@@ -1,8 +1,14 @@
 import { present } from "./ast.js";
-import type { Scalar, Span } from "./ast.js";
+import type { Span } from "./ast.js";
 import { arithmeticSource, resolveComparisonOperand, runComparison, scalarSource } from "./comparison.js";
-import type { ComparisonOperand, ComparisonPlan, ComparisonTermPlan } from "./comparison.js";
-import type { Budget, OperandReference } from "./value.js";
+import type {
+  ComparisonOperand,
+  ComparisonPlan,
+  ComparisonReader,
+  ComparisonTermPlan,
+  ComparisonValue,
+} from "./comparison.js";
+import type { Budget } from "./value.js";
 
 export type LogicalOperator = "logicalAnd" | "logicalOr";
 export type PredicatePlan =
@@ -25,11 +31,7 @@ export function combineLogical(op: LogicalOperator, left: boolean | undefined, r
 
 export const incompletePredicate = Symbol("incomplete CUE predicate");
 
-export function runPredicate(
-  plan: PredicatePlan,
-  read: (reference: OperandReference) => Scalar | undefined,
-  budget: Budget,
-): boolean | undefined {
+export function runPredicate(plan: PredicatePlan, read: ComparisonReader, budget: Budget): boolean | undefined {
   return booleanValue(evaluatePredicate(plan, read, budget));
 }
 
@@ -45,13 +47,13 @@ export function runFinalPredicate(
 
 function evaluatePredicate(
   plan: PredicatePlan,
-  read: (reference: OperandReference) => Scalar | undefined,
+  read: ComparisonReader,
   budget: Budget,
   nonBoolean?: (operand: ComparisonOperand) => boolean,
-): Scalar | typeof incompletePredicate | undefined {
+): ComparisonValue | typeof incompletePredicate | undefined {
   const final = nonBoolean !== undefined;
   const pending = (operand: ComparisonOperand) => scalarSource(operand) || arithmeticSource(operand);
-  function evaluate(node: PredicatePlan): Scalar | typeof incompletePredicate | undefined {
+  function evaluate(node: PredicatePlan): ComparisonValue | typeof incompletePredicate | undefined {
     budget.consume(node.span);
     switch (node.kind) {
       case "operand":
@@ -108,7 +110,7 @@ function evaluatePredicate(
 
 export function mapPredicateOperands(
   plan: PredicatePlan,
-  operand: (value: ComparisonOperand) => ComparisonOperand,
+  operand: (value: ComparisonOperand, structural?: boolean) => ComparisonOperand,
   charge: (span: Span, units: number) => void,
 ): PredicatePlan {
   function rewrite(node: PredicatePlan): PredicatePlan {
@@ -122,12 +124,13 @@ export function mapPredicateOperands(
       case "comparison": {
         const original = node.comparison;
         charge(node.span, original.terms.length);
-        const first = operand(original.first);
+        const structural = original.structuralEquality === true;
+        const first = operand(original.first, structural);
         let terms: ComparisonTermPlan[] | undefined;
         for (const [index, term] of original.terms.entries()) {
           if (!("right" in term)) continue;
 
-          const right = operand(term.right);
+          const right = operand(term.right, structural);
           if (right === term.right) continue;
 
           terms ??= [...original.terms];
@@ -136,7 +139,7 @@ export function mapPredicateOperands(
 
         return first === original.first && terms === undefined
           ? node
-          : { ...node, comparison: { first, terms: terms ?? original.terms } };
+          : { ...node, comparison: { ...original, first, terms: terms ?? original.terms } };
       }
       case "not": {
         const value = rewrite(node.value);

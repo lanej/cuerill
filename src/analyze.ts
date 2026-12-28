@@ -26,7 +26,7 @@ import type {
   Span,
 } from "./ast.js";
 import { builtinLength, builtinOperand, fixedLength, incompatibleElementKinds } from "./builtins.js";
-import { compare, regexComparison } from "./comparison.js";
+import { compare, equalityOperator, regexComparison } from "./comparison.js";
 import type { ComparisonOperand, ComparisonTermPlan } from "./comparison.js";
 import { checkComprehension, checkDeclarations, checkNames } from "./comprehension.js";
 import { conditionalDomain, conditionalGuard, finiteLabel, stringLabelDomain } from "./conditional.js";
@@ -1916,6 +1916,7 @@ class Analyzer {
       readonly preserveSpelling: (source: OperandReference, text: string) => void;
       readonly derivedSpelling: () => void;
     },
+    structural = false,
   ): OperandReference | undefined {
     if (expr.kind === "builtin") {
       const source = this.lengthSource(expr, scope);
@@ -1965,7 +1966,7 @@ class Analyzer {
     if (source === undefined) return undefined;
 
     const placeholder = choice({ kind: "scalar", type: "any", sources: [expr.span] });
-    const selected = this.reference(operand, scope, false, { presence: "regular", value: placeholder });
+    const selected = this.reference(operand, scope, false, { presence: "regular", value: placeholder }, structural);
 
     if (selected === placeholder) return source;
 
@@ -1995,7 +1996,7 @@ class Analyzer {
     const sources = new Map<Expr, OperandReference>();
     const liveNodes = new Set<Expr>();
     const initializers = new Map<Expr, Expr>();
-    const detect = (node: Expr, depth: number, comparisonOperand = false): boolean => {
+    const detect = (node: Expr, depth: number, comparisonOperand = false, structural = false): boolean => {
       this.budget.consume(node.span);
       if (depth > limits.depth) fail("limit", "CUE predicate nesting limit exceeded", node.span);
 
@@ -2003,10 +2004,11 @@ class Analyzer {
       const initializer = this.liveLetExpression(node, scope);
       if (initializer && initializer.kind !== "reference") {
         initializers.set(node, initializer);
-        live = detect(initializer, depth + 1, comparisonOperand);
+        live = detect(initializer, depth + 1, comparisonOperand, structural);
       } else if (!comparisonOperand && node.kind === "comparison") {
-        live = detect(node.first, depth + 1, true);
-        for (const { value } of node.terms) live = detect(value, depth + 1, true) || live;
+        const equality = node.terms.every((term) => equalityOperator(term.op));
+        live = detect(node.first, depth + 1, true, equality);
+        for (const { value } of node.terms) live = detect(value, depth + 1, true, equality) || live;
       } else if (!comparisonOperand && node.kind === "not") {
         live = detect(node.value, depth + 1);
       } else if (!comparisonOperand && (node.kind === "logicalAnd" || node.kind === "logicalOr")) {
@@ -2020,7 +2022,7 @@ class Analyzer {
         live = detect(node.first, depth + 1, true);
         for (const { value } of node.terms) live = detect(value, depth + 1, true) || live;
       } else {
-        const source = this.deferredOperand(node, scope);
+        const source = this.deferredOperand(node, scope, undefined, structural);
         if (source !== undefined) {
           sources.set(node, source);
           live = true;
@@ -2033,7 +2035,7 @@ class Analyzer {
     };
     if (!detect(expr, 0)) return undefined;
 
-    const operand = (original: Expr, scalarOnly: boolean): ComparisonOperand => {
+    const operand = (original: Expr, comparison: boolean, structural = false): ComparisonOperand => {
       const node = initializers.get(original) ?? original;
       const source = sources.get(node);
       if (source !== undefined) {
@@ -2042,7 +2044,7 @@ class Analyzer {
         return source;
       }
 
-      if (scalarOnly && liveNodes.has(node)) {
+      if (comparison && liveNodes.has(node)) {
         const arithmetic = this.arithmeticPlan(node, scope, (value) => sources.get(value));
         if (!arithmetic) fail("unsupported", "A deferred CUE comparison needs valid arithmetic", node.span);
 
@@ -2054,7 +2056,9 @@ class Analyzer {
       const literal = concreteOperand(this.operandValue(node, scope), this.budget, node.span);
       if (literal?.kind === "scalar" && literal.labelTerms === undefined) return literal.literal;
 
-      if (scalarOnly) fail("unsupported", "A deferred CUE comparison needs a scalar operand", node.span);
+      if (structural && literal !== undefined && literal.kind !== "scalar") return literal;
+
+      if (comparison) fail("unsupported", "A deferred CUE comparison needs a concrete compatible operand", node.span);
 
       // An already concrete composite is non-boolean but can be ignored by a logical operator.
       return literal === undefined ? undefined : null;
@@ -2071,9 +2075,10 @@ class Analyzer {
         }
 
         if (node.kind === "comparison") {
-          const first = operand(node.first, true);
+          const structural = node.terms.every((term) => equalityOperator(term.op));
+          const first = operand(node.first, true, structural);
           const terms = node.terms.map(({ op, span: termSpan, value }): ComparisonTermPlan => {
-            const right = operand(value, true);
+            const right = operand(value, true, structural);
             if (op === "=~" || op === "!~") {
               if (typeof right !== "string") {
                 fail("unsupported", "A deferred CUE match needs a fixed pattern", value.span);
@@ -2085,7 +2090,11 @@ class Analyzer {
             return { op, right, span: termSpan };
           });
 
-          return { kind: "comparison", comparison: { first, terms }, span };
+          return {
+            kind: "comparison",
+            comparison: { first, terms, ...(structural ? { structuralEquality: true } : {}) },
+            span,
+          };
         }
       }
 

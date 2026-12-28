@@ -49,7 +49,18 @@ export interface ArithmeticComparisonOperand {
   readonly span: Span;
 }
 
-export type ComparisonOperand = Scalar | OperandReference | ArithmeticComparisonOperand | undefined;
+export type CompositeOperand = Exclude<Concrete, { kind: "scalar" }>;
+export type ComparisonValue = Scalar | CompositeOperand;
+export type ComparisonOperand = ComparisonValue | OperandReference | ArithmeticComparisonOperand | undefined;
+export type ComparisonReader = (reference: OperandReference, structural?: boolean) => ComparisonValue | undefined;
+
+export function compositeOperand(value: ComparisonValue | undefined): value is CompositeOperand {
+  return typeof value === "object" && value !== null && "kind" in value;
+}
+
+export function equalityOperator(op: ComparisonOperator): boolean {
+  return op === "==" || op === "!=";
+}
 export type ComparisonTermPlan =
   | { readonly op: ScalarOperator; readonly right: ComparisonOperand; readonly span: Span }
   | {
@@ -62,6 +73,7 @@ export type ComparisonTermPlan =
 export interface ComparisonPlan {
   readonly first: ComparisonOperand;
   readonly terms: readonly ComparisonTermPlan[];
+  readonly structuralEquality?: true;
 }
 
 export function scalarSource(value: ComparisonOperand): value is OperandReference {
@@ -74,17 +86,25 @@ export function arithmeticSource(value: ComparisonOperand): value is ArithmeticC
 
 export function resolveComparisonOperand(
   operand: ComparisonOperand,
-  read: (reference: OperandReference) => Scalar | undefined,
+  read: ComparisonReader,
   budget: Budget,
-): Scalar | undefined {
+  structural = false,
+): ComparisonValue | undefined {
   if (arithmeticSource(operand)) {
-    const result = runArithmetic(operand.steps, (source) => scalarArithmeticOperand(read(source)), budget);
+    const result = runArithmetic(
+      operand.steps,
+      (source) => {
+        const value = read(source);
+        return compositeOperand(value) ? undefined : scalarArithmeticOperand(value);
+      },
+      budget,
+    );
     if (typeof result === "object" && "input" in result) return undefined;
 
     return arithmeticScalar(result, operand.span);
   }
 
-  return scalarSource(operand) ? read(operand) : operand;
+  return scalarSource(operand) ? read(operand, structural) : operand;
 }
 
 export function regexComparison(op: RegexOperator, pattern: string, span: Span, budget: Budget): ComparisonTermPlan {
@@ -140,20 +160,23 @@ export function compareScalar(
   return undefined;
 }
 
-export function runComparison(
-  plan: ComparisonPlan,
-  read: (reference: OperandReference) => Scalar | undefined,
-  budget: Budget,
-): boolean | undefined {
-  let left = resolveComparisonOperand(plan.first, read, budget);
+export function runComparison(plan: ComparisonPlan, read: ComparisonReader, budget: Budget): boolean | undefined {
+  const structural = plan.structuralEquality === true;
+  let left = resolveComparisonOperand(plan.first, read, budget, structural);
   let result: boolean | undefined;
   for (const term of plan.terms) {
     const { span } = term;
     budget.consume(span);
     if ("right" in term) {
-      const right = resolveComparisonOperand(term.right, read, budget);
-      result =
-        left === undefined || right === undefined ? undefined : compareScalar(term.op, left, right, budget, span);
+      const right = resolveComparisonOperand(term.right, read, budget, structural);
+      if (left === undefined || right === undefined) {
+        result = undefined;
+      } else if (compositeOperand(left) || compositeOperand(right)) {
+        const same = compositeOperand(left) && compositeOperand(right) && equal(left, right, budget, span);
+        result = structural ? same === (term.op === "==") : undefined;
+      } else {
+        result = compareScalar(term.op, left, right, budget, span);
+      }
     } else {
       result =
         typeof left === "string" ? match(term.op, term.expression, term.patternLength, left, budget, span) : undefined;

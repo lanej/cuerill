@@ -11421,3 +11421,89 @@ test('JSON final validation rejects provisional structural alternatives that nee
     }
   }
 });
+
+test('live structural equality compares completed lists and structs against official CUE', () => {
+  const cases = [
+    ['left!: [...int], right!: [...int], same: left == right', [
+      {left: [1, 2], right: [1, 2]},
+      {left: [1, 2], right: [2, 1]},
+      {left: [1, 2], right: [1, 2, 3]},
+    ]],
+    ['left!: {x:int,...}, right!: {x:int,...}, same: left != right', [
+      {left: {x: 1, extra: [2, 3]}, right: {extra: [2, 3], x: 1}},
+      {left: {x: 1}, right: {x: 1, extra: [2, 3]}},
+    ]],
+    ['left!: _, right!: _, same: left == right', [
+      {left: null, right: []},
+      {left: {x: 1}, right: [1]},
+      {left: [null, {a: false}], right: [null, {a: false}]},
+      {left: [{é: 1}], right: [{'e\u0301': 1}]},
+    ]],
+    ['left!: {p:*1|int}, right!: {p:*1|int}, same: left == right', [
+      {left: {}, right: {}},
+      {left: {}, right: {p: 2}},
+    ]],
+    ['left!: [...int], same: left == [1, 2]', [{left: [1, 2]}, {left: [1]}]],
+    ['left!: {n:int}, same: {n:2} == left', [{left: {n: 2}}, {left: {n: 1}}]],
+    ['table!:{[string]:[...int]}, key!:string, expected!:[...int], same: table[key] == expected', [
+      {table: {entry: [1, 2]}, key: 'entry', expected: [1, 2]},
+      {table: {entry: [2, 1]}, key: 'entry', expected: [1, 2]},
+    ]],
+    ['left: {on:bool, if on {n:1}}, right: {on:bool, if on {n:1}}, same: left == right', [
+      {left: {on: true}, right: {on: true}},
+      {left: {on: true}, right: {on: false}},
+    ]],
+    ['left: {_private:1, a:1}, right: {_private:2, a:1}, same: left == right', [{}]],
+    ['left: [...int], right: [...int], same: !(left != right) && left != [3]', [
+      {}, {left: [3], right: [3]}, {left: [2], right: [2]},
+    ]],
+  ];
+  for (const [fields, inputs] of cases) {
+    const schema = '#Config: {' + fields + '}';
+    const program = load(schema);
+    const validator = program.compile('#Config');
+    assert.match(program.types('#Config').declaration, /"same": (?:boolean|true|false)/);
+    for (const input of inputs) {
+      const source = schema + '\nx: #Config & ' + JSON.stringify(input);
+      const official = reference(source, ['export', '-e', 'x', '-']);
+      assert.equal(official.status, 0, source + '\n' + official.stderr);
+      const expected = JSON.parse(official.stdout);
+      const completed = program.complete('#Config', input);
+      assert.equal(completed.ok, true, source);
+      assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected, source);
+      assert.deepEqual(JSON.parse(load(source).exportJson('x')), expected, source);
+      assert.equal(validator.check(expected), true, source);
+      const incompatible = {...expected, same: !expected.same};
+      assert.equal(program.complete('#Config', incompatible).ok, false, source);
+      assert.equal(validator.check(incompatible), false, source);
+      const explanation = validator.validate(incompatible);
+      assert.equal(explanation.error.code, 'conflict', source);
+      assert.deepEqual(explanation.error.path, ['same'], source);
+    }
+  }
+});
+
+test('structural predicates retain nested CUE numeric kinds and partial JSON semantics', () => {
+  const cases = [
+    ['{left!:_,right!:_,same:left==right}', '{"left":[1],"right":[1.0],"same":false}', true],
+    ['{left!:_,right!:_,same:left==right}', '{"left":[1],"right":[1.0],"same":true}', false],
+    ['{left!:_,right!:_,same:left==right}', '{"left":{"item":1.0},"right":{"item":1.00},"same":true}', true],
+    ['{left!:_,right!:_,same:left==right}', '{"left":1,"right":1.0,"same":true}', true],
+    ['{left:{item:int},right:{item:int},same:left==right}', '{"same":false}', true],
+    ['{left:{item!:int},right:{item!:int},same:left==right}', '{"same":false}', false],
+    ['{left:[...int],right:[...int],same:left==right}', '{"same":true}', true],
+    ['{left:[...int],right:[...int],same:left==right}', '{"same":false}', false],
+  ];
+  for (const [shape, text, valid] of cases) {
+    const schema = 'import "encoding/json"\n#Config:' + shape + '\n#Wrap:{doc!:json.Validate(#Config)}';
+    const input = {doc: text};
+    const source = schema + '\nx:#Wrap & ' + JSON.stringify(input);
+    const official = reference(source, ['export', '-e', 'x', '-']);
+    assert.equal(official.status === 0, valid, source + '\n' + official.stderr);
+    const model = load(schema);
+    assert.equal(model.complete('#Wrap', input).ok, valid, source);
+    const compiled = model.compile('#Wrap');
+    assert.equal(compiled.check(input), valid, source);
+    assert.equal(compiled.validate(input).ok, valid, source);
+  }
+});
