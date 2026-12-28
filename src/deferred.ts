@@ -1,5 +1,6 @@
 import { CueError, limits, present } from "./ast.js";
 import type { ErrorCode, Path, Span } from "./ast.js";
+import { stringOrderWork } from "./ordering.js";
 import { builtinLength, builtinOperand, fixedLength } from "./builtins.js";
 import {
   bound,
@@ -17,8 +18,12 @@ function reject(code: ErrorCode, message: string, path: Path, sources: readonly 
   throw new CueError({ code, message, path, sources });
 }
 
-function numericBranch(atom: Atom): boolean {
-  return atom.kind === "scalar" && (atom.type === "int" || atom.type === "float" || atom.type === "number");
+function boundType(atom: Atom): "number" | "string" | undefined {
+  if (atom.kind !== "scalar") return undefined;
+
+  if (atom.type === "string") return "string";
+
+  return atom.type === "int" || atom.type === "float" || atom.type === "number" ? "number" : undefined;
 }
 
 class Occurrence {
@@ -218,7 +223,7 @@ class DeferredFields {
     if (this.alternativeDepth > 0) {
       return reject(
         "unsupported",
-        "Deferred numeric bounds inside unresolved CUE structural alternatives are unsupported",
+        "Deferred bounds inside unresolved CUE structural alternatives are unsupported",
         path,
         field.value.sources,
       );
@@ -228,12 +233,9 @@ class DeferredFields {
     const live: BoundReference[] = [];
     for (const reference of references) {
       if (!isBoundReference(reference)) {
-        return reject(
-          "unsupported",
-          "Combining a deferred numeric bound with a field alias or length is unsupported",
-          path,
-          [reference.span],
-        );
+        return reject("unsupported", "Combining a deferred bound with a field alias or length is unsupported", path, [
+          reference.span,
+        ]);
       }
 
       const { span, operation } = reference;
@@ -250,28 +252,37 @@ class DeferredFields {
       this.budget.consume(span, candidates.length);
       const first = present(candidates[0]);
       const optionalSource = frame.atom.fields.get(reference.name)?.presence === "optional";
-      if (
-        !optionalSource &&
-        first.kind === "scalar" &&
-        typeof first.literal === "number" &&
-        candidates.every((atom) => atom.kind === "scalar" && atom.type === first.type && atom.literal === first.literal)
-      ) {
-        value = meet(value, choice(bound(operation, first.literal, span)), this.budget, path.length);
-        continue;
+      const literal = first.kind === "scalar" ? first.literal : undefined;
+      if (!optionalSource && (typeof literal === "number" || typeof literal === "string")) {
+        const concrete = candidates.every((atom) => {
+          if (atom.kind !== "scalar" || first.kind !== "scalar" || atom.type !== first.type) return false;
+
+          if (typeof literal === "string" && typeof atom.literal === "string") {
+            this.budget.consume(span, stringOrderWork(literal, atom.literal));
+          }
+
+          return atom.literal === literal;
+        });
+        if (concrete) {
+          value = meet(value, choice(bound(operation, literal, span)), this.budget, path.length);
+          continue;
+        }
       }
 
-      const numeric = candidates.every(numericBranch);
-      if (!numeric) {
-        return reject("unsupported", "A deferred CUE numeric bound requires a numeric source", path, [span]);
+      const valueType = boundType(first);
+      if (valueType === undefined || !candidates.every((atom) => boundType(atom) === valueType)) {
+        return reject("unsupported", "A deferred CUE bound requires a uniformly numeric or string source", path, [
+          span,
+        ]);
       }
 
       if (!this.requireConcrete) {
-        return reject("incomplete", "A deferred CUE numeric bound needs a concrete source", path, [span]);
+        return reject("incomplete", "A deferred CUE bound needs a concrete source", path, [span]);
       }
 
-      const numericValue = choice({ kind: "scalar", type: "number", sources: [span] });
-      value = meet(value, numericValue, this.budget, path.length);
-      live.push(reference);
+      const orderable = choice({ kind: "scalar", type: valueType, sources: [span] });
+      value = meet(value, orderable, this.budget, path.length);
+      live.push({ ...reference, valueType });
     }
 
     return {
@@ -361,7 +372,7 @@ class DeferredFields {
       return reject("incomplete", `CUE field ${name} has no supplied value`, destination, [span]);
     }
 
-    // A numeric bound can read a supplied literal without resolving the
+    // A bound can read a supplied literal without resolving the
     // source's own constraints first. The same receiver checks those separately.
     const raw = target.value;
     const first = raw.branches[0];
@@ -369,8 +380,10 @@ class DeferredFields {
     if (isBoundReference(reference)) {
       this.budget.consume(span, raw.branches.length);
       useRaw = this.requireConcrete
-        ? raw.branches.every(numericBranch)
-        : raw.branches.length === 1 && first?.kind === "scalar" && typeof first.literal === "number";
+        ? raw.branches.every((atom) => boundType(atom) !== undefined)
+        : raw.branches.length === 1 &&
+          first?.kind === "scalar" &&
+          (typeof first.literal === "number" || typeof first.literal === "string");
     }
 
     let value = useRaw ? raw : this.field(owner, name, target).value;

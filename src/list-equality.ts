@@ -113,7 +113,7 @@ function authoredScalar(atom: Constraint, work: KeyWork, parts: string[], depth:
     return true;
   }
 
-  if (atom.lower || atom.upper || atom.regex || atom.stringTests) {
+  if (atom.lower || atom.upper || atom.stringLower || atom.stringUpper || atom.regex || atom.stringTests) {
     if (!work.membership) return undefined;
 
     // Supported needles cannot contain this unresolved symbolic constraint.

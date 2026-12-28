@@ -3,6 +3,7 @@ import type { Diagnostic, ErrorCode, Path, Scalar, Span } from "./ast.js";
 import { resolveDeferred } from "./deferred.js";
 import { sameListLength, violatesPresentListLength } from "./list-length.js";
 import { authoredStringOrder } from "./string-list-order.js";
+import { sameStringLimit } from "./ordering.js";
 import { sameStringTests } from "./string-tests.js";
 import { authoredMembership, authoredUniqueness, sameListNeedles } from "./list-equality.js";
 import { matchesList, sameListMatches } from "./list-match.js";
@@ -144,16 +145,18 @@ class Exporter {
         return left.type === right.type && left.literal === right.literal;
       }
 
+      const spend = (units: number) => {
+        this.remaining -= units;
+        if (this.remaining < 0) throw issue("limit", "CUE export work limit exceeded", path, left.sources);
+      };
+
       return (
         left.type === right.type &&
         sameLimit(left.lower, right.lower) &&
         sameLimit(left.upper, right.upper) &&
-        sameStringTests(left.stringTests, right.stringTests, (units) => {
-          this.remaining -= units;
-          if (this.remaining < 0) {
-            throw issue("limit", "CUE export work limit exceeded", path, left.sources);
-          }
-        }) &&
+        sameStringLimit(left.stringLower, right.stringLower, spend) &&
+        sameStringLimit(left.stringUpper, right.stringUpper, spend) &&
+        sameStringTests(left.stringTests, right.stringTests, spend) &&
         left.regex?.length === right.regex?.length &&
         (left.regex?.every((regex, index) => regex.expression.source === right.regex?.[index]?.expression.source) ??
           true)

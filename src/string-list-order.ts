@@ -1,5 +1,5 @@
 import { present } from "./ast.js";
-import { stringOrder } from "./comparison.js";
+import { stringOrder, stringOrderWork } from "./ordering.js";
 import { choice, meet, presentOperandBranches } from "./value.js";
 import type { Atom, Budget, Choice, List } from "./value.js";
 
@@ -14,7 +14,7 @@ const limit: StringOrderResult = { kind: "limit" };
 const stopOrder = new Error("String ordering work stopped");
 
 export function compareListStrings(left: string, right: string, spend: Spend): number | undefined {
-  return spend(1 + Math.ceil(Math.min(left.length, right.length) / 32)) ? stringOrder(left, right) : undefined;
+  return spend(stringOrderWork(left, right)) ? stringOrder(left, right) : undefined;
 }
 
 function checkOrder<T>(

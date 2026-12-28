@@ -8,7 +8,7 @@ import {
   sortedListElements,
 } from "./string-list-order.js";
 import { Budget, invalidDefinition, isBoundReference, viable } from "./value.js";
-import type { Choice } from "./value.js";
+import type { Choice, FieldValue } from "./value.js";
 
 export interface TypeOptions {
   /** Add optional never properties to closed variants that forbid a known union key. */
@@ -121,27 +121,34 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
     }
   }
 
+  function noteFieldBounds(field: FieldValue, depth: number): void {
+    for (const reference of field.references ?? []) {
+      consume(field.value, depth);
+      if (!isBoundReference(reference) || reference.valueType === undefined) continue;
+
+      runtimeOnly.add(reference.valueType === "number" ? "cross-field numeric bounds" : "cross-field string bounds");
+    }
+  }
+
   const inspectedPatterns = new WeakSet<Choice>();
   function notePatternBounds(value: Choice, depth: number): void {
     consume(value, depth);
-    if (runtimeOnly.has("cross-field numeric bounds") || inspectedPatterns.has(value)) return;
+    if (inspectedPatterns.has(value)) return;
 
     inspectedPatterns.add(value);
     for (const atom of value.branches) {
       consume(value, depth);
       if (atom.kind === "struct") {
         for (const field of atom.fields.values()) {
-          if (field.references?.some(isBoundReference) === true) {
-            runtimeOnly.add("cross-field numeric bounds");
-            return;
-          }
-
+          noteFieldBounds(field, depth);
           notePatternBounds(field.value, depth + 1);
         }
         if (atom.pattern) notePatternBounds(atom.pattern, depth + 1);
 
         for (const rule of atom.labelRules ?? []) notePatternBounds(rule.value, depth + 1);
-      } else if (atom.kind === "list") {
+      } else if (atom.kind === "scalar") {
+        if (atom.stringLower || atom.stringUpper) runtimeOnly.add("string ordering bounds");
+      } else {
         for (const item of atom.prefix) notePatternBounds(item, depth + 1);
         if (atom.rest) notePatternBounds(atom.rest, depth + 1);
       }
@@ -192,6 +199,8 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
           for (const test of atom.stringTests ?? []) {
             runtimeOnly.add("count" in test ? "string rune bounds" : "string content constraints");
           }
+
+          if (atom.stringLower || atom.stringUpper) runtimeOnly.add("string ordering bounds");
 
           if (atom.lower || atom.upper) {
             runtimeOnly.add("numeric bounds");
@@ -246,7 +255,7 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
               continue;
             }
 
-            if (field.references?.some(isBoundReference) === true) runtimeOnly.add("cross-field numeric bounds");
+            noteFieldBounds(field, depth);
 
             const type = render(field.value, depth + 1);
             parts.push(`${JSON.stringify(key)}${field.presence === "optional" ? "?" : ""}: ${type}`);

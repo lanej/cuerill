@@ -844,7 +844,7 @@ class Analyzer {
     }
 
     const literal = value.branches[0];
-    if (literal?.kind === "scalar" && typeof literal.literal === "number") {
+    if (literal?.kind === "scalar" && (typeof literal.literal === "number" || typeof literal.literal === "string")) {
       return choice(bound(expr.op, literal.literal, expr.span));
     }
 
@@ -2960,11 +2960,10 @@ class Analyzer {
       case "bound": {
         const value =
           typeof expr.value === "number" ? expr.value : this.literalOperand(expr.value, scope, "bound")?.literal;
-        if (typeof value === "string") {
-          fail("unsupported", "CUE string ordering bounds are unsupported", expr.span);
-        }
 
-        return typeof value === "number" ? choice(bound(expr.op, value, expr.span)) : { branches: [], sources };
+        return typeof value === "number" || typeof value === "string"
+          ? choice(bound(expr.op, value, expr.span))
+          : { branches: [], sources };
       }
       case "not":
       case "logicalAnd":

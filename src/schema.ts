@@ -212,7 +212,17 @@ export function generateSchema(value: Choice): { [key: string]: Json } {
           }
         }
 
-        if (type === "string") Object.assign(result, unicode);
+        if (type === "string") {
+          if ((input.stringLower || input.stringUpper) && !("literal" in input)) {
+            fail(
+              "unsupported",
+              "JSON Schema export does not support CUE string ordering bounds",
+              present(input.sources[0]),
+            );
+          }
+
+          Object.assign(result, unicode);
+        }
 
         if ("literal" in input) {
           spend(JSON.stringify(input.literal).length, depth);

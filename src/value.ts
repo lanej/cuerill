@@ -11,6 +11,8 @@ import {
 } from "./list-constraints.js";
 import { intersectListLength, violatesPresentListLength } from "./list-length.js";
 import type { ListLength } from "./list-length.js";
+import { satisfiesOrder, stringOrder, stringOrderWork } from "./ordering.js";
+import type { StringLimit } from "./ordering.js";
 import { regexConstraintsWork } from "./regex.js";
 import type { RegexConstraint } from "./regex.js";
 import { matchesStringTests, stringTestsWork } from "./string-tests.js";
@@ -54,6 +56,8 @@ export interface Constraint extends Located {
   readonly numberText?: string | null;
   readonly lower?: Limit;
   readonly upper?: Limit;
+  readonly stringLower?: StringLimit;
+  readonly stringUpper?: StringLimit;
   readonly regex?: readonly RegexConstraint[];
   readonly stringTests?: readonly StringTest[];
 }
@@ -71,7 +75,11 @@ export interface FieldReference {
   readonly operation?: "length" | Bound;
 }
 
-export type BoundReference = FieldReference & { readonly operation: Bound };
+export type BoundReference = FieldReference & {
+  readonly operation: Bound;
+  /** The source family established by deferred preparation for a live bound. */
+  readonly valueType?: "number" | "string";
+};
 
 export function isBoundReference(reference: FieldReference): reference is BoundReference {
   return reference.operation !== undefined && reference.operation !== "length";
@@ -239,21 +247,69 @@ function satisfiesRefinements(value: unknown, scalar: Constraint): boolean {
     }
   }
 
+  if (typeof value === "string") {
+    const { stringLower, stringUpper } = scalar;
+    if (stringLower && !satisfiesOrder(stringLower.inclusive ? ">=" : ">", stringOrder(value, stringLower.value))) {
+      return false;
+    }
+
+    if (stringUpper && !satisfiesOrder(stringUpper.inclusive ? "<=" : "<", stringOrder(value, stringUpper.value))) {
+      return false;
+    }
+  }
+
   return (
     (!scalar.stringTests || (typeof value === "string" && matchesStringTests(value, scalar.stringTests))) &&
     (!scalar.regex || (typeof value === "string" && scalar.regex.every((regex) => regex.expression.test(value))))
   );
 }
 
-export function bound(op: Bound, value: number, span: Span): Constraint {
-  const limit = { value, inclusive: op.length === 2 };
+export function bound(op: Bound, value: number | string, span: Span): Constraint {
+  const inclusive = op.length === 2;
+  const upper = op.startsWith("<");
+  if (typeof value === "string") {
+    const limit = { value, inclusive };
+
+    return {
+      kind: "scalar",
+      type: "string",
+      sources: [span],
+      ...(upper ? { stringUpper: limit } : { stringLower: limit }),
+    };
+  }
+
+  const limit = { value, inclusive };
 
   return {
     kind: "scalar",
     type: "number",
     sources: [span],
-    ...(op.startsWith("<") ? { upper: limit } : { lower: limit }),
+    ...(upper ? { upper: limit } : { lower: limit }),
   };
+}
+
+export function stringBoundsWork(value: string, constraint: Constraint): number {
+  const { stringLower, stringUpper } = constraint;
+
+  return (
+    (stringLower ? stringOrderWork(value, stringLower.value) : 0) +
+    (stringUpper ? stringOrderWork(value, stringUpper.value) : 0)
+  );
+}
+
+function tighterStringLimit(
+  first: StringLimit | undefined,
+  second: StringLimit | undefined,
+  lower: boolean,
+  compare: (a: string, b: string) => number,
+): StringLimit | undefined {
+  if (!first || !second) return first ?? second;
+
+  const order = compare(first.value, second.value);
+  if (order === 0) return first.inclusive ? second : first;
+
+  const firstIsHigher = order > 0;
+  return firstIsHigher === lower ? first : second;
 }
 
 function moreRestrictive(first: Limit | undefined, second: Limit | undefined, higher: boolean): Limit | undefined {
@@ -315,6 +371,22 @@ function scalarMeet(a: Constraint, b: Constraint, sources: readonly Span[], budg
     }
   }
 
+  let stringLower: StringLimit | undefined;
+  let stringUpper: StringLimit | undefined;
+  if (a.stringLower || a.stringUpper || b.stringLower || b.stringUpper) {
+    const span = present(sources[0]);
+    const compare = (left: string, right: string) => {
+      budget.consume(span, stringOrderWork(left, right));
+      return stringOrder(left, right);
+    };
+    stringLower = tighterStringLimit(a.stringLower, b.stringLower, true, compare);
+    stringUpper = tighterStringLimit(a.stringUpper, b.stringUpper, false, compare);
+    if (stringLower && stringUpper) {
+      const order = compare(stringLower.value, stringUpper.value);
+      if (order > 0 || (order === 0 && (!stringLower.inclusive || !stringUpper.inclusive))) return undefined;
+    }
+  }
+
   const regex = a.regex && b.regex ? [...new Set([...a.regex, ...b.regex])] : (a.regex ?? b.regex);
   let stringTests = a.stringTests ?? b.stringTests;
   if (a.stringTests && b.stringTests) {
@@ -329,12 +401,17 @@ function scalarMeet(a: Constraint, b: Constraint, sources: readonly Span[], budg
     ...literalOf(a, b),
     ...(lower ? { lower } : {}),
     ...(upper ? { upper } : {}),
+    ...(stringLower ? { stringLower } : {}),
+    ...(stringUpper ? { stringUpper } : {}),
     ...(regex ? { regex } : {}),
     ...(stringTests ? { stringTests } : {}),
   };
   if (typeof result.literal === "string") {
     const testsWork = stringTests ? stringTestsWork(result.literal, stringTests) : 0;
-    budget.consume(present(sources[0]), testsWork + regexConstraintsWork(regex, result.literal));
+    budget.consume(
+      present(sources[0]),
+      testsWork + regexConstraintsWork(regex, result.literal) + stringBoundsWork(result.literal, result),
+    );
   }
 
   if ("literal" in result && !satisfiesRefinements(result.literal, result)) {
