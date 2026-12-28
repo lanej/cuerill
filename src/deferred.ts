@@ -16,6 +16,7 @@ import { builtinLength, builtinOperand, fixedLength } from "./builtins.js";
 import {
   bound,
   Budget,
+  fieldReferenceSteps,
   choice,
   isBoundReference,
   isComputationReference,
@@ -28,6 +29,7 @@ import {
 import type {
   PredicateReference,
   ComputationReference,
+  AliasReference,
   Atom,
   BoundReference,
   Choice,
@@ -44,6 +46,7 @@ import type {
 // their concrete labels or indexes exist. Neither can prove a required path.
 const patternField = -1;
 const openListItem = -2;
+const pendingIndex = Symbol("pending CUE index");
 
 function diagnosticPath(path: Path): Path {
   return path.map((key) => {
@@ -367,7 +370,7 @@ class DeferredFields {
     frame.active.add(name);
     try {
       const span = reference.span;
-      const steps = isComputationReference(reference) ? 1 : 1 + (reference.selectors?.length ?? 0);
+      const steps = fieldReferenceSteps(reference);
       this.budget.consume(span, references.length * steps);
       let result: FieldValue;
       if (isComputationReference(reference) || computations) {
@@ -833,7 +836,14 @@ class DeferredFields {
 
     if (reference.operation === "length") return this.length(frame, field, reference, path);
 
-    const source = this.source(frame, reference, path, "alias");
+    const indexed = reference.operation === undefined && reference.index !== undefined;
+    const selection = indexed ? this.indexedAlias(frame, reference, path) : reference;
+
+    if (selection === pendingIndex) return { ...field, references: [reference] };
+
+    if (selection === undefined) return { presence: field.presence, value: { branches: [], sources: [span] } };
+
+    const source = this.source(frame, selection, path, "alias");
     const constraint = source.value;
     this.budget.consume(span, constraint.branches.length);
     if (constraint.branches.some((branch) => branch.kind !== "scalar")) {
@@ -856,6 +866,105 @@ class DeferredFields {
       value,
       ...(live && value.branches.length > 0 ? { references: [reference] } : {}),
     };
+  }
+
+  private indexedAlias(
+    frame: StructFrame,
+    reference: AliasReference,
+    path: Path,
+  ): AliasReference | typeof pendingIndex | undefined {
+    const index = present(reference.index);
+    const source = this.source(frame, index.key, path, "alias");
+    const { span } = index.key;
+    const candidates = this.requireConcrete
+      ? source.value.branches
+      : presentOperandBranches(source.value, (units) => {
+          this.budget.consume(span, units);
+        });
+    this.budget.consume(span, candidates.length);
+    const first = candidates[0];
+    if (!first) return undefined;
+
+    const key = first.kind === "scalar" ? first.literal : undefined;
+    const fixed =
+      first.kind === "scalar" &&
+      first.labelKeys === undefined &&
+      key !== undefined &&
+      candidates.every((candidate) => {
+        if (candidate.kind !== "scalar" || candidate.type !== first.type || candidate.labelKeys !== undefined) {
+          return false;
+        }
+
+        if (typeof key === "string" && typeof candidate.literal === "string") {
+          this.budget.consume(span, Math.ceil(Math.min(key.length, candidate.literal.length) / 32));
+        }
+
+        return candidate.literal === key;
+      });
+    if (!fixed || source.mayBeAbsent) {
+      if (!this.requireConcrete) {
+        return reject("incomplete", "A live CUE index needs a concrete key", path, [span]);
+      }
+
+      const receiver = this.source(frame, reference, path, "alias");
+      if (receiver.value.branches.length > 1) {
+        return reject("unsupported", "A live CUE index needs an unambiguous receiver", path, [reference.span]);
+      }
+
+      const container = receiver.value.branches[0];
+      if (!container) return undefined;
+
+      this.checkIndexedReceiver(container, index.suffix, path, reference.span);
+      return pendingIndex;
+    }
+
+    if (
+      typeof key !== "string" &&
+      (typeof key !== "number" || first.type !== "int" || !Number.isSafeInteger(key) || key < 0)
+    ) {
+      return undefined;
+    }
+
+    if (typeof key === "string") this.budget.consume(span, Math.ceil(key.length / 32));
+
+    return { ...reference, selectors: [...(reference.selectors ?? []), key, ...index.suffix] };
+  }
+
+  private checkIndexedReceiver(container: Atom, suffix: readonly (string | number)[], path: Path, span: Span): void {
+    if (suffix.length === 0) return;
+
+    // A runtime lookup knows the concrete key but cannot resolve competing CUE container branches.
+    if (container.kind === "struct") {
+      for (const field of container.fields.values()) this.checkIndexedSuffix(field.value, suffix, path, span);
+      if (container.pattern) this.checkIndexedSuffix(container.pattern, suffix, path, span);
+
+      for (const rule of container.labelRules ?? []) this.checkIndexedSuffix(rule.value, suffix, path, span);
+    } else if (container.kind === "list") {
+      for (const item of container.prefix) this.checkIndexedSuffix(item, suffix, path, span);
+      if (container.rest) this.checkIndexedSuffix(container.rest, suffix, path, span);
+    }
+  }
+
+  private checkIndexedSuffix(source: Choice, suffix: readonly (string | number)[], path: Path, span: Span): void {
+    let current: Choice | undefined = source;
+    for (const key of suffix) {
+      if (!current) return;
+
+      this.budget.consume(span, 1 + current.branches.length);
+      if (current.branches.length > 1 || current.pendingListDefaults !== undefined) {
+        reject("unsupported", "A live CUE index needs an unambiguous receiver along its suffix", path, [span]);
+      }
+
+      const atom: Atom | undefined = current.branches[0];
+      if (atom?.kind === "struct" && typeof key === "string") {
+        current =
+          atom.fields.get(key)?.value ?? labelConstraint(key, atom.pattern, atom.labelRules, this.budget, path.length);
+      } else if (atom?.kind === "list" && typeof key === "number") {
+        current = atom.prefix[key] ?? atom.rest;
+      } else {
+        return;
+      }
+    }
   }
 
   private length(frame: StructFrame, field: FieldValue, reference: LengthReference, path: Path): FieldValue {

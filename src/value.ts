@@ -80,7 +80,16 @@ export interface PathReference {
   readonly selectors?: readonly (string | number)[];
 }
 
-export type AliasReference = PathReference & { readonly operation?: undefined; readonly packageReceiver?: true };
+export interface LiveIndex {
+  readonly key: PathReference;
+  readonly suffix: readonly (string | number)[];
+}
+
+export type AliasReference = PathReference & {
+  readonly operation?: undefined;
+  readonly packageReceiver?: true;
+  readonly index?: LiveIndex;
+};
 export type LengthReference = PathReference & { readonly operation: "length" };
 export type OperandReference = AliasReference | LengthReference;
 export type DirectReference = OperandReference | BoundReference;
@@ -125,6 +134,16 @@ export function isBoundReference(reference: FieldReference): reference is BoundR
   return reference.operation !== undefined && reference.operation !== "length" && !isComputationReference(reference);
 }
 
+export function fieldReferenceSteps(reference: FieldReference): number {
+  if (isComputationReference(reference)) return 1;
+
+  const steps = 1 + (reference.selectors?.length ?? 0);
+  if (reference.operation !== undefined || reference.index === undefined) return steps;
+
+  const { key, suffix } = reference.index;
+  return steps + 1 + suffix.length + (key.selectors?.length ?? 0);
+}
+
 export function sameFieldReference(left: FieldReference, right: FieldReference): boolean {
   if (isComputationReference(left) || isComputationReference(right)) {
     return (
@@ -136,12 +155,30 @@ export function sameFieldReference(left: FieldReference, right: FieldReference):
   }
 
   return (
-    left.name === right.name &&
     left.operation === right.operation &&
-    (left.operation !== undefined || right.operation !== undefined || left.packageReceiver === right.packageReceiver) &&
+    samePathReference(left, right) &&
+    (left.operation !== undefined ||
+      right.operation !== undefined ||
+      (left.packageReceiver === right.packageReceiver && sameLiveIndex(left.index, right.index)))
+  );
+}
+
+function samePathReference(left: PathReference, right: PathReference): boolean {
+  return (
+    left.name === right.name &&
     left.scope === right.scope &&
     left.selectors?.length === right.selectors?.length &&
     (left.selectors?.every((part, index) => part === right.selectors?.[index]) ?? true)
+  );
+}
+
+function sameLiveIndex(left: LiveIndex | undefined, right: LiveIndex | undefined): boolean {
+  if (left === undefined || right === undefined) return left === right;
+
+  return (
+    samePathReference(left.key, right.key) &&
+    left.suffix.length === right.suffix.length &&
+    left.suffix.every((part, index) => part === right.suffix[index])
   );
 }
 

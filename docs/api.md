@@ -192,6 +192,12 @@ service: {
 }
 ```
 
+## Indexes supplied by related fields
+
+A scalar field can select a map entry or list element using a lexical reference. For example, `target: routes[environment].target` uses the supplied environment string, and `selected: options[choice.index]` uses the supplied nonnegative integer. The receiver and the key can come from different enclosing scopes. The selection can continue through static fields or indexes.
+
+Authored evaluation and completion resolve the selection after unification. Compiled validators check that a supplied destination equals the selected scalar. A supplied destination requires the key, the selected entry, and the remaining path to be present. TypeScript uses `unknown` for a live selection without an explicit destination constraint and records the equality check in `runtimeOnly`. JSON Schema reports `unsupported` for a live selection. This subset supports one live index per scalar assignment. Multiple live indexes, computed key expressions, composite destinations, and unresolved receiver alternatives remain outside this subset.
+
 ## Bounds from related fields
 
 A field can use a numeric or string field in its lexical scope as the operand of `<`, `<=`, `>`, or `>=`. For example, `#Window: {start!: number, end!: number & >=start}` checks that `end` is at least `start`. Completion resolves the source from the unified object and can use a concrete authored default. The reusable compiled validator compares the two supplied values, including when the schema is used for elements of a list. Two bounds can read each other when both fields have concrete values, or when both fields declare the same ordered type in a compiled schema. An absent optional destination imposes no bound. A supplied destination still needs its source, even if the source declaration is optional.

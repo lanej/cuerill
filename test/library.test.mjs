@@ -894,7 +894,6 @@ test('bracket selection retains index source spans and rejects unresolved or cyc
   ]), [['[1]', 1], ['["key"]', 'key']]);
 
   for (const source of [
-    '#D: {key!: int, list: [1, 2], value: list[key]}',
     'a: [1, ...int]\nx: a[1]',
     'a: [{b: 1}]\nx: a[0]',
     'a: [a[0]]\nx: a[0]',
@@ -1470,4 +1469,39 @@ test('compiled interpolation bounds generated text', () => {
   const result = validator.validate(data);
   assert.equal(result.error.code, 'limit');
   assert.deepEqual(result.error.path, ['value']);
+});
+
+test('live indexed aliases project runtime equality and diagnose missing and invalid keys', () => {
+  const source = '#D: {index?: int, entries!: [...string], item?: entries[index] & string}';
+  const program = load([{file:'indexes.cue',text:source}]);
+  const validator = program.compile('#D');
+  for (const [data, code] of [
+    [{entries:['x'],item:'x'}, 'required'],
+    [{entries:['x'],index:-1,item:'x'}, 'type'],
+    [{entries:['x'],index:1,item:'x'}, 'required'],
+    [{entries:['x'],index:0,item:'y'}, 'conflict'],
+  ]) {
+    assert.equal(validator.check(data), false);
+    const result = validator.validate(data);
+    assert.equal(result.error.code, code);
+    assert.deepEqual(result.error.path, ['item']);
+    assert.equal(result.error.sources[0].file, 'indexes.cue');
+  }
+  assert.equal(validator.check({entries:['x'],index:0,item:'x'}), true);
+  assert.match(program.types('#D').declaration, /"item"\?: string/);
+  assert.ok(program.types('#D').runtimeOnly.includes('field alias equality'));
+  assert.throws(() => program.jsonSchema('#D'), error => error.diagnostic?.code === 'unsupported');
+});
+
+test('live indexed aliases share work across repeated key lookups', () => {
+  const names = Array.from({length: 150}, (_, index) => 'value' + index);
+  const loads = names.map(name => name + ': options[key]').join(',');
+  const validator = load('#D: {key!: string, options!: {[string]: int}, ' + loads + '}').compile('#D');
+  const destinations = Object.fromEntries(names.map(name => [name, 1]));
+  assert.equal(validator.check({key:'a',options:{a:1},...destinations}), true);
+
+  const key = 'a'.repeat(80_000);
+  const data = {key,options:{[key]:1},...destinations};
+  assert.equal(validator.check(data), false);
+  assert.equal(validator.validate(data).error.code, 'limit');
 });
