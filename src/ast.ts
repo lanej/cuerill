@@ -125,7 +125,7 @@ export type Declaration = Located &
         readonly value: Expr;
       }
     | { readonly kind: "dynamicField"; readonly label: Expr; readonly presence: Presence; readonly value: Expr }
-    | { readonly kind: "definition"; readonly name: string; readonly value: Expr }
+    | { readonly kind: "definition"; readonly name: string; readonly value: Expr; readonly hiddenField?: true }
     | { readonly kind: "embedding"; readonly name: string; readonly value: Expr }
     | {
         readonly kind: "pattern";

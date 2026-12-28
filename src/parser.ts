@@ -55,9 +55,15 @@ const specialBindingNames = new Set([
   "package",
   "import",
 ]);
-const definition = /^#[A-Za-z_][A-Za-z_0-9]*$/;
+const definition = /^_?#[A-Za-z_][A-Za-z_0-9]*$/;
+const hiddenField = /^_[A-Za-z0-9][A-Za-z_0-9]*$/;
+
 const lexeme =
-  /[ \t\r\n]+|\/\/[^\r\n]*|_\|_|#[A-Za-z_][A-Za-z_0-9]*|[A-Za-z_][A-Za-z_0-9]*|(?:0(?:[xX][0-9a-fA-F_]*|[bo][\d_]*)|(?:\d[\d_]*(?:\.(?!\.)[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?[\d_]+|[KMGTP]i?)?)|\.\.\.|&&|\|\||==|=~|!~|!=|>=|<=|<-|[{}[\]():,!?&|<>=*+./-]/gy;
+  /[ \t\r\n]+|\/\/[^\r\n]*|_\|_|_?#[A-Za-z_][A-Za-z_0-9]*|[A-Za-z_][A-Za-z_0-9]*|(?:0(?:[xX][0-9a-fA-F_]*|[bo][\d_]*)|(?:\d[\d_]*(?:\.(?!\.)[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?[\d_]+|[KMGTP]i?)?)|\.\.\.|&&|\|\||==|=~|!~|!=|>=|<=|<-|[{}[\]():,!?&|<>=*+./-]/gy;
+
+function isScopedMember(name: string): boolean {
+  return definition.test(name) || hiddenField.test(name);
+}
 
 function tokenize(source: string, file: string): Token[] {
   let cursor = 0;
@@ -372,12 +378,24 @@ class Parser {
       return { kind: "dynamicField", label, presence, value, span: this.span(span) };
     }
 
-    if (definition.test(text)) {
+    if (isScopedMember(text)) {
+      const hidden = hiddenField.test(text);
       if (this.peek().text === ":") {
         this.sameLine(":");
         this.expect(":");
         const value = this.expression();
-        return { kind: "definition", name: text, value, span: this.span(span) };
+
+        return {
+          kind: "definition",
+          name: text,
+          value,
+          ...(hidden ? { hiddenField: true } : {}),
+          span: this.span(span),
+        };
+      }
+
+      if (hidden) {
+        fail("unsupported", "A CUE hidden field must be a regular declaration", span);
       }
 
       return { kind: "embedding", name: text, value: { kind: "reference", name: text, span }, span };
@@ -592,7 +610,7 @@ class Parser {
         const label = this.take();
         if (
           !identifier.test(label.text) &&
-          !definition.test(label.text) &&
+          !isScopedMember(label.text) &&
           (label.value === undefined || !label.text.startsWith('"') || label.text.startsWith('"""'))
         ) {
           fail("unsupported", "A CUE field selector must use a static label", label.span);
@@ -601,7 +619,7 @@ class Parser {
         selectors.push({
           name: label.value === undefined ? label.text : this.fieldName(label.value, label.span),
           span: label.span,
-          ...(definition.test(label.text) ? { definition: true } : {}),
+          ...(isScopedMember(label.text) ? { definition: true } : {}),
         });
       }
     }
@@ -772,7 +790,7 @@ class Parser {
         return { kind: "bound", op: text satisfies Bound, value, span: this.span(span) };
       }
       default:
-        if (identifier.test(text) || definition.test(text) || (text.startsWith("__") && predeclaredType(text))) {
+        if (identifier.test(text) || isScopedMember(text) || (text.startsWith("__") && predeclaredType(text))) {
           return { kind: "reference", name: text, span };
         }
 
@@ -993,7 +1011,7 @@ class Parser {
     const token = this.peek();
 
     return (
-      (identifier.test(first) || definition.test(first) || token.value !== undefined || token.parts !== undefined) &&
+      (identifier.test(first) || isScopedMember(first) || token.value !== undefined || token.parts !== undefined) &&
       [":", "!", "?"].includes(this.peek(1).text)
     );
   }

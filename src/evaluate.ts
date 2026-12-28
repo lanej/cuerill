@@ -1,3 +1,4 @@
+import { isHiddenFieldKey, memberName } from "./field-name.js";
 import { CueBytes } from "./bytes.js";
 import { isExtendedNumber, sameScalar } from "./numeric.js";
 import { CueError, limits, present } from "./ast.js";
@@ -400,7 +401,9 @@ class Exporter<T> {
           });
           const invalid = invalidDefinition(atom, budget, path.length);
           if (invalid) {
-            throw issue("conflict", "Incompatible CUE definition", [...path, invalid[0]], invalid[1].sources);
+            const [key, value] = invalid;
+            const kind = isHiddenFieldKey(key) ? "hidden field" : "definition";
+            throw issue("conflict", `Incompatible CUE ${kind}`, [...path, memberName(key)], value.sources);
           }
         }
 

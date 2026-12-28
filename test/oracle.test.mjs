@@ -77,6 +77,118 @@ test('differential shape validation across generated boundary data', () => {
   }
 });
 
+test('hidden fields and definitions preserve local identity and stay out of CUE data', () => {
+  const cases = [
+    '_name: "svc"\nname: _name',
+    '_value: int\nx: 1',
+    '_value: 1 & 2\nx: 1',
+    'x: {_value: 1 & 2, public: 1}',
+    'x: {_value: string, public: 1}',
+    'a: {_value: 1, value: 3, "_value": 2}\nx: a._value\ny: a["_value"]',
+    '_value: 1\n#D: {_value: 2, result: _value}\nx: #D',
+    '_config: {a: 1}\nx: _config & {b: 2}',
+    '#D: {a: 1}\nx: #D & {_value: 2}',
+    '#D: {[string]: int}\nx: #D & {_value: "text"}',
+    'x: [{_hidden: 1, a: 2} == {_hidden: 2, a: 2}]',
+    '_hidden: [1, 2]\nx: len(_hidden)',
+    'x: len({_hidden: 1, a: 2})',
+    'x: {for k,v in {_private: 1, a: 2} {(k): v}}',
+    'x: {a: 1, _p: a+1, b: _p}',
+    'x: {_p: 1} & {_p: 2}',
+    'x: {_p: {a: 1}} & {_p: {b: 2}}\ny: x._p',
+    '#D: {_p: {a: 1}}\nx: #D & {_p: {b: 2}}',
+    '#D: {_p: {a: 1}}\nx: #D._p & {b: 2}',
+    '#D: {_#A: {a!: int}, x: _#A}\nx: #D & {x: {a: 1}}',
+    '_#D: {a!: int}\nx: _#D & {a: 1, b: 2}',
+    '_#Node: {value!: int, next?: _#Node}\n#Root: _#Node\nx: #Root & {value: 1, next: {value: 2}}',
+    'import "encoding/json"\nx: json.Marshal({_p: 1, b: 2, a: 3})',
+    'x: *{_p: 1 & 2, a: 1} | {a: 2}',
+  ];
+  for (const source of cases) {
+    const official = reference(source);
+    const model = load(source);
+    const actual = model.evaluate();
+    assert.equal(actual.ok, official.status === 0, source + '\n' + official.stderr);
+    if (actual.ok) assert.deepEqual(JSON.parse(model.exportJson()), JSON.parse(official.stdout), source);
+  }
+  const invalid = load('x: {_private: 1 & 2, public: 1}').evaluate();
+  assert.deepEqual(invalid.error.path, ['x', '_private']);
+});
+
+test('quoted underscore labels remain data across compilation, completion and projections', () => {
+  const schema = '_#Limit: int & >=0\n#D: {_max: 3, limit: _max, "_max"!: _#Limit}';
+  const model = load(schema);
+  const validator = model.compile('#D');
+  for (const input of [{_max: 0}, {_max: 1, limit: 3}, {_max: -1}, {_max: 3, limit: 4}, {limit: 3}, {_max: 4, extra: 1}]) {
+    const source = schema + '\nx: #D & ' + JSON.stringify(input);
+    const official = reference(source, ['export', '-e', 'x', '-']);
+    const completed = model.complete('#D', input);
+    const valid = official.status === 0;
+    assert.equal(completed.ok, valid, source);
+    const materialized = {...input, limit: input.limit ?? 3};
+    assert.equal(validator.check(materialized), valid, source);
+    assert.equal(validator.validate(materialized).ok, valid, source);
+    if (completed.ok) assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), JSON.parse(official.stdout), source);
+  }
+  const privateOnly = load('#D: {_private: 1, name!: string}');
+  assert.deepEqual(privateOnly.jsonSchema('#D').required, ['name']);
+  assert.doesNotMatch(privateOnly.types('#D').declaration, /_private/);
+  assert.equal(privateOnly.compile('#D').check({name: 'svc', _private: 1}), false);
+  const invalid = load('#D: {_private: 1 & 2, name!: string}').compile('#D').validate({name: 'svc'});
+  assert.deepEqual(invalid.error.path, ['_private']);
+  const recursive = load('_#Node: {value!: int, next?: _#Node}\n#Root: {node!: _#Node}');
+  assert.match(recursive.types('#Root').declaration, /type Node = /);
+  assert.doesNotMatch(recursive.types('#Root').declaration, /#Node/);
+  assert.equal(recursive.compile('#Root').check({node: {value: 1, next: {value: 2}}}), true);
+  for (const source of [
+    'x: {_p?: int}', 'x: {_p!: int}',
+    'x: {_p: *1 | int, p: _p} & {_p: 2}',
+    'x: {c: {_p: *1 | int}, b: c._p} & {c: {_p: 2}}',
+  ]) assert.throws(() => load(source), error => error.diagnostic?.code === 'unsupported', source);
+});
+
+test('hidden declarations unify across files and remain distinct across packages', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'cuerill-hidden-oracle-'));
+  const root = [
+    {file: 'first.cue', text: 'package app\n_pin: int & >=0\nroot: _pin'},
+    {file: 'second.cue', text: 'package app\n_pin: 3'},
+  ];
+  const packages = {
+    left: [{file: 'left/pkg.cue', text: 'package shared\nPublic: {_private: 1, name: "svc"}\nread: Public._private\n_#Only: {tag: "private"}'}],
+    right: [{file: 'right/pkg.cue', text: 'package shared\nPublic: {_private: 2, name: "svc"}'}],
+  };
+  const prefix = 'package app\nimport a "example.test/app/left:shared"\n';
+  const imports = {
+    resolveImport({location}) { return packages[location.split('/').at(-1)]; },
+  };
+  try {
+    for (const subdir of ['cue.mod', 'left', 'right']) mkdirSync(join(directory, subdir));
+    writeFileSync(join(directory, 'cue.mod/module.cue'), 'module: "example.test/app@v0"\nlanguage: version: "v0.17.0"');
+    for (const {file, text} of [...root, ...packages.left, ...packages.right]) writeFileSync(join(directory, file), text);
+
+    for (const body of [
+      'x: a.Public & {_private: 3, name: "svc"}',
+      'x: a.Public & b.Public',
+      'x: (a.Public & {_private: 3})._private',
+      'x: a.read',
+      'x: a.Public._private',
+      'x: a._#Only',
+    ]) {
+      const text = prefix + (body.includes('b.Public') ? 'import b "example.test/app/right:shared"\n' : '') + body;
+      writeFileSync(join(directory, 'main.cue'), text);
+      const oracle = spawnSync(cue, ['export', 'first.cue', 'second.cue', 'main.cue'], {
+        cwd: directory, encoding: 'utf8', timeout: 10_000,
+      });
+      if (oracle.error) throw oracle.error;
+      const model = load([...root, {file: 'main.cue', text}], imports);
+      assert.equal(model.evaluate().ok, oracle.status === 0, text + '\n' + oracle.stderr);
+      if (oracle.status === 0) assert.deepEqual(JSON.parse(model.exportJson()), JSON.parse(oracle.stdout), text);
+    }
+  } finally {
+    rmSync(directory, {recursive: true, force: true});
+  }
+});
+
 test('predeclared integer ranges and reserved aliases match official CUE at exact boundaries', () => {
   const cases = [
     ['uint', ['0', '-1', '1.0', '9007199254740993']],

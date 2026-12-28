@@ -1,3 +1,4 @@
+import { isHiddenFieldKey, memberName } from "./field-name.js";
 import { CueBytes } from "./bytes.js";
 import type { InterpolationPart } from "./interpolation.js";
 import type { PredicatePlan } from "./predicate.js";
@@ -862,19 +863,19 @@ export function combineDefinitions(
     }
 
     if (liveNestedDefinitions.has(previous) || liveNestedDefinitions.has(value)) {
-      fail("unsupported", `Refining the live nested CUE definition ${name} requires reevaluation`, span);
+      fail("unsupported", `Refining the live nested CUE definition ${memberName(name)} requires reevaluation`, span);
     }
 
     const composite =
       previous.branches.some((branch) => branch.kind !== "scalar") &&
       value.branches.some((branch) => branch.kind !== "scalar");
-    if (composite && fixed?.has(name) !== true) {
-      fail("unsupported", `Combining the nested CUE definition ${name} requires shared closure`, span);
+    if (composite && fixed?.has(name) !== true && !isHiddenFieldKey(name)) {
+      fail("unsupported", `Combining the nested CUE definition ${memberName(name)} requires shared closure`, span);
     }
 
     const joined = meet(previous, value, budget, depth + 1);
     if (composite && pendingDefinitionValidator(joined, budget)) {
-      fail("unsupported", `Combining the nested CUE definition ${name} requires deferred validator evaluation`, span);
+      fail("unsupported", `Combining the nested CUE definition ${memberName(name)} requires deferred validator evaluation`, span);
     }
 
     if (
@@ -882,7 +883,7 @@ export function combineDefinitions(
       ((a.definitionReads?.has(name) === true && !preservesDefinition(previous, joined)) ||
         (b.definitionReads?.has(name) === true && !preservesDefinition(value, joined)))
     ) {
-      fail("unsupported", `Changing the referenced nested CUE definition ${name} requires reevaluation`, span);
+      fail("unsupported", `Changing the referenced nested CUE definition ${memberName(name)} requires reevaluation`, span);
     }
 
     definitions.set(name, joined);

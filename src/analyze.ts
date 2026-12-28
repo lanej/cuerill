@@ -1,4 +1,5 @@
 import { CueBytes } from "./bytes.js";
+import { isDefinitionName, isHiddenFieldKey, isHiddenName, isScopedName } from "./field-name.js";
 import { literalInterpolation, renderInterpolation } from "./interpolation.js";
 import { cyclicGroups } from "./recursive-graph.js";
 import type { InterpolationPart } from "./interpolation.js";
@@ -310,6 +311,7 @@ export class AnalysisContext {
   readonly shallowDefinitions = new WeakSet<Choice>();
   readonly composedPatternClosure = new WeakSet<Struct>();
   readonly closedConjunctions = new WeakSet<Choice>();
+  nextPackageId = 0;
   hasShallowDefinitionsOrClosedConjunctions = false;
   hasUniqueItems = false;
   hasNestedDefinitions = false;
@@ -320,6 +322,7 @@ export class AnalysisContext {
 
 class Analyzer {
   private readonly budget: Budget;
+  private readonly privateNamespace: string;
   private readonly viability = new WeakMap<Choice, boolean>();
   private staticLengthArguments: Map<BuiltinCall, { readonly scope: Scope; readonly value: Choice }> | undefined;
   private readonly pendingProjections = new Map<Binding, ProjectionCheck>();
@@ -355,6 +358,7 @@ class Analyzer {
     private readonly context: AnalysisContext,
   ) {
     this.budget = context.budget;
+    this.privateNamespace = (context.nextPackageId++).toString() + ":";
     this.root = fieldScope(declarations, false);
   }
 
@@ -409,7 +413,7 @@ class Analyzer {
     let invalidDefinition: Choice | undefined;
     for (const [name, declarations] of this.root.definitionGroups) {
       const value = this.definition(this.root, name, present(declarations[0]).span);
-      if (!invalidDefinition && !this.hasValue(value)) {
+      if (!invalidDefinition && !isHiddenName(name) && !this.hasValue(value)) {
         invalidDefinition = { branches: [], sources: value.sources };
       }
     }
@@ -418,7 +422,7 @@ class Analyzer {
     // evaluated independently, or use bottom to prune an alternative.
     const root = this.struct(this.declarations, this.root, this.span);
     for (const { parent, definition, name, span } of this.pendingProjections.values()) {
-      const value = definition ? (parent ?? this.root).definitions.get(name) : parent?.fields.get(name)?.value;
+      const value = definition ? (parent ?? this.root).definitions.get(this.definitionKey(name)) : parent?.fields.get(name)?.value;
       if (!value || !this.hasValue(value)) {
         fail("unsupported", "Selecting through an impossible or unresolved CUE struct is unsupported", span);
       }
@@ -455,8 +459,14 @@ class Analyzer {
     }
   }
 
+  private definitionKey(name: string): string {
+    // Private declarations share identity within a package, including across its files.
+    return isHiddenName(name) ? this.privateNamespace + name : name;
+  }
+
   private definition(scope: Scope, name: string, span: Span): Choice {
-    const cached = scope.definitions.get(name);
+    const key = this.definitionKey(name);
+    const cached = scope.definitions.get(key);
     if (cached) {
       return cached;
     }
@@ -483,15 +493,19 @@ class Analyzer {
         group.preparing = false;
       }
 
-      return present(scope.definitions.get(name));
+      return present(scope.definitions.get(key));
     }
 
     return this.resolve(declarations, name, span, () => {
-      let result = this.expr(present(declarations[0]).value, true, scope, declarations);
+      const first = present(declarations[0]);
+      const closed = first.hiddenField !== true || scope.closed;
+      let result = this.expr(first.value, closed, scope, declarations);
       for (const declaration of declarations.slice(1)) {
-        result = this.meet(result, this.expr(declaration.value, true, scope, declarations));
+        result = this.meet(result, this.expr(declaration.value, closed, scope, declarations));
       }
-      result = this.close(result, 0);
+
+      if (closed) result = this.close(result, 0);
+
       const nestedLive = scope.parent !== undefined && this.deferred && this.containsDeferredValues(result);
       const inspection = nestedLive ? inspectNestedDefinition(result, this.budget) : undefined;
       if (inspection) result = inspection.value;
@@ -508,7 +522,7 @@ class Analyzer {
         if (--group.remaining === 0) this.checkRecursiveGroup(group, span);
       }
 
-      if (this.context.shallowClosed.has(result)) {
+      if (closed && this.context.shallowClosed.has(result)) {
         // The same close() value can also be used directly, where it stays shallow.
         const definition: Choice = { ...result, importClosure: result.importClosure ?? "shallow" };
         this.context.shallowClosed.add(definition);
@@ -529,7 +543,7 @@ class Analyzer {
         this.context.hasDefinitionCaptures = true;
       }
 
-      scope.definitions.set(name, result);
+      scope.definitions.set(key, result);
       return result;
     });
   }
@@ -542,7 +556,7 @@ class Analyzer {
     for (const [name, declarations] of scope.definitionGroups) {
       this.budget.consume(span);
       const body = declarations[0]?.value;
-      if (declarations.length === 1 && body?.kind === "struct") structs.set(name, body);
+      if (declarations.length === 1 && declarations[0]?.hiddenField !== true && body?.kind === "struct") structs.set(name, body);
     }
 
     const references = new Map<string, Reference[]>();
@@ -685,7 +699,7 @@ class Analyzer {
   }
 
   private recursiveReference(expr: Reference, scope: Scope): Choice | undefined {
-    if (this.recursiveDefinitions === undefined || !expr.name.startsWith("#") || expr.selectors !== undefined) {
+    if (this.recursiveDefinitions === undefined || !isDefinitionName(expr.name) || expr.selectors !== undefined) {
       return undefined;
     }
 
@@ -1282,7 +1296,7 @@ class Analyzer {
           origin &&
           origin !== this.root &&
           origin !== this.importScope &&
-          !name.startsWith("#") &&
+          !isScopedName(name) &&
           this.visibleLet(origin, name, span) === undefined
         ) {
           dependency.local = true;
@@ -1376,7 +1390,7 @@ class Analyzer {
           part,
           (name, span) => {
             const origin = this.findLexicalScope(scope, name, span);
-            if (origin && origin !== this.root && origin !== this.importScope && !name.startsWith("#")) {
+            if (origin && origin !== this.root && origin !== this.importScope && !isScopedName(name)) {
               fail("unsupported", "A deferred CUE interpolation needs a direct local operand", span);
             }
 
@@ -1605,7 +1619,7 @@ class Analyzer {
       });
     }
 
-    if (expr.kind !== "reference" || !expr.name.startsWith("#") || expr.selectors !== undefined) return false;
+    if (expr.kind !== "reference" || !isDefinitionName(expr.name) || expr.selectors !== undefined) return false;
 
     const value = this.reference(expr, scope, false);
     this.budget.consume(expr.span, value.branches.length);
@@ -1982,12 +1996,12 @@ class Analyzer {
     }
 
     const operand = indexed ?? expr.value;
-    const direct = operand.selectors === undefined && scope.names.has(operand.name) && !operand.name.startsWith("#");
+    const direct = operand.selectors === undefined && scope.names.has(operand.name) && !isScopedName(operand.name);
     const scoped = direct ? undefined : this.scopedReference(operand, scope, false);
     const packagePath =
       !direct &&
       !scoped &&
-      !operand.name.startsWith("#") &&
+      !isScopedName(operand.name) &&
       operand.selectors !== undefined &&
       this.findLexicalScope(scope, operand.name, operand.span) === this.root;
     if (!direct && !scoped && !packagePath) return undefined;
@@ -2035,7 +2049,7 @@ class Analyzer {
     allowPackageSelf = true,
     indexed?: ReadonlyMap<IndexSelector, IndexedStep>,
   ): (AliasReference & { readonly scope: symbol }) | undefined {
-    if (expr.name.startsWith("#")) return undefined;
+    if (isScopedName(expr.name)) return undefined;
 
     const origin = this.findLexicalScope(destination, expr.name, expr.span);
     if (origin === undefined || (!allowPackageSelf && origin === this.root)) return undefined;
@@ -2101,7 +2115,7 @@ class Analyzer {
       return scope.names.has(name) ? { name, span } : undefined;
     }
 
-    if (selectors.length !== 1 || scope.owner === undefined || name.startsWith("#")) {
+    if (selectors.length !== 1 || scope.owner === undefined || isScopedName(name)) {
       return undefined;
     }
 
@@ -2209,7 +2223,7 @@ class Analyzer {
     if (
       expr.kind === "reference" &&
       expr.selectors === undefined &&
-      !expr.name.startsWith("#") &&
+      !isScopedName(expr.name) &&
       this.findLexicalScope(scope, expr.name, expr.span) === this.root
     ) {
       const field = this.field(this.root, expr.name, expr.span);
@@ -2368,7 +2382,7 @@ class Analyzer {
   }
 
   private lexicalScope(start: Scope, name: string, span: Span): Scope {
-    const kind = name.startsWith("#") ? "definition" : "field";
+    const kind = isDefinitionName(name) ? "definition" : "field";
     return this.findLexicalScope(start, name, span) ?? fail("reference", `Unknown CUE ${kind} ${name}`, span);
   }
 
@@ -2451,7 +2465,9 @@ class Analyzer {
       pending.push({ binding: group, parent: scope, name: label.name, span: next.span });
       scope = child;
       if (childLabel.definition) {
-        if (observeDefinitions) scope.definitionReads.add(childLabel.name);
+        if (observeDefinitions || isHiddenName(childLabel.name)) {
+          scope.definitionReads.add(this.definitionKey(childLabel.name));
+        }
 
         selected = this.definitionField(scope, childLabel.name, childLabel.span, selectors, index + 1);
         index = selectors.length;
@@ -2580,9 +2596,10 @@ class Analyzer {
       if (label && atom.kind === "struct") {
         requireResolvedConditionalFields(atom, span);
         if (label.definition) {
-          const definition = atom.definitions?.get(label.name);
+          const key = this.definitionKey(label.name);
+          const definition = atom.definitions?.get(key);
           if (definition !== undefined) {
-            if (observeDefinitions) atom.definitionReads?.add(label.name);
+            if (observeDefinitions || isHiddenName(label.name)) atom.definitionReads?.add(key);
 
             field = { presence: "regular", value: definition };
             continue;
@@ -2691,7 +2708,7 @@ class Analyzer {
     path: readonly ResolvedSelector[],
     start = 0,
   ): FieldValue {
-    const cached = origin.definitions.get(name);
+    const cached = origin.definitions.get(this.definitionKey(name));
     if (cached) {
       return this.select({ presence: "regular", value: cached }, path, start, "definition");
     }
@@ -2700,15 +2717,18 @@ class Analyzer {
     const declaration = group?.length === 1 ? group[0] : undefined;
     const first = present(path[start]);
     const label = "name" in first ? first : this.selectorField(first);
-    const item = this.declaredListItem(declaration?.value, first, origin, true);
+    const closed = declaration?.hiddenField !== true || origin.closed;
+    const item = this.declaredListItem(declaration?.value, first, origin, closed);
     let field: FieldValue | undefined;
     if (item) {
-      field = this.select(this.closeSelection(item), path, start + 1, "definition");
+      field = this.select(closed ? this.closeSelection(item) : item, path, start + 1, "definition");
     } else if (label) {
-      const scope = this.declaredChild(declaration?.value, origin, true, label, group, "name" in first);
+      const scope = this.declaredChild(declaration?.value, origin, closed, label, group, "name" in first);
       if (scope) {
         if (label.definition) {
-          if (group !== undefined && this.active.has(group)) scope.definitionReads.add(label.name);
+          if (isHiddenName(label.name) || (group !== undefined && this.active.has(group))) {
+            scope.definitionReads.add(this.definitionKey(label.name));
+          }
 
           field = this.definitionField(scope, label.name, label.span, path, start + 1);
         } else {
@@ -2876,13 +2896,14 @@ class Analyzer {
     if (origin === undefined) {
       if (predeclared) return choice({ kind: "scalar", ...predeclared, sources: [span] });
 
-      const kind = name.startsWith("#") ? "definition" : "field";
+      const kind = isDefinitionName(name) ? "definition" : "field";
       fail("reference", `Unknown CUE ${kind} ${name}`, span);
     }
 
-    if (name.startsWith("#") && origin !== this.root) origin.definitionReads.add(name);
+    const scoped = isScopedName(name);
+    if (scoped && origin !== this.root) origin.definitionReads.add(this.definitionKey(name));
 
-    if (name.startsWith("#") && selectors === undefined) {
+    if (scoped && selectors === undefined) {
       const value = this.definition(origin, name, span);
       if (value.importClosure === "view") {
         fail("unsupported", "A local alias of an imported shallow definition requires re-expansion", span);
@@ -2893,7 +2914,7 @@ class Analyzer {
 
     let field: FieldValue;
     let packageField = false;
-    if (name.startsWith("#")) {
+    if (scoped) {
       field = this.definitionSelection(origin, name, span, present(selectors));
     } else {
       if (origin === this.importScope) {
@@ -2959,7 +2980,7 @@ class Analyzer {
 
     if (
       allowStruct &&
-      (packageField || name.startsWith("#")) &&
+      (packageField || scoped) &&
       field.presence === "regular" &&
       field.references === undefined &&
       (expr.selectors?.every((selector) =>
@@ -2984,7 +3005,7 @@ class Analyzer {
     const singleStruct = allowStruct && selectors === undefined && atom?.kind === "struct";
     const indexed = selectors?.some((selector) => !("name" in selector)) === true;
     const last = selectors?.at(-1);
-    const definitionSlice = name.startsWith("#") && last !== undefined && "range" in last && atom?.kind === "list";
+    const definitionSlice = scoped && last !== undefined && "range" in last && atom?.kind === "list";
     const fixedIndex =
       indexed &&
       !concreteScalar &&
@@ -3020,7 +3041,7 @@ class Analyzer {
       );
     }
 
-    return origin === this.root || name.startsWith("#") ? field.value : this.readLocalOperand(field.value);
+    return origin === this.root || scoped ? field.value : this.readLocalOperand(field.value);
   }
 
   private closeReferenceValue(value: Choice, direct: boolean): Choice {
@@ -3394,7 +3415,7 @@ class Analyzer {
           fail("unsupported", "Embedding requires a closed struct definition", declaration.span);
         }
 
-        if (origin.parent !== undefined) origin.definitionReads.add(declaration.name);
+        if (origin.parent !== undefined) origin.definitionReads.add(this.definitionKey(declaration.name));
 
         const value = this.definition(origin, declaration.name, declaration.span);
         const atom = value.branches[0];
@@ -4236,15 +4257,33 @@ class Analyzer {
       fields.set(name, this.markClosedAliasDestination({ ...field, value: this.close(field.value, depth + 1) }));
     }
     const patterns = this.closePatterns(atom, depth);
-    const definitions = atom.definitions;
-    if (definitions) this.budget.consume(present(atom.sources[0]), definitions.size);
+    let definitions = atom.definitions;
+    if (definitions) {
+      this.budget.consume(present(atom.sources[0]), definitions.size);
+      let updated: Map<string, Choice> | undefined;
+      for (const [key, value] of definitions) {
+        if (!isHiddenFieldKey(key)) continue;
+
+        const closed = this.close(value, depth + 1);
+        if (closed === value) continue;
+
+        if (liveNestedDefinitions.has(value)) liveNestedDefinitions.add(closed);
+
+        if (capturedNestedDefinitions.has(value)) capturedNestedDefinitions.add(closed);
+
+        updated ??= new Map(definitions);
+        updated.set(key, closed);
+      }
+
+      definitions = updated ?? definitions;
+    }
 
     const result = closeLabels({
       ...atom,
       fields,
       ...patterns,
       recursivelyClosed: true,
-      ...(definitions ? { recursivelyScopedDefinitions: new Set(definitions.keys()) } : {}),
+      ...(definitions ? { definitions, recursivelyScopedDefinitions: new Set(definitions.keys()) } : {}),
     });
     this.context.recursiveClosure.add(result);
     if (this.context.composedPatternClosure.has(atom)) {
@@ -4402,7 +4441,7 @@ class Analyzer {
   }
 
   private iterationSource(expr: Expr, scope: Scope): Choice {
-    if (expr.kind === "reference" && expr.selectors === undefined && !expr.name.startsWith("#")) {
+    if (expr.kind === "reference" && expr.selectors === undefined && !isScopedName(expr.name)) {
       const origin = this.lexicalScope(scope, expr.name, expr.span);
       if (
         origin !== this.root &&
@@ -4756,7 +4795,7 @@ class Analyzer {
   }
 
   private builtinArgument(name: BuiltinCall["name"], argument: Expr, scope: Scope, span: Span): Choice {
-    if (argument.kind === "reference" && argument.selectors === undefined && !argument.name.startsWith("#")) {
+    if (argument.kind === "reference" && argument.selectors === undefined && !isScopedName(argument.name)) {
       const origin = this.lexicalScope(scope, argument.name, argument.span);
       if (origin.labelBinding?.name === argument.name) {
         fail("unsupported", `A CUE ${name} call on a label binding is unsupported`, argument.span);
@@ -4805,7 +4844,7 @@ class Analyzer {
     const value =
       name === "len" &&
       argument.kind === "reference" &&
-      argument.name.startsWith("#") &&
+      isDefinitionName(argument.name) &&
       argument.selectors === undefined
         ? activateConditionalDefaults(binding, this.budget)
         : binding;
@@ -4945,7 +4984,7 @@ class Analyzer {
       declared.add(field.name);
 
       const labelSource = labelSources.has(field.name);
-      const definition = labelSource && field.value.kind === "reference" && field.value.name.startsWith("#") &&
+      const definition = labelSource && field.value.kind === "reference" && isDefinitionName(field.value.name) &&
         field.value.selectors === undefined
         ? this.expr(field.value, closed, scope)
         : undefined;

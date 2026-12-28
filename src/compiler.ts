@@ -22,7 +22,7 @@ import { stringTestsWork } from "./string-tests.js";
 import { dataMembership, dataUniqueness } from "./list-equality.js";
 import { DataReader } from "./data.js";
 import { evaluateExternal } from "./evaluate.js";
-import { changesFieldName } from "./field-name.js";
+import { changesFieldName, isHiddenFieldKey, memberName } from "./field-name.js";
 import { hasCapturedDefinitions, validateCapturedDefinitions } from "./deferred.js";
 import type { CaptureFrame } from "./deferred.js";
 import { matchesList } from "./list-match.js";
@@ -1329,11 +1329,12 @@ class Compiler {
         const invalid = invalidDefinition(atom, this.definitionBudget, depth, this.definitionViability);
         if (invalid) {
           const [name, value] = invalid;
+          const kind = isHiddenFieldKey(name) ? "hidden field" : "definition";
 
           return {
             check: () => false,
             explain: (_input, _fuel, path) => ({
-              ...failure([...path, name], "conflict", "Incompatible CUE definition"),
+              ...failure([...path, memberName(name)], "conflict", `Incompatible CUE ${kind}`),
               sources: value.sources,
             }),
           };
