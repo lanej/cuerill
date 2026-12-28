@@ -101,6 +101,8 @@ export type IndexedStep = string | number | IndexKey;
 export type AliasReference = PathReference & {
   readonly operation?: undefined;
   readonly hidden?: { readonly key: string; readonly index: number };
+  /** Offsets in the source path that select public definitions instead of data fields. */
+  readonly definitionSteps?: readonly number[];
   readonly packageReceiver?: true;
   readonly copiesStruct?: true;
   readonly checkStructCopy?: true;
@@ -296,7 +298,9 @@ export function sameFieldReference(left: FieldReference, right: FieldReference):
       right.operation !== undefined ||
       (left.packageReceiver === right.packageReceiver &&
         left.hidden?.key === right.hidden?.key &&
-        left.hidden?.index === right.hidden?.index))
+        left.hidden?.index === right.hidden?.index &&
+        left.definitionSteps?.length === right.definitionSteps?.length &&
+        (left.definitionSteps?.every((step, index) => step === right.definitionSteps?.[index]) ?? true)))
   );
 }
 

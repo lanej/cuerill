@@ -1456,7 +1456,7 @@ class Analyzer {
       this.fieldNumericReduction(value, scope, references) ??
       this.fieldListTransform(value, scope, references) ??
       this.fieldLength(value, scope, references) ??
-      this.fieldAlias(value, scope, references, allowPackageReceiver);
+      this.fieldAlias(value, scope, references, allowPackageReceiver, expr.kind !== "and");
 
     if (scope.parent !== undefined && expr.kind === "and") {
       this.budget.consume(expr.span);
@@ -2187,12 +2187,13 @@ class Analyzer {
     scope: Scope,
     references: FieldReference[],
     allowPackageReceiver = false,
+    allowDefinitionAlias = false,
   ): Choice | undefined {
     if (expr.kind !== "reference" || scope.parent === undefined) return undefined;
 
     const readsHidden = isHiddenName(expr.name) ||
       expr.selectors?.some((selector) => "name" in selector && selector.definition === true && isHiddenName(selector.name)) === true;
-    const privateAlias = readsHidden ? this.scopedReference(expr, scope, true, undefined, true) : undefined;
+    const privateAlias = readsHidden ? this.scopedReference(expr, scope, true, undefined, "hidden") : undefined;
     if (privateAlias?.hidden !== undefined) {
       if (this.fixedHiddenAlias(expr, scope)) {
         return this.reference(expr, scope);
@@ -2202,6 +2203,28 @@ class Analyzer {
       this.referencedScopes.add(privateAlias.scope);
       references.push(privateAlias);
       return choice({ kind: "scalar", type: "any", sources: [expr.span] });
+    }
+
+    const readsDefinition = isDefinitionName(expr.name) ||
+      expr.selectors?.some((selector) => "name" in selector && selector.definition === true) === true;
+    const bareDefinition = expr.selectors === undefined && isDefinitionName(expr.name)
+      ? this.findLexicalScope(scope, expr.name, expr.span)?.definitionGroups.get(expr.name)
+      : undefined;
+    const recursive = bareDefinition !== undefined &&
+      (this.active.has(bareDefinition) || this.recursiveDefinitions?.has(bareDefinition) === true);
+    const schemaAlias = !readsHidden && readsDefinition && !recursive && (allowDefinitionAlias || expr.selectors !== undefined)
+      ? this.scopedReference(expr, scope, true, undefined, "public")
+      : undefined;
+    if (schemaAlias?.definitionSteps !== undefined) {
+      const placeholder = choice({ kind: "scalar", type: "any", sources: [expr.span] });
+      const candidate = this.reference(expr, scope, false, { presence: "regular", value: placeholder }, false, false);
+      if (candidate !== placeholder && candidate.branches.length > 0 &&
+        candidate.branches.every((branch) => branch.kind === "scalar") && !liveNestedDefinitions.has(candidate)) {
+        this.deferred = true;
+        this.referencedScopes.add(schemaAlias.scope);
+        references.push(schemaAlias);
+        return placeholder;
+      }
     }
 
     const packageReceiver =
@@ -2896,15 +2919,16 @@ class Analyzer {
     destination: Scope,
     allowPackageSelf = true,
     indexed?: ReadonlyMap<IndexSelector, IndexedStep>,
-    allowHidden = false,
+    definitions?: "hidden" | "public",
   ): (AliasReference & { readonly scope: symbol }) | undefined {
-    const hiddenRoot = allowHidden && isHiddenName(expr.name);
-    if (isScopedName(expr.name) && !hiddenRoot) return undefined;
+    const hiddenRoot = definitions === "hidden" && isHiddenName(expr.name);
+    const publicRoot = definitions === "public" && isDefinitionName(expr.name) && !isHiddenName(expr.name);
+    if (isScopedName(expr.name) && !hiddenRoot && !publicRoot) return undefined;
 
     const origin = this.findLexicalScope(destination, expr.name, expr.span);
     if (origin === undefined || (!allowPackageSelf && origin === this.root)) return undefined;
 
-    const group = hiddenRoot ? origin.definitionGroups.get(expr.name) : origin.groups.get(expr.name);
+    const group = hiddenRoot || publicRoot ? origin.definitionGroups.get(expr.name) : origin.groups.get(expr.name);
     if (group === undefined) return undefined;
 
     // A self-qualified path follows the current instance of its authored declaration.
@@ -2912,7 +2936,7 @@ class Analyzer {
     const parts: (string | number)[] = [expr.name];
     for (let scope: Scope | undefined = destination; scope && scope !== origin; scope = scope.parent) {
       this.budget.consume(expr.span);
-      if (!hiddenRoot && scope.owner === group && expr.selectors !== undefined) {
+      if (!hiddenRoot && !publicRoot && scope.owner === group && expr.selectors !== undefined) {
         anchor = scope;
         parts.pop();
         break;
@@ -2923,14 +2947,18 @@ class Analyzer {
     if (anchor === this.root) return undefined;
 
     let hidden = hiddenRoot ? { key: this.definitionKey(expr.name), index: 0 } : undefined;
+    const definitionSteps = publicRoot ? [0] : [];
     const indexPath: IndexedStep[] = [];
     for (const selector of expr.selectors ?? []) {
       this.budget.consume(selector.span);
       let step: IndexedStep | undefined;
       if ("name" in selector && !selector.definition) {
         step = selector.name;
-      } else if ("name" in selector && allowHidden && isHiddenName(selector.name) && hidden === undefined) {
+      } else if ("name" in selector && definitions === "hidden" && isHiddenName(selector.name) && hidden === undefined) {
         hidden = { key: this.definitionKey(selector.name), index: parts.length };
+        step = selector.name;
+      } else if ("name" in selector && definitions === "public" && !isHiddenName(selector.name)) {
+        definitionSteps.push(parts.length);
         step = selector.name;
       } else if ("index" in selector) {
         step = indexed?.get(selector);
@@ -2959,6 +2987,7 @@ class Analyzer {
           scope: anchor.token,
           selectors: parts.slice(1),
           ...(hidden === undefined ? {} : { hidden }),
+          ...(definitionSteps.length === 0 ? {} : { definitionSteps }),
           ...(indexPath.length > 0 ? { indexPath } : {}),
         }
       : undefined;
@@ -3364,19 +3393,20 @@ class Analyzer {
     start: number,
     inheritClosure = false,
     late?: FieldValue,
+    trackDefinitionReads = true,
   ): FieldValue {
     const pending: ProjectionCheck[] = [];
     let scope = owner;
     let label = { name, span };
     let selected: FieldValue | undefined;
-    let observeDefinitions = owner.parent !== undefined;
+    let observeDefinitions = trackDefinitionReads && owner.parent !== undefined;
     let index = start;
     for (; index < selectors.length; index++) {
       this.materializeLabels(scope);
       const group = scope.groups.get(label.name);
       if (!group) break;
 
-      observeDefinitions ||= this.active.has(group);
+      observeDefinitions ||= trackDefinitionReads && this.active.has(group);
       if (scope.fields.has(label.name) || scope.patterns.length > 0 || scope.comprehensions || scope.embeddings) break;
 
       const next = present(selectors[index]);
@@ -3832,6 +3862,7 @@ class Analyzer {
     allowStruct: boolean | "closeReference" = false,
     late?: FieldValue,
     allowCompositeAlias = false,
+    trackDefinitionReads = true,
   ): Choice {
     const { name, span } = expr;
     const selectors = expr.selectors?.map((selector) => this.resolveSelector(selector, scope));
@@ -3845,7 +3876,7 @@ class Analyzer {
     }
 
     const scoped = isScopedName(name);
-    if (scoped && origin !== this.root) origin.definitionReads.add(this.definitionKey(name));
+    if (scoped && origin !== this.root && trackDefinitionReads) origin.definitionReads.add(this.definitionKey(name));
 
     if (scoped && selectors === undefined) {
       if (origin.hiddenConstraints?.has(name) === true) {
@@ -3912,7 +3943,7 @@ class Analyzer {
         fail("unsupported", "close() of a field inside its own package binding requires deferred closure", span);
       }
 
-      field = this.fieldSelection(origin, name, span, selectors ?? [], 0, false, late);
+      field = this.fieldSelection(origin, name, span, selectors ?? [], 0, false, late, trackDefinitionReads);
     }
 
     if (late && field === late) return late.value;
