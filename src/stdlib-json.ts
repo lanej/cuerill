@@ -1,10 +1,10 @@
-import { CueError, fail, limits } from "./ast.js";
-import { resolveFinalDeferred } from "./deferred.js";
-import { validFinal } from "./final-validation.js";
+import { fail, limits } from "./ast.js";
 import type { Expr, Span } from "./ast.js";
 import { jsonStream, jsonTokens, validJson } from "./json-text.js";
-import { parse } from "./parser.js";
-import { choice, joinSources, meet } from "./value.js";
+import { compactJson, parseJsonDocument } from "./json-document.js";
+import { validJsonAgainstSchema } from "./json-validation.js";
+import type { JsonSchemaTest } from "./json-validation.js";
+import { choice } from "./value.js";
 import type { Atom, Budget, Choice } from "./value.js";
 
 const validTest = { kind: "validJson" } as const;
@@ -26,11 +26,12 @@ function textArgument(value: Atom | undefined): string | undefined {
   return value?.kind === "scalar" && typeof value.literal === "string" ? value.literal : undefined;
 }
 
-function format(
+function indentJson(
   text: string,
   span: Span,
   budget: Budget,
-  indentation?: { prefix: string; unit: string },
+  prefix: string,
+  unit: string,
 ): string {
   const chunks: string[] = [];
   let size = 0;
@@ -46,49 +47,29 @@ function format(
   }
 
   for (const [token, offset] of jsonTokens(text)) {
-    if (indentation !== undefined) {
-      const close = token === "]" || token === "}";
-      const opened = previous === "[" || previous === "{";
-      if (close) depth--;
+    const close = token === "]" || token === "}";
+    const opened = previous === "[" || previous === "{";
+    if (close) depth--;
 
-      if ((opened && !close) || previous === "," || (close && !opened)) {
-        const { prefix, unit } = indentation;
-        if (size + 1 + prefix.length + unit.length * depth > limits.string) {
-          fail("limit", "JSON indentation exceeds the string limit", span);
-        }
-
-        write("\n" + prefix + unit.repeat(depth));
-      } else if (previous === ":") {
-        write(" ");
+    if ((opened && !close) || previous === "," || (close && !opened)) {
+      if (size + 1 + prefix.length + unit.length * depth > limits.string) {
+        fail("limit", "JSON indentation exceeds the string limit", span);
       }
 
-      if (token === "[" || token === "{") depth++;
+      write("\n" + prefix + unit.repeat(depth));
+    } else if (previous === ":") {
+      write(" ");
     }
+
+    if (token === "[" || token === "{") depth++;
 
     write(token);
     previous = token;
     end = offset;
   }
 
-  if (indentation !== undefined) write(text.slice(end));
+  write(text.slice(end));
   return chunks.join("");
-}
-
-function parseDocument(text: string, span: Span, budget: Budget, document: number): Expr | undefined {
-  const file = span.file + ":json@" + String(span.line) + ":" + String(span.column) + "#" + String(document);
-  // JSON permits newlines between tokens where the CUE parser expects a separator.
-  const source = "json: (" + format(text, span, budget) + ")";
-  if (source.length > limits.source) fail("limit", "JSON document exceeds the CUE source limit", span);
-
-  try {
-    const binding = parse(source, file).declarations[0];
-    return binding?.kind === "field" ? binding.value : undefined;
-  } catch (error) {
-    if (!(error instanceof CueError)) throw error;
-    if (error.diagnostic.code === "syntax") return undefined;
-
-    throw new CueError({ ...error.diagnostic, sources: [span, ...error.diagnostic.sources] });
-  }
 }
 
 export function callJson(
@@ -142,7 +123,7 @@ export function callJson(
 
     const prefix: Choice[] = [];
     for (const document of documents) {
-      const value = parseDocument(document, span, budget, prefix.length + 1);
+      const value = parseJsonDocument(document, span, budget, prefix.length + 1);
       if (value === undefined) return bottom;
 
       prefix.push(evaluate(value));
@@ -155,66 +136,28 @@ export function callJson(
   if (!valid) return bottom;
 
   if (member === "Unmarshal") {
-    const document = parseDocument(text, span, budget, 1);
+    const document = parseJsonDocument(text, span, budget, 1);
     if (document === undefined) return bottom;
 
     const value = evaluate(document);
     return { ...value, sources: [span, ...value.sources] };
   }
 
+  if (member === "Compact") {
+    return choice({ kind: "scalar", type: "string", literal: compactJson(text, span, budget), sources });
+  }
+
   const prefix = textArgument(operands[1]);
   const unit = textArgument(operands[2]);
-  if (member === "Indent" && (prefix === undefined || unit === undefined)) return bottom;
+  if (prefix === undefined || unit === undefined) return bottom;
 
-  const indentation = prefix !== undefined && unit !== undefined ? { prefix, unit } : undefined;
-  const literal = format(text, span, budget, indentation);
-  return choice({ kind: "scalar", type: "string", literal, sources });
+  return choice({ kind: "scalar", type: "string", literal: indentJson(text, span, budget, prefix, unit), sources });
 }
 
-
-export function validateJson(
-  input: Atom | undefined,
-  schema: Choice,
-  span: Span,
-  budget: Budget,
-  evaluate: (expr: Expr) => Choice,
-  needsResolution: (value: Choice) => boolean,
-): Choice {
-  const sources = [span];
-  const bottom = { branches: [], sources };
+export function validateJson(input: Atom | undefined, test: JsonSchemaTest, budget: Budget): Choice {
+  const sources = [test.span];
   const text = textArgument(input);
-  if (text === undefined) return bottom;
+  if (text === undefined || !validJsonAgainstSchema(text, test, budget)) return { branches: [], sources };
 
-  budget.consume(span, 1 + Math.ceil(text.length / 8));
-  if (!validJson(text)) return bottom;
-
-  const document = parseDocument(text, span, budget, 1);
-  if (document === undefined) return bottom;
-
-  const unified = meet(evaluate(document), schema, budget);
-  try {
-    const value = needsResolution(unified) ? resolveFinalDeferred(unified, budget) : unified;
-    if (!validFinal(value, budget)) return { branches: [], sources: joinSources(sources, unified.sources) };
-
-    return choice({ kind: "scalar", type: "bool", literal: true, sources });
-  } catch (error) {
-    if (!(error instanceof CueError)) throw error;
-
-    const diagnostic = error.diagnostic;
-    const at = joinSources(sources, diagnostic.sources);
-    if (diagnostic.code === "conflict" || diagnostic.code === "type" || diagnostic.code === "required") {
-      return { branches: [], sources: at };
-    }
-
-    if (diagnostic.code === "incomplete") {
-      throw new CueError({
-        ...diagnostic,
-        code: "unsupported",
-        message: "CUE JSON final validation cannot resolve a schema dependency",
-        sources: at,
-      });
-    }
-
-    throw new CueError({ ...diagnostic, sources: at });
-  }
+  return choice({ kind: "scalar", type: "bool", literal: true, sources });
 }

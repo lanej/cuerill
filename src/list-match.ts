@@ -1,6 +1,6 @@
 import { present } from "./ast.js";
 import type { Span } from "./ast.js";
-import { validFinal } from "./final-validation.js";
+import { finalValidationBudget, validFinal } from "./final-validation.js";
 import { choice, meet } from "./value.js";
 import type { Atom, Budget, Choice } from "./value.js";
 
@@ -34,8 +34,9 @@ export function matchesList(
   depth = 0,
 ): boolean {
   let count = 0;
+  const validation = finalValidationBudget(budget, span);
   for (const item of prefix) {
-    if (validFinal(meet(item, requirement.item, budget, depth + 1), budget, depth + 1)) count++;
+    if (validFinal(meet(item, requirement.item, validation, depth + 1), validation, depth + 1)) count++;
   }
 
   const number: Atom = { kind: "scalar", type: "int", literal: count, sources: [span] };

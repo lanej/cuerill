@@ -422,7 +422,7 @@ export function isNumber(value: unknown): value is number {
   );
 }
 
-export function acceptsScalar(value: unknown, scalar: Constraint): boolean {
+export function acceptsScalar(value: unknown, scalar: Constraint, budget?: Budget): boolean {
   switch (scalar.type) {
     case "string":
       if (typeof value !== "string") {
@@ -463,10 +463,10 @@ export function acceptsScalar(value: unknown, scalar: Constraint): boolean {
     case "any":
       break;
   }
-  return satisfiesRefinements(value, scalar);
+  return satisfiesRefinements(value, scalar, budget);
 }
 
-function satisfiesRefinements(value: unknown, scalar: Constraint): boolean {
+function satisfiesRefinements(value: unknown, scalar: Constraint, budget?: Budget): boolean {
   if ("literal" in scalar && scalar.literal !== value) {
     return false;
   }
@@ -493,7 +493,7 @@ function satisfiesRefinements(value: unknown, scalar: Constraint): boolean {
   }
 
   return (
-    (!scalar.stringTests || (typeof value === "string" && matchesStringTests(value, scalar.stringTests))) &&
+    (!scalar.stringTests || (typeof value === "string" && matchesStringTests(value, scalar.stringTests, budget))) &&
     (!scalar.regex || (typeof value === "string" && scalar.regex.every((regex) => regex.expression.test(value))))
   );
 }
@@ -656,7 +656,7 @@ function scalarMeet(a: Constraint, b: Constraint, sources: readonly Span[], budg
     );
   }
 
-  if ("literal" in result && !satisfiesRefinements(result.literal, result)) {
+  if ("literal" in result && !satisfiesRefinements(result.literal, result, budget)) {
     return undefined;
   }
 

@@ -167,6 +167,7 @@ class DeferredFields {
     private readonly requireConcrete: boolean,
     private readonly finalValidation = false,
     private readonly budget = new Budget(),
+    private readonly requireFields = finalValidation,
   ) {}
 
   resolve(value: Choice, path: Path, parent?: StructFrame, depth = 0): Choice {
@@ -279,7 +280,7 @@ class DeferredFields {
       case "scalar":
         return atom;
       case "struct":
-        if (this.finalValidation && this.alternativeDepth === 0 && atom.conditionalGuard === undefined) {
+        if (this.requireFields && this.alternativeDepth === 0 && atom.conditionalGuard === undefined) {
           for (const [name, field] of atom.fields) {
             this.budget.consume(present(field.value.sources[0]));
             if (field.presence === "required") {
@@ -1701,6 +1702,6 @@ export function resolveDeferred(value: Choice, requireConcrete = false): Choice 
 }
 
 
-export function resolveFinalDeferred(value: Choice, budget: Budget): Choice {
-  return new DeferredFields(false, true, budget).resolve(value, []);
+export function resolveFinalDeferred(value: Choice, budget: Budget, requireFields = true): Choice {
+  return new DeferredFields(false, true, budget, requireFields).resolve(value, []);
 }
