@@ -1,16 +1,18 @@
-import { arithmeticText, calculate, chargeArithmetic, exactNumber, roundTrip } from "./arithmetic.js";
+import { arithmeticText, authoredNumber, calculate, chargeArithmetic, exactNumber } from "./arithmetic.js";
 import type { ExactNumber } from "./arithmetic.js";
 import { fail, present } from "./ast.js";
 import type { Span } from "./ast.js";
+import { isNumeric } from "./numeric.js";
+import type { CueNumber } from "./numeric.js";
 import { builtinOperand } from "./builtins.js";
 import { choice } from "./value.js";
 import type { Atom, Budget, Choice, Constraint } from "./value.js";
 
-type NumericAtom = Constraint & { readonly literal: number };
+type NumericAtom = Constraint & { readonly literal: CueNumber };
 type Reducer = "Avg" | "Max" | "Min" | "Product" | "Sum";
 
 function numeric(atom: Atom | undefined): atom is NumericAtom {
-  return atom?.kind === "scalar" && typeof atom.literal === "number";
+  return atom?.kind === "scalar" && isNumeric(atom.literal);
 }
 
 function exact(atom: NumericAtom): ExactNumber {
@@ -18,8 +20,8 @@ function exact(atom: NumericAtom): ExactNumber {
 }
 
 function numberResult(value: ExactNumber, sources: readonly Span[], span: Span): Choice {
-  const literal = roundTrip(value, span);
-  const isInteger = Number.isInteger(literal);
+  const literal = authoredNumber(value, span);
+  const isInteger = typeof literal === "bigint" || Number.isInteger(literal);
   // The standard-library bridge converts integral decimals to CUE integers.
   let numberText: string | null;
   if (!isInteger) {
@@ -62,7 +64,7 @@ export function reduceNumericList(
 
     for (const item of operands) {
       budget.consume(span);
-      // The accepted source decimals round-trip, so their JavaScript ordering is monotonic.
+      // Mixed number and bigint ordering preserves the supported decimal and integer values.
       if (name === "Max" ? item.literal > selected.literal : item.literal < selected.literal) selected = item;
     }
 

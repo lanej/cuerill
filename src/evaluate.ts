@@ -17,7 +17,7 @@ import {
 } from "./value.js";
 import type { Atom, Choice, Constraint, Limit, Struct } from "./value.js";
 
-export type Json = Scalar | Json[] | { [key: string]: Json };
+export type Json = Exclude<Scalar, bigint> | Json[] | { [key: string]: Json };
 
 export function issue(code: ErrorCode, message: string, path: Path, sources: readonly Span[]): CueError {
   return new CueError({ code, message, path, sources });
@@ -55,7 +55,13 @@ export interface ExportProjection<T> {
 }
 
 const jsonProjection: ExportProjection<Json> = {
-  scalar: (value) => value,
+  scalar: (value, constraint, path) => {
+    if (typeof value === "bigint") {
+      throw issue("unsupported", "CUE number exceeds the JavaScript safe integer range", path, constraint.sources);
+    }
+
+    return value;
+  },
   list: (items) => items,
   struct: (entries) => {
     const object = Object.fromEntries(entries);
@@ -266,6 +272,8 @@ class Exporter<T> {
         if ("literal" in atom) {
           if (typeof atom.literal === "string") {
             this.characters += atom.literal.length;
+          } else if (typeof atom.literal === "bigint") {
+            this.characters += String(atom.literal).length;
           }
 
           if (this.characters > limits.source) {
@@ -421,6 +429,16 @@ export function evaluate(value: Choice, deferred = false): Evaluation {
   }
 }
 
+const canonicalProjection: ExportProjection<string> = {
+  scalar: (value) => typeof value === "bigint" ? String(value) : JSON.stringify(value),
+  list: (items) => "[" + items.join(",") + "]",
+  struct: (entries) => {
+    const sorted = [...entries].sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0);
+    return "{" + sorted.map(([key, text]) => JSON.stringify(key) + ":" + text).join(",") + "}";
+  },
+  signature: (text) => text,
+};
+
 export function exportJson(value: Choice, deferred = false): string {
-  return encodeJson(projectExport(deferred ? resolveDeferred(value) : value, jsonProjection));
+  return projectExport(deferred ? resolveDeferred(value) : value, canonicalProjection);
 }

@@ -1,5 +1,5 @@
 import { fail, limits, present } from "./ast.js";
-import type { Span } from "./ast.js";
+import type { Scalar, Span } from "./ast.js";
 import { authoredStringOrder } from "./string-list-order.js";
 import { violatesPresentListLength } from "./list-length.js";
 import { presentOperandBranches } from "./value.js";
@@ -29,7 +29,7 @@ function fieldToken(text: string): string {
   return String(text.length) + ":" + text;
 }
 
-function scalarToken(type: string, literal: string | number | boolean | null): string {
+function scalarToken(type: string, literal: Scalar): string {
   return type + ":" + fieldToken(String(literal));
 }
 
@@ -107,9 +107,13 @@ class KeyWork {
 
 function authoredScalar(atom: Constraint, work: KeyWork, parts: string[], depth: number): boolean | undefined {
   if ("literal" in atom) {
-    if (typeof atom.literal === "string" && !work.charge(1 + atom.literal.length, depth)) return undefined;
+    const literal = present(atom.literal);
+    const text = String(literal);
+    if ((typeof literal === "string" || typeof literal === "bigint") && !work.charge(1 + text.length, depth)) {
+      return undefined;
+    }
 
-    parts.push(scalarToken(atom.type, present(atom.literal)));
+    parts.push(atom.type + ":" + fieldToken(text));
     return true;
   }
 

@@ -1,3 +1,4 @@
+import { isNumeric } from "./numeric.js";
 import { inputSpan } from "./data.js";
 import { interpolationScalar, literalInterpolation, renderInterpolation } from "./interpolation.js";
 import type { InterpolationPart } from "./interpolation.js";
@@ -896,7 +897,7 @@ class DeferredFields {
       this.budget.consume(span, candidates.length);
       const first = present(candidates[0]);
       const literal = first.kind === "scalar" ? first.literal : undefined;
-      if (!located.mayBeAbsent && (typeof literal === "number" || typeof literal === "string")) {
+      if (!located.mayBeAbsent && (isNumeric(literal) || typeof literal === "string")) {
         const concrete = candidates.every((atom) => {
           if (atom.kind !== "scalar" || first.kind !== "scalar" || atom.type !== first.type) return false;
 
@@ -1689,7 +1690,7 @@ class DeferredFields {
         ? raw.branches.every((atom) => boundType(atom) !== undefined)
         : raw.branches.length === 1 &&
           first?.kind === "scalar" &&
-          (typeof first.literal === "number" || typeof first.literal === "string");
+          (isNumeric(first.literal) || typeof first.literal === "string");
       if (ordered) return raw;
     }
 

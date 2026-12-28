@@ -1,13 +1,14 @@
 import {
   arithmeticText,
+  authoredNumber,
   calculate,
   calculateInteger,
   chargeArithmetic,
   exactNumber,
   negate,
-  roundTrip,
 } from "./arithmetic.js";
 import type { ExactNumber } from "./arithmetic.js";
+import { isNumeric } from "./numeric.js";
 import { fail, limits } from "./ast.js";
 import type { ArithmeticOperator, IntegerOperator, Scalar, Span } from "./ast.js";
 import type { Atom, Budget, Constraint, OperandReference } from "./value.js";
@@ -24,7 +25,7 @@ export type ArithmeticStep =
 export function arithmeticOperand(literal: Constraint | undefined): ArithmeticValue | undefined {
   if (literal?.labelKeys !== undefined) return undefined;
 
-  if (typeof literal?.literal === "number") {
+  if (isNumeric(literal?.literal)) {
     return exactNumber(literal.literal, literal.type === "float", literal.numberText);
   }
 
@@ -32,13 +33,13 @@ export function arithmeticOperand(literal: Constraint | undefined): ArithmeticVa
 }
 
 export function scalarArithmeticOperand(value: Scalar | undefined): ArithmeticValue | undefined {
-  if (typeof value === "number") return exactNumber(value, !Number.isInteger(value), undefined);
+  if (isNumeric(value)) return exactNumber(value, typeof value === "number" && !Number.isInteger(value), undefined);
 
   return typeof value === "string" ? value : undefined;
 }
 
 export function arithmeticScalar(result: ArithmeticValue | undefined, span: Span): Scalar | undefined {
-  return typeof result === "object" ? roundTrip(result, span) : result;
+  return typeof result === "object" ? authoredNumber(result, span) : result;
 }
 
 export function concreteArithmeticOperand(
@@ -50,7 +51,7 @@ export function concreteArithmeticOperand(
   if (first?.kind !== "scalar" || first.labelKeys !== undefined) return undefined;
 
   const literal = first.literal;
-  if (typeof literal !== "string" && typeof literal !== "number") return undefined;
+  if (typeof literal !== "string" && !isNumeric(literal)) return undefined;
 
   let sameSpelling = true;
   for (const atom of candidates) {
@@ -74,7 +75,7 @@ export function arithmeticResult(result: ArithmeticValue, span: Span): Constrain
   const sources = [span];
   if (typeof result === "string") return { kind: "scalar", type: "string", literal: result, sources };
 
-  const literal = roundTrip(result, span);
+  const literal = authoredNumber(result, span);
   const numberText = arithmeticText(result);
 
   return {

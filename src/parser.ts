@@ -17,7 +17,7 @@ import type {
   Selector,
   Span,
 } from "./ast.js";
-import { parseNumeric } from "./numeric.js";
+import { isNumeric, parseNumeric } from "./numeric.js";
 import { scanString } from "./string.js";
 
 interface Token {
@@ -498,7 +498,7 @@ class Parser {
       return { kind: "not", value: operand, span: this.span(span) };
     }
 
-    if (operand.kind === "literal" && typeof operand.value === "number") {
+    if (operand.kind === "literal" && isNumeric(operand.value)) {
       if (text === "+" || operand.value === 0) {
         return { ...operand, span: this.span(span) };
       }
@@ -756,7 +756,7 @@ class Parser {
 
         const operand = this.unary();
         this.depth--;
-        const value = operand.kind === "literal" && typeof operand.value === "number" ? operand.value : operand;
+        const value = operand.kind === "literal" && isNumeric(operand.value) ? operand.value : operand;
 
         return { kind: "bound", op: text satisfies Bound, value, span: this.span(span) };
       }

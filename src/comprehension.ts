@@ -1,3 +1,4 @@
+import { isNumeric } from "./numeric.js";
 import { fail, limits } from "./ast.js";
 import type { Comprehension, Declaration, Expr, Selector, Span } from "./ast.js";
 import type { Budget } from "./value.js";
@@ -244,7 +245,7 @@ export function checkNames(expr: Expr, known: KnownName, budget: Budget, allowDe
       checkNames(expr.right, known, budget);
       return;
     case "bound":
-      if (typeof expr.value !== "number") {
+      if (!isNumeric(expr.value)) {
         checkNames(expr.value, known, budget);
       }
 

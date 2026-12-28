@@ -40,6 +40,7 @@ import {
 import { authoredLiteralChoice } from "./literal-defaults.js";
 import { conflictsAtPresentListConstraints, definitionNeedsBranchEvaluation } from "./list-constraints.js";
 import { violatesPresentListLength } from "./list-length.js";
+import { isNumeric } from "./numeric.js";
 import { compileRegex } from "./regex.js";
 import { marshalJson } from "./json-marshal.js";
 import type { FieldOrders } from "./json-marshal.js";
@@ -1453,13 +1454,13 @@ class Analyzer {
 
     if (expr.kind === "primitive") return expr.type !== "_";
 
-    if (expr.kind === "sign") return expr.value.kind === "literal" && typeof expr.value.value === "number";
+    if (expr.kind === "sign") return expr.value.kind === "literal" && isNumeric(expr.value.value);
 
     if (expr.kind === "bound") {
       return (
-        typeof expr.value === "number" ||
+        isNumeric(expr.value) ||
         (expr.value.kind === "literal" &&
-          (typeof expr.value.value === "number" || typeof expr.value.value === "string")) ||
+          (isNumeric(expr.value.value) || typeof expr.value.value === "string")) ||
         (expr.value.kind === "sign" && this.scalarCycleConstraint(expr.value, scope))
       );
     }
@@ -1782,7 +1783,7 @@ class Analyzer {
   }
 
   private fieldBound(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
-    if (expr.kind !== "bound" || typeof expr.value === "number" || expr.value.kind !== "reference") {
+    if (expr.kind !== "bound" || isNumeric(expr.value) || expr.value.kind !== "reference") {
       return undefined;
     }
 
@@ -1814,7 +1815,7 @@ class Analyzer {
     }
 
     const literal = value.branches[0];
-    if (literal?.kind === "scalar" && (typeof literal.literal === "number" || typeof literal.literal === "string")) {
+    if (literal?.kind === "scalar" && (isNumeric(literal.literal) || typeof literal.literal === "string")) {
       return choice(bound(expr.op, literal.literal, expr.span));
     }
 
@@ -1987,7 +1988,7 @@ class Analyzer {
 
     if (
       role === "arithmetic operand" &&
-      typeof first.literal === "number" &&
+      isNumeric(first.literal) &&
       candidates.some((candidate) => candidate.kind === "scalar" && candidate.numberText !== first.numberText)
     ) {
       return { ...first, numberText: null };
@@ -4658,9 +4659,9 @@ class Analyzer {
         return choice({ kind: "scalar", type: expr.type === "_" ? "any" : expr.type, sources });
       case "bound": {
         const value =
-          typeof expr.value === "number" ? expr.value : this.literalOperand(expr.value, scope, "bound")?.literal;
+          isNumeric(expr.value) ? expr.value : this.literalOperand(expr.value, scope, "bound")?.literal;
 
-        return typeof value === "number" || typeof value === "string"
+        return isNumeric(value) || typeof value === "string"
           ? choice(bound(expr.op, value, expr.span))
           : { branches: [], sources };
       }

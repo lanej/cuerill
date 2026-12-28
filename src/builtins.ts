@@ -1,3 +1,4 @@
+import { isNumeric } from "./numeric.js";
 import { present } from "./ast.js";
 import type { Span } from "./ast.js";
 import { sameAlternative } from "./equivalence.js";
@@ -23,7 +24,7 @@ export function builtinOperand(
   if (
     preserveNumericSpelling &&
     first.kind === "scalar" &&
-    typeof first.literal === "number" &&
+    isNumeric(first.literal) &&
     candidates.some((candidate) => candidate.kind === "scalar" && candidate.numberText !== first.numberText)
   ) {
     return { ...first, numberText: null };

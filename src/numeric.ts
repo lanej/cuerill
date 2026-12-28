@@ -19,16 +19,18 @@ export function decimalKey(text: string): string {
   return digits.length === 0 ? "0" : (text.startsWith("-") ? "-" : "") + digits + ":" + String(scale);
 }
 
-function integer(value: bigint, span: Span): { value: number; numberText?: string } {
-  const number = Number(value);
-  if (!Number.isSafeInteger(number)) {
-    fail("unsupported", "Numeric literal exceeds the supported JavaScript range", span);
-  }
+export type CueNumber = number | bigint;
 
-  return { value: number };
+export function isNumeric(value: unknown): value is CueNumber {
+  return typeof value === "number" || typeof value === "bigint";
 }
 
-export function parseNumeric(text: string, span: Span): { value: number; numberText?: string } {
+export function packInteger(value: bigint): CueNumber {
+  const number = Number(value);
+  return Number.isSafeInteger(number) ? number : value;
+}
+
+export function parseNumeric(text: string, span: Span): { value: CueNumber; numberText?: string } {
   if (text.length > 512) {
     fail("limit", "CUE numeric literal exceeds 512 source characters", span);
   }
@@ -40,7 +42,7 @@ export function parseNumeric(text: string, span: Span): { value: number; numberT
 
     const negative = text.startsWith("-");
     const magnitude = BigInt(text.slice(negative ? 1 : 0).replaceAll("_", ""));
-    return integer(negative ? -magnitude : magnitude, span);
+    return { value: packInteger(negative ? -magnitude : magnitude) };
   }
 
   const suffix = suffixLiteral.exec(text);
@@ -61,7 +63,7 @@ export function parseNumeric(text: string, span: Span): { value: number; numberT
       fail("unsupported", "CUE multiplier must produce an exact integer", span);
     }
 
-    return integer(scaled / denominator, span);
+    return { value: packInteger(scaled / denominator) };
   }
 
   const decimal = /[.eE]/.test(text);
@@ -78,17 +80,27 @@ export function parseNumeric(text: string, span: Span): { value: number; numberT
   }
 
   const value = Number(spelling);
+  if (!decimal) {
+    if (value === 0) return { value: 0 };
+
+    return { value: Number.isSafeInteger(value) ? value : BigInt(spelling) };
+  }
   if (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value))) {
-    fail("unsupported", "Numeric literal exceeds the supported JavaScript range", span);
+    const [digits, scaleText] = decimalKey(spelling).split(":");
+    const scale = Number(scaleText ?? 0);
+    if (scale > 0) fail("unsupported", "CUE nonintegral decimal exceeds the supported JavaScript range", span);
+    if (scale < -1024) fail("limit", "CUE integer exponent exceeds the exact numeric limit", span);
+
+    return { value: BigInt(present(digits)) * 10n ** BigInt(-scale), numberText: decimalText(spelling) };
   }
 
-  if (decimal && decimalKey(spelling) !== decimalKey(String(value))) {
+  if (decimalKey(spelling) !== decimalKey(String(value))) {
     fail("unsupported", "CUE decimal cannot round-trip through a JavaScript number", span);
   }
 
   return {
     value: value === 0 ? 0 : value,
-    ...(decimal ? { numberText: decimalText(spelling) } : {}),
+    numberText: decimalText(spelling),
   };
 }
 
