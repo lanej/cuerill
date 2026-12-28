@@ -3948,6 +3948,144 @@ test('deferred comprehension work is bounded and skipped bodies still resolve na
   assert.equal(compiled.check(output), false);
 });
 
+test('JSON Final resolves deferred list and map comprehensions with their destination shape', () => {
+  const cases = [
+    ['items!:[...int],out:[for n in items if n>0 {n+1}]', [
+      [{},false,false], [{items:[]},true,true], [{items:[1,-1]},true,true],
+      [{items:[1,-1],out:[2]},true,true], [{items:[1,-1],out:[0,2]},false,false],
+      [{items:[1],out:false},false,false],
+    ]],
+    ['items:[...int],out:[for n in items {n+1}]', [
+      [{},true,true], [{out:[]},true,true], [{out:[1]},false,false], [{out:false},false,false],
+    ]],
+    ['items:_,out:[for n in items {n+1}]', [
+      [{},true,true], [{out:[1]},true,true], [{out:false},false,false], [{items:1},false,false],
+    ]],
+    ['items:int,out:[for n in items {n+1}]', [[{},false,false], [{items:1},false,false]]],
+    ['items:[int,2],out:[for n in items {n}]', [
+      [{},true,true], [{out:[1,2]},true,true], [{out:[1,3]},false,false], [{out:[2]},false,false],
+    ]],
+    ['items!:[...int],out:[for n in items {{value:n+1}}] & [...{tag!:string}]', [
+      [{items:[1]},false,false], [{items:[1],out:[{tag:'one'}]},true,true],
+      [{items:[1],out:[{value:2}]},false,false], [{items:[]},true,true],
+    ]],
+    ['left!:[...int],right!:[...int],out:[for n in left {{a:n}}] & [for n in right {{b:n}}] & [...{tag?:string}]', [
+      [{left:[1],right:[2]},true,true], [{left:[1],right:[2],out:[{a:1,b:2}]},true,true],
+      [{left:[1],right:[2],out:[{a:1,b:2,extra:1}]},false,true], [{left:[],right:[2]},false,false],
+    ]],
+    [String.raw`items!:{[string]:int},out:{for k,n in items if n>0 {"\(k)":{id:n}}} & {[string]:{tag!:string}}`, [
+      [{items:{a:1}},false,false], [{items:{a:1},out:{a:{tag:'x'}}},true,true],
+      [{items:{a:1},out:{a:{id:1}}},false,false], [{items:{a:0},out:{}},true,true],
+      [{items:{a:1},out:{b:{tag:'z'}}},false,false],
+    ]],
+    [String.raw`items:{[string]:int},out:{for k,n in items {"\(k)":n+1}}`, [
+      [{},true,true], [{out:false},true,true], [{out:[]},true,true], [{out:[1]},false,true],
+      [{items:{a:1},out:false},false,false], [{items:{b:1},out:{b:2}},true,true], [{items:{b:1},out:{b:3}},false,false],
+    ]],
+    [String.raw`items?:{[string]:int},out:{for k,n in items {"\(k)":n}}`, [
+      [{},true,true], [{out:false},true,true], [{items:{a:1},out:false},false,false],
+    ]],
+    ['items!:[...int],out?:[for n in items {n+1}]', [
+      [{},false,false], [{items:[1]},true,true], [{items:[1],out:[2]},true,true], [{items:[1],out:[1]},false,false],
+    ]],
+    ['items!:[...int],out!:[for n in items {n+1}]', [
+      [{items:[1]},false,false], [{items:[1],out:[2]},true,true], [{items:[1],out:[1]},false,false],
+    ]],
+  ];
+  for (const [rule, inputs] of cases) {
+    for (const [input, named, inline] of inputs) compareFinalComprehension(rule, JSON.stringify(input), named, inline);
+  }
+
+  compareFinalComprehension(
+    'items!:[...int],out:[for n in items {n+1}]',
+    '{"items":[9007199254740993],"out":[9007199254740994]}',
+    true, true,
+  );
+  compareFinalComprehension(
+    'items!:[...int],out:[for n in items {n+1}]',
+    '{"items":[9007199254740993],"out":[9007199254740992]}',
+    false, false,
+  );
+});
+
+test('JSON Final preserves named-schema preflight for generated selectors', () => {
+  for (const source of ['items:[...int]','items:*[]|[...int]','items!:[...int]']) {
+    const eager = !source.includes('!');
+    const rule = source + ',out:[for n in items {n+1}],first:out[0]';
+    compareFinalComprehension(rule, '{}', false, false);
+    compareFinalComprehension(rule, '{"items":[]}', false, false);
+    compareFinalComprehension(rule, '{"items":[1],"first":2}', !eager, true);
+    compareFinalComprehension(rule, '{"items":[1],"first":1}', false, false);
+  }
+
+  const map = String.raw`items:{[string]:int},out:{for k,n in items {"\(k)":n+1}},first:out.a`;
+  compareFinalComprehension(map, '{}', false, true);
+  compareFinalComprehension(map, '{"items":{"a":1},"first":2}', false, true);
+  compareFinalComprehension(map, '{"items":{"b":1}}', false, true);
+});
+
+test('JSON Final keeps resolved scalar contributions when another comprehension is pending', () => {
+  const generators = ['[for n in a {n}]', '[for n in b {n}]'];
+  for (const parts of [generators,generators.toReversed()]) {
+    for (const a of ['a?:[...int]', 'a:_']) {
+      const fields = a + ',b:[...int],out:' + parts.join(' & ');
+      compareFinalComprehension(fields, '{"b":[1]}', true, true);
+      compareFinalComprehension(fields, '{"b":[1],"out":[1]}', true, true);
+      compareFinalComprehension(fields, '{"b":[1],"out":[2]}', false, false);
+      compareFinalComprehension(fields, '{"b":[1],"out":[]}', false, false);
+      compareFinalComprehension(fields, '{"b":[1],"out":[1,2]}', false, false);
+      compareFinalComprehension(fields + ',first:out[0]', '{"b":[1],"first":1}', true, true);
+      compareFinalComprehension(fields + ',first:out[0]', '{"b":[1],"first":2}', false, false);
+      compareFinalComprehension(fields + ',first:out[0]', '{"b":[],"first":1}', false, false);
+    }
+  }
+});
+
+test('JSON Final reports unresolved generated closure and self-shadowing explicitly', () => {
+  for (const [fields, json] of [
+    ['items:_,out:[for n in items {n}]', '{"out":[{"v":1}]}'],
+    [String.raw`items:_,out:{for k,n in items {"\(k)":n}}`, '{"out":{"a":{"v":1}}}'],
+    ['items:_,out:[for n in items {n}] & [...{v?:int}]', '{"out":[{"z":1}]}'],
+  ]) {
+    const schema = '{' + fields + '}';
+    const prefix = 'import "encoding/json"\n';
+    const call = 'x:json.Validate(' + JSON.stringify(json) + ',';
+    const named = prefix + '#Rule:' + schema + '\n' + call + '#Rule)';
+    assert.notEqual(reference(named, ['export','-e','x','-']).status, 0);
+    assert.throws(() => load(named), error => error.diagnostic?.code === 'unsupported');
+    const inline = prefix + call + schema + ')';
+    assert.equal(reference(inline, ['export','-e','x','-']).status, 0);
+    assert.equal(load(inline).evaluate('x').ok, true);
+  }
+
+  const shadowed = 'import "encoding/json"\n#Rule:{items!:[...{n:int}],out:[for v in items {{v:v.n+1}}]}\n' +
+    'x:json.Validate(' + JSON.stringify('{"items":[{"n":1}]}') + ',#Rule)';
+  assert.equal(reference(shadowed, ['export','-e','x','-']).status, 0);
+  assert.throws(() => load(shadowed), error => error.diagnostic?.code === 'unsupported');
+});
+
+test('JSON Final bounds comprehension expansion and reports unsupported replay explicitly', () => {
+  const exact = 'import "encoding/json"\nx:json.Validate(';
+  const unresolved = exact + '"{}",{items:[int,2],out:[for n in items if n > 0 {n+1}]})';
+  assert.equal(reference(unresolved, ['export','-e','x','-']).status, 0);
+  assert.throws(() => load(unresolved), error => error.diagnostic?.code === 'unsupported');
+
+  const data = JSON.stringify({items:Array(45_000).fill(1)});
+  const huge = exact + JSON.stringify(data) + ',{items!:[...int],out:[for n in items {n+1}]})';
+  assert.throws(() => load(huge), error => error.diagnostic?.code === 'limit');
+});
+
+function compareFinalComprehension(fields, json, namedValid, inlineValid) {
+  const schema = '{' + fields + '}';
+  for (const [named, valid] of [[true,namedValid],[false,inlineValid]]) {
+    const source = 'import "encoding/json"\n' + (named ? '#Rule:' + schema + '\n' : '') +
+      'x:json.Validate(' + JSON.stringify(json) + ',' + (named ? '#Rule' : schema) + ')';
+    const oracle = reference(source, ['export','-e','x','-']);
+    assert.equal(oracle.status === 0, valid, source + '\n' + oracle.stderr);
+    assert.equal(load(source).evaluate('x').ok, valid, source);
+  }
+}
+
 test('generated list constraints agree with CUE through completion, validation and projection', () => {
   const schema = '#D: {values!: [for v in [1,2] {v}, ...int], mode: *"ready" | string}';
   const program = load(schema);

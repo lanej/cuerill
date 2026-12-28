@@ -760,8 +760,19 @@ class DeferredFields {
         ((this.inspectingDefinition || this.inspectNamedConstraints) && field.presence === "required")
       ) {
         result = this.field(frame, name, field);
-        const value = this.resolve(result.value, [...path, name], frame, depth + 1);
-        if (value !== result.value) result = { ...result, value };
+        try {
+          const value = this.resolve(result.value, [...path, name], frame, depth + 1);
+          if (value !== result.value) result = { ...result, value };
+        } catch (error) {
+          if (
+            this.finalValidation && error instanceof CueError && error.diagnostic.code === "cycle" &&
+            field.references?.some((reference) => reference.operation === "comprehension") === true
+          ) {
+            return reject("unsupported", "CUE JSON Final cannot resolve a cyclic generated field", [...path, name], error.diagnostic.sources);
+          }
+
+          throw error;
+        }
       }
 
       fields.set(name, result);
@@ -1051,12 +1062,31 @@ class DeferredFields {
     return pending;
   }
 
+  private joinFinalComprehensions(references: readonly FieldReference[]): readonly FieldReference[] {
+    const first = references[0];
+    if (references.length < 2 || first?.operation !== "comprehension" || first.closed === true) return references;
+
+    const steps: ComprehensionReference["plan"]["steps"][number][] = [];
+    for (const reference of references) {
+      if (reference.operation !== "comprehension" || reference.closed === true || reference.plan.shape !== first.plan.shape) {
+        return references;
+      }
+
+      this.budget.consume(reference.span, reference.plan.steps.length);
+      for (const step of reference.plan.steps) steps.push(step);
+    }
+
+    return [{ ...first, plan: { shape: first.plan.shape, steps } }];
+  }
+
   private computation(
     frame: StructFrame,
     field: FieldValue,
     references: readonly FieldReference[],
     path: Path,
   ): FieldValue {
+    if (this.finalValidation) references = this.joinFinalComprehensions(references);
+
     if (
       references.filter((reference) => reference.operation === "jsonDecode").length > 1 &&
       this.copyUsesRecursiveClosure(frame, present(field.value.sources[0]))
@@ -1176,7 +1206,9 @@ class DeferredFields {
 
       try {
         if (reference.operation !== "arithmetic") {
-          const result = this.fieldComputation(frame, reference, path);
+          const result = reference.operation === "comprehension"
+            ? this.comprehension(frame, reference, path, value)
+            : this.fieldComputation(frame, reference, path);
           const { constraint, pending } = result;
           if (this.finalValidation && pending?.operation === "jsonDecode" && pending.closed === true &&
             this.needsPendingCompositeClosure(value, span)) {
@@ -1186,6 +1218,13 @@ class DeferredFields {
           if (this.finalValidation && pending?.operation === "listTransform" &&
             this.copyUsesRecursiveClosure(frame, span) && this.needsPendingCompositeClosure(value, span)) {
             return reject("unsupported", "CUE JSON Final needs closure for a pending list transformation", path, [span]);
+          }
+
+          if (
+            this.finalValidation && pending?.operation === "comprehension" && pending.closed === true &&
+            this.needsPendingCompositeClosure(value, span)
+          ) {
+            return reject("unsupported", "CUE JSON Final needs closure for a pending comprehension destination", path, [span]);
           }
 
           const atom = constraint.branches[0];
@@ -1469,7 +1508,7 @@ class DeferredFields {
 
   private fieldComputation(
     frame: StructFrame,
-    reference: Exclude<ComputationReference, { operation: "arithmetic" | "scalarChoice" }>,
+    reference: Exclude<ComputationReference, { operation: "arithmetic" | "scalarChoice" | "comprehension" }>,
     path: Path,
   ) {
     switch (reference.operation) {
@@ -1495,8 +1534,6 @@ class DeferredFields {
         return this.numericReduction(frame, reference, path);
       case "listTransform":
         return this.listTransform(frame, reference, path);
-      case "comprehension":
-        return this.comprehension(frame, reference, path);
     }
   }
 
@@ -1536,47 +1573,135 @@ class DeferredFields {
     frame: StructFrame,
     reference: ComprehensionReference,
     path: Path,
+    subject?: Choice,
   ): { constraint: Choice; pending?: ComprehensionReference } {
     const { span, plan } = reference;
     const sources = [span];
-    if (this.finalValidation) {
-      return reject("unsupported", "CUE JSON Final cannot resolve a deferred comprehension", path, sources);
-    }
+    const top = () => choice({ kind: "scalar", type: "any", sources });
+    const shape = () => {
+      if (plan.shape === "list") return choice({ kind: "list", prefix: [], rest: top(), sources });
+
+      if (this.finalValidation) return top();
+
+      return choice({ kind: "struct", fields: new Map(), pattern: undefined, closed: false, sources });
+    };
+    const authored = reference.destination;
+    const pending = () => ({
+      constraint: authored?.branches[0]?.kind === plan.shape ? authored : shape(),
+      pending: reference,
+    });
 
     if (this.requireConcrete) {
-      const constraint = plan.shape === "list"
-        ? choice({ kind: "list", prefix: [], rest: choice({ kind: "scalar", type: "any", sources }), sources })
-        : choice({ kind: "struct", fields: new Map(), pattern: undefined, closed: false, sources });
-
       for (const step of plan.steps) this.source(frame, step.source, path, "alias");
 
-      const authored = reference.destination;
-      const shape = authored?.branches[0]?.kind === plan.shape ? authored : undefined;
-
-      return { constraint: shape ?? constraint, pending: reference };
+      return pending();
     }
 
-    let constraint = reference.destination;
+    let constraint = authored;
+    let waiting = false;
+    let resolvedSteps = 0;
     for (const [index, step] of plan.steps.entries()) {
       this.budget.consume(step.source.span);
-      const source = this.source(frame, step.source, path);
-      const resolved = this.resolve(source.value, source.path, source.parent, source.path.length);
-      const atom = builtinOperand(resolved, this.budget, span);
-      if (source.mayBeAbsent || atom === undefined || (atom.kind === "scalar" && atom.literal === undefined)) {
-        return reject("incomplete", "A deferred CUE comprehension needs an unambiguous iteration source", path, [span]);
+      try {
+        const source = this.source(frame, step.source, path);
+        if (this.finalValidation && source.mayBeAbsent) {
+          waiting = true;
+          continue;
+        }
+
+        const resolved = this.resolve(source.value, source.path, source.parent, source.path.length);
+        if (this.finalValidation && resolved.branches.length === 0) return { constraint: resolved };
+
+        const atom = builtinOperand(resolved, this.budget, span);
+        if (this.finalValidation && atom?.kind === "scalar") {
+          if (atom.type !== "any" || atom.literal !== undefined) return { constraint: { branches: [], sources } };
+
+          waiting = true;
+          continue;
+        }
+
+        if (source.mayBeAbsent || atom === undefined || (atom.kind === "scalar" && atom.literal === undefined)) {
+          return reject("incomplete", "A deferred CUE comprehension needs an unambiguous iteration source", path, sources);
+        }
+
+        if (atom.kind !== plan.shape) {
+          return reject("unsupported", "A deferred CUE comprehension requires a list for list output or a struct for map output", path, sources);
+        }
+
+        let closure: "open" | "deferred" | "apply" = "open";
+        if (reference.closed === true) closure = !waiting && index + 1 === plan.steps.length ? "apply" : "deferred";
+
+        constraint = step.expand(choice(atom), closure, constraint, this.budget);
+        resolvedSteps++;
+      } catch (error) {
+        if (this.finalValidation && error instanceof CueError) {
+          if (error.diagnostic.code === "incomplete") {
+            waiting = true;
+            continue;
+          }
+
+          if (error.diagnostic.code === "cycle") {
+            return reject("unsupported", "CUE JSON Final cannot resolve a cyclic comprehension", path, sources);
+          }
+        }
+
+        throw error;
       }
-
-      if (atom.kind !== plan.shape) {
-        return reject("unsupported", "A deferred CUE comprehension requires a list for list output or a struct for map output", path, [span]);
-      }
-
-      let closure: "open" | "deferred" | "apply" = "open";
-      if (reference.closed === true) closure = index + 1 === plan.steps.length ? "apply" : "deferred";
-
-      constraint = step.expand(choice(atom), closure, constraint, this.budget);
     }
 
-    return { constraint: present(constraint) };
+    if (waiting && resolvedSteps === 0) return pending();
+
+    const result = present(constraint);
+    if (!this.finalValidation) return { constraint: result };
+
+    if (waiting && !this.finalComprehensionHasScalarItems(result)) {
+      return reject("unsupported", "CUE JSON Final needs shared closure for a partially resolved comprehension", path, sources);
+    }
+
+    // An empty map comprehension contributes no fields. Final can admit a
+    // scalar or empty list, but a closed receiver forbids new list elements.
+    const empty = result.branches[0];
+    const supplied = subject?.branches[0];
+    if (
+      authored?.branches[0]?.kind !== "struct" && result.branches.length === 1 &&
+      empty?.kind === "struct" && empty.fields.size === 0 &&
+      subject?.branches.length === 1 && supplied !== undefined &&
+      supplied.kind !== "struct" && (supplied.kind !== "scalar" || supplied.type !== "any")
+    ) {
+      if (reference.closed === true && supplied.kind === "list" && supplied.prefix.length > 0) {
+        return { constraint: { branches: [], sources: result.sources } };
+      }
+
+      return { constraint: top() };
+    }
+
+    const tagged = new Map<Atom, Atom>();
+    for (const atom of result.branches) {
+      this.budget.consume(span);
+      if (atom.kind === "list") tagged.set(atom, { ...atom, generatedList: true });
+      else if (atom.kind === "struct") tagged.set(atom, { ...atom, generatedStruct: true });
+      else tagged.set(atom, atom);
+    }
+
+    return {
+      constraint: replaceBranches(result, [...tagged.values()], tagged, this.budget),
+      ...(waiting && this.inspectNamedConstraints ? { pending: reference } : {}),
+    };
+  }
+
+  private finalComprehensionHasScalarItems(value: Choice): boolean {
+    const span = present(value.sources[0]);
+    this.budget.consume(span, 1 + value.branches.length);
+
+    return value.branches.every((atom) => {
+      if (atom.kind !== "list" || atom.rest !== undefined) return false;
+
+      return atom.prefix.every((item) => {
+        this.budget.consume(span, 1 + item.branches.length);
+
+        return item.branches.every((branch) => branch.kind === "scalar");
+      });
+    });
   }
 
   private listTransform(
@@ -4250,8 +4375,21 @@ class DeferredFields {
             }
           }
 
+          if (this.finalValidation && atom.generatedStruct === true && field === undefined && !permitsLabel(atom, key, this.budget)) {
+            return reject("type", "CUE selects a missing field of a closed generated struct", destination, [span]);
+          }
+
           if (!available(field)) {
             if (pendingProjection) return pendingProjectionSource([...path, key], parent);
+
+            if (this.finalValidation && atom.generatedStruct === true) {
+              throw new UnresolvedFinalSource({
+                code: "incomplete",
+                message: "CUE JSON final validation has no generated field to select",
+                path: diagnosticPath(destination),
+                sources: [span],
+              });
+            }
 
             return unavailable(`CUE field ${key} has no supplied value`);
           }
