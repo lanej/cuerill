@@ -46,7 +46,7 @@ import {
 } from "./scalar-call.js";
 import type { NestedScalarCall, ScalarArgumentReaders, ScalarCallArgument } from "./scalar-call.js";
 import { decodeJson, jsonDocumentValue } from "./json-document.js";
-import { createStringTest, stringListItemType, stringListValue } from "./stdlib-strings.js";
+import { createStringTest, joinCueList, joinStringValues, stringListItemType, stringListValue } from "./stdlib-strings.js";
 import { RegexCompileError } from "./re2-syntax.js";
 import { listMembershipConstraint } from "./list-equality.js";
 import { hasListTests } from "./list-constraints.js";
@@ -96,6 +96,8 @@ import type {
   ListValidatorReference,
   ListSliceReference,
   StringListReference,
+  StringJoinReference,
+  StringJoinInput,
   OperandReference,
   ScalarCallReference,
   Struct,
@@ -424,6 +426,12 @@ class DeferredFields {
         else inspectPath(operand);
       } else if (ref.operation === "scalarCall" || ref.operation === "stringList") {
         inspectScalarCall(ref.plan.arguments, ref.span);
+      } else if (ref.operation === "stringJoin") {
+        const { input, separator } = ref.plan;
+        inspectScalarCall([separator], ref.span);
+        if (input.kind === "field") inspectPath(input.source);
+        else if (input.kind === "list") inspectScalarCall(input.items, ref.span);
+        else if (input.kind === "call") inspectScalarCall(input.plan.arguments, ref.span);
       } else if (ref.operation === "listSlice") {
         inspectPath(ref.plan.source);
         for (const bound of [ref.plan.start, ref.plan.end]) {
@@ -1025,7 +1033,9 @@ class DeferredFields {
     const meetConstraint = (constraint: Choice) => {
       value = meet(value, constraint, this.budget, path.length);
     };
-    if (this.finalValidation && (hasListValidator || references.some((reference) => reference.operation === "stringList"))) {
+    if (this.finalValidation && (hasListValidator || references.some(
+      (reference) => reference.operation === "stringList" || reference.operation === "stringJoin",
+    ))) {
       const fixed = value.branches.find(hasListTests);
       if (fixed?.kind === "list") {
         if (value.branches.length !== 1) {
@@ -1210,7 +1220,7 @@ class DeferredFields {
 
   private fieldComputation(
     frame: StructFrame,
-    reference: InterpolationReference | PredicateReference | ScalarCallReference | ListValidatorReference | JsonDecodeReference | JsonMarshalReference | ListSliceReference | StringListReference,
+    reference: InterpolationReference | PredicateReference | ScalarCallReference | ListValidatorReference | JsonDecodeReference | JsonMarshalReference | ListSliceReference | StringListReference | StringJoinReference,
     path: Path,
   ) {
     switch (reference.operation) {
@@ -1230,7 +1240,131 @@ class DeferredFields {
         return this.listSlice(frame, reference, path);
       case "stringList":
         return this.stringList(frame, reference, path);
+      case "stringJoin":
+        return this.stringJoin(frame, reference, path);
     }
+  }
+
+  private stringJoin(
+    frame: StructFrame,
+    reference: StringJoinReference,
+    path: Path,
+  ): { constraint: Choice; pending?: StringJoinReference } {
+    const { span, plan } = reference;
+    const sources = [span];
+    const { input: operand } = plan;
+    const readers = this.scalarArgumentReaders(frame, path);
+    const resolve = (argument: ScalarCallArgument) =>
+      resolveScalarArgument(argument, "string", this.budget, readers, this.finalValidation);
+    const readSeparator = () => this.joinDependency(path, span, () => resolve(plan.separator));
+    if (this.requireConcrete) {
+      // Visit dependencies before retaining a plan that reads supplied data.
+      readSeparator();
+      if (operand.kind === "list") {
+        operand.items.forEach(resolve);
+      } else {
+        this.joinDependency(path, span, () => {
+          if (operand.kind === "field") this.source(frame, operand.source, path, "alias");
+          else if (operand.kind === "call") operand.plan.arguments.forEach(resolve);
+        });
+      }
+
+      return { constraint: choice({ kind: "scalar", type: "string", sources }), pending: reference };
+    }
+
+    const bottom = { constraint: { branches: [], sources } };
+    const pending = () => {
+      if (!this.finalValidation) {
+        return reject("incomplete", "CUE strings.Join needs a concrete list of strings and a separator", path, sources);
+      }
+
+      return { constraint: choice({ kind: "scalar", type: "any", sources }), pending: reference };
+    };
+
+    const separator = readSeparator();
+    const input = operand.kind === "list"
+      ? undefined
+      : this.joinDependency(path, span, () => this.stringJoinArgument(frame, operand, span, path));
+    if (separator === undefined || (operand.kind !== "list" && input === undefined)) return bottom;
+
+    if (input === unresolvedCallArgument || separator === unresolvedCallArgument) return pending();
+
+    if (separator === invalidCallArgument) return bottom;
+
+    if (typeof input === "object" && input.kind !== "list") {
+      if (input.kind === "scalar" && input.type === "any") return pending();
+
+      return bottom;
+    }
+
+    if (typeof separator !== "string" || input === pendingCallArgument) return pending();
+
+    // Join inspects list elements only after the separator resolves. A failed
+    // element expression then takes precedence over incomplete conversions.
+    const items = operand.kind === "list" ? operand.items.map(resolve) : undefined;
+    if (items?.includes(undefined) === true) return bottom;
+
+    const result = items !== undefined
+      ? joinStringValues(items.length, separator, span, this.budget, (index) => {
+          const item = items[index];
+          if (typeof item === "string") return item;
+
+          return item === invalidCallArgument ? undefined : pendingCallArgument;
+        })
+      : joinCueList(input, separator, span, this.budget, this.finalValidation);
+    if (result === pendingCallArgument) return pending();
+
+    return result === undefined
+      ? bottom
+      : { constraint: choice({ kind: "scalar", type: "string", literal: result, sources }) };
+  }
+
+  private joinDependency<T>(path: Path, span: Span, read: () => T): T {
+    try {
+      return read();
+    } catch (error) {
+      if (error instanceof CueError && error.diagnostic.code === "cycle") {
+        return reject("unsupported", "CUE strings.Join needs a supplied-value fixpoint for this recursive argument", path, [span]);
+      }
+
+      throw error;
+    }
+  }
+
+  private stringJoinArgument(
+    frame: StructFrame,
+    operand: Exclude<StringJoinInput, { kind: "list" }>,
+    span: Span,
+    path: Path,
+  ): Atom | typeof unresolvedCallArgument | typeof pendingCallArgument | undefined {
+    let value: Choice;
+    try {
+      if (operand.kind === "call") {
+        const result = this.stringList(frame, { operation: "stringList", plan: operand.plan, span }, path);
+        if (result.pending) return unresolvedCallArgument;
+
+        value = result.constraint;
+      } else if (operand.kind === "field") {
+        const source = this.source(frame, operand.source, path, "alias");
+        if (source.pendingFinal || source.pendingIndex) return unresolvedCallArgument;
+
+        if (source.mayBeAbsent) return pendingCallArgument;
+
+        value = this.resolve(source.value, source.path, source.parent, source.path.length);
+      } else {
+        value = operand.value;
+      }
+    } catch (error) {
+      if (this.finalValidation && error instanceof CueError && error.diagnostic.code === "incomplete") {
+        return unresolvedCallArgument;
+      }
+
+      throw error;
+    }
+
+    if (value.branches.length === 0) return undefined;
+
+    return builtinOperand(value, this.budget, span) ?? pendingCallArgument;
   }
 
   private stringList(

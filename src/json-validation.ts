@@ -58,7 +58,10 @@ function checkFinalValidatorGroups(schema: Choice, budget: Budget, seen = new We
         if (
           field.value.branches.length > 1 &&
           field.references.some(
-            (reference) => reference.operation === "listValidator" || reference.operation === "stringList",
+            (reference) =>
+              reference.operation === "listValidator" ||
+              reference.operation === "stringList" ||
+              reference.operation === "stringJoin",
           ) &&
           field.value.branches.some(hasListTests)
         ) {
@@ -84,7 +87,13 @@ function checkFinalValidatorGroups(schema: Choice, budget: Budget, seen = new We
         if (
           field.value.branches.some((branch) => branch.kind === "scalar" && branch.stringTests !== undefined) &&
           field.references.some((reference) => {
-            if (reference.operation === "jsonDecode" || reference.operation === "jsonMarshal") return true;
+            if (
+              reference.operation === "jsonDecode" ||
+              reference.operation === "jsonMarshal" ||
+              reference.operation === "stringJoin"
+            ) {
+              return true;
+            }
 
             if (reference.operation === "scalarCall") {
               return (
@@ -117,6 +126,18 @@ function checkFinalValidatorGroups(schema: Choice, budget: Budget, seen = new We
         const validators = field.references.filter(
           (reference) => reference.operation === "scalarCall" && reference.plan.validator !== undefined,
         );
+        if (
+          validators.length > 0 &&
+          field.references.some((reference) => reference.operation === "stringJoin") &&
+          field.value.branches.some((branch) => branch.kind === "scalar" && branch.regex !== undefined)
+        ) {
+          fail(
+            "unsupported",
+            "CUE JSON validation needs deferred grouping for strings.Join, a string validator, and a regex",
+            present(field.value.sources[0]),
+          );
+        }
+
         if (
           validators.length > 1 &&
           field.value.branches.some((branch) => branch.kind === "scalar" && branch.regex !== undefined)

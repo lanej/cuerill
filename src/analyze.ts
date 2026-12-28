@@ -101,6 +101,8 @@ import type {
   AliasReference,
   FieldReference,
   ScalarCallReference,
+  StringJoinInput,
+  StringListReference,
   LengthReference,
   IndexedStep,
   IndexKey,
@@ -1443,6 +1445,7 @@ class Analyzer {
       this.fieldInterpolation(value, scope, references) ??
       this.fieldScalarCall(value, scope, owner, references) ??
       this.fieldStringList(value, scope, references) ??
+      this.fieldStringJoin(value, scope, references) ??
       this.fieldJsonDecode(value, scope, references) ??
       this.fieldJsonMarshal(value, scope, references) ??
       this.fieldListSlice(value, scope, references, explicitSliceList) ??
@@ -1474,7 +1477,9 @@ class Analyzer {
       });
       if (
         (grouping.prunedListTest || (grouping.hasFixedListTest && grouping.listAlternatives > result.branches.length)) &&
-        references.some((reference) => reference.operation === "listValidator" || reference.operation === "stringList")
+        references.some((reference) =>
+          reference.operation === "listValidator" || reference.operation === "stringList" || reference.operation === "stringJoin",
+        )
       ) {
         fail("unsupported", "A fixed CUE list test pruned an alternative before a live list computation could resolve", expr.span);
       }
@@ -1834,7 +1839,18 @@ class Analyzer {
   }
 
   private fieldStringList(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
-    if (expr.kind !== "call" || scope.parent === undefined) return undefined;
+    if (scope.parent === undefined) return undefined;
+
+    const plan = this.liveStringListPlan(expr, scope);
+    if (plan === undefined) return undefined;
+
+    this.deferred = true;
+    references.push({ operation: "stringList", span: expr.span, plan });
+    return choice({ kind: "scalar", type: "any", sources: [expr.span] });
+  }
+
+  private liveStringListPlan(expr: Expr, scope: Scope): StringListReference["plan"] | undefined {
+    if (expr.kind !== "call") return undefined;
 
     const name = this.standardMember(expr.callee, scope, "strings");
     if (!isStringListFunction(name) || expr.arguments.length !== (name === "Split" ? 2 : 1)) return undefined;
@@ -1842,20 +1858,60 @@ class Analyzer {
     const reads = expr.arguments.map((argument) => this.scalarCallRead(argument, scope, 0));
     if (reads.every((read) => read === undefined)) return undefined;
 
-    const args = expr.arguments.map((argument, index): ScalarCallArgument => {
-      const read = reads[index];
-      if (read !== undefined) return read;
+    return { name, arguments: expr.arguments.map((argument, index) =>
+      reads[index] ?? this.fixedStringArgument(argument, scope),
+    ) };
+  }
 
-      const value = this.operandValue(argument, scope, true);
-      if (value.branches.length === 0) return undefined;
+  private fixedStringArgument(expr: Expr, scope: Scope): ScalarCallArgument {
+    const value = this.operandValue(expr, scope, true);
+    if (value.branches.length === 0) return undefined;
 
-      const atom = builtinOperand(value, this.budget, argument.span);
-      return atom === undefined ? unresolvedCallArgument : classifyCallArgument("string", atom);
-    });
+    const atom = builtinOperand(value, this.budget, expr.span);
+    return atom === undefined ? unresolvedCallArgument : classifyCallArgument("string", atom);
+  }
+
+  private fieldStringJoin(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
+    if (expr.kind !== "call" || scope.parent === undefined || expr.arguments.length !== 2 ||
+      this.standardMember(expr.callee, scope, "strings") !== "Join") {
+      return undefined;
+    }
+
+    const first = present(expr.arguments[0]);
+    const inputExpr = this.liveLetExpression(first, scope) ?? first;
+    const separatorExpr = present(expr.arguments[1]);
+    const separator = this.scalarCallRead(separatorExpr, scope, 0);
+    const input = this.liveStringJoinInput(inputExpr, scope);
+    if (input === undefined && separator === undefined) return undefined;
 
     this.deferred = true;
-    references.push({ operation: "stringList", span: expr.span, plan: { name, arguments: args } });
+    references.push({
+      operation: "stringJoin",
+      span: expr.span,
+      plan: {
+        input: input ?? { kind: "fixed", value: this.operandValue(inputExpr, scope, true) },
+        separator: separator ?? this.fixedStringArgument(separatorExpr, scope),
+      },
+    });
     return choice({ kind: "scalar", type: "any", sources: [expr.span] });
+  }
+
+  private liveStringJoinInput(expr: Expr, scope: Scope): StringJoinInput | undefined {
+    const source = this.deferredOperand(expr, scope, undefined, true);
+    if (source !== undefined && source.operation === undefined) {
+      this.registerArithmeticScopes([source]);
+      return { kind: "field", source };
+    }
+
+    const call = this.liveStringListPlan(expr, scope);
+    if (call !== undefined) return { kind: "call", plan: call };
+
+    if (expr.kind !== "list" || expr.rest !== undefined) return undefined;
+
+    const reads = expr.prefix.map((item) => this.scalarCallRead(item, scope, 0));
+    if (reads.every((read) => read === undefined)) return undefined;
+
+    return { kind: "list", items: expr.prefix.map((item, index) => reads[index] ?? this.fixedStringArgument(item, scope)) };
   }
 
   private fieldJsonDecode(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
@@ -3091,6 +3147,7 @@ class Analyzer {
       (value.kind === "call" &&
         (this.scalarFunction(value, lexical) !== undefined || this.listValidatorOperator(value, lexical) !== undefined ||
           isStringListFunction(this.standardMember(value.callee, lexical, "strings")) ||
+          this.standardMember(value.callee, lexical, "strings") === "Join" ||
           ["Unmarshal", "UnmarshalStream", "Marshal", "MarshalStream"].some((name) => this.standardMember(value.callee, lexical, "encoding/json") === name))) ||
       (value.kind === "builtin" && value.name === "len");
     if (!canLower) return undefined;
