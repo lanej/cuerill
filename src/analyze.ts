@@ -279,6 +279,12 @@ export class AnalysisContext {
   readonly beforeInheritedClosure = new WeakMap<Choice, Choice>();
   // Struct closure and pattern provenance must travel with imported choices.
   readonly structOperands = new WeakSet<Choice>();
+  /** Disjunctions whose struct operands have known closure provenance. */
+  readonly closeDisjunctions = new WeakSet<Choice>();
+  /** A directly nested close() reads the same materialized value. */
+  readonly materializedCloseCalls = new WeakSet<Choice>();
+  /** Materialized close() values acquire shallow closure at a definition root. */
+  readonly shallowAfterMaterialization = new WeakSet<Choice>();
   readonly shallowClosed = new WeakSet<Choice>();
   readonly directStructs = new WeakSet<Struct>();
   readonly recursiveClosure = new WeakSet<Struct>();
@@ -2728,6 +2734,8 @@ class Analyzer {
 
     const atom = field.value.branches[0];
     const concreteScalar = atom?.kind === "scalar" && atom.labelKeys === undefined && "literal" in atom;
+    const disjunctionOperand =
+      packageField && allowStruct && selectors === undefined && this.context.closeDisjunctions.has(field.value);
     const singleStruct = allowStruct && selectors === undefined && atom?.kind === "struct";
     const indexed = selectors?.some((selector) => !("name" in selector)) === true;
     const last = selectors?.at(-1);
@@ -2745,8 +2753,8 @@ class Analyzer {
     if (
       field.presence !== "regular" ||
       field.references !== undefined ||
-      field.value.branches.length !== 1 ||
-      (!concreteScalar && !singleStruct && !definitionSlice && !fixedIndex)
+      (!disjunctionOperand && field.value.branches.length !== 1) ||
+      (!disjunctionOperand && !concreteScalar && !singleStruct && !definitionSlice && !fixedIndex)
     ) {
       if (
         late &&
@@ -3462,12 +3470,23 @@ class Analyzer {
 
   private meet(left: Choice, right: Choice, fromPattern = false): Choice {
     const result = meet(left, right, this.budget, 0, fromPattern);
+    const leftDisjunction = this.context.closeDisjunctions.has(left);
+    const rightDisjunction = this.context.closeDisjunctions.has(right);
     if (this.context.structOperands.has(left) && this.context.structOperands.has(right)) {
       this.context.structOperands.add(result);
+    }
+    if (
+      (leftDisjunction && (rightDisjunction || this.context.structOperands.has(right))) ||
+      (rightDisjunction && this.context.structOperands.has(left))
+    ) {
+      this.context.closeDisjunctions.add(result);
     }
 
     if (this.context.shallowClosed.has(left) || this.context.shallowClosed.has(right)) {
       this.context.shallowClosed.add(result);
+    }
+    if (this.context.shallowAfterMaterialization.has(left) || this.context.shallowAfterMaterialization.has(right)) {
+      this.context.shallowAfterMaterialization.add(result);
     }
 
     if (this.context.closedConjunctions.has(left) || this.context.closedConjunctions.has(right)) {
@@ -3523,20 +3542,41 @@ class Analyzer {
     }
 
     const call = expr.value.kind === "builtin" ? expr.value.name : undefined;
-    const atom = call === "or" ? builtinOperand(value, this.budget, expr.value.span) : present(value.branches[0]);
+    const readsDisjunction = call === "or" || this.context.closeDisjunctions.has(value);
+    if (expr.value.kind === "close" && this.context.materializedCloseCalls.has(value)) return value;
+
+    if (readsDisjunction) {
+      if (
+        value.unresolvedDefaults === true ||
+        value.unresolvedListDefaults === true ||
+        value.patternDefaults === "ambiguous" ||
+        value.conjoinedDefaults === "competing"
+      ) {
+        fail("unsupported", "close() needs a struct default that resolves without branch-local evaluation", expr.span);
+      }
+
+      const selected = builtinOperand(value, this.budget, expr.value.span);
+      if (selected?.kind !== "struct") return { branches: [], sources: joinSources([expr.span], value.sources) };
+
+      if (selected.closed) {
+        fail("unsupported", "close() of a disjunction with inherited closure requires re-expansion", expr.span);
+      }
+
+      // A disjunction is read as a value before the builtin can mark its vertex closed.
+      // The chosen struct keeps its existing nested closure and the other alternatives are discarded.
+      return this.materializeClose(selected, expr.span);
+    }
+
+    const atom = present(value.branches[0]);
     // The pinned evaluator rejects a direct and() argument, but not a field alias of its result.
     if (
       call === "and" ||
-      (call === "or" && atom?.kind !== "struct") ||
       value.branches.every((branch) => branch.kind === "list" || (branch.kind === "scalar" && branch.type !== "any"))
     ) {
       return { branches: [], sources: joinSources([expr.span], value.sources) };
     }
 
-    if (
-      atom?.kind !== "struct" ||
-      (call !== "or" && (!this.context.structOperands.has(value) || value.branches.length !== 1))
-    ) {
+    if (atom.kind !== "struct" || !this.context.structOperands.has(value) || value.branches.length !== 1) {
       fail(
         "unsupported",
         "close() requires a single struct from literals, conjunctions, or package field references",
@@ -3574,6 +3614,26 @@ class Analyzer {
       this.context.closedConjunctions.add(result);
     }
 
+    return result;
+  }
+
+  private materializeClose(atom: Struct, span: Span): Choice {
+    const fields = new Map<string, FieldValue>();
+    for (const [name, field] of atom.fields) {
+      this.budget.consume(span);
+      if (field.presence !== "regular") continue;
+
+      if (field.references !== undefined) {
+        fail("unsupported", "close() of a disjunction with deferred fields requires materialization after unification", span);
+      }
+
+      fields.set(name, field);
+    }
+
+    const { labelRules, labelClosures, hasEllipsis, ...struct } = atom;
+    const result = this.structOperand({ ...struct, fields, pattern: undefined, sources: joinSources([span], atom.sources) });
+    this.context.materializedCloseCalls.add(result);
+    this.context.shallowAfterMaterialization.add(result);
     return result;
   }
 
@@ -3704,6 +3764,19 @@ class Analyzer {
     // Its nested occurrences still inherit closure from an enclosing definition.
     if (depth === 0 && this.context.shallowClosed.has(value)) {
       return value;
+    }
+
+    if (depth === 0 && this.context.shallowAfterMaterialization.has(value)) {
+      if (value.branches.length === 0) return value;
+
+      const atom = value.branches[0];
+      if (value.branches.length !== 1 || atom?.kind !== "struct") {
+        fail("unsupported", "Closing a definition with materialized alternatives needs branch-local evaluation", span);
+      }
+
+      const result = this.structOperand(closeLabels(atom));
+      this.context.shallowClosed.add(result);
+      return result;
     }
 
     this.checkSliceClosure(value, depth);
@@ -4088,6 +4161,12 @@ class Analyzer {
 
     if (this.context.shallowClosed.has(choice)) {
       this.context.shallowClosed.add(combined);
+    }
+    if (this.context.closeDisjunctions.has(choice)) {
+      this.context.closeDisjunctions.add(combined);
+    }
+    if (this.context.shallowAfterMaterialization.has(choice)) {
+      this.context.shallowAfterMaterialization.add(combined);
     }
 
     this.context.hasShallowDefinitionsOrClosedConjunctions = true;
@@ -4649,6 +4728,7 @@ class Analyzer {
     let needsClosure = false;
     let embedsShallowDefinition = false;
     let importClosure: Choice["importClosure"];
+    let closeOperand = true;
     for (const { value, marked, span } of alternatives) {
       this.budget.consume(span);
       groupedDefaultMarks ||= value.defaults !== undefined || value.groupedDefaultMarks === true;
@@ -4664,6 +4744,10 @@ class Analyzer {
         );
       }
 
+      closeOperand &&=
+        this.context.structOperands.has(value) ||
+        this.context.closeDisjunctions.has(value) ||
+        surviving.every((atom) => atom.kind === "scalar" || atom.kind === "list");
       needsClosure ||= this.context.closedConjunctions.has(value);
       embedsShallowDefinition ||= surviving.length > 0 && this.context.shallowDefinitions.has(value);
       if (surviving.length > 0 && value.importClosure !== undefined) {
@@ -4728,6 +4812,9 @@ class Analyzer {
     };
     if (needsClosure) {
       this.context.closedConjunctions.add(result);
+    }
+    if (closeOperand && branches.some((atom) => atom.kind === "struct")) {
+      this.context.closeDisjunctions.add(result);
     }
 
     if (embedsShallowDefinition && branches.length === 1) {

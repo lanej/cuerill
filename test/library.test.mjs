@@ -640,8 +640,7 @@ test('close() marks an outer struct, preserving optional fields, source location
 
 test('close() keeps unsupported closure provenance explicit and bounds nested calls', () => {
   for (const source of [
-    'x: close(*{a: 1} | {b: 2})',
-    'x: close(({a: 1} | {a: 2}) & {a: 1})',
+    'x: close(*close({a: 1}) | {b: 2})',
     '#T: {n: {a: 1}}\nx: close(#T)',
     'a: #T\n#T: {x: 1}\nb: close(a)',
     'close: 1\nx: close({a: 1})',
