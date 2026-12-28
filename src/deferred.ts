@@ -2,7 +2,7 @@ import { memberName } from "./field-name.js";
 import { CueBytes } from "./bytes.js";
 import { isNumeric, sameScalar } from "./numeric.js";
 import { DataReader, inputSpan } from "./data.js";
-import { interpolateArithmetic, interpolationScalar, literalInterpolation, renderInterpolation } from "./interpolation.js";
+import { interpolateArithmetic, interpolationScalar, invalidInterpolationValue, literalInterpolation, renderInterpolation } from "./interpolation.js";
 import type { InterpolationPart } from "./interpolation.js";
 import { concreteOperand } from "./concrete.js";
 import { matchOperator, scalarSource } from "./comparison.js";
@@ -376,9 +376,7 @@ class DeferredFields {
         if (step.kind === "read") inspectPath(step.reference);
 
         if (step.kind === "call") {
-          visitScalarCallSources(step.call.arguments, () => {
-            this.budget.consume(step.span);
-          }, inspectPath, inspectArithmetic);
+          inspectScalarCall(step.call.arguments, step.span);
         }
       }
     };
@@ -395,6 +393,11 @@ class DeferredFields {
         else inspectPath(step);
       }
     };
+    const inspectScalarCall = (args: readonly ScalarCallArgument[], span: Span) => {
+      visitScalarCallSources(args, () => {
+        this.budget.consume(span);
+      }, inspectPath, inspectArithmetic);
+    };
     for (const ref of references) {
       this.budget.consume(ref.span);
       if (ref.operation === "arithmetic") {
@@ -403,24 +406,22 @@ class DeferredFields {
         for (const part of ref.plan) {
           this.budget.consume(ref.span);
           if (arithmeticSource(part)) inspectArithmetic(part.steps);
-          else if (typeof part === "object") inspectPath(part);
+          else if (isNestedScalarCall(part)) {
+            inspectScalarCall(part.arguments, part.span);
+          } else if (typeof part === "object") inspectPath(part);
         }
       } else if (ref.operation === "listValidator") {
         const { operand } = ref.plan;
         if (arithmeticSource(operand)) inspectArithmetic(operand.steps);
         else inspectPath(operand);
       } else if (ref.operation === "scalarCall") {
-        visitScalarCallSources(ref.plan.arguments, () => {
-          this.budget.consume(ref.span);
-        }, inspectPath, inspectArithmetic);
+        inspectScalarCall(ref.plan.arguments, ref.span);
       } else if (ref.operation === "predicate") {
         mapPredicateOperands(ref.plan, (operand) => {
           if (arithmeticSource(operand)) inspectArithmetic(operand.steps);
           else if (scalarSource(operand)) inspectPath(operand);
           else if (isNestedScalarCall(operand)) {
-            visitScalarCallSources(operand.arguments, () => {
-              this.budget.consume(operand.span);
-            }, inspectPath, inspectArithmetic);
+            inspectScalarCall(operand.arguments, operand.span);
           }
 
           return operand;
@@ -1524,9 +1525,11 @@ class DeferredFields {
       if (typeof part !== "object") return part;
 
       try {
-        return arithmeticSource(part)
-          ? this.interpolationArithmetic(frame, part, path)
-          : this.interpolationOperand(frame, part, path);
+        if (arithmeticSource(part)) return this.interpolationArithmetic(frame, part, path);
+
+        if (isNestedScalarCall(part)) return this.interpolationCall(frame, part, path);
+
+        return this.interpolationOperand(frame, part, path);
       } catch (error) {
         if (this.finalValidation && error instanceof CueError && error.diagnostic.code === "incomplete") return part;
 
@@ -1536,7 +1539,15 @@ class DeferredFields {
     const sources = [span];
     if (plan.includes(undefined)) return { constraint: { branches: [], sources } };
 
-    if (plan.some((part) => typeof part === "object")) {
+    const pending = plan.findIndex((part) => typeof part === "object");
+    const invalid = plan.indexOf(invalidInterpolationValue);
+    // Final can defer conversion after the first incomplete part. Failed
+    // operand expressions still make the interpolation invalid in any order.
+    if (invalid >= 0 && (!this.finalValidation || pending < 0 || invalid < pending)) {
+      return { constraint: { branches: [], sources } };
+    }
+
+    if (pending >= 0) {
       const type = this.finalValidation ? "any" : "string";
       return { constraint: choice({ kind: "scalar", type, sources }), pending: { ...reference, plan } };
     }
@@ -1567,11 +1578,28 @@ class DeferredFields {
 
   private interpolationArithmetic(frame: StructFrame, part: ArithmeticExpression, path: Path): InterpolationPart {
     const result = this.finalValidation
-      ? runFinalArithmetic(part.steps, (source) => this.finalArithmeticInput(frame, source, path, true), this.budget)
-      : runArithmetic(part.steps, (source) => this.arithmeticInput(frame, source, path, false, true), this.budget);
+      ? runFinalArithmetic(
+          part.steps, (source) => this.finalArithmeticInput(frame, source, path, true), this.budget,
+          (call) => this.finalArithmeticCall(frame, call, path),
+        )
+      : runArithmetic(
+          part.steps, (source) => this.arithmeticInput(frame, source, path, false, true), this.budget,
+          (call) => this.arithmeticCall(frame, call, path),
+        );
     if (result === incompleteArithmetic || (typeof result === "object" && "input" in result)) return part;
 
     return interpolateArithmetic(result, part.span);
+  }
+
+  private interpolationCall(frame: StructFrame, part: NestedScalarCall, path: Path): InterpolationPart {
+    const result = resolveScalarInvocation(part, this.budget, this.scalarArgumentReaders(frame, path), this.finalValidation);
+    if (isNestedScalarCall(result)) return part;
+
+    if (typeof result === "symbol") {
+      return this.finalValidation ? part : reject("incomplete", "CUE interpolation needs a concrete scalar call result", path, [part.span]);
+    }
+
+    return interpolationScalar(result, part.span);
   }
 
   private interpolationOperand(frame: StructFrame, part: OperandReference, path: Path): InterpolationPart {
@@ -1597,7 +1625,7 @@ class DeferredFields {
       return reject("unsupported", "A compiled CUE lookup in interpolation needs stable scalar spelling", path, [span]);
     }
 
-    let fixed: string | undefined;
+    let fixed: string | typeof invalidInterpolationValue | undefined;
     for (const candidate of candidates) {
       this.budget.consume(span);
       if (candidate.kind !== "scalar" || candidate.labelTerms !== undefined) {
@@ -1622,7 +1650,7 @@ class DeferredFields {
       }
 
       this.budget.consume(span, Math.ceil((text?.length ?? 0) / 32));
-      fixed = text;
+      fixed = literal === null ? invalidInterpolationValue : text;
     }
 
     if (candidates.length === 0) return undefined;

@@ -1,6 +1,6 @@
 import { CueBytes } from "./bytes.js";
 import { isDefinitionName, isHiddenFieldKey, isHiddenName, isScopedName } from "./field-name.js";
-import { literalInterpolation, renderInterpolation } from "./interpolation.js";
+import { invalidInterpolationValue, literalInterpolation, renderInterpolation } from "./interpolation.js";
 import { cyclicGroups } from "./recursive-graph.js";
 import type { InterpolationPart } from "./interpolation.js";
 import { checkLabelBinding } from "./label-binding.js";
@@ -1520,6 +1520,8 @@ class Analyzer {
 
     const sources = new Map<Expr, OperandReference>();
     const arithmeticParts = new Map<Expr, ArithmeticExpression>();
+    const calls = new Map<Expr, NestedScalarCall>();
+    let arithmeticCalls = false;
     const authored = new Map<OperandReference, string>();
     const resolved = new Map<Expr, Choice>();
     const derivedSpelling: Span[] = [];
@@ -1532,13 +1534,26 @@ class Analyzer {
           this.deferredOperand(node, scope, {
             derivedSpelling: () => derivedSpelling.push(node.span),
           }),
+          (node, depth) => this.arithmeticCallOperand(node, scope, depth),
         );
-        if (arithmetic && arithmetic.reads.length > 0) {
-          this.registerArithmeticScopes(arithmetic.reads);
-          arithmeticParts.set(part, { kind: "arithmetic", steps: arithmetic.plan, span: part.span });
+        if (arithmetic !== undefined) {
+          const hasCall = arithmetic.plan.some((step) => step.kind === "call");
+          if (hasCall || arithmetic.reads.length > 0) {
+            arithmeticCalls ||= hasCall;
+            this.registerArithmeticScopes(arithmetic.reads);
+            arithmeticParts.set(part, { kind: "arithmetic", steps: arithmetic.plan, span: part.span });
+          }
         }
 
         continue;
+      }
+
+      if (operand.kind === "call") {
+        const call = this.arithmeticCallOperand(operand, scope, 0);
+        if (call !== undefined) {
+          calls.set(part, call);
+          continue;
+        }
       }
 
       if (part.kind !== "reference" && part.kind !== "builtin") continue;
@@ -1555,7 +1570,7 @@ class Analyzer {
       if (source !== undefined) sources.set(part, source);
     }
 
-    if (sources.size === 0 && arithmeticParts.size === 0) return this.interpolate(expr, scope, resolved);
+    if (sources.size === 0 && arithmeticParts.size === 0 && calls.size === 0) return this.interpolate(expr, scope, resolved);
 
     const unstable = derivedSpelling[0];
     if (unstable) {
@@ -1570,8 +1585,8 @@ class Analyzer {
     const plan = expr.parts.map((part): InterpolationPart => {
       if (typeof part === "string") return part;
 
-      const arithmetic = arithmeticParts.get(part);
-      if (arithmetic !== undefined) return arithmetic;
+      const expression = arithmeticParts.get(part) ?? calls.get(part);
+      if (expression !== undefined) return expression;
 
       const source = sources.get(part);
       if (source !== undefined) {
@@ -1605,18 +1620,18 @@ class Analyzer {
         );
       }
 
-      return literalInterpolation(
-        this.literalOperand(part, scope, "interpolation operand", resolved.get(part)),
-        part.span,
-      );
+      const literal = this.literalOperand(part, scope, "interpolation operand", resolved.get(part));
+      return literal?.literal === null ? invalidInterpolationValue : literalInterpolation(literal, part.span);
     });
 
     const authoredText =
-      arithmeticParts.size === 0 && authored.size === sources.size
+      arithmeticParts.size === 0 && calls.size === 0 && authored.size === sources.size
         ? renderInterpolation(plan, (part) => {
-            if (arithmeticSource(part)) return undefined;
+            if (typeof part === "string") return part;
 
-            return typeof part === "object" ? authored.get(part) : part;
+            if (typeof part === "object" && !arithmeticSource(part) && !isNestedScalarCall(part)) return authored.get(part);
+
+            return undefined;
           }, expr.span, this.budget)
         : undefined;
     this.deferred = true;
@@ -1624,6 +1639,7 @@ class Analyzer {
       operation: "interpolation",
       span: expr.span,
       plan,
+      ...(arithmeticCalls || calls.size > 0 ? { hasScalarCalls: true as const } : {}),
       ...(authoredText === undefined ? {} : { authored: { text: authoredText, used: false } }),
     });
     return choice({ kind: "scalar", type: "any", sources: [expr.span] });

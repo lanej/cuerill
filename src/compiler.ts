@@ -685,6 +685,11 @@ function checkFieldComputation(
       } : undefined);
       if (expected !== undefined && expected === actual) return undefined;
     } else if (reference.operation === "interpolation") {
+      let readers: ScalarArgumentReaders | undefined;
+      const readCall = reference.hasScalarCalls === true ? (call: NestedScalarCall) => {
+        readers ??= compiledScalarArguments(read, budget);
+        return compiledScalarCall(call, budget, readers);
+      } : undefined;
       const expected = renderInterpolation(
         reference.plan,
         (part) => {
@@ -694,13 +699,17 @@ function checkFieldComputation(
               const spelling = typeof value === "number" ? interpolationScalar(value, source.span) : undefined;
 
               return scalarArithmeticOperand(value, spelling);
-            }, budget);
+            }, budget, readCall === undefined ? undefined : (call) => scalarArithmeticOperand(readCall(call)));
             if (typeof result === "object" && "input" in result) return undefined;
 
             return interpolateArithmetic(result, part.span);
           }
 
-          return typeof part === "object" ? interpolationScalar(read(part), part.span) : part;
+          if (isNestedScalarCall(part)) return interpolationScalar(readCall?.(part), part.span);
+
+          if (typeof part === "object") return interpolationScalar(read(part), part.span);
+
+          return typeof part === "string" ? part : undefined;
         },
         reference.span,
         budget,
@@ -1557,6 +1566,7 @@ class Compiler {
                 if (--this.remaining < 0) fail("limit", "CUE compiler work limit exceeded", reference.span);
 
                 if (arithmeticSource(part)) this.registerArithmeticScopes(part.steps);
+                else if (isNestedScalarCall(part)) this.registerScalarCallScopes(part.arguments, part.span);
                 else if (typeof part === "object") this.registerReferenceScopes(part);
               }
             } else if (reference.operation === "listValidator") {
