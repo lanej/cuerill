@@ -458,7 +458,7 @@ class DeferredFields {
       } else if (ref.operation === "listTransform") {
         inspectListTransform(ref);
       } else if (ref.operation === "comprehension") {
-        inspectPath(ref.plan.source);
+        for (const step of ref.plan.steps) inspectPath(step.source);
       } else if (ref.operation === "scalarChoice") {
         for (const read of ref.reads) inspectPath(read);
       } else if (ref.operation === "listSlice") {
@@ -1548,22 +1548,35 @@ class DeferredFields {
         ? choice({ kind: "list", prefix: [], rest: choice({ kind: "scalar", type: "any", sources }), sources })
         : choice({ kind: "struct", fields: new Map(), pattern: undefined, closed: false, sources });
 
-      this.source(frame, plan.source, path, "alias");
-      return { constraint, pending: reference };
+      for (const step of plan.steps) this.source(frame, step.source, path, "alias");
+
+      const authored = reference.destination;
+      const shape = authored?.branches[0]?.kind === plan.shape ? authored : undefined;
+
+      return { constraint: shape ?? constraint, pending: reference };
     }
 
-    const source = this.source(frame, plan.source, path);
-    const resolved = this.resolve(source.value, source.path, source.parent, source.path.length);
-    const atom = builtinOperand(resolved, this.budget, span);
-    if (source.mayBeAbsent || atom === undefined || (atom.kind === "scalar" && atom.literal === undefined)) {
-      return reject("incomplete", "A deferred CUE comprehension needs an unambiguous iteration source", path, [span]);
+    let constraint = reference.destination;
+    for (const [index, step] of plan.steps.entries()) {
+      this.budget.consume(step.source.span);
+      const source = this.source(frame, step.source, path);
+      const resolved = this.resolve(source.value, source.path, source.parent, source.path.length);
+      const atom = builtinOperand(resolved, this.budget, span);
+      if (source.mayBeAbsent || atom === undefined || (atom.kind === "scalar" && atom.literal === undefined)) {
+        return reject("incomplete", "A deferred CUE comprehension needs an unambiguous iteration source", path, [span]);
+      }
+
+      if (atom.kind !== plan.shape) {
+        return reject("unsupported", "A deferred CUE comprehension requires a list for list output or a struct for map output", path, [span]);
+      }
+
+      let closure: "open" | "deferred" | "apply" = "open";
+      if (reference.closed === true) closure = index + 1 === plan.steps.length ? "apply" : "deferred";
+
+      constraint = step.expand(choice(atom), closure, constraint, this.budget);
     }
 
-    if (atom.kind !== plan.shape) {
-      return reject("unsupported", "A deferred CUE comprehension requires a list for list output or a struct for map output", path, [span]);
-    }
-
-    return { constraint: plan.expand(choice(atom), reference.closed === true, this.budget) };
+    return { constraint: present(constraint) };
   }
 
   private listTransform(

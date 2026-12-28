@@ -97,6 +97,7 @@ import {
 import type {
   Atom,
   Choice,
+  ComprehensionReference,
   ConditionalGuard,
   Constraint,
   FieldValue,
@@ -2099,20 +2100,37 @@ class Analyzer {
       operation: "comprehension",
       span: expr.span,
       plan: {
-        source,
         shape,
-        expand(value, closed, budget) {
-          const replay = new Analyzer([], expr.span, imports, new AnalysisContext(budget));
-          const atom = value.branches[0];
-          const iterationValue = atom?.kind === "struct" && value.branches.length === 1
-            ? choice({ ...atom, authoredFieldOrder: true })
-            : value;
-          const locals = new Map([[input.name, () => iterationValue]]);
-          const receiver = { ...fieldScope([], closed, replay.root), locals };
-          const result = replay.expr(expr, closed, receiver);
+        steps: [{
+          source,
+          expand(value, closure, destination, budget) {
+            const closed = closure !== "open";
+            const replay = new Analyzer([], expr.span, imports, new AnalysisContext(budget));
+            const atom = value.branches[0];
+            const iterationValue = atom?.kind === "struct" && value.branches.length === 1
+              ? choice({ ...atom, authoredFieldOrder: true })
+              : value;
+            const locals = new Map([[input.name, () => iterationValue]]);
+            const receiver = { ...fieldScope([], closed, replay.root), locals };
+            const result = replay.expr(expr, closed, receiver);
+            if ((destination !== undefined || closure === "deferred") && !replay.plainComprehensionDestination(result, 0)) {
+              fail("unsupported", "A generated CUE shape needs branch-local evaluation before sharing closure", expr.span);
+            }
 
-          return closed ? replay.close(result, 0) : result;
-        },
+            let combined = result;
+            if (destination !== undefined) {
+              const retain = budget.retainScalarDefaultGroups;
+              budget.retainScalarDefaultGroups = true;
+              try {
+                combined = replay.meet(destination, result);
+              } finally {
+                budget.retainScalarDefaultGroups = retain;
+              }
+            }
+
+            return closure === "apply" ? replay.close(combined, 0) : combined;
+          },
+        }],
       },
     });
 
@@ -5687,9 +5705,88 @@ class Analyzer {
     return result;
   }
 
+  private plainComprehensionDestination(value: Choice, depth: number): boolean {
+    const span = present(value.sources[0]);
+    this.budget.consume(span, 1 + value.branches.length);
+    if (depth > limits.depth) fail("limit", "CUE comprehension destination exceeds the nesting limit", span);
+
+    if (value.groupedDefaultMarks === true || value.unresolvedDefaults === true || value.conjoinedDefaults !== undefined) {
+      return false;
+    }
+
+    if (value.branches.every((branch) => branch.kind === "scalar")) {
+      return value.branches.every((branch) => branch.labelTerms === undefined);
+    }
+
+    const atom = value.branches[0];
+    if (value.branches.length !== 1 || !atom) return false;
+
+    const plain = (child: Choice) => this.plainComprehensionDestination(child, depth + 1);
+    if (atom.kind === "list") {
+      return inheritsListClosure(atom) && !hasListTests(atom) && atom.sliceOrigin === undefined &&
+        atom.prefix.every(plain) && (atom.rest === undefined || plain(atom.rest));
+    }
+
+    if (
+      atom.kind !== "struct" || atom.definitions !== undefined || atom.lexicalScopes !== undefined ||
+      atom.conditionalGuards !== undefined || atom.deferredConditionalFields === true || atom.labelRules !== undefined
+    ) {
+      return false;
+    }
+
+    for (const field of atom.fields.values()) {
+      if (field.references !== undefined || field.defaultedGuard !== undefined || !plain(field.value)) return false;
+    }
+
+    return atom.pattern === undefined || plain(atom.pattern);
+  }
+
+  private sharedComprehension(field: FieldValue, depth: number): FieldValue | undefined {
+    const references = field.references;
+    const first = references?.[0];
+    if (first?.operation !== "comprehension" || first.closed === true) return undefined;
+
+    if (references?.length === 1 && !this.containsStruct(field.value, false)) return undefined;
+
+    const steps: ComprehensionReference["plan"]["steps"][number][] = [];
+    for (const reference of present(references)) {
+      this.budget.consume(reference.span);
+      if (
+        reference.operation !== "comprehension" || reference.closed === true ||
+        reference.plan.shape !== first.plan.shape
+      ) {
+        return undefined;
+      }
+
+      this.budget.consume(reference.span, reference.plan.steps.length);
+      for (const step of reference.plan.steps) steps.push(step);
+    }
+
+    if (!this.plainComprehensionDestination(field.value, depth)) return undefined;
+
+    // Only the generated shapes and this authored destination share inherited
+    // closure. Subsequent data must satisfy the result without adding labels.
+    return {
+      ...field,
+      value: choice({ kind: "scalar", type: "any", sources: field.value.sources }),
+      references: [{
+        ...first,
+        closed: true as const,
+        destination: field.value,
+        plan: { shape: first.plan.shape, steps },
+      }],
+    };
+  }
+
   private closeStructAtom(atom: Struct, depth: number): Struct {
     const fields = new Map<string, FieldValue>();
     for (const [name, field] of atom.fields) {
+      const shared = this.sharedComprehension(field, depth + 1);
+      if (shared !== undefined) {
+        fields.set(name, shared);
+        continue;
+      }
+
       const references = field.references?.some((reference) => reference.operation === "comprehension") === true
         ? field.references.map((reference): FieldReference =>
           reference.operation === "comprehension" ? { ...reference, closed: true as const } : reference,
