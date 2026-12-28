@@ -3,6 +3,7 @@ import type { Span } from "./ast.js";
 import { inspectFinalDeferred, resolveFinalDeferred } from "./deferred.js";
 import { finalValidationBudget, isFinalValidationBudget, validFinal } from "./final-validation.js";
 import { jsonDocumentValue, parseJsonDocument } from "./json-document.js";
+import { isNestedScalarCall } from "./scalar-call.js";
 import { hasListTests } from "./list-constraints.js";
 import { validJson } from "./json-text.js";
 import { RegexCompileError } from "./re2-syntax.js";
@@ -57,13 +58,15 @@ function checkFinalValidatorGroups(schema: Choice, budget: Budget, seen = new We
 
         if (
           field.references.some(
-            (reference) => reference.operation === "scalarCall" && reference.plan.call?.module === "time",
+            (reference) =>
+              reference.operation === "scalarCall" &&
+              (reference.plan.call?.module === "time" || reference.plan.arguments.some(isNestedScalarCall)),
           ) &&
           field.value.branches.some((branch) => branch.kind === "scalar" && branch.stringTests !== undefined)
         ) {
           fail(
             "unsupported",
-            "CUE JSON validation needs deferred built-in tests alongside a live duration conversion on the same field",
+            "CUE JSON validation needs deferred built-in tests alongside live scalar calls on the same field",
             present(field.value.sources[0]),
           );
         }
