@@ -36,6 +36,8 @@ export interface Choice extends Located {
   readonly defaults?: readonly Atom[];
   readonly lastMarked?: readonly Atom[];
   readonly nestedDefaults?: true;
+  /** A disjunction alternative introduced its own default marks. */
+  readonly groupedDefaultMarks?: true;
   readonly unresolvedDefaults?: true;
   /** A default has already interacted with constraints or other preferences. */
   readonly conjoinedDefaults?: "filtered" | "competing";
@@ -271,6 +273,29 @@ export function choice(atom: Atom): Choice {
   return { branches: [atom], sources: atom.sources };
 }
 
+export function replaceBranches(
+  value: Choice,
+  branches: readonly Atom[],
+  replacements: ReadonlyMap<Atom, Atom>,
+  budget: Budget,
+): Choice {
+  const span = present(value.sources[0]);
+  const remap = (members: readonly Atom[]) =>
+    members.flatMap((member) => {
+      budget.consume(span);
+      const replacement = replacements.get(member);
+      return replacement === undefined ? [] : [replacement];
+    });
+
+  return {
+    ...value,
+    branches,
+    ...(value.defaults ? { defaults: remap(value.defaults) } : {}),
+    ...(value.lastMarked ? { lastMarked: remap(value.lastMarked) } : {}),
+    ...(value.pendingListDefaults ? { pendingListDefaults: remap(value.pendingListDefaults) } : {}),
+  };
+}
+
 export function operandBranches(value: Choice): readonly Atom[] {
   return value.defaults !== undefined &&
     value.defaults.length > 0 &&
@@ -279,6 +304,81 @@ export function operandBranches(value: Choice): readonly Atom[] {
     value.patternDefaults !== "ambiguous"
     ? value.defaults
     : value.branches;
+}
+
+function needsConditionalDefaultProof(domain: Choice): boolean {
+  const conjuncts = domain.disjunctiveConjuncts;
+
+  return (
+    domain.conjoinedDefaults === "competing" &&
+    conjuncts !== undefined &&
+    conjuncts.count >= 3 &&
+    conjuncts.commonDefault === undefined
+  );
+}
+
+function activateConditionalGuard(atom: Atom, budget: Budget): Atom | undefined {
+  if (atom.kind !== "struct") return atom;
+
+  const { conditionalGuard, ...resolved } = atom;
+  if (conditionalGuard?.regular !== true) return atom;
+
+  const { name, domain } = conditionalGuard;
+  if (needsConditionalDefaultProof(domain)) {
+    fail(
+      "unsupported",
+      "Competing CUE conditional guard defaults need branch-local evaluation",
+      present(domain.sources[0]),
+    );
+  }
+
+  const candidates = operandBranches(domain);
+  if (candidates === domain.branches) return atom;
+
+  budget.consume(present(domain.sources[0]), candidates.length);
+  const preferred = candidates[0];
+  if (
+    preferred?.kind !== "scalar" ||
+    !("literal" in preferred) ||
+    candidates.some((candidate) => !sameLiteral(candidate, preferred))
+  ) {
+    return atom;
+  }
+
+  const field = atom.fields.get(name);
+  if (field === undefined || !field.value.branches.some((branch) => sameLiteral(branch, preferred))) return undefined;
+
+  budget.consume(present(atom.sources[0]), atom.fields.size);
+  const fields = new Map(atom.fields);
+  fields.set(name, { ...field, presence: "regular" });
+  return { ...resolved, fields };
+}
+
+/** Select only guards proved by their own defaults at a concrete read. */
+export function activateConditionalDefaults(value: Choice, budget: Budget): Choice {
+  if (
+    !value.branches.some((atom) => {
+      const domain = atom.kind === "struct" ? atom.conditionalGuard?.domain : undefined;
+      return domain !== undefined && (domain.defaults !== undefined || needsConditionalDefaultProof(domain));
+    })
+  ) {
+    return value;
+  }
+
+  const replacements = new Map<Atom, Atom>();
+  const branches: Atom[] = [];
+  let changed = false;
+  for (const atom of value.branches) {
+    budget.consume(present(value.sources[0]));
+    const active = activateConditionalGuard(atom, budget);
+    changed ||= active !== atom;
+    if (active !== undefined) {
+      replacements.set(atom, active);
+      branches.push(active);
+    }
+  }
+
+  return changed ? replaceBranches(value, branches, replacements, budget) : value;
 }
 
 export function presentOperandBranches(value: Choice, spend: (units?: number) => void): readonly Atom[] {
@@ -897,7 +997,10 @@ function meetConditionalGuard(
     return undefined;
   }
 
-  const domain = meet(guard.domain, constraint, budget, depth);
+  const domain =
+    a.conditionalGuard === undefined
+      ? meet(constraint, guard.domain, budget, depth)
+      : meet(guard.domain, constraint, budget, depth);
   if (domain.branches.length === 0) return undefined;
 
   const first = present(domain.branches[0]);
@@ -913,15 +1016,15 @@ function meetConditionalGuard(
   }
 
   if (
-    constraint.defaults !== undefined ||
-    constraint.conjoinedDefaults !== undefined ||
-    constraint.unresolvedDefaults === true
+    guard.domain.groupedDefaultMarks === true ||
+    constraint.groupedDefaultMarks === true ||
+    domain.unresolvedDefaults === true
   ) {
-    fail(
-      "unsupported",
-      "A CUE conditional field guard needs deferred default selection",
-      present(constraint.sources[0]),
-    );
+    fail("unsupported", "Grouped defaults in a CUE conditional guard need branch-local evaluation", span);
+  }
+
+  if (domain.defaults !== undefined && (a.deferredConditionalFields || b.deferredConditionalFields)) {
+    fail("unsupported", "A defaulted CUE conditional guard with live fields needs branch-local evaluation", span);
   }
 
   return { name: guard.name, domain, regular };
@@ -1253,6 +1356,7 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPatter
     ...(literalDefaultClauses !== undefined ? { literalDefaultClauses } : {}),
     ...(patternDefaults !== undefined ? { patternDefaults } : {}),
     ...(nestedPattern ? { nestedDefaults: true } : {}),
+    ...(a.groupedDefaultMarks || b.groupedDefaultMarks ? { groupedDefaultMarks: true } : {}),
     ...(branches.length > 1 && conjunctCount > 1
       ? { disjunctiveConjuncts: { count: conjunctCount, marked, ...(commonDefault ? { commonDefault } : {}) } }
       : {}),

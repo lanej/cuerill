@@ -15,6 +15,7 @@ import { listLengthRange } from "./list-length.js";
 import { stringOrderWork } from "./ordering.js";
 import { builtinLength, builtinOperand, fixedLength } from "./builtins.js";
 import {
+  activateConditionalDefaults,
   bound,
   Budget,
   fieldReferenceSteps,
@@ -26,6 +27,7 @@ import {
   labelConstraint,
   meet,
   presentOperandBranches,
+  replaceBranches,
   sameFieldReference,
   viable,
 } from "./value.js";
@@ -82,6 +84,8 @@ class IncompleteBound extends CueError {
     super({ code: "incomplete", message, path: diagnosticPath(path), sources: [span] });
   }
 }
+
+class IncompleteGuard extends CueError {}
 
 function boundType(atom: Atom): "number" | "string" | undefined {
   if (atom.kind !== "scalar") return undefined;
@@ -142,6 +146,8 @@ class DeferredFields {
       return reject("limit", "CUE deferred reference nesting limit exceeded", path, value.sources);
     }
 
+    if (!this.requireConcrete) value = activateConditionalDefaults(value, this.budget);
+
     if (
       this.requireConcrete &&
       value.branches.length > 0 &&
@@ -155,7 +161,7 @@ class DeferredFields {
 
     if (value.branches.length === 1) {
       const branch = this.atom(first, path, parent, depth);
-      return branch === first ? value : this.replaceBranches(value, [branch], new Map([[first, branch]]));
+      return branch === first ? value : replaceBranches(value, [branch], new Map([[first, branch]]), this.budget);
     }
 
     return this.alternatives(value, path, parent, depth);
@@ -173,7 +179,7 @@ class DeferredFields {
     this.alternativeDepth++;
     const replacements = new Map<Atom, Atom>();
     const surviving: Atom[] = [];
-    let incomplete: IncompleteBound | undefined;
+    let incomplete: IncompleteBound | IncompleteGuard | undefined;
     let changed = false;
     try {
       for (const atom of value.branches) {
@@ -181,6 +187,12 @@ class DeferredFields {
         try {
           branch = this.atom(atom, path, parent, depth);
         } catch (error) {
+          if (error instanceof IncompleteGuard) {
+            incomplete ??= error;
+            changed = true;
+            continue;
+          }
+
           if (this.requireConcrete || !(error instanceof IncompleteBound)) throw error;
 
           const { path: boundPath, sources } = error.diagnostic;
@@ -228,25 +240,7 @@ class DeferredFields {
     // when every arm fails.
     if (surviving.length === 0 && incomplete !== undefined) throw incomplete;
 
-    return this.replaceBranches(value, surviving, replacements);
-  }
-
-  private replaceBranches(value: Choice, branches: readonly Atom[], replacements: ReadonlyMap<Atom, Atom>): Choice {
-    const span = present(value.sources[0]);
-    const remap = (members: readonly Atom[]) =>
-      members.flatMap((member) => {
-        this.budget.consume(span);
-        const replacement = replacements.get(member);
-        return replacement === undefined ? [] : [replacement];
-      });
-
-    return {
-      ...value,
-      branches,
-      ...(value.defaults ? { defaults: remap(value.defaults) } : {}),
-      ...(value.lastMarked ? { lastMarked: remap(value.lastMarked) } : {}),
-      ...(value.pendingListDefaults ? { pendingListDefaults: remap(value.pendingListDefaults) } : {}),
-    };
+    return replaceBranches(value, surviving, replacements, this.budget);
   }
 
   private atom(atom: Atom, path: Path, parent: StructFrame | undefined, depth: number): Atom {
@@ -254,6 +248,16 @@ class DeferredFields {
       case "scalar":
         return atom;
       case "struct":
+        if (!this.requireConcrete && atom.conditionalGuard !== undefined) {
+          const { name, domain, regular } = atom.conditionalGuard;
+          throw new IncompleteGuard({
+            code: regular ? "incomplete" : "required",
+            message: regular ? "CUE conditional guard has no concrete value" : "Required field has no value",
+            path: diagnosticPath([...path, name]),
+            sources: domain.sources,
+          });
+        }
+
         return this.materialize(this.frame(atom, path, parent), depth);
       case "list": {
         const prefix = atom.prefix.map((item, index) => this.resolve(item, [...path, index], parent, depth + 1));
@@ -1072,7 +1076,7 @@ class DeferredFields {
       }
     }
 
-    return replacements ? this.replaceBranches(source, [...replacements.values()], replacements) : source;
+    return replacements ? replaceBranches(source, [...replacements.values()], replacements, this.budget) : source;
   }
 
   private indexedAlias(

@@ -104,16 +104,17 @@ export function load(source: string | readonly Source[], options: LoadOptions = 
   };
 
   const compileTime = (value: Choice) => (program.deferred ? resolveDeferred(value, true) : value);
+  const resolveForExport = program.deferred || program.hasConditionalFields;
 
   return {
     /** Project concrete fields and resolve defaults. Omit optional fields. */
-    evaluate: (name?: string) => evaluate(select(name), program.deferred),
+    evaluate: (name?: string) => evaluate(select(name), resolveForExport),
     /** Export compact JSON with UTF-16-sorted object keys. Throws CueError on failure. */
-    exportJson: (name?: string) => exportJson(select(name), program.deferred),
+    exportJson: (name?: string) => exportJson(select(name), resolveForExport),
     /** Compile a reusable shape validator for already parsed JSON-compatible input. */
     compile: (name: string) => compile(compileTime(select(name))),
     /** Unify external JSON-compatible data with a named schema and return a concrete value. */
-    complete: (name: string, input: unknown) => complete(select(name), input, program.deferred),
+    complete: (name: string, input: unknown) => complete(select(name), input, resolveForExport),
     /** Export the selected compiled shape as JSON Schema draft 2020-12. */
     jsonSchema: (name: string) => generateSchema(compileTime(select(name))),
     /** Generate TypeScript declarations and list constraints left to runtime. */

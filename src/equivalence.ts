@@ -112,6 +112,7 @@ export function sameAlternative(
       a.unresolvedDefaults !== b.unresolvedDefaults ||
       a.patternDefaults !== b.patternDefaults ||
       a.nestedDefaults !== b.nestedDefaults ||
+      a.groupedDefaultMarks !== b.groupedDefaultMarks ||
       a.unresolvedListDefaults !== b.unresolvedListDefaults ||
       a.disjunctiveConjuncts?.count !== b.disjunctiveConjuncts?.count ||
       a.disjunctiveConjuncts?.marked !== b.disjunctiveConjuncts?.marked
