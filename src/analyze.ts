@@ -1843,20 +1843,36 @@ class Analyzer {
       return undefined;
     }
 
-    const direct =
-      expr.value.selectors === undefined && scope.names.has(expr.value.name) && !expr.value.name.startsWith("#");
-    const scoped = direct ? undefined : this.scopedReference(expr.value, scope, false);
+    const placeholder = choice({ kind: "scalar", type: "any", sources: [expr.span] });
+    const indexed = this.indexedReference(expr.value, scope);
+    if (indexed && !("kind" in indexed)) {
+      this.deferred = true;
+      references.push({ ...indexed, span: expr.span, operation: expr.op });
+      return placeholder;
+    }
+
+    const operand = indexed ?? expr.value;
+    const direct = operand.selectors === undefined && scope.names.has(operand.name) && !operand.name.startsWith("#");
+    const scoped = direct ? undefined : this.scopedReference(operand, scope, false);
     const packagePath =
       !direct &&
       !scoped &&
-      !expr.value.name.startsWith("#") &&
-      expr.value.selectors !== undefined &&
-      this.findLexicalScope(scope, expr.value.name, expr.value.span) === this.root;
+      !operand.name.startsWith("#") &&
+      operand.selectors !== undefined &&
+      this.findLexicalScope(scope, operand.name, operand.span) === this.root;
     if (!direct && !scoped && !packagePath) return undefined;
 
-    const placeholder = choice({ kind: "scalar", type: "any", sources: [expr.span] });
     const late: FieldValue = { presence: "regular", value: placeholder };
-    const value = this.reference(expr.value, scope, false, late);
+    const staticPath = scoped?.selectors;
+    const indexedOperand = staticPath !== undefined && operand.selectors?.some((selector) => "index" in selector);
+    let value: Choice;
+    try {
+      value = this.reference(operand, scope, false, late);
+    } catch (error) {
+      if (!indexedOperand || !(error instanceof CueError) || error.diagnostic.code !== "incomplete") throw error;
+
+      value = placeholder;
+    }
     if (value === placeholder) {
       if (packagePath) {
         fail("unsupported", "A live package-qualified CUE bound requires its original package receiver", expr.span);
@@ -1865,7 +1881,12 @@ class Analyzer {
       this.deferred = true;
       if (scoped) this.referencedScopes.add(scoped.scope);
 
-      references.push({ ...(scoped ?? { name: expr.value.name }), span: expr.span, operation: expr.op });
+      references.push({
+        ...(scoped ?? { name: operand.name }),
+        ...(indexedOperand ? { selectors: [], indexPath: staticPath } : {}),
+        span: expr.span,
+        operation: expr.op,
+      });
 
       return placeholder;
     }
