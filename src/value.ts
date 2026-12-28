@@ -251,7 +251,30 @@ export interface List extends Located {
   readonly sliceOrigin?: { readonly span: Span; readonly writtenList: boolean };
 }
 
-export type Atom = Constraint | Struct | List;
+export interface RecursiveDefinition {
+  readonly name: string;
+  body?: Choice;
+}
+
+export interface RecursiveStruct extends Located {
+  readonly kind: "recursive";
+  readonly definition: RecursiveDefinition;
+}
+
+export type Atom = Constraint | Struct | List | RecursiveStruct;
+
+export function recursiveBody(atom: RecursiveStruct): Choice {
+  const body = atom.definition.body;
+  if (body === undefined) {
+    fail(
+      "unsupported",
+      "A recursive CUE definition is not available during structural analysis",
+      present(atom.sources[0]),
+    );
+  }
+
+  return body;
+}
 
 export class Budget {
   remaining: number = limits.work;
@@ -1111,6 +1134,24 @@ function meetAtom(a: Atom, b: Atom, budget: Budget, depth: number, patternContex
     return a;
   }
 
+  if (a.kind === "recursive" && b.kind === "recursive") {
+    if (a.definition === b.definition) return a;
+
+    fail(
+      "unsupported",
+      "Combining different recursive CUE definitions needs a shared fixed point",
+      present(a.sources[0]),
+    );
+  }
+
+  if (a.kind === "recursive" && b.kind === "struct") {
+    return meetAtom(present(recursiveBody(a).branches[0]), b, budget, depth, patternContext);
+  }
+
+  if (b.kind === "recursive" && a.kind === "struct") {
+    return meetAtom(a, present(recursiveBody(b).branches[0]), budget, depth, patternContext);
+  }
+
   const sources = joinSources(a.sources, b.sources);
   if (a.kind === "scalar" && b.kind === "scalar") {
     return scalarMeet(a, b, sources, budget);
@@ -1140,7 +1181,10 @@ export function viable(atom: Atom, budget: Budget, depth = 0, memo?: WeakMap<Ato
   }
 
   let possible = true;
-  if (atom.kind === "struct") {
+  if (atom.kind === "recursive") {
+    const body = atom.definition.body?.branches[0];
+    possible = body === undefined || viable(body, budget, depth + 1, memo);
+  } else if (atom.kind === "struct") {
     possible = invalidDefinition(atom, budget, depth, memo) === undefined;
     for (const field of atom.fields.values()) {
       if (!possible) break;

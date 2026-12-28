@@ -192,6 +192,12 @@ service: {
 }
 ```
 
+## Recursive struct definitions
+
+A named struct can refer to itself through an optional field, a map pattern, or the tail of an open list. For example, `#Node: {name!: string, children: [...#Node], next?: #Node | null}` describes a finite tree. `complete()` fills regular defaults in each node, and compiled validation checks every supplied child against the same closed definition. The evaluator and validator apply their usual work and depth limits as the tree grows.
+
+TypeScript emits recursive aliases, and JSON Schema uses local `$ref` definitions. Recursion through mandatory fields, mutually recursive definitions, and live computations within recursive definitions remain outside this subset.
+
 ## Scalar alias cycles
 
 Regular fields in the same struct can form a cycle of direct sibling aliases with an authored scalar constraint. For example, `#Pair: {a: b & int, b: a}` completes either supplied field into both fields. Each member contributes its scalar constraints. If the common constraint supplies a single default, completion can use it without external data. Conflicting values fail at a member of the cycle.

@@ -9,7 +9,7 @@ import {
 } from "./string-list-order.js";
 import { isTimeTest } from "./string-tests.js";
 import type { TimeTest } from "./string-tests.js";
-import { Budget, invalidDefinition, isBoundReference, isComputationReference, viable } from "./value.js";
+import { Budget, invalidDefinition, isBoundReference, isComputationReference, recursiveBody, viable } from "./value.js";
 import type { Choice, FieldValue } from "./value.js";
 
 export interface TypeOptions {
@@ -115,6 +115,9 @@ function compare(a: string, b: string): number {
 export function generate(selections: readonly TypeSelection[], options?: TypeOptions): TypeOutput {
   const runtimeOnly = new Set<string>();
   const budget = new Budget();
+  const aliasNames = new Set<string>();
+  const selectedNames = new Map<Choice, string>();
+  const recursiveAliases: { readonly name: string; readonly body: Choice }[] = [];
   let outputLength = 0;
 
   function consume(choice: Choice, depth: number): void {
@@ -171,7 +174,7 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
           consume(value, depth);
           if (isTimeTest(test)) noteTimeTest(test);
         }
-      } else {
+      } else if (atom.kind === "list") {
         for (const item of atom.prefix) notePatternBounds(item, depth + 1);
         if (atom.rest) notePatternBounds(atom.rest, depth + 1);
       }
@@ -206,6 +209,24 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
 
     const types = choice.branches.map((atom) => {
       switch (atom.kind) {
+        case "recursive": {
+          const body = recursiveBody(atom);
+          const existing = selectedNames.get(body);
+          if (existing !== undefined) return existing;
+
+          const label = atom.definition.name.slice(1);
+          const base = reservedTypeNames.has(label) ? `$${label}` : label;
+          let name = base;
+          for (let suffix = 2; aliasNames.has(name); suffix++) {
+            consume(choice, depth);
+            name = `${base}${String(suffix)}`;
+          }
+
+          aliasNames.add(name);
+          selectedNames.set(body, name);
+          recursiveAliases.push({ name, body });
+          return name;
+        }
         case "scalar":
           if (atom.labelKeys !== undefined) runtimeOnly.add("field label equality");
 
@@ -358,29 +379,41 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
     ...selection,
     name: reservedTypeNames.has(selection.name) ? `$${selection.name}` : selection.name,
   }));
-  const names = new Set<string>();
   for (const { name, span } of aliases) {
-    if (names.has(name)) {
+    if (aliasNames.has(name)) {
       fail("unsupported", `Duplicate generated type ${name}`, span);
     }
 
-    names.add(name);
+    aliasNames.add(name);
   }
 
+  const selected = aliases
+    .sort((a, b) => compare(a.name, b.name))
+    .map(({ name, span, prepare }) => {
+      const body = prepare();
+      if (!selectedNames.has(body)) selectedNames.set(body, name);
+
+      return { name, span, body };
+    });
   const declarations: string[] = [];
-  for (const { name, span, prepare } of aliases.sort((a, b) => compare(a.name, b.name))) {
-    const prefix = `export type ${name} = `;
+  const append = (prefix: string, body: Choice, span: Span) => {
     outputLength += prefix.length + 2;
     if (outputLength > limits.source) {
       fail("limit", "Type generation output limit exceeded", span);
     }
 
-    const type = render(prepare(), 0);
+    const type = render(body, 0);
     if (outputLength > limits.source) {
       fail("limit", "Type generation output limit exceeded", span);
     }
 
     declarations.push(`${prefix}${type};\n`);
+  };
+  for (const { name, span, body } of selected) {
+    append(`export type ${name} = `, body, span);
+  }
+  for (const { name, body } of recursiveAliases) {
+    append(`type ${name} = `, body, present(body.sources[0]));
   }
   return { declaration: declarations.join(""), runtimeOnly: [...runtimeOnly].sort() };
 }

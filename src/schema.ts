@@ -20,8 +20,8 @@ import {
   sortedListElements,
 } from "./string-list-order.js";
 import { isTimeTest } from "./string-tests.js";
-import { Budget, choice as singleChoice, invalidDefinition } from "./value.js";
-import type { Atom, Choice } from "./value.js";
+import { Budget, choice as singleChoice, invalidDefinition, recursiveBody } from "./value.js";
+import type { Atom, Choice, RecursiveDefinition } from "./value.js";
 
 type Schema = boolean | { [key: string]: Json };
 const jsonValue = { $ref: "#/$defs/JsonValue" };
@@ -32,6 +32,8 @@ const stringSchema = { type: "string", ...unicode };
 /** Project the external JSON shape validator, not CUE's completion semantics. */
 export function generateSchema(value: Choice): { [key: string]: Json } {
   const budget = new Budget();
+  const recursiveNames = new Map<RecursiveDefinition, string>();
+  const recursiveSchemas: Record<string, Schema> = {};
   let size = 0;
 
   function spend(amount: number, depth: number): void {
@@ -185,6 +187,16 @@ export function generateSchema(value: Choice): { [key: string]: Json } {
   function atom(input: Atom, depth: number): Schema {
     spend(64, depth);
     switch (input.kind) {
+      case "recursive": {
+        let name = recursiveNames.get(input.definition);
+        if (name === undefined) {
+          name = `Recursive${String(recursiveNames.size + 1)}`;
+          recursiveNames.set(input.definition, name);
+          recursiveSchemas[name] = choice(recursiveBody(input), 0);
+        }
+
+        return { $ref: `#/$defs/${name}` };
+      }
       case "scalar": {
         if (input.labelKeys !== undefined) {
           fail("unsupported", "JSON Schema cannot express a live CUE label binding", present(input.sources[0]));
@@ -435,6 +447,7 @@ export function generateSchema(value: Choice): { [key: string]: Json } {
   const schema = {
     $schema: "https://json-schema.org/draft/2020-12/schema",
     $defs: {
+      ...recursiveSchemas,
       JsonValue: {
         anyOf: [
           { type: "null" },

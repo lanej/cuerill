@@ -27,6 +27,7 @@ import {
   isBoundReference,
   isComputationReference,
   isNumber,
+  recursiveBody,
   stringBoundsWork,
 } from "./value.js";
 import type {
@@ -39,6 +40,7 @@ import type {
   LengthReference,
   OperandReference,
   PathReference,
+  RecursiveDefinition,
   Struct,
 } from "./value.js";
 
@@ -685,6 +687,7 @@ function withFieldRules(
 
 class Compiler {
   private readonly cache = new Map<Choice, Compiled>();
+  private readonly recursion = new Map<RecursiveDefinition, Compiled>();
   private readonly liveScopes = new Set<symbol>();
   private remaining: number = limits.work;
   private readonly definitionBudget = new Budget();
@@ -811,6 +814,18 @@ class Compiler {
       message = "Value does not satisfy the CUE constraint",
     ): Diagnostic => ({ code, message, path, sources: atom.sources });
     switch (atom.kind) {
+      case "recursive": {
+        const cached = this.recursion.get(atom.definition);
+        if (cached !== undefined) return cached;
+
+        const recursive: Compiled = {
+          check: (input, fuel, level) => body.check(input, fuel, level),
+          explain: (input, fuel, path) => body.explain(input, fuel, path),
+        };
+        this.recursion.set(atom.definition, recursive);
+        const body = this.choice(recursiveBody(atom), 0);
+        return recursive;
+      }
       case "scalar": {
         const scalar = matchScalar(atom);
         const keys = atom.labelKeys;

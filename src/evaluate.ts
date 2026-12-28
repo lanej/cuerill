@@ -7,7 +7,14 @@ import { sameStringLimit } from "./ordering.js";
 import { sameStringTests } from "./string-tests.js";
 import { authoredMembership, authoredUniqueness, sameListNeedles } from "./list-equality.js";
 import { matchesList, sameListMatches } from "./list-match.js";
-import { Budget, invalidDefinition, presentOperandBranches, sameDefinitions, sameFieldReference } from "./value.js";
+import {
+  Budget,
+  invalidDefinition,
+  presentOperandBranches,
+  recursiveBody,
+  sameDefinitions,
+  sameFieldReference,
+} from "./value.js";
 import type { Atom, Choice, Limit } from "./value.js";
 
 export type Json = Scalar | Json[] | { [key: string]: Json };
@@ -140,6 +147,8 @@ class Exporter {
       return true;
     }
 
+    if (left.kind === "recursive") return right.kind === "recursive" && left.definition === right.definition;
+
     if (left.kind === "scalar" && right.kind === "scalar") {
       if ("literal" in left || "literal" in right) {
         return left.type === right.type && left.literal === right.literal;
@@ -226,6 +235,8 @@ class Exporter {
 
   private fromAtom(atom: Atom, path: Path): Json {
     switch (atom.kind) {
+      case "recursive":
+        return this.fromChoice(recursiveBody(atom), path);
       case "scalar":
         if ("literal" in atom) {
           if (typeof atom.literal === "string") {

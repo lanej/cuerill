@@ -30,6 +30,8 @@ export function sameAlternative(
     return true;
   }
 
+  if (left.kind === "recursive") return right.kind === "recursive" && left.definition === right.definition;
+
   if (left.kind === "scalar" && right.kind === "scalar") {
     budget.consume(span, (left.labelKeys?.length ?? 0) * (right.labelKeys?.length ?? 0));
     if (

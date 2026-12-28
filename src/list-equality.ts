@@ -259,6 +259,8 @@ function authoredComposite(
     return false;
   }
 
+  if (atom.kind === "recursive") return undefined;
+
   if (atom.definitions !== undefined && work.mode !== "unique") {
     fail("unsupported", "list.Contains cannot compare values with nested CUE definitions", present(atom.sources[0]));
   }

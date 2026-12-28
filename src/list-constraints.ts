@@ -101,7 +101,7 @@ export function pendingDefinitionValidator(value: Choice, budget: Budget): boole
 }
 
 export function definitionNeedsBranchEvaluation(atom: Atom, budget: Budget, depth = 0): boolean {
-  if (atom.kind === "scalar") return false;
+  if (atom.kind === "scalar" || atom.kind === "recursive") return false;
 
   const span = present(atom.sources[0]);
   budget.consume(span);

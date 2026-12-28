@@ -77,6 +77,7 @@ import type {
   LengthReference,
   OperandReference,
   PathReference,
+  RecursiveDefinition,
   Struct,
 } from "./value.js";
 
@@ -294,6 +295,14 @@ class Analyzer {
   private readonly checkedEmbeddedClosures = new WeakSet<Struct>();
   private readonly labelValues = new WeakSet<Reference>();
   private readonly scalarCycleReferences = new WeakMap<Scope, WeakSet<Reference>>();
+  private recursiveDefinitions?: WeakMap<
+    Binding,
+    {
+      readonly definition: RecursiveDefinition;
+      readonly edges: WeakSet<Reference>;
+      used: boolean;
+    }
+  >;
   private readonly patterns = new WeakMap<Scope, Patterns>();
   private readonly root: Scope;
   private readonly fileLets = new Map<string, Scope>();
@@ -419,11 +428,24 @@ class Analyzer {
     }
 
     return this.resolve(declarations, name, span, () => {
-      let result = this.expr(present(declarations[0]).value, true, scope, declarations);
+      const first = present(declarations[0]).value;
+      if (declarations.length === 1) this.registerRecursiveDefinition(first, name, declarations);
+
+      let result = this.expr(first, true, scope, declarations);
       for (const declaration of declarations.slice(1)) {
         result = this.meet(result, this.expr(declaration.value, true, scope, declarations));
       }
       result = this.close(result, 0);
+      const recursive = this.recursiveDefinitions?.get(declarations);
+      if (recursive?.used === true) {
+        if (result.branches.length !== 1 || result.branches[0]?.kind !== "struct") {
+          fail("unsupported", "A recursive CUE definition needs a single struct body", span);
+        }
+
+        this.checkRecursiveDefinition(result, recursive.definition, false, 0);
+        recursive.definition.body = result;
+      }
+
       if (this.context.shallowClosed.has(result)) {
         // The same close() value can also be used directly, where it stays shallow.
         const definition: Choice = { ...result, importClosure: result.importClosure ?? "shallow" };
@@ -445,6 +467,101 @@ class Analyzer {
       scope.definitions.set(name, result);
       return result;
     });
+  }
+
+  private registerRecursiveDefinition(expr: Expr, name: string, binding: Binding): void {
+    if (expr.kind !== "struct") return;
+
+    const edges: Reference[] = [];
+    const visit = (value: Expr, guarded: boolean): void => {
+      this.budget.consume(value.span);
+      if (value.kind === "reference" && guarded && value.name === name && value.selectors === undefined) {
+        edges.push(value);
+      } else if (value.kind === "struct") {
+        for (const field of value.declarations) {
+          this.budget.consume(field.span);
+          if (field.kind === "field") {
+            visit(field.value, guarded || field.presence === "optional");
+          } else if (field.kind === "pattern") {
+            visit(field.value, true);
+          }
+        }
+      } else if (value.kind === "list") {
+        for (const item of value.prefix) visit(item, guarded);
+        if (value.rest) visit(value.rest, true);
+      } else if (value.kind === "or") {
+        for (const member of value.values) visit(member.kind === "default" ? member.value : member, guarded);
+      }
+    };
+    visit(expr, false);
+    if (edges.length === 0) return;
+
+    this.recursiveDefinitions ??= new WeakMap();
+    this.recursiveDefinitions.set(binding, { definition: { name }, edges: new WeakSet(edges), used: false });
+  }
+
+  private checkRecursiveDefinition(
+    value: Choice,
+    definition: RecursiveDefinition,
+    guarded: boolean,
+    depth: number,
+  ): void {
+    const span = present(value.sources[0]);
+    this.budget.consume(span);
+    if (depth > limits.depth) fail("limit", "CUE recursive definition nesting limit exceeded", span);
+
+    const check = (item: Choice, optional = guarded) => {
+      this.checkRecursiveDefinition(item, definition, optional, depth + 1);
+    };
+    for (const atom of value.branches) {
+      this.budget.consume(span);
+      if (atom.kind === "recursive" && atom.definition === definition && !guarded) {
+        fail("cycle", "A recursive CUE struct needs an optional field, pattern, or open list tail", span);
+      }
+
+      if (atom.kind === "scalar" && atom.labelKeys !== undefined) {
+        fail("unsupported", "Label bindings inside recursive CUE definitions are unsupported", span);
+      }
+
+      if (atom.kind === "struct") {
+        if (atom.conditionalGuard !== undefined || atom.deferredConditionalFields === true) {
+          fail("unsupported", "Live conditional fields inside recursive CUE definitions are unsupported", span);
+        }
+
+        for (const field of atom.fields.values()) {
+          if (field.references !== undefined) {
+            fail("unsupported", "Live field references inside recursive CUE definitions are unsupported", span);
+          }
+
+          check(field.value, guarded || field.presence === "optional");
+        }
+
+        if (atom.pattern) check(atom.pattern, true);
+
+        for (const rule of atom.labelRules ?? []) check(rule.value, true);
+      } else if (atom.kind === "list") {
+        if (atom.matches !== undefined) {
+          fail("unsupported", "list.MatchN inside recursive CUE definitions is unsupported", span);
+        }
+
+        for (const item of atom.prefix) check(item);
+        if (atom.rest) check(atom.rest, true);
+      }
+    }
+  }
+
+  private recursiveReference(expr: Reference, scope: Scope): Choice | undefined {
+    if (this.recursiveDefinitions === undefined || !expr.name.startsWith("#") || expr.selectors !== undefined) {
+      return undefined;
+    }
+
+    const origin = this.findLexicalScope(scope, expr.name, expr.span);
+    const binding = origin?.definitionGroups.get(expr.name);
+    const state = binding === undefined ? undefined : this.recursiveDefinitions.get(binding);
+    if (state?.edges.has(expr) !== true) return undefined;
+
+    state.used = true;
+    return choice({ kind: "recursive", definition: state.definition, sources: [expr.span] });
   }
 
   private containsDeferredValues(
@@ -2299,6 +2416,8 @@ class Analyzer {
     }
 
     switch (atom.kind) {
+      case "recursive":
+        return false;
       case "scalar":
         return "literal" in atom;
       case "list":
@@ -3026,7 +3145,14 @@ class Analyzer {
         );
       }
 
-      if (atom.closed || atom.pattern || atom.labelRules || atom.definitions || atom.conditionalGuard !== undefined) {
+      if (
+        atom.kind === "recursive" ||
+        atom.closed ||
+        atom.pattern ||
+        atom.labelRules ||
+        atom.definitions ||
+        atom.conditionalGuard !== undefined
+      ) {
         return false;
       }
 
@@ -3804,7 +3930,7 @@ class Analyzer {
         return source.prefix.every((value, position) => emit(position, value));
       }
 
-      if (source.authoredFieldOrder !== true) {
+      if (source.kind === "recursive" || source.authoredFieldOrder !== true) {
         fail("unsupported", "CUE struct iteration requires a directly authored field order", clause.source.span);
       }
 
@@ -4281,7 +4407,7 @@ class Analyzer {
           : { branches: [], sources };
       }
       case "reference":
-        return this.reference(expr, scope, allowStructReference);
+        return this.recursiveReference(expr, scope) ?? this.reference(expr, scope, allowStructReference);
       case "selection": {
         const receiver = this.expr(expr.value, closed, scope);
         const selectors = expr.selectors.map((selector) => this.resolveSelector(selector, scope));

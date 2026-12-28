@@ -272,6 +272,7 @@ class DeferredFields {
 
   private atom(atom: Atom, path: Path, parent: StructFrame | undefined, depth: number): Atom {
     switch (atom.kind) {
+      case "recursive":
       case "scalar":
         return atom;
       case "struct":
@@ -1140,6 +1141,8 @@ class DeferredFields {
         for (const item of atom.prefix) visit(item);
 
         if (atom.rest) visit(atom.rest);
+      } else if (atom.kind === "recursive") {
+        reject("unsupported", "A composite CUE alias cannot copy a recursive schema", path, [span]);
       } else if (atom.type === "any" || atom.labelKeys !== undefined) {
         copy.unsupportedShape = true;
       }

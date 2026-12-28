@@ -109,7 +109,7 @@ test('numeric boundaries never truncate a CUE integer literal', () => {
 test('unsupported syntax and bounded hostile inputs fail explicitly', () => {
   for (const source of [
     'import "strings"\nx: strings.ToUpper("abc")',
-    '#Node: {child?: #Node}',
+    '#Node: {child: #Node}',
     'x: y\ny: x',
     '#Root: #Missing',
     '"a": 0\nb: a',
@@ -264,6 +264,18 @@ function typeDiagnostics(source) {
   return ts.getPreEmitDiagnostics(ts.createProgram([file], options, host))
     .map(diagnostic => ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n'));
 }
+
+test('recursive type declarations retain nested field checks under strict TypeScript', () => {
+  const program = load('#Node:{id!:int, children:[...#Node], next?:#Node|null}');
+  const declaration = program.types('#Node').declaration;
+  assert.deepEqual(typeDiagnostics(declaration + `
+const tree: Node = { id: 1, children: [{ id: 2, children: [] }], next: null };
+// @ts-expect-error the child must supply an id
+const missingId: Node = { id: 1, children: [{ children: [] }] };
+// @ts-expect-error nested ids are numeric
+const wrongId: Node = { id: 1, children: [], next: { id: "nested", children: [] } };
+`), []);
+});
 
 test('types preserve required and optional fields on pattern structs', () => {
   const schema = load('#Map: {[string]: int} & {id!: int, revision?: int}');
