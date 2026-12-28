@@ -30,8 +30,8 @@ interface Attribute extends AttributeToken {
 }
 
 export type PackageFile = { readonly name: string } & (
-  | { readonly source: Source; readonly excludedBy?: never }
-  | { readonly source?: never; readonly excludedBy: Span }
+  | { readonly source: Source; readonly excludedBy?: never; readonly special?: boolean }
+  | { readonly source?: never; readonly excludedBy: Span; readonly special?: never }
 );
 
 class BuildCondition {
@@ -134,7 +134,7 @@ class ModuleHeader {
     private readonly budget: Budget,
   ) {}
 
-  read(tags: ReadonlySet<string>): PackageFile | undefined {
+  read(tags: ReadonlySet<string>, checkAnonymous: boolean): PackageFile | undefined {
     const attributes: Attribute[] = [];
     this.skipTrivia();
     while (this.source.text[this.offset] === "@") attributes.push(this.attribute());
@@ -167,7 +167,10 @@ class ModuleHeader {
     }
 
     const start = this.position();
-    if (this.readWord() !== "package") return undefined;
+    if (this.readWord() !== "package") {
+      this.checkAnonymous(attributes, checkAnonymous);
+      return undefined;
+    }
 
     this.skipTrivia();
     if (this.line !== start.line) fail("syntax", "Unexpected newline before CUE package name", this.position());
@@ -175,11 +178,21 @@ class ModuleHeader {
     const name = this.readWord();
     if (name === undefined) fail("syntax", "Expected CUE package name", this.position());
 
-    if (name === "_") return undefined;
+    if (name === "_") {
+      this.checkAnonymous(attributes, checkAnonymous);
+      return undefined;
+    }
 
     if (!packageIdentifier.test(name)) fail("unsupported", "Unsupported CUE package name", start);
 
     return { name, source: condition === undefined ? this.source : this.maskAttributes([condition]) };
+  }
+
+  private checkAnonymous(attributes: readonly Attribute[], checkSyntax: boolean): void {
+    if (checkSyntax) {
+      const body = this.maskAttributes(attributes);
+      parse(body.text, body.file);
+    }
   }
 
   private maskAttributes(attributes: readonly Attribute[]): Source {
@@ -330,7 +343,12 @@ class ModuleHeader {
   }
 }
 
-export function readModuleHeader(source: Source, tags: ReadonlySet<string>, budget: Budget) {
+export function readModuleHeader(
+  source: Source,
+  tags: ReadonlySet<string>,
+  budget: Budget,
+  checkAnonymous = false,
+): PackageFile | undefined {
   const start = { file: source.file, start: 0, end: 0, line: 1, column: 1 };
   budget.consume(start, 1 + Math.ceil(source.text.length / 32));
   const bom = source.text.indexOf("\uFEFF", 1);
@@ -348,5 +366,5 @@ export function readModuleHeader(source: Source, tags: ReadonlySet<string>, budg
   }
 
   const normalized = source.text.startsWith("\uFEFF") ? { ...source, text: " " + source.text.slice(1) } : source;
-  return new ModuleHeader(normalized, budget).read(tags);
+  return new ModuleHeader(normalized, budget).read(tags, checkAnonymous);
 }
