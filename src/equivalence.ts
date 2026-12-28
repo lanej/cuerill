@@ -4,6 +4,7 @@ import { sameListNeedles } from "./list-equality.js";
 import { sameListMatches } from "./list-match.js";
 import { sameListLength } from "./list-length.js";
 import type { Span } from "./ast.js";
+import { sameDefinitions } from "./value.js";
 import type { Atom, Budget, Choice, Limit } from "./value.js";
 
 function sameLimit(left: Limit | undefined, right: Limit | undefined): boolean {
@@ -174,7 +175,8 @@ export function sameAlternative(
     left.kind !== "struct" ||
     right.kind !== "struct" ||
     left.closed !== right.closed ||
-    left.fields.size !== right.fields.size
+    left.fields.size !== right.fields.size ||
+    !sameDefinitions(left, right, sameChild)
   ) {
     return false;
   }

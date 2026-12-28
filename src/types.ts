@@ -7,7 +7,7 @@ import {
   permanentStringConflict,
   sortedListElements,
 } from "./string-list-order.js";
-import { Budget, viable } from "./value.js";
+import { Budget, invalidDefinition, viable } from "./value.js";
 import type { Choice } from "./value.js";
 
 export interface TypeOptions {
@@ -188,6 +188,8 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
 
           return atom.type;
         case "struct": {
+          if (invalidDefinition(atom, budget, depth)) return "never";
+
           if (atom.closed) {
             runtimeOnly.add("exact object keys");
           }

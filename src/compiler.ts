@@ -10,7 +10,7 @@ import { stringTestsWork } from "./string-tests.js";
 import { dataMembership, dataUniqueness } from "./list-equality.js";
 import { DataReader } from "./data.js";
 import { matchesList } from "./list-match.js";
-import { acceptsScalar, Budget, isNumber } from "./value.js";
+import { acceptsScalar, Budget, invalidDefinition, isNumber } from "./value.js";
 import type { Atom, Choice, Constraint, Struct } from "./value.js";
 
 interface Fuel {
@@ -221,6 +221,8 @@ function dispatchKey(values: readonly Atom[]): string | undefined {
 class Compiler {
   private readonly cache = new Map<Choice, Compiled>();
   private remaining: number = limits.work;
+  private readonly definitionBudget = new Budget();
+  private readonly definitionViability = new WeakMap<Atom, boolean>();
 
   choice(value: Choice, depth: number): Compiled {
     if (--this.remaining < 0 || depth > limits.depth) {
@@ -494,6 +496,19 @@ class Compiler {
         };
       }
       case "struct": {
+        const invalid = invalidDefinition(atom, this.definitionBudget, depth, this.definitionViability);
+        if (invalid) {
+          const [name, value] = invalid;
+
+          return {
+            check: () => false,
+            explain: (_input, _fuel, path) => ({
+              ...failure([...path, name], "conflict", "Incompatible CUE definition"),
+              sources: value.sources,
+            }),
+          };
+        }
+
         const fields = new Map(
           [...atom.fields].map(([key, field]) => [
             key,

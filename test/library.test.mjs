@@ -1047,7 +1047,7 @@ test('loading uses one lookup per package and keeps import names private to thei
   assert.ok(bad.error.sources.some(({ file }) => file === 'common.cue'));
   assert.throws(
     () => load([...files, { file: 'undeclared.cue', text: 'package root\nleak: p.#Port' }], { resolveImport }),
-    (error) => error instanceof CueError && error.diagnostic.code === 'unsupported' && error.diagnostic.sources[0].file === 'undeclared.cue',
+    (error) => error instanceof CueError && error.diagnostic.code === 'reference' && error.diagnostic.sources[0].file === 'undeclared.cue',
   );
 });
 
