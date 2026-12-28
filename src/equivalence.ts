@@ -274,7 +274,7 @@ export function sameAlternative(
     const other = right.fields.get(key);
     if (
       other?.presence !== field.presence ||
-      other.defaultedGuard !== field.defaultedGuard ||
+      (other.defaultedGuard !== field.defaultedGuard && !sameChild(other.defaultedGuard, field.defaultedGuard)) ||
       field.references !== undefined ||
       other.references !== undefined ||
       !sameChild(field.value, other.value)

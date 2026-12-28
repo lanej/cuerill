@@ -194,6 +194,7 @@ class DeferredFields {
   private readonly viability = new WeakMap<Atom, boolean>();
   private readonly occurrences = new Occurrence();
   private activeFields = 0;
+  private activatedGuards: WeakMap<Choice, Choice> | undefined;
   private alternativeDepth = 0;
   private readonly untagged: UntaggedAlternatives[] = [];
   private readonly indexProofs = new WeakMap<Atom, Map<number, IndexedProof>>();
@@ -213,7 +214,7 @@ class DeferredFields {
       return reject("limit", "CUE deferred reference nesting limit exceeded", path, value.sources);
     }
 
-    if (!this.requireConcrete) value = activateConditionalDefaults(value, this.budget);
+    if (!this.requireConcrete) value = this.activateGuards(value);
 
     if (
       this.requireConcrete &&
@@ -232,6 +233,18 @@ class DeferredFields {
     }
 
     return this.alternatives(value, path, parent, depth);
+  }
+
+  private activateGuards(value: Choice): Choice {
+    const known = this.activatedGuards?.get(value);
+    if (known !== undefined) return known;
+
+    const activated = activateConditionalDefaults(value, this.budget);
+    if (activated !== value) {
+      (this.activatedGuards ??= new WeakMap()).set(value, activated);
+    }
+
+    return activated;
   }
 
   private alternatives(value: Choice, path: Path, parent: StructFrame | undefined, depth: number): Choice {
@@ -2034,6 +2047,8 @@ class DeferredFields {
       let { value, path, parent, mayBeAbsent } = source;
       for (let index = start; index < selectors.length; index++) {
         const key = present(selectors[index]);
+        if (!this.requireConcrete) value = this.activateGuards(value);
+
         const choices = this.requireConcrete
           ? value.branches
           : presentOperandBranches(value, (units) => {
@@ -2097,7 +2112,7 @@ class DeferredFields {
           if (!available(field)) return unavailable(`CUE field ${key} has no supplied value`);
 
           mayBeAbsent ||= field.presence === "optional";
-          value = this.referencedValue(parent, key, field, bound, destination, span);
+          value = this.referencedValue(parent, key, field, bound);
         } else if (atom.kind === "list" && typeof key === "number") {
           const [minimum, maximum] = listLengthRange(atom);
           const item = atom.prefix[key] ?? (acceptShape && key < maximum ? atom.rest : undefined);
@@ -2134,7 +2149,7 @@ class DeferredFields {
 
     return project(
       {
-        value: this.referencedValue(owner, name, target, bound, destination, span),
+        value: this.referencedValue(owner, name, target, bound),
         path: sourcePath,
         parent: owner,
         mayBeAbsent: target.presence === "optional",
@@ -2156,17 +2171,10 @@ class DeferredFields {
     name: string,
     field: FieldValue,
     bound: BoundReference | undefined,
-    destination: Path,
-    span: Span,
   ): Choice {
-    if (field.defaultedGuard === true) {
-      return reject(
-        "unsupported",
-        "A live CUE field reading its defaulted conditional guard needs branch-local evaluation",
-        destination,
-        [span],
-      );
-    }
+    // The default selected the receiver's field set. A reference still reads
+    // the original selector constraint and lets the consuming operation use its default.
+    if (field.defaultedGuard !== undefined) return field.defaultedGuard;
 
     // A bound can read a supplied literal before testing the source field's
     // own constraints. Materialization also checks the source field itself.

@@ -203,8 +203,8 @@ function sameIndexPath(left: readonly IndexedStep[] | undefined, right: readonly
 }
 
 export interface FieldValue {
-  /** This discriminator was materialized by a default, without a supplied value. */
-  readonly defaultedGuard?: true;
+  /** Original selector constraint when its default selected the receiver's fields. */
+  readonly defaultedGuard?: Choice;
   readonly presence: Presence;
   readonly value: Choice;
   readonly references?: readonly FieldReference[];
@@ -409,7 +409,7 @@ export function activateConditionalGuards(
 
     fields.set(name, guardValue === "domain"
       ? { ...field, presence: "regular", value: guard.domain }
-      : { ...field, presence: "regular", defaultedGuard: true });
+      : { ...field, presence: "regular", defaultedGuard: guard.domain });
     present(pending).delete(name);
   }
 
@@ -1008,11 +1008,15 @@ function structMeet(
       return undefined;
     }
 
+    const defaultedGuard =
+      left && right && (left.defaultedGuard !== undefined || right.defaultedGuard !== undefined)
+        ? meet(left.defaultedGuard ?? left.value, right.defaultedGuard ?? right.value, budget, depth + 1, patternContext)
+        : field.defaultedGuard;
     fields.set(key, {
       presence,
       value,
       ...(references ? { references } : {}),
-      ...(left?.defaultedGuard || right?.defaultedGuard ? { defaultedGuard: true } : {}),
+      ...(defaultedGuard === undefined ? {} : { defaultedGuard }),
     });
   }
   let pattern: Choice | undefined;
