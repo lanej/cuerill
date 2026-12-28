@@ -19,6 +19,13 @@ interface Fuel {
   remaining: number;
   text: number;
   tryingAlternatives: boolean;
+  scope?: LexicalFrame | undefined;
+}
+
+interface LexicalFrame {
+  readonly input: Record<string, unknown>;
+  readonly scopes: ReadonlySet<symbol>;
+  readonly parent: LexicalFrame | undefined;
 }
 type Check = (input: unknown, fuel: Fuel, depth: number) => boolean;
 type Explain = (input: unknown, fuel: Fuel, path: Path) => Diagnostic | undefined;
@@ -188,6 +195,80 @@ function json(input: unknown, fuel: Fuel, depth: number): boolean {
   return true;
 }
 
+const missingBoundSource = Symbol("missing CUE bound source");
+const boundWorkLimit = Symbol("CUE bound work limit");
+
+function readBoundSource(
+  input: Record<string, unknown>,
+  reference: BoundReference,
+  fuel: Fuel,
+  level: number,
+): unknown {
+  const { scope, name, selectors } = reference;
+  let receiver = input;
+  if (scope !== undefined) {
+    let frame = fuel.scope;
+    while (frame && !frame.scopes.has(scope)) {
+      if (!spend(fuel, level)) return boundWorkLimit;
+
+      frame = frame.parent;
+    }
+    if (!frame) return missingBoundSource;
+
+    if (!spend(fuel, level)) return boundWorkLimit;
+
+    receiver = frame.input;
+  }
+
+  if (!Object.prototype.propertyIsEnumerable.call(receiver, name)) return missingBoundSource;
+
+  let selected = receiver[name];
+  if (!selectors) return selected;
+
+  for (const key of selectors) {
+    if (!spend(fuel, level)) return boundWorkLimit;
+
+    if (typeof key === "number") {
+      if (!Array.isArray(selected) || !Object.hasOwn(selected, key)) return missingBoundSource;
+
+      selected = selected[key];
+    } else {
+      if (!record(selected) || !Object.prototype.propertyIsEnumerable.call(selected, key)) return missingBoundSource;
+
+      selected = selected[key];
+    }
+  }
+
+  return selected;
+}
+
+function withLexicalScopes(shape: Compiled, scopes: ReadonlySet<symbol>): Compiled {
+  return {
+    check: (input, fuel, level) => {
+      if (!record(input)) return false;
+
+      const parent = fuel.scope;
+      fuel.scope = { input, scopes, parent };
+      try {
+        return shape.check(input, fuel, level);
+      } finally {
+        fuel.scope = parent;
+      }
+    },
+    explain: (input, fuel, path) => {
+      if (!record(input)) return shape.explain(input, fuel, path);
+
+      const parent = fuel.scope;
+      fuel.scope = { input, scopes, parent };
+      try {
+        return shape.explain(input, fuel, path);
+      } finally {
+        fuel.scope = parent;
+      }
+    },
+  };
+}
+
 function withFieldBounds(shape: Compiled, rules: readonly { key: string; reference: BoundReference }[]): Compiled {
   const checkBounds = (input: Record<string, unknown>, fuel: Fuel, level: number) => {
     for (const { key, reference } of rules) {
@@ -198,12 +279,14 @@ function withFieldBounds(shape: Compiled, rules: readonly { key: string; referen
 
       if (!Object.prototype.propertyIsEnumerable.call(input, key)) continue;
 
-      if (!Object.prototype.propertyIsEnumerable.call(input, reference.name)) {
+      const boundary = readBoundSource(input, reference, fuel, level + 1);
+      if (boundary === boundWorkLimit) return { key, reference, code: "limit", message: limit } as const;
+
+      if (boundary === missingBoundSource) {
         return { key, reference, code: "required", message: "Missing source field for a CUE bound" } as const;
       }
 
       const actual = input[key];
-      const boundary = input[reference.name];
       let order: number;
       if (reference.valueType === "string" && typeof actual === "string" && typeof boundary === "string") {
         fuel.remaining -= stringOrderWork(actual, boundary);
@@ -252,6 +335,7 @@ function withFieldBounds(shape: Compiled, rules: readonly { key: string; referen
 
 class Compiler {
   private readonly cache = new Map<Choice, Compiled>();
+  private readonly liveScopes = new Set<symbol>();
   private remaining: number = limits.work;
   private readonly definitionBudget = new Budget();
   private readonly definitionViability = new WeakMap<Atom, boolean>();
@@ -552,14 +636,11 @@ class Compiler {
           if (field.references === undefined) continue;
 
           for (const reference of field.references) {
-            if (
-              !isBoundReference(reference) ||
-              reference.valueType === undefined ||
-              reference.scope !== undefined ||
-              reference.selectors !== undefined
-            ) {
-              fail("unsupported", "A compiled CUE bound must read an ordered sibling field", reference.span);
+            if (!isBoundReference(reference) || reference.valueType === undefined) {
+              fail("unsupported", "A compiled CUE bound needs an ordered source field", reference.span);
             }
+
+            if (reference.scope !== undefined) this.liveScopes.add(reference.scope);
 
             if (--this.remaining < 0) fail("limit", "CUE compiler work limit exceeded", reference.span);
 
@@ -714,7 +795,15 @@ class Compiler {
           },
         };
 
-        return bounds.length > 0 ? withFieldBounds(shape, bounds) : shape;
+        const bounded = bounds.length > 0 ? withFieldBounds(shape, bounds) : shape;
+        const scopes = atom.lexicalScopes;
+        if (scopes) {
+          for (const scope of scopes) {
+            if (this.liveScopes.has(scope)) return withLexicalScopes(bounded, scopes);
+          }
+        }
+
+        return bounded;
       }
     }
   }

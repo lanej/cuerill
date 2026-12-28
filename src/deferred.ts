@@ -1,6 +1,7 @@
 import { CueError, limits, present } from "./ast.js";
 import type { ErrorCode, Path, Span } from "./ast.js";
 import { dispatchKey } from "./discriminator.js";
+import { listLengthRange } from "./list-length.js";
 import { stringOrderWork } from "./ordering.js";
 import { builtinLength, builtinOperand, fixedLength } from "./builtins.js";
 import {
@@ -15,8 +16,21 @@ import {
 } from "./value.js";
 import type { Atom, BoundReference, Choice, FieldReference, FieldValue, Struct } from "./value.js";
 
+// Preparation visits arbitrary pattern fields and open-list elements before
+// their concrete labels or indexes exist. Neither can prove a required path.
+const patternField = -1;
+const openListItem = -2;
+
+function diagnosticPath(path: Path): Path {
+  return path.map((key) => {
+    if (key === patternField) return "[pattern]";
+
+    return key === openListItem ? "[list item]" : key;
+  });
+}
+
 function reject(code: ErrorCode, message: string, path: Path, sources: readonly Span[]): never {
-  throw new CueError({ code, message, path, sources });
+  throw new CueError({ code, message, path: diagnosticPath(path), sources });
 }
 
 class IncompleteBound extends CueError {
@@ -26,7 +40,7 @@ class IncompleteBound extends CueError {
     path: Path,
     span: Span,
   ) {
-    super({ code: "incomplete", message, path, sources: [span] });
+    super({ code: "incomplete", message, path: diagnosticPath(path), sources: [span] });
   }
 }
 
@@ -57,6 +71,7 @@ interface Source {
   readonly value: Choice;
   readonly path: Path;
   readonly parent: StructFrame;
+  readonly mayBeAbsent: boolean;
 }
 
 interface UntaggedAlternatives {
@@ -198,7 +213,7 @@ class DeferredFields {
         const prefix = atom.prefix.map((item, index) => this.resolve(item, [...path, index], parent, depth + 1));
         const rest =
           this.requireConcrete && atom.rest
-            ? this.resolve(atom.rest, [...path, prefix.length], parent, depth + 1)
+            ? this.resolve(atom.rest, [...path, openListItem], parent, depth + 1)
             : atom.rest;
 
         return prefix.some((item, index) => item !== atom.prefix[index]) || rest !== atom.rest
@@ -266,10 +281,12 @@ class DeferredFields {
     }
 
     const pattern =
-      this.requireConcrete && atom.pattern ? this.resolve(atom.pattern, path, frame, depth + 1) : atom.pattern;
+      this.requireConcrete && atom.pattern
+        ? this.resolve(atom.pattern, [...path, patternField], frame, depth + 1)
+        : atom.pattern;
     const labelRules = this.requireConcrete
       ? atom.labelRules?.map((rule) => {
-          const value = this.resolve(rule.value, path, frame, depth + 1);
+          const value = this.resolve(rule.value, [...path, patternField], frame, depth + 1);
 
           return value === rule.value ? rule : { ...rule, value };
         })
@@ -347,8 +364,9 @@ class DeferredFields {
       }
 
       const { span, operation } = reference;
-      this.checkAlternativeSource(reference, path);
-      const source = this.source(frame, reference, path).value;
+      const located = this.source(frame, reference, path);
+      this.checkAlternativeSource(reference, path, located);
+      const source = located.value;
       const candidates = this.requireConcrete
         ? source.branches
         : presentOperandBranches(source, (units) => {
@@ -360,9 +378,8 @@ class DeferredFields {
 
       this.budget.consume(span, candidates.length);
       const first = present(candidates[0]);
-      const optionalSource = frame.atom.fields.get(reference.name)?.presence === "optional";
       const literal = first.kind === "scalar" ? first.literal : undefined;
-      if (!optionalSource && (typeof literal === "number" || typeof literal === "string")) {
+      if (!located.mayBeAbsent && (typeof literal === "number" || typeof literal === "string")) {
         const concrete = candidates.every((atom) => {
           if (atom.kind !== "scalar" || first.kind !== "scalar" || atom.type !== first.type) return false;
 
@@ -404,19 +421,25 @@ class DeferredFields {
     };
   }
 
-  private checkAlternativeSource(reference: BoundReference, path: Path): void {
+  private checkAlternativeSource(reference: BoundReference, destination: Path, source: Source): void {
     for (const alternative of this.untagged) {
       const prefix = alternative.path.length;
-      if (path.length <= prefix + 1) continue;
+      if (destination.length === prefix + 1) continue;
 
-      this.budget.consume(reference.span, path.length - prefix);
-      const selectors = [...path.slice(prefix, -1), reference.name];
-      if (alternative.branches.every((branch) => this.requiresPath(branch, selectors, 0, reference.span))) continue;
+      this.budget.consume(reference.span, 1 + source.path.length);
+      const inside = alternative.path.every((part, index) => source.path[index] === part);
+
+      if (!inside && !source.mayBeAbsent) continue;
+
+      const selectors = source.path.slice(prefix);
+      if (inside && alternative.branches.every((branch) => this.requiresPath(branch, selectors, 0, reference.span))) {
+        continue;
+      }
 
       reject(
         "unsupported",
         "A nested CUE bound in an untagged alternative needs a source required by every arm",
-        path,
+        destination,
         [reference.span],
       );
     }
@@ -425,14 +448,20 @@ class DeferredFields {
   private requiresPath(atom: Atom, selectors: Path, index: number, span: Span): boolean {
     this.budget.consume(span);
     const key = selectors[index];
-    if (atom.kind !== "struct" || typeof key !== "string") return false;
+    let value: Choice | undefined;
+    if (atom.kind === "struct" && typeof key === "string") {
+      const field = atom.fields.get(key);
+      if (field?.presence !== "optional") value = field?.value;
+    } else if (atom.kind === "list" && typeof key === "number") {
+      const [minimum] = listLengthRange(atom);
+      if (key >= 0 && key < minimum) value = atom.prefix[key] ?? atom.rest;
+    }
 
-    const field = atom.fields.get(key);
-    if (!field || field.presence === "optional" || field.value.branches.length === 0) return false;
+    if (!value || value.branches.length === 0) return false;
 
     return (
       index + 1 === selectors.length ||
-      field.value.branches.every((branch) => this.requiresPath(branch, selectors, index + 1, span))
+      value.branches.every((branch) => this.requiresPath(branch, selectors, index + 1, span))
     );
   }
 
@@ -510,31 +539,20 @@ class DeferredFields {
     const available = (field: FieldValue | undefined): field is FieldValue =>
       field !== undefined &&
       (field.presence === "regular" || acceptBoundSource || (acceptRequired && field.presence === "required"));
-    const sourcePath = [...owner.path, name];
-    const target = owner.atom.fields.get(name);
-    if (!available(target)) {
-      const message = `CUE field ${name} has no supplied value`;
-      if (isBoundReference(reference)) throw new IncompleteBound(frame.atom, message, destination, span);
+    const bound = isBoundReference(reference) ? reference : undefined;
+    const unavailable = (message: string): never => {
+      if (bound) throw new IncompleteBound(frame.atom, message, destination, span);
 
       return reject("incomplete", message, destination, [span]);
-    }
+    };
 
-    // A bound can read a supplied literal without resolving the
-    // source's own constraints first. The same receiver checks those separately.
-    const raw = target.value;
-    const first = raw.branches[0];
-    let useRaw = false;
-    if (isBoundReference(reference)) {
-      this.budget.consume(span, raw.branches.length);
-      useRaw = this.requireConcrete
-        ? raw.branches.every((atom) => boundType(atom) !== undefined)
-        : raw.branches.length === 1 &&
-          first?.kind === "scalar" &&
-          (typeof first.literal === "number" || typeof first.literal === "string");
-    }
+    const sourcePath = [...owner.path, name];
+    const target = owner.atom.fields.get(name);
+    if (!available(target)) return unavailable(`CUE field ${name} has no supplied value`);
 
-    let value = useRaw ? raw : this.field(owner, name, target).value;
+    let value = this.referencedValue(owner, name, target, bound);
     let path: Path = sourcePath;
+    let mayBeAbsent = target.presence === "optional";
     for (const key of reference.selectors ?? []) {
       const choices = this.requireConcrete
         ? value.branches
@@ -549,18 +567,23 @@ class DeferredFields {
       }
 
       this.budget.consume(span);
+      if (path.length >= limits.depth) {
+        return reject("limit", "A deferred CUE selector exceeds the nesting limit", destination, [span]);
+      }
+
       if (atom.kind === "struct" && typeof key === "string") {
         owner = this.frame(atom, path, owner);
         const field = atom.fields.get(key);
-        if (!available(field)) {
-          return reject("incomplete", `CUE field ${key} has no supplied value`, destination, [span]);
-        }
+        if (!available(field)) return unavailable(`CUE field ${key} has no supplied value`);
 
-        value = this.field(owner, key, field).value;
+        mayBeAbsent ||= field.presence === "optional";
+        value = this.referencedValue(owner, key, field, bound);
       } else if (atom.kind === "list" && typeof key === "number") {
-        const item = atom.prefix[key];
-        if (!item) return reject("incomplete", "A deferred CUE index needs a supplied element", destination, [span]);
+        const [minimum, maximum] = listLengthRange(atom);
+        const item = atom.prefix[key] ?? (acceptBoundSource && key < maximum ? atom.rest : undefined);
+        if (!item) return unavailable("A deferred CUE index needs a supplied element");
 
+        mayBeAbsent ||= key >= minimum;
         value = item;
       } else {
         return reject("type", "A deferred CUE selector cannot read this receiver", destination, [span]);
@@ -568,7 +591,31 @@ class DeferredFields {
 
       path = [...path, key];
     }
-    return { value, path, parent: owner };
+
+    return { value, path, parent: owner, mayBeAbsent };
+  }
+
+  private referencedValue(
+    owner: StructFrame,
+    name: string,
+    field: FieldValue,
+    bound: BoundReference | undefined,
+  ): Choice {
+    // A bound can read a supplied literal before testing the source field's
+    // own constraints. Materialization also checks the source field itself.
+    const raw = field.value;
+    if (bound !== undefined) {
+      this.budget.consume(bound.span, raw.branches.length);
+      const first = raw.branches[0];
+      const ordered = this.requireConcrete
+        ? raw.branches.every((atom) => boundType(atom) !== undefined)
+        : raw.branches.length === 1 &&
+          first?.kind === "scalar" &&
+          (typeof first.literal === "number" || typeof first.literal === "string");
+      if (ordered) return raw;
+    }
+
+    return this.field(owner, name, field).value;
   }
 }
 

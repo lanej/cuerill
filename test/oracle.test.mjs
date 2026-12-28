@@ -5122,3 +5122,138 @@ test('time validators compose with defaults, sibling bounds, and projection cont
   assert.equal(fixed.jsonSchema('#Date').const, saved);
   assert.deepEqual(fixed.types('#Date').runtimeOnly, []);
 });
+
+
+test('qualified sibling bounds follow lexical scope through fields and literal indexes', () => {
+  const cases = [
+    ['#Window: {bounds!: {from!: number, to!: number}, action!: {date!: >=bounds.from & <=bounds.to}}', [
+      {bounds: {from: 1, to: 4}, action: {date: 3}},
+      {bounds: {from: 1, to: 4}, action: {date: 0}},
+      {bounds: {from: 1, to: 4}, action: {date: 5}},
+      {bounds: {}, action: {date: 3}},
+    ]],
+    ['#Window: {limits!: [...{upper!: int}], value!: <=limits[1]["upper"]}', [
+      {limits: [{upper: 1}, {upper: 3}], value: 3},
+      {limits: [{upper: 1}, {upper: 3}], value: 4},
+      {limits: [{upper: 1}], value: 3},
+    ]],
+    ['#Window: {limit!: int, rows!: [...{amount!: <=limit}]}', [
+      {limit: 4, rows: [{amount: 2}, {amount: 4}]},
+      {limit: 4, rows: [{amount: 2}, {amount: 5}]},
+      {limit: 4, rows: []},
+    ]],
+    ['#Window: {limit!: int, groups!: {[=~"^node"]: {rows!: [...{amount!: <=limit}]}}}', [
+      {limit: 4, groups: {nodeA: {rows: [{amount: 1}]}, nodeB: {rows: [{amount: 4}]}}},
+      {limit: 4, groups: {nodeA: {rows: [{amount: 1}]}, nodeB: {rows: [{amount: 5}]}}},
+    ]],
+    ['import "time"\n#Window: {bounds!: {"from-date"!: time.Format(time.RFC3339Date)}, action!: {date!: time.Format(time.RFC3339Date) & >=bounds["from-date"]}}', [
+      {bounds: {'from-date': '2024-02-29'}, action: {date: '2024-03-01'}},
+      {bounds: {'from-date': '2024-02-29'}, action: {date: '2024-02-28'}},
+      {bounds: {'from-date': '2023-02-29'}, action: {date: '2024-03-01'}},
+    ]],
+  ];
+  for (const [schema, inputs] of cases) {
+    const program = load(schema);
+    const validator = program.compile('#Window');
+    for (const input of inputs) {
+      const source = schema + '\nx: #Window & ' + JSON.stringify(input);
+      const oracle = reference(source, ['export', '-e', 'x', '-']);
+      assert.equal(validator.check(input), oracle.status === 0, source);
+      assert.equal(validator.validate(input).ok, oracle.status === 0, source);
+      const completed = program.complete('#Window', input);
+      assert.equal(completed.ok, oracle.status === 0, source);
+      if (completed.ok) assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), JSON.parse(oracle.stdout));
+    }
+  }
+});
+
+test('compiled qualified bounds retain the source of each reused receiver', () => {
+  const text = `
+#Item: {
+  limit!: int
+  child!: { value!: <=limit }
+}
+#Window: { limit: 100, items!: [...#Item] }
+`;
+  const program = load([{file: 'limits.cue', text}]);
+  const validator = program.compile('#Window');
+  const first = {limit: 1, child: {value: 1}};
+  const second = {limit: 3, child: {value: 2}};
+  for (const items of [[first, second], [second, first], [{limit: 1, child: {value: 2}}, second], [second, {limit: 1, child: {value: 2}}]]) {
+    const input = {limit: 100, items};
+    const oracle = reference(text + '\nx: #Window & ' + JSON.stringify(input), ['export', '-e', 'x', '-']);
+    assert.equal(validator.check(input), oracle.status === 0, JSON.stringify(input));
+    assert.equal(validator.validate(input).ok, oracle.status === 0, JSON.stringify(input));
+    assert.equal(program.complete('#Window', input).ok, oracle.status === 0, JSON.stringify(input));
+  }
+
+  const invalid = {limit: 100, items: [second, {limit: 1, child: {value: 2}}]};
+  for (const result of [validator.validate(invalid), program.complete('#Window', invalid)]) {
+    assert.equal(result.ok, false);
+    assert.equal(result.error.code, 'conflict');
+    assert.deepEqual(result.error.path, ['items', 1, 'child', 'value']);
+    assert.ok(result.error.sources.some(span => span.file === 'limits.cue' && text.slice(span.start, span.end) === '<=limit'));
+  }
+  assert.equal(validator.check({limit: 100, items: [first, second]}), true);
+});
+
+test('optional and open-list bound sources remain live when their value is fixed', () => {
+  for (const [schema, inputs] of [
+    ['#Window: {bounds?: {from!: 3}, value!: >=bounds.from}', [
+      {value: 4}, {bounds: {from: 3}, value: 4}, {bounds: {from: 3}, value: 2},
+    ]],
+    ['#Window: {bounds!: {from?: 3}, value!: >=bounds.from}', [
+      {bounds: {}, value: 4}, {bounds: {from: 3}, value: 4}, {bounds: {from: 3}, value: 2},
+    ]],
+    ['#Window: {bounds!: [...3], value!: >=bounds[1]}', [
+      {bounds: [3], value: 4}, {bounds: [3, 3], value: 4}, {bounds: [3, 3], value: 2},
+    ]],
+  ]) {
+    const program = load(schema);
+    const validator = program.compile('#Window');
+    for (const input of inputs) {
+      const source = schema + '\nx: #Window & ' + JSON.stringify(input);
+      const oracle = reference(source, ['export', '-e', 'x', '-']);
+      assert.equal(validator.check(input), oracle.status === 0, source);
+      assert.equal(validator.validate(input).ok, oracle.status === 0, source);
+      assert.equal(program.complete('#Window', input).ok, oracle.status === 0, source);
+    }
+    assert.ok(program.types('#Window').runtimeOnly.includes('cross-field numeric bounds'));
+    assert.throws(() => program.jsonSchema('#Window'), error => error instanceof CueError && error.diagnostic.code === 'unsupported');
+  }
+
+  const schema = '#Window: {bounds!: {from!: 3}, value!: >=bounds.from}';
+  const fixed = load(schema);
+  assert.equal(fixed.jsonSchema('#Window').properties.value.minimum, 3);
+  assert.ok(!fixed.types('#Window').runtimeOnly.includes('cross-field numeric bounds'));
+});
+
+test('qualified bounds honor local fallbacks and protect incomplete descendant arms', () => {
+  const flat = '#Window: *{bounds!: {from!: number}, value!: >=bounds.from} | {value!: number}';
+  const program = load(flat);
+  for (const input of [{value: 2}, {bounds: {from: 3}, value: 2}, {bounds: {from: 1}, value: 2}]) {
+    const source = flat + '\nx: #Window & ' + JSON.stringify(input);
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    assert.equal(program.compile('#Window').check(input), oracle.status === 0, source);
+    assert.equal(program.complete('#Window', input).ok, oracle.status === 0, source);
+  }
+
+  for (const schema of [
+    '#Window: {child!: {value!: int}} | {child!: {value!: >=bounds.from}, bounds!: {from!: int}}',
+    '#Window: {child!: {value!: int}} | {[string]: {value!: >=policy.from, policy?: {from!: int}}}',
+  ]) {
+    const data = {child: {value: 2}};
+    const oracle = reference(schema + '\nx: #Window & ' + JSON.stringify(data), ['export', '-e', 'x', '-']);
+    assert.notEqual(oracle.status, 0, schema);
+    const model = load(schema);
+    const completed = model.complete('#Window', data);
+    assert.equal(completed.ok, false, schema);
+    assert.equal(completed.error.code, 'unsupported', schema);
+    assert.throws(() => model.compile('#Window'), error => error instanceof CueError && error.diagnostic.code === 'unsupported');
+  }
+
+  const self = 'window: {limit!: int, child!: {value!: <=window.limit}}';
+  const oracle = reference(self + '\nx: window & {limit: 2, child: {value: 1}}', ['export', '-e', 'x', '-']);
+  assert.notEqual(oracle.status, 0);
+  assert.throws(() => load(self), error => error instanceof CueError && error.diagnostic.code === 'unsupported');
+});
