@@ -77,6 +77,96 @@ test('differential shape validation across generated boundary data', () => {
   }
 });
 
+test('predeclared integer ranges and reserved aliases match official CUE at exact boundaries', () => {
+  const cases = [
+    ['uint', ['0', '-1', '1.0', '9007199254740993']],
+    ['rune', ['0', '-1', '0xD800', '0x10FFFF', '0x110000', '1.0']],
+  ];
+  for (const width of [8n, 16n, 32n, 64n, 128n]) {
+    const signed = 1n << (width - 1n);
+    const unsigned = 1n << width;
+    cases.push(
+      ['int' + width, [-signed - 1n, -signed, signed - 1n, signed, '1.0']],
+      ['uint' + width, [-1n, 0n, unsigned - 1n, unsigned, '0.0']],
+    );
+  }
+  for (const [name, numbers] of cases) {
+    for (const alias of [name, '__' + name]) {
+      for (const number of numbers) {
+        const source = 'x: ' + alias + ' & ' + number;
+        const expected = reference(source, ['export', '-e', 'x', '-']);
+        const model = load(source);
+        if (expected.status === 0) {
+          assert.equal(model.exportJson('x'), expected.stdout.trim(), source);
+        } else {
+          assert.equal(model.evaluate('x').ok, false, source);
+        }
+      }
+    }
+  }
+});
+
+test('predeclared float ranges use exact decimal bounds and preserve both numeric kinds', () => {
+  const ranges = [
+    ['float32', '3.40282346638528859811704183484516925440e38', '3.40282346638528859811704183484516925441e38'],
+    ['float64', '1.797693134862315708145274237317043567981e308', '1.797693134862315708145274237317043567982e308'],
+  ];
+  for (const [name, edge, outside] of ranges) {
+    for (const literal of ['1', '1.0', '1e-500', edge, '-' + edge, outside, '-' + outside]) {
+      const source = 'import "encoding/json"\nx: json.Validate(' + JSON.stringify(literal) + ', __' + name + ')';
+      const expected = reference(source, ['export', '-e', 'x', '-']);
+      assert.equal(load(source).evaluate('x').ok, expected.status === 0, source);
+    }
+    for (const kind of ['int', 'float']) {
+      const value = kind === 'int' ? '1' : '1.0';
+      const source = 'x: ' + name + ' & ' + kind + ' & ' + value;
+      const expected = reference(source, ['export', '-e', 'x', '-']);
+      assert.equal(expected.status, 0, source);
+      assert.equal(load(source).evaluate('x').value, 1, source);
+    }
+  }
+});
+
+test('predeclared ranges follow lexical scoping and share completion and compiled constraints', () => {
+  const scoped = [
+    'uint8: 300\nx: {shadowed: uint8 & 300, reserved: __uint8 & 255}',
+    'let uint8 = "local"\nx: uint8',
+    '"uint8": 300\nx: uint8 & 255',
+    'x: [for n in [0, 1, 255] {uint8 & n}]',
+    'x: [for uint8 in [256] {uint8}]',
+    'x: [for n in [] {uint8}]',
+    "x: __bytes & 'abc'",
+  ];
+  for (const source of scoped) {
+    const expected = reference(source, ['export', '-e', 'x', '-']);
+    assert.equal(expected.status, 0, source + '\n' + expected.stderr);
+    assert.deepEqual(JSON.parse(load(source).exportJson('x')), JSON.parse(expected.stdout), source);
+  }
+
+  const schema = '#Packet: {count!: uint8, signed!: int16, code: *128 | uint16}';
+  const model = load(schema);
+  const validator = model.compile('#Packet');
+  for (const input of [
+    {count: 0, signed: -32768}, {count: 255, signed: 32767}, {count: -1, signed: 1},
+    {count: 256, signed: 1}, {count: 0, signed: 32768}, {count: 0, signed: -32769},
+    {count: 1.5, signed: 1}, {count: 0, signed: 0, code: 65535}, {count: 0, signed: 0, code: 65536},
+  ]) {
+    const source = schema + '\nx: #Packet & ' + JSON.stringify(input);
+    const expected = reference(source, ['export', '-e', 'x', '-']);
+    const valid = expected.status === 0;
+    const completed = model.complete('#Packet', input);
+    assert.equal(completed.ok, valid, source);
+    assert.equal(validator.check({...input, code: input.code ?? 128}), valid, source);
+    assert.equal(validator.validate({...input, code: input.code ?? 128}).ok, valid, source);
+    if (completed.ok) assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), JSON.parse(expected.stdout), source);
+  }
+
+  assert.match(model.types('#Packet').declaration, /"count": number/);
+  assert.ok(model.types('#Packet').runtimeOnly.includes('numeric bounds'));
+  assert.deepEqual(model.jsonSchema('#Packet').properties.count, {type: 'integer', minimum: 0, maximum: 255});
+  assert.throws(() => load('#N: uint64').jsonSchema('#N'), error => error.diagnostic?.code === 'unsupported');
+});
+
 test('nested right-hand defaults fail closed in configuration export', () => {
   const source = 'x: (*1 | 2 | 3) & (2 | 3) & ((*2 | 3) | 3)';
   const official = reference(source);

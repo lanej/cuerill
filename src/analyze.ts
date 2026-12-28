@@ -31,6 +31,7 @@ import { conditionalDomain, conditionalGuard, finiteLabel, stringLabelDomain } f
 import type { FiniteLabel } from "./conditional.js";
 import { concreteOperand } from "./concrete.js";
 import { booleanValue, combineLogical } from "./predicate.js";
+import { predeclaredType } from "./predeclared.js";
 import type { PredicatePlan } from "./predicate.js";
 import { sameAlternative } from "./equivalence.js";
 import { hasCapturedDefinitions, inspectNestedDefinition, resolveCloseFields } from "./deferred.js";
@@ -2870,11 +2871,15 @@ class Analyzer {
   ): Choice {
     const { name, span } = expr;
     const selectors = expr.selectors?.map((selector) => this.resolveSelector(selector, scope));
-    if (name === "bytes" && selectors === undefined && this.findLexicalScope(scope, name, span) === undefined) {
-      return choice({ kind: "scalar", type: "bytes", sources: [span] });
+    const predeclared = selectors === undefined ? predeclaredType(name) : undefined;
+    const origin = name.startsWith("__") && predeclared ? undefined : this.findLexicalScope(scope, name, span);
+    if (origin === undefined) {
+      if (predeclared) return choice({ kind: "scalar", ...predeclared, sources: [span] });
+
+      const kind = name.startsWith("#") ? "definition" : "field";
+      fail("reference", `Unknown CUE ${kind} ${name}`, span);
     }
 
-    const origin = this.lexicalScope(scope, name, span);
     if (name.startsWith("#") && origin !== this.root) origin.definitionReads.add(name);
 
     if (name.startsWith("#") && selectors === undefined) {

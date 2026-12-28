@@ -21,6 +21,7 @@ import { isNumeric, negateNumeric, parseNumeric } from "./numeric.js";
 import { normalizeFieldName, streamSafeLabelLimit } from "./field-name.js";
 import { CueBytes } from "./bytes.js";
 import { scanString } from "./string.js";
+import { predeclaredType } from "./predeclared.js";
 
 interface Token {
   readonly text: string;
@@ -771,7 +772,7 @@ class Parser {
         return { kind: "bound", op: text satisfies Bound, value, span: this.span(span) };
       }
       default:
-        if (identifier.test(text) || definition.test(text)) {
+        if (identifier.test(text) || definition.test(text) || (text.startsWith("__") && predeclaredType(text))) {
           return { kind: "reference", name: text, span };
         }
 
