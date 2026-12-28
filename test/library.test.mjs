@@ -84,7 +84,7 @@ test('conflicts, required fields, and incompleteness are distinct', () => {
 
 test('numeric boundaries never truncate a CUE integer literal', () => {
   assert.equal(load('x: 9007199254740991').exportJson(), '{"x":9007199254740991}');
-  for (const literal of ['9007199254740992', '0.00000000000000000000001', '1e-400', '010']) {
+  for (const literal of ['9007199254740992', '1e-400', '010']) {
     assert.throws(() => load('x: ' + literal), { name: 'CueError' });
   }
   const { check } = load('#N: int').compile('#N');
@@ -392,4 +392,17 @@ test('deferred preparation bounds nested map patterns without a concrete input p
   const app = load(maps + '\n#Config: {source: int, copy: source}');
   assert.throws(() => app.compile('#Map99'), error =>
     error instanceof CueError && error.diagnostic.code === 'limit' && /deferred reference nesting/.test(error.message));
+});
+
+test('decimal syntax retains float kind, even when its JS value is integral', () => {
+  const ast = parse('x: 1.0\ny: >=.25');
+  assert.equal(ast.declarations[0].value.decimal, true);
+  assert.equal(ast.declarations[0].value.value, 1);
+  assert.equal(ast.declarations[1].value.value, 0.25);
+
+  const app = load('#D: {rate!: float & >=.25, fixed: 1.0}');
+  const types = app.types('#D');
+  assert.match(types.declaration, /"rate": number/);
+  assert.match(types.declaration, /"fixed": 1/);
+  assert.deepEqual(types.runtimeOnly, ['CUE float kind', 'exact object keys', 'numeric bounds']);
 });

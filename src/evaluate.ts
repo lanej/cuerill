@@ -108,7 +108,7 @@ class Exporter {
 
     if (left.kind === "scalar" && right.kind === "scalar") {
       if ("literal" in left || "literal" in right) {
-        return left.literal === right.literal;
+        return left.type === right.type && left.literal === right.literal;
       }
 
       return (
