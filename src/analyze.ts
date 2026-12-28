@@ -1,14 +1,7 @@
 import { checkLabelBinding } from "./label-binding.js";
-import {
-  arithmeticText,
-  calculate,
-  calculateInteger,
-  chargeArithmetic,
-  exactNumber,
-  negate,
-  roundTrip,
-} from "./arithmetic.js";
-import type { ExactNumber } from "./arithmetic.js";
+import { negate } from "./arithmetic.js";
+import { applyArithmetic, arithmeticOperand, arithmeticResult, runArithmetic } from "./arithmetic-plan.js";
+import type { ArithmeticStep, ArithmeticValue } from "./arithmetic-plan.js";
 import { fail, limits, present } from "./ast.js";
 import type {
   Comprehension,
@@ -66,6 +59,7 @@ import type {
   FieldValue,
   LabelRule,
   NestedDefinitions,
+  DirectReference,
   FieldReference,
   Struct,
 } from "./value.js";
@@ -83,7 +77,6 @@ interface Alternative {
   readonly span: Span;
 }
 type Binding = readonly Declaration[];
-type ArithmeticValue = ExactNumber | string;
 interface ResolvedSlice {
   readonly range: readonly [start: number, end: number | undefined] | undefined;
   readonly span: Span;
@@ -650,16 +643,14 @@ class Analyzer {
     const references = [...(original.references ?? [])];
     if (generated && generated.length > 0) {
       const originalGroupedDefaults = original.value.disjunctiveConjuncts?.marked === true;
-      const seen = {
-        alias: new Set(
-          references
-            .filter((reference) => reference.operation === undefined && reference.scope === undefined)
-            .map((reference) => reference.name),
-        ),
-        length: new Set(
-          references.filter((reference) => reference.operation === "length").map((reference) => reference.name),
-        ),
-      };
+      const seen = { alias: new Set<string>(), length: new Set<string>() };
+      for (const reference of references) {
+        if (reference.operation === undefined && reference.scope === undefined) {
+          seen.alias.add(reference.name);
+        } else if (reference.operation === "length") {
+          seen.length.add(reference.name);
+        }
+      }
       for (const contribution of generated) {
         presence = withPresence(presence, contribution.presence);
         // An embedded choice may hide the order of several marked conjuncts from this merge.
@@ -671,8 +662,9 @@ class Analyzer {
         value = this.meet(value, contribution.value, groupedDefaults);
         for (const reference of contribution.references ?? []) {
           this.budget.consume(reference.span);
-          if (reference.scope !== undefined || isBoundReference(reference)) {
-            this.budget.consume(reference.span, references.length * (1 + (reference.selectors?.length ?? 0)));
+          if (reference.operation === "arithmetic" || reference.scope !== undefined || isBoundReference(reference)) {
+            const steps = reference.operation === "arithmetic" ? 1 : 1 + (reference.selectors?.length ?? 0);
+            this.budget.consume(reference.span, references.length * steps);
             if (!references.some((existing) => sameFieldReference(existing, reference))) references.push(reference);
           } else {
             const names = reference.operation === "length" ? seen.length : seen.alias;
@@ -846,14 +838,99 @@ class Analyzer {
 
     if (scope.parent !== undefined && (expr.kind === "and" || expr.kind === "bound")) {
       const operand = (value: Expr) =>
-        this.fieldBound(value, scope, references) ?? this.expr(value, scope.closed, scope, owner);
+        this.fieldBound(value, scope, references) ??
+        this.fieldArithmetic(value, scope, references) ??
+        this.expr(value, scope.closed, scope, owner);
       if (expr.kind === "bound") return operand(expr);
 
       this.budget.consume(expr.span);
       return this.conjunction(expr.values, operand);
     }
 
-    return this.expr(expr, scope.closed, scope, owner);
+    return this.fieldArithmetic(expr, scope, references) ?? this.expr(expr, scope.closed, scope, owner);
+  }
+
+  private fieldArithmetic(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
+    if (
+      scope.parent === undefined ||
+      (expr.kind !== "arithmetic" && expr.kind !== "integerArithmetic" && expr.kind !== "sign")
+    ) {
+      return undefined;
+    }
+
+    const plan: ArithmeticStep[] = [];
+    const reads: DirectReference[] = [];
+    const append = (node: Expr, depth: number): boolean => {
+      this.budget.consume(node.span);
+      if (depth > limits.depth) fail("limit", "CUE arithmetic nesting limit exceeded", node.span);
+
+      const { span } = node;
+      if (node.kind === "sign") {
+        if (!append(node.value, depth + 1)) return false;
+
+        plan.push({ kind: "sign", op: node.op, span });
+      } else if (node.kind === "integerArithmetic") {
+        if (this.findLexicalScope(scope, node.op, span)) {
+          fail("unsupported", `Cannot call a field that shadows the ${node.op} builtin`, span);
+        }
+
+        if (!append(node.left, depth + 1) || !append(node.right, depth + 1)) return false;
+
+        plan.push({ kind: "binary", op: node.op, span });
+      } else if (node.kind === "arithmetic") {
+        if (!append(node.first, depth + 1)) return false;
+
+        for (const term of node.terms) {
+          if (!append(term.value, depth + 1)) return false;
+
+          plan.push({ kind: "binary", op: term.op, span: term.span });
+        }
+      } else {
+        if (node.kind === "reference") {
+          const direct = node.selectors === undefined && scope.names.has(node.name);
+          const source = direct ? { name: node.name, span } : this.scopedReference(node, scope, false);
+          if (source !== undefined) {
+            const placeholder = choice({ kind: "scalar", type: "any", sources: [span] });
+            const selected = this.reference(node, scope, false, { presence: "regular", value: placeholder });
+            if (selected === placeholder) {
+              reads.push(source);
+              plan.push({ kind: "read", reference: source, span });
+              return true;
+            }
+          }
+        }
+
+        const literal = arithmeticOperand(this.literalOperand(node, scope, "arithmetic operand"));
+        if (literal === undefined) return false;
+
+        plan.push({ kind: "literal", value: literal, span });
+      }
+
+      return true;
+    };
+
+    if (!append(expr, 0)) return undefined;
+
+    if (reads.length === 0) {
+      const staticResult = runArithmetic(
+        plan,
+        () => fail("reference", "Unexpected CUE arithmetic source", expr.span),
+        this.budget,
+      );
+      if (typeof staticResult === "object" && "input" in staticResult) return undefined;
+
+      return staticResult === undefined
+        ? { branches: [], sources: [expr.span] }
+        : choice(arithmeticResult(staticResult, expr.span));
+    }
+
+    for (const read of reads) {
+      if (read.scope !== undefined) this.referencedScopes.add(read.scope);
+    }
+
+    this.deferred = true;
+    references.push({ operation: "arithmetic", plan, span: expr.span });
+    return choice({ kind: "scalar", type: "any", sources: [expr.span] });
   }
 
   private fieldBound(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
@@ -900,7 +977,7 @@ class Analyzer {
     expr: Reference,
     destination: Scope,
     allowPackageSelf = true,
-  ): (FieldReference & { readonly scope: symbol }) | undefined {
+  ): (DirectReference & { readonly scope: symbol }) | undefined {
     if (expr.name.startsWith("#")) return undefined;
 
     const origin = this.findLexicalScope(destination, expr.name, expr.span);
@@ -950,7 +1027,7 @@ class Analyzer {
       : undefined;
   }
 
-  private sibling(expr: Reference, scope: Scope): FieldReference | undefined {
+  private sibling(expr: Reference, scope: Scope): DirectReference | undefined {
     const { name, selectors, span } = expr;
     if (selectors === undefined) {
       return scope.names.has(name) ? { name, span } : undefined;
@@ -2533,42 +2610,18 @@ class Analyzer {
 
       const left = this.arithmeticValue(expr.left, scope);
       const right = this.arithmeticValue(expr.right, scope);
-      if (typeof left !== "object" || typeof right !== "object") {
-        return undefined;
-      }
-
-      chargeArithmetic(left, right, true, expr.span, this.budget);
-
-      return calculateInteger(expr.op, left, right, expr.span);
+      return applyArithmetic(expr.op, left, right, expr.span, this.budget);
     }
 
     if (expr.kind !== "arithmetic") {
-      const literal = this.literalOperand(expr, scope, "arithmetic operand");
-      if (typeof literal?.literal === "number") {
-        return exactNumber(literal.literal, literal.type === "float", literal.numberText);
-      }
-
-      return typeof literal?.literal === "string" ? literal.literal : undefined;
+      return arithmeticOperand(this.literalOperand(expr, scope, "arithmetic operand"));
     }
 
     let left = this.arithmeticValue(expr.first, scope);
     for (const { op, value, span } of expr.terms) {
       this.budget.consume(span);
       const right = this.arithmeticValue(value, scope);
-      if (typeof left === "object" && typeof right === "object") {
-        chargeArithmetic(left, right, op === "/", span, this.budget);
-        left = calculate(op, left, right, span);
-      } else if (op === "+" && typeof left === "string" && typeof right === "string") {
-        const length = left.length + right.length;
-        this.budget.consume(span, Math.ceil(length / 32));
-        if (length > limits.string) {
-          fail("limit", "CUE concatenation exceeds the string limit", span);
-        }
-
-        left += right;
-      } else {
-        left = undefined;
-      }
+      left = applyArithmetic(op, left, right, span, this.budget);
     }
 
     return left;
@@ -3110,20 +3163,7 @@ class Analyzer {
           return { branches: [], sources };
         }
 
-        if (typeof value === "string") {
-          return choice({ kind: "scalar", type: "string", literal: value, sources });
-        }
-
-        const literal = roundTrip(value, expr.span);
-        const numberText = arithmeticText(value);
-
-        return choice({
-          kind: "scalar",
-          type: value.float ? "float" : "int",
-          literal,
-          sources,
-          ...(value.float || numberText !== String(literal) ? { numberText } : {}),
-        });
+        return choice(arithmeticResult(value, expr.span));
       }
       case "regex": {
         const pattern =

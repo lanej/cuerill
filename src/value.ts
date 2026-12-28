@@ -1,3 +1,4 @@
+import type { ArithmeticStep } from "./arithmetic-plan.js";
 import { fail, limits, present } from "./ast.js";
 import type { Bound, Presence, Scalar, Span } from "./ast.js";
 import { labelRegexWork, labelSteps, testLabel } from "./label.js";
@@ -69,25 +70,38 @@ export interface Limit {
   readonly inclusive: boolean;
 }
 
-export interface FieldReference {
+export interface PathReference {
   readonly name: string;
   readonly span: Span;
   readonly scope?: symbol;
   readonly selectors?: readonly (string | number)[];
-  readonly operation?: "length" | Bound;
 }
 
-export type BoundReference = FieldReference & {
+export type DirectReference = PathReference & { readonly operation?: "length" | Bound };
+
+export interface ArithmeticReference {
+  readonly operation: "arithmetic";
+  readonly span: Span;
+  readonly plan: readonly ArithmeticStep[];
+}
+
+export type FieldReference = DirectReference | ArithmeticReference;
+
+export type BoundReference = PathReference & {
   readonly operation: Bound;
   /** The source family established by deferred preparation for a live bound. */
   readonly valueType?: "number" | "string";
 };
 
 export function isBoundReference(reference: FieldReference): reference is BoundReference {
-  return reference.operation !== undefined && reference.operation !== "length";
+  return reference.operation !== undefined && reference.operation !== "length" && reference.operation !== "arithmetic";
 }
 
 export function sameFieldReference(left: FieldReference, right: FieldReference): boolean {
+  if (left.operation === "arithmetic" || right.operation === "arithmetic") {
+    return left.operation === "arithmetic" && right.operation === "arithmetic" && left.plan === right.plan;
+  }
+
   return (
     left.name === right.name &&
     left.operation === right.operation &&

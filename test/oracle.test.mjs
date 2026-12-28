@@ -5342,3 +5342,83 @@ test('label bindings that shadow predeclared names report unsupported', () => {
     assert.throws(() => load(source), error => error.diagnostic?.code === 'unsupported', source);
   }
 });
+
+test('deferred field arithmetic agrees with CUE after authored and data unification', () => {
+  const cases = [
+    ['{n!: int, total: n * 2, next: total + 1}', [
+      {n: 4}, {n: 4, total: 8, next: 9}, {n: 4, total: 3, next: 4}, {n: 4, total: 8, next: 10},
+    ]],
+    ['{n!: int, total!: n * 2}', [{n: 4}, {n: 4, total: 8}, {n: 4, total: 7}]],
+    ['{n?: int, total?: n * 2}', [{}, {n: 2}, {n: 2, total: 4}, {total: 4}]],
+    ['{cfg?: {low?: 2}, total?: cfg.low * 2}', [
+      {}, {cfg: {}, total: 4}, {cfg: {low: 2}, total: 4}, {cfg: {low: 2}, total: 5},
+    ]],
+    ['{items!: [...2], total?: items[1] * 2}', [
+      {items: [2]}, {items: [2], total: 4}, {items: [2, 2], total: 4},
+    ]],
+    ['{cfg!: {factor!: int}, rows!: [...{count!: int, amount: count * cfg.factor}]}', [
+      {cfg: {factor: 2}, rows: [{count: 3}, {count: 5}]},
+      {cfg: {factor: 2}, rows: [{count: 3, amount: 6}, {count: 5, amount: 10}]},
+      {cfg: {factor: 2}, rows: [{count: 3, amount: 10}, {count: 5, amount: 6}]},
+    ]],
+    ['{prefix: *"task" | string, id: prefix + "-1"}', [
+      {}, {prefix: 'task', id: 'task-1'}, {prefix: 'job'}, {prefix: 'job', id: 'task-1'},
+    ]],
+    ['{n!: number, value: n + 0.1}', [{n: 0.2}, {n: 0.2, value: 0.3}, {n: 0.2, value: 0.30000000000000004}]],
+    ['{n!: int, value: n / 4}', [{n: 5}, {n: 5, value: 1.25}, {n: 5, value: 1.2}, {n: 4, value: 1}]],
+    ['{n!: number, value!: n * 2}', [{n: 0.5, value: 1}, {n: 0.25, value: 0.5}, {n: 2, value: 4}]],
+    ['{n!: number, value!: n + 0.0}', [{n: 1, value: 1}, {n: 0.5, value: 0.5}]],
+    ['{n: 1 | 1, value: n + 1}', [{}, {n: 1, value: 2}]],
+    ['{n: *1 | *1, value: n + 1}', [{}]],
+    ['{n: "a" | "a", value: n + "z"}', [{}, {n: 'a', value: 'az'}]],
+    ['{n: 1.25 | 1.250, value: n + 0.25}', [{}, {n: 1.25, value: 1.5}]],
+    ['{n!: int, value: n / 0}', [{n: 5, value: 0}]],
+    ['{n!: int, value: div(n, -3) + rem(n, 2)}', [{n: -5}, {n: -5, value: 1}, {n: -5, value: 2}]],
+    ['{n!: int, value: -(n + 3) * 2 & int}', [{n: 5}, {n: 5, value: -16}, {n: 5, value: 16}]],
+    ['{base!: int, amount: base * 2, amount: base + 3}', [{base: 3}, {base: 3, amount: 6}, {base: 5, amount: 10}]],
+    ['{base!: number, amount: base * 2, amount: *4 | number}', [{base: 3}, {base: 3, amount: 6}, {base: 3, amount: 4}]],
+  ];
+
+  for (const [shape, samples] of cases) {
+    const source = '#D: ' + shape;
+    const program = load(source);
+    const validator = program.compile('#D');
+    for (const input of samples) {
+      const unified = source + '\nout: #D & ' + JSON.stringify(input);
+      const oracle = reference(unified, ['export', '-e', 'out', '-']);
+      const completed = program.complete('#D', input);
+      const authored = load(unified).evaluate('out');
+      assert.equal(completed.ok, oracle.status === 0, unified + '\n' + oracle.stderr);
+      assert.equal(authored.ok, completed.ok, unified);
+
+      const checked = validator.validate(input);
+      assert.equal(validator.check(input), checked.ok, unified);
+      if (oracle.status === 0) {
+        const expected = JSON.parse(oracle.stdout);
+        assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected, unified);
+        assert.deepEqual(JSON.parse(JSON.stringify(authored.value)), expected, unified);
+        assert.equal(validator.check(completed.value), true, unified);
+        if (checked.ok) assert.deepEqual(input, expected, unified);
+        else assert.notDeepEqual(input, expected, unified);
+      } else {
+        assert.equal(checked.ok, false, unified);
+      }
+    }
+  }
+});
+
+test('deferred arithmetic reports cycles, unrepresentable results and unsupported alternative evaluation', () => {
+  const cyclic = '#D: {a: b + 1, b: a - 1}';
+  const oracle = reference(cyclic + '\nout: #D & {}', ['export', '-e', 'out', '-']);
+  assert.match(oracle.stderr, /cycle/);
+  assert.equal(load(cyclic).complete('#D', {}).error.code, 'cycle');
+
+  const quotient = '#D: {n!: int, value: n / 3}';
+  const supportedByCue = reference(quotient + '\nout: #D & {n: 1}', ['export', '-e', 'out', '-']);
+  assert.equal(supportedByCue.status, 0, supportedByCue.stderr);
+  assert.equal(load(quotient).complete('#D', {n: 1}).error.code, 'unsupported');
+  assert.equal(load(quotient).compile('#D').validate({n: 1, value: 1 / 3}).error.code, 'unsupported');
+
+  const alternative = '#D: { n!: int, value: n * 2 } | { ok!: bool }';
+  assert.throws(() => load(alternative).compile('#D'), error => error.diagnostic?.code === 'unsupported');
+});

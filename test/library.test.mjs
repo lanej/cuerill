@@ -1220,3 +1220,31 @@ test('label binding work is shared by compiled checks and diagnostics', () => {
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'limit');
 });
+
+test('computed field equality is diagnosed and projected only when statically fixed', () => {
+  const p = load([{file: 'invoice.cue', text: '#Invoice: {cents!: int, dollars: cents / 100}'}]);
+  const validator = p.compile('#Invoice');
+  const data = {cents: 125, dollars: 1.5};
+  assert.equal(validator.check(data), false);
+  const failure = validator.validate(data);
+  assert.equal(failure.ok, false);
+  assert.equal(failure.error.code, 'conflict');
+  assert.deepEqual(failure.error.path, ['dollars']);
+  assert.equal(failure.error.sources[0].file, 'invoice.cue');
+  assert.ok(p.types('#Invoice').runtimeOnly.includes('computed field equality'));
+  assert.throws(() => p.jsonSchema('#Invoice'), error => error.diagnostic?.code === 'unsupported');
+
+  const fixed = load('#D: {n!: 4, total: n * 2}');
+  assert.match(fixed.types('#D').declaration, /"total": 8/);
+  assert.equal(fixed.jsonSchema('#D').properties.total.const, 8);
+});
+
+test('arithmetic steps and lexical reads consume the same validation budget', () => {
+  const schema = '#Shape: {rate!: int, lines!: [...{price!: int, total: (price + price) * rate}]}';
+  const validator = load(schema).compile('#Shape');
+  const row = {price: 3, total: 12};
+  assert.equal(validator.check({rate: 2, lines: Array(100).fill(row)}), true);
+  const large = {rate: 2, lines: Array(50_000).fill(row)};
+  assert.equal(validator.check(large), false);
+  assert.equal(validator.validate(large).error.code, 'limit');
+});
