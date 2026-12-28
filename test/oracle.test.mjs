@@ -8223,6 +8223,261 @@ test('ambiguous, nonconcrete and cyclic compound definition operands remain expl
   assert.equal(JSON.parse(load(float).exportJson('x')).v, 1);
 });
 
+test('deferred scalar disjunctions recompute marked and inherited defaults after schema refinement', () => {
+  const cases = [
+    ['*a.#V|4', {}, 2],
+    ['a.#V|*4', {}, 4],
+    ['*(a.#V+1)|4', {}, 3],
+    ['*(a.#V|2)|4', {}, 2],
+    ['a.#V|4', {value:2}, 2],
+    ['a.#V|4', {value:1}, undefined],
+    ['(*a.#V|4)&(2|*4)', {}, undefined],
+    ['(*a.#V|4)&(2|*4)&2', {}, 2],
+    ['(*a.#V|4)&(2|*4)&(*2|4)', {}, undefined],
+    ['(*a.#V|4)&(2|*4)&(*2|4)', {value:4}, 4],
+    ['*(a.#V/0)|4', {}, 4],
+  ];
+  for (const [expression, input, expected] of cases) {
+    const base = '{a:{#V:*1|int},value:' + expression + '}';
+    const refinement = '{a:{#V:2}}';
+    for (const parts of [[base, refinement], [refinement, base]]) {
+      const schema = '#Rule:' + parts.join(' & ');
+      const source = schema + '\nx:#Rule & ' + JSON.stringify(input);
+      const official = reference(source, ['export','-e','x','-']);
+      const valid = expected !== undefined;
+      assert.equal(official.status === 0, valid, source + '\n' + official.stderr);
+      const program = load(schema);
+      const completed = program.complete('#Rule', input);
+      const authored = load(source).evaluate('x');
+      assert.equal(completed.ok, valid, source);
+      assert.equal(authored.ok, valid, source);
+      const validator = program.compile('#Rule');
+      if (valid) {
+        const concrete = {a:{},value:expected};
+        assert.deepEqual(JSON.parse(official.stdout), concrete);
+        assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), concrete);
+        assert.deepEqual(JSON.parse(JSON.stringify(authored.value)), concrete);
+        assert.equal(validator.check(concrete), true);
+        assert.equal(validator.validate(concrete).ok, true);
+      } else if (Object.hasOwn(input, 'value')) {
+        assert.equal(validator.check({a:{},...input}), false);
+      } else {
+        assert.equal(completed.error.code, 'incomplete', source);
+      }
+    }
+  }
+});
+
+test('filtering an inner choice discards its preference before an outer choice inherits it', () => {
+  const cases = [
+    ['{r:{#V:3},value:(*r.#V|1)|2,value:>=2}', {}],
+    ['{r:{#V:3},value:>=2,value:(*r.#V|1)|2}', {}],
+    ['{r:{#V:3},value:(*r.#V|1)|2}&{value:>=2}', {}],
+    ['{r!:{tag:"i",#V:1}|{tag:"j",#V:2},value:(*r.#V|1)|3}&{value:>=2}', {r:{tag:'j'}}],
+  ];
+  for (const [body, supplied] of cases) {
+    const schema = '#Rule:' + body;
+    const program = load(schema);
+    const validator = program.compile('#Rule');
+    const receiver = supplied.r ?? {};
+    const concreteValues = Object.hasOwn(receiver, 'tag') ? [2, 3] : [3, 2];
+    for (const [input, valid] of [
+      [supplied, false],
+      ...concreteValues.map((value) => [{...supplied,value}, true]),
+    ]) {
+      const source = schema + '\nx:#Rule & ' + JSON.stringify(input);
+      const oracle = reference(source, ['export','-e','x','-']);
+      assert.equal(oracle.status === 0, valid, source + '\n' + oracle.stderr);
+      const completed = program.complete('#Rule', input);
+      const authored = load(source).evaluate('x');
+      assert.equal(completed.ok, valid, source);
+      assert.equal(authored.ok, valid, source);
+      if (valid) {
+        const output = {r:receiver,value:input.value};
+        assert.deepEqual(JSON.parse(oracle.stdout), output);
+        assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), output);
+        assert.equal(validator.check(output), true);
+      }
+    }
+  }
+
+  const schema = '#Rule:{r:{#V:*2|int},v:(*r.#V|2)&(*4|int)&>=2,v:*4|int}';
+  const oracle = reference(schema + '\nx:#Rule', ['export','-e','x','-']);
+  assert.notEqual(oracle.status, 0);
+  assert.equal(load(schema).complete('#Rule', {}).error.code, 'unsupported');
+  for (const v of [2, 4]) {
+    const model = load(schema);
+    assert.equal(model.complete('#Rule', {v}).ok, true);
+    assert.equal(model.compile('#Rule').check({r:{},v}), true);
+  }
+});
+
+test('compiled layered choices select tagged definitions and preserve optional fallbacks', () => {
+  const cases = [
+    [
+      '{a!:({tag:"one",#V:2}|{tag:"two",#V:3}),value:*(a.#V+1)|5}',
+      [
+        [{a:{tag:'one'}}, 3],
+        [{a:{tag:'two'}}, 4],
+        [{a:{tag:'one'},value:5}, 5],
+        [{a:{tag:'one'},value:4}, undefined],
+        [{a:{tag:'two'},value:3}, undefined],
+        [{a:{tag:'missing'},value:5}, undefined],
+      ],
+    ],
+    [
+      '{a?:{#V:2},value:*a.#V|4}',
+      [[{}, 4], [{a:{}}, 2], [{a:{},value:4}, 4], [{value:2}, undefined], [{value:3}, undefined]],
+    ],
+  ];
+  for (const [body, inputs] of cases) {
+    const schema = '#Rule:' + body;
+    const program = load([{file:'layered.cue',text:schema}]);
+    const validator = program.compile('#Rule');
+    for (const [input, expected] of inputs) {
+      const source = schema + '\nx:#Rule & ' + JSON.stringify(input);
+      const oracle = reference(source, ['export','-e','x','-']);
+      const completed = program.complete('#Rule', input);
+      const valid = expected !== undefined;
+      assert.equal(oracle.status === 0, valid, source + '\n' + oracle.stderr);
+      assert.equal(completed.ok, valid, source);
+      if (valid) {
+        const concrete = {...input,value:expected};
+        assert.deepEqual(JSON.parse(oracle.stdout), concrete);
+        assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), concrete);
+        assert.equal(validator.check(concrete), true, source);
+        assert.equal(validator.validate(concrete).ok, true, source);
+      } else {
+        assert.equal(validator.check(input), false, source);
+        const failure = validator.validate(input);
+        assert.equal(failure.ok, false);
+        assert.equal(failure.error.sources[0].file, 'layered.cue');
+      }
+    }
+    assert.ok(program.types('#Rule').runtimeOnly.includes('layered field choice'));
+    assert.throws(() => program.jsonSchema('#Rule'), (error) => error.diagnostic?.code === 'unsupported');
+  }
+
+  const untilSupplied = '#Rule:{a!:{#V:2}|{#V:3},value:a.#V|5}';
+  const program = load(untilSupplied);
+  assert.throws(() => program.compile('#Rule'), (error) => error.diagnostic?.code === 'unsupported');
+  const source = untilSupplied + '\nx:#Rule & {a:{},value:5}';
+  assert.notEqual(reference(source, ['export','-e','x','-']).status, 0);
+  assert.equal(program.complete('#Rule', {a:{},value:5}).ok, false);
+});
+
+test('duplicate field declarations retain grouped preferences with a live definition arm', () => {
+  for (const values of [
+    ['value:*a.#V|4', 'value:2|*4', 'value:*2|4'],
+    ['value:*2|4', 'value:*a.#V|4', 'value:2|*4'],
+  ]) {
+    const schema = '#Rule:{a:{#V:2},' + values.join(',') + '}';
+    const program = load(schema);
+    const validator = program.compile('#Rule');
+    for (const [input, valid] of [[{}, false], [{value:2}, true], [{value:4}, true], [{value:1}, false]]) {
+      const source = schema + '\nx:#Rule & ' + JSON.stringify(input);
+      const oracle = reference(source, ['export','-e','x','-']);
+      const completed = program.complete('#Rule', input);
+      assert.equal(oracle.status === 0, valid, source + '\n' + oracle.stderr);
+      assert.equal(completed.ok, valid, source);
+      assert.equal(validator.check({a:{}, ...input}), valid, source);
+      if (valid) assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), JSON.parse(oracle.stdout));
+    }
+  }
+});
+
+test('JSON Final checks layered choices once data identifies the receiver', () => {
+  const body = '{a!:({tag:"one",#V:2}|{tag:"two",#V:3}),value:*a.#V|5}';
+  for (const named of [true, false]) {
+    const schema = 'import "encoding/json"\n' +
+      (named ? '#Item:' + body + '\n' : '') +
+      '#Rule:{doc!:json.Validate(' + (named ? '#Item' : body) + ')}';
+    const program = load(schema);
+    const validator = program.compile('#Rule');
+    for (const [data, valid] of [
+      [{a:{tag:'one'},value:2}, true],
+      [{a:{tag:'two'},value:3}, true],
+      [{a:{tag:'one'},value:5}, true],
+      [{a:{tag:'one'},value:3}, false],
+      [{a:{tag:'missing'},value:5}, false],
+    ]) {
+      const input = {doc:JSON.stringify(data)};
+      const source = schema + '\nx:#Rule & ' + JSON.stringify(input);
+      const oracle = reference(source, ['export','-e','x','-']);
+      assert.equal(oracle.status === 0, valid, source + '\n' + oracle.stderr);
+      assert.equal(program.complete('#Rule', input).ok, valid, source);
+      assert.equal(validator.check(input), valid, source);
+      assert.equal(validator.validate(input).ok, valid, source);
+    }
+  }
+});
+
+test('named JSON Final does not revive a choice whose pre-data alternatives all failed', () => {
+  const cases = [
+    ['{r?:{#V:1},v:r.#V|5,v:1|2}', {r:{}}],
+    ['{r!:{#V:1},v:r.#V|5,v:1|2}', {r:{}}],
+    ['{r:({tag:"i",#V:1}|{tag:"j",#V:2}),v:r.#V|5,v:1|2}', {r:{tag:'i'}}],
+  ];
+  for (const [body, data] of cases) {
+    for (const named of [true, false]) {
+      const schema = 'import "encoding/json"\n' +
+        (named ? '#Item:' + body + '\n' : '') +
+        '#Rule:{doc!:json.Validate(' + (named ? '#Item' : body) + ')}';
+      const input = {doc:JSON.stringify(data)};
+      const source = schema + '\nx:#Rule & ' + JSON.stringify(input);
+      const oracle = reference(source, ['export','-e','x','-']);
+      const expected = !named;
+      assert.equal(oracle.status === 0, expected, source + '\n' + oracle.stderr);
+      const model = load(schema);
+      const validator = model.compile('#Rule');
+      assert.equal(model.complete('#Rule', input).ok, expected, source);
+      assert.equal(validator.check(input), expected, source);
+      assert.equal(validator.validate(input).ok, expected, source);
+    }
+  }
+});
+
+test('layered choices preserve provenance across files and bound their product', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'cuerill-choice-'));
+  try {
+    const files = [
+      {file:join(directory, 'base.cue'),text:'package app\n#Rule:{a:{#V:*1|int},value:*a.#V|4}'},
+      {file:join(directory, 'refinement.cue'),text:'package app\n#Rule:{a:{#V:2}}\nx:#Rule'},
+    ];
+    for (const {file, text} of files) writeFileSync(file, text);
+    for (const order of [files, files.toReversed()]) {
+      const oracle = reference('', ['export','-e','x',...order.map(({file}) => file)]);
+      assert.equal(oracle.status, 0, oracle.stderr);
+      const program = load(order);
+      const expected = JSON.parse(oracle.stdout);
+      assert.deepEqual(expected, {a:{},value:2});
+      assert.deepEqual(JSON.parse(program.exportJson('x')), expected);
+      assert.equal(program.compile('#Rule').check(expected), true);
+
+      const failed = program.complete('#Rule', {value:1});
+      assert.equal(failed.ok, false);
+      assert.deepEqual(failed.error.path, ['value']);
+      assert.ok(failed.error.sources.some(({file}) => file === files[0].file));
+      assert.ok(failed.error.sources.some(({file}) => file === files[1].file));
+    }
+  } finally {
+    rmSync(directory, {recursive:true, force:true});
+  }
+
+  const alternatives = Array.from({length:11}, (_, index) => index + 10).join('|');
+  const body = '{a!:({tag:"x",#V:1}|{tag:"y",#V:2}),value:(a.#V|' + alternatives + ')&(1|' + alternatives + ')}';
+  const budgeted = load('#Rule:' + body);
+  const input = {a:{tag:'x'},value:1};
+  const result = budgeted.complete('#Rule', {a:input.a});
+  const validator = budgeted.compile('#Rule');
+  const failure = validator.validate(input);
+  assert.equal(result.error.code, 'limit');
+  assert.deepEqual(result.error.path, ['value']);
+  assert.equal(failure.error.code, 'limit');
+  assert.deepEqual(failure.error.path, ['value']);
+  assert.equal(validator.check(input), false);
+});
+
 test('nested schema reevaluation and definition equality limits fail explicitly', () => {
   const cases = [
     'r: {a:{#A:*"one"|string}, (a.#A):3} & {a:{#A:"two"}}',

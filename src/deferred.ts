@@ -1,3 +1,4 @@
+import { combineAlternatives } from "./disjunction.js";
 import { memberName } from "./field-name.js";
 import { CueBytes } from "./bytes.js";
 import { isNumeric, sameScalar } from "./numeric.js";
@@ -107,6 +108,8 @@ import type {
   ComprehensionReference,
   OperandReference,
   ScalarCallReference,
+  ScalarChoicePlan,
+  ScalarChoiceReference,
   Struct,
 } from "./value.js";
 
@@ -456,6 +459,8 @@ class DeferredFields {
         inspectListTransform(ref);
       } else if (ref.operation === "comprehension") {
         inspectPath(ref.plan.source);
+      } else if (ref.operation === "scalarChoice") {
+        for (const read of ref.reads) inspectPath(read);
       } else if (ref.operation === "listSlice") {
         inspectPath(ref.plan.source);
         for (const bound of [ref.plan.start, ref.plan.end]) {
@@ -1059,6 +1064,24 @@ class DeferredFields {
       return reject("unsupported", "Multiple live CUE JSON decoders need shared recursive closure", path, field.value.sources);
     }
 
+    const choices = references.filter((reference) => reference.operation === "scalarChoice");
+    if (choices.length > 0) {
+      if (choices.length !== references.length) {
+        return reject("unsupported", "A layered CUE field choice needs branch-local evaluation with other live constraints",
+          path, field.value.sources);
+      }
+
+      try {
+        return this.layeredFieldChoice(frame, field, choices, path);
+      } catch (error) {
+        if (error instanceof CueError && error.diagnostic.path.length === 0) {
+          return reject(error.diagnostic.code, error.diagnostic.message, path, error.diagnostic.sources);
+        }
+
+        throw error;
+      }
+    }
+
     let value = field.value;
     let waiting = false;
     const live: FieldReference[] = [];
@@ -1127,6 +1150,8 @@ class DeferredFields {
       }
     };
     for (const reference of references) {
+      if (reference.operation === "scalarChoice") continue;
+
       const { span } = reference;
       if (!isComputationReference(reference)) {
         if (combinesWithBounds && isBoundReference(reference)) {
@@ -1280,9 +1305,171 @@ class DeferredFields {
     };
   }
 
+  private layeredFieldChoice(
+    frame: StructFrame,
+    field: FieldValue,
+    choices: readonly ScalarChoiceReference[],
+    path: Path,
+  ): FieldValue {
+    if (field.value.disjunctiveConjuncts?.marked === true && field.value.branches.length > 1) {
+      return reject("unsupported", "A layered CUE field choice needs the authored order of grouped defaults",
+        path, field.value.sources);
+    }
+
+    let result: Choice | undefined;
+    const live: ScalarChoiceReference[] = [];
+    const filter = this.hardScalarChoice(field.value) ? field.value : undefined;
+    for (const reference of choices) {
+      this.budget.consume(reference.span);
+      const resolved = this.scalarChoice(frame, reference.plan, path, 0, filter);
+      if (resolved === undefined) {
+        live.push(reference);
+      } else {
+        result = result === undefined ? resolved : this.meetLayeredChoices(result, resolved, path);
+      }
+    }
+
+    let value = result ?? field.value;
+    if (result !== undefined && filter === undefined) value = this.meetLayeredChoices(result, field.value, path);
+
+    return { presence: field.presence, value, ...(live.length > 0 ? { references: live } : {}) };
+  }
+
+  private hardScalarChoice(value: Choice): boolean {
+    return value.branches.length === 1 && value.branches[0]?.kind === "scalar" &&
+      value.defaults === undefined && value.conjoinedDefaults === undefined && value.groupedDefaultMarks !== true;
+  }
+
+  private meetLayeredChoices(left: Choice, right: Choice, path: Path): Choice {
+    const result = meet(left, right, this.budget, path.length);
+    if (result.branches.length <= 1 || (left.nestedDefaults !== true && right.nestedDefaults !== true)) return result;
+
+    // Folded arms cannot preserve the preference order of two independent choice groups.
+    return { ...result, nestedDefaults: true, unresolvedDefaults: true };
+  }
+
+  private scalarChoice(
+    frame: StructFrame,
+    plan: ScalarChoicePlan,
+    path: Path,
+    depth: number,
+    filter?: Choice,
+  ): Choice | undefined {
+    const { span } = plan;
+    this.budget.consume(span);
+    if (depth + path.length > limits.depth) {
+      return reject("limit", "CUE field choice nesting limit exceeded", path, [span]);
+    }
+
+    const sources = [span];
+    const narrow = (value: Choice): Choice => {
+      if (filter === undefined) return value;
+
+      const result = meet(value, filter, this.budget, path.length);
+      if (value.nestedDefaults !== true || result.branches.length <= 1) return result;
+
+      return {
+        ...result,
+        nestedDefaults: true,
+        ...(result.branches.length < value.branches.length ? { unresolvedDefaults: true } : {}),
+      };
+    };
+
+    switch (plan.kind) {
+      case "value":
+        return narrow(plan.value);
+      case "definition": {
+        const source = this.source(frame, plan.source, path, "fieldChoice");
+        if (this.requireConcrete && (source.mayBeAbsent || source.projected)) return undefined;
+
+        if (source.mayBeAbsent) return reject("incomplete", "A layered CUE field choice needs a supplied definition receiver", path, [span]);
+
+        return narrow(source.value);
+      }
+      case "arithmetic": {
+        if (this.requireConcrete) {
+          for (const step of plan.steps) {
+            this.budget.consume(step.span);
+            if (step.kind !== "read") continue;
+
+            const source = this.source(frame, step.reference, path, "alias");
+            if (source.mayBeAbsent || source.projected) return undefined;
+          }
+        }
+
+        const result = this.finalValidation
+          ? runFinalArithmetic(plan.steps, (source) => this.finalArithmeticInput(frame, source, path), this.budget)
+          : runArithmetic(plan.steps, (source) => this.arithmeticInput(frame, source, path), this.budget);
+        if (result === incompleteArithmetic) {
+          return reject("incomplete", "A layered CUE field choice needs a concrete arithmetic operand", path, sources);
+        }
+
+        if (typeof result === "object" && "input" in result) return undefined;
+
+        return result === undefined ? { branches: [], sources } : narrow(choice(arithmeticResult(result, span)));
+      }
+      case "or": {
+        const arms = [];
+        let provenance: readonly Span[] = sources;
+        let projected = false;
+        for (const operand of plan.operands) {
+          const { plan: arm, marked } = operand;
+          let value: Choice | undefined;
+          try {
+            value = this.scalarChoice(frame, arm, path, depth + 1, filter);
+          } catch (error) {
+            if (!(error instanceof CueError) || !["incomplete", "type", "conflict"].includes(error.diagnostic.code)) throw error;
+
+            if (this.finalValidation && !this.inspectNamedConstraints && error.diagnostic.code === "incomplete") {
+              return reject("unsupported", "CUE JSON Final needs resolved operands for a layered field choice",
+                path, error.diagnostic.sources);
+            }
+
+            // This arm cannot produce a value in the unified receiver.
+            value = { branches: [], sources: error.diagnostic.sources };
+          }
+
+          if (value === undefined) {
+            projected = true;
+          } else {
+            provenance = joinSources(provenance, value.sources);
+            arms.push({ value, marked, span: arm.span });
+          }
+        }
+
+        return projected
+          ? undefined
+          : combineAlternatives(arms, plan.operands.some(({ marked }) => marked), provenance, this.budget);
+      }
+      case "and": {
+        // Hard bounds can eliminate inner arms before their defaults reach an enclosing choice.
+        let hard = filter;
+        const operands: ScalarChoicePlan[] = [];
+        for (const operand of plan.operands) {
+          this.budget.consume(operand.span);
+          if (operand.kind === "value" && this.hardScalarChoice(operand.value)) {
+            hard = hard === undefined ? operand.value : meet(hard, operand.value, this.budget, path.length);
+          } else {
+            operands.push(operand);
+          }
+        }
+
+        let result: Choice | undefined;
+        let projected = false;
+        for (const operand of operands) {
+          const resolved = this.scalarChoice(frame, operand, path, depth + 1, hard);
+          if (resolved === undefined) projected = true;
+          else result = result === undefined ? resolved : this.meetLayeredChoices(result, resolved, path);
+        }
+
+        return projected ? undefined : (result ?? hard);
+      }
+    }
+  }
+
   private fieldComputation(
     frame: StructFrame,
-    reference: Exclude<ComputationReference, { operation: "arithmetic" }>,
+    reference: Exclude<ComputationReference, { operation: "arithmetic" | "scalarChoice" }>,
     path: Path,
   ) {
     switch (reference.operation) {
@@ -1329,7 +1516,7 @@ class DeferredFields {
   }
 
   resolveSuppliedProjection(
-    reference: ComprehensionReference | AliasReference,
+    reference: ComprehensionReference | AliasReference | ScalarChoiceReference,
     context: CaptureFrame,
     reader: DataReader,
   ): Choice {
@@ -1338,9 +1525,11 @@ class DeferredFields {
 
     const destination = [...path, patternField];
 
-    return reference.operation === "comprehension"
-      ? this.comprehension(frame, reference, destination).constraint
-      : this.source(frame, reference, destination, "alias").value;
+    if (reference.operation === "comprehension") return this.comprehension(frame, reference, destination).constraint;
+
+    if (reference.operation === "scalarChoice") return present(this.scalarChoice(frame, reference.plan, destination, 0));
+
+    return this.source(frame, reference, destination, "alias").value;
   }
 
   private comprehension(
@@ -3797,7 +3986,7 @@ class DeferredFields {
     reference: DirectReference,
     destination: Path,
     preparePath?:
-      "alias" | "arithmetic" | "bound" | "indexReceiver" | "interpolation" | "length" | "marshal" | "membership" | "predicate" | "reduction" | "listTransform",
+      "alias" | "arithmetic" | "bound" | "fieldChoice" | "indexReceiver" | "interpolation" | "length" | "marshal" | "membership" | "predicate" | "reduction" | "listTransform",
   ): Source {
     if (reference.indexPath !== undefined) {
       const selected = this.finalValidation && (preparePath === "reduction" || preparePath === "listTransform")
@@ -3977,7 +4166,7 @@ class DeferredFields {
         }
 
         if (choices.length > 1) {
-          if (this.finalValidation && definitionOperand) {
+          if (this.finalValidation && (definitionOperand || preparePath === "fieldChoice")) {
             return unavailable("A CUE definition operand needs a resolved receiver");
           }
 
@@ -4237,7 +4426,7 @@ export function resolveCloseFields(atom: Struct, budget: Budget): Struct {
 }
 
 export function resolveCompiledProjection(
-  reference: ComprehensionReference | AliasReference,
+  reference: ComprehensionReference | AliasReference | ScalarChoiceReference,
   context: CaptureFrame,
   reader: DataReader,
   budget: Budget,

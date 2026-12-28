@@ -237,6 +237,24 @@ export interface ComprehensionReference {
   };
 }
 
+export type ScalarChoicePlan =
+  | { readonly kind: "value"; readonly value: Choice; readonly span: Span }
+  | { readonly kind: "definition"; readonly source: AliasReference; readonly span: Span }
+  | { readonly kind: "arithmetic"; readonly steps: readonly ArithmeticStep[]; readonly span: Span }
+  | { readonly kind: "and"; readonly operands: readonly ScalarChoicePlan[]; readonly span: Span }
+  | {
+      readonly kind: "or";
+      readonly operands: readonly { readonly plan: ScalarChoicePlan; readonly marked: boolean }[];
+      readonly span: Span;
+    };
+
+export interface ScalarChoiceReference {
+  readonly operation: "scalarChoice";
+  readonly span: Span;
+  readonly plan: ScalarChoicePlan;
+  readonly reads: readonly OperandReference[];
+}
+
 export type ComputationReference =
   | ArithmeticReference
   | InterpolationReference
@@ -250,7 +268,8 @@ export type ComputationReference =
   | StringJoinReference
   | NumericReductionReference
   | ListTransformReference
-  | ComprehensionReference;
+  | ComprehensionReference
+  | ScalarChoiceReference;
 export type FieldReference = DirectReference | ComputationReference;
 
 export function isComputationReference(reference: FieldReference): reference is ComputationReference {
@@ -267,7 +286,8 @@ export function isComputationReference(reference: FieldReference): reference is 
     reference.operation === "stringJoin" ||
     reference.operation === "numericReduction" ||
     reference.operation === "listTransform" ||
-    reference.operation === "comprehension"
+    reference.operation === "comprehension" ||
+    reference.operation === "scalarChoice"
   );
 }
 

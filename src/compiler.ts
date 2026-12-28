@@ -61,6 +61,7 @@ import type {
   ListTransformReference,
   OperandReference,
   PathReference,
+  ScalarChoiceReference,
   IndexKey,
   RecursiveDefinition,
   Struct,
@@ -695,7 +696,7 @@ function compiledArithmeticCall(call: NestedScalarCall, budget: Budget, readers:
   return scalarArithmeticOperand(compiledScalarCall(call, budget, readers));
 }
 
-type ComputationFailure = Pick<Diagnostic, "code" | "message">;
+type ComputationFailure = Pick<Diagnostic, "code" | "message"> & Partial<Pick<Diagnostic, "sources">>;
 
 function runCompiledListTransform(
   { plan }: ListTransformReference,
@@ -751,7 +752,21 @@ function checkFieldComputation(
   });
   try {
     const read = fieldOperandReader(input, fuel, level, operation, limit, budget);
-    if (reference.operation === "predicate") {
+    if (reference.operation === "scalarChoice") {
+      const expected = readDefinitionProjection(reference, fuel, budget);
+      const reader = new DataReader(budget, level + 1, (size) => {
+        fuel.text -= size;
+        return fuel.text >= 0;
+      });
+      const value = reader.read(actual, []);
+      if (meet(expected, value, budget, level + 1).branches.length > 0) return undefined;
+
+      return {
+        code: "conflict",
+        message: "Value does not satisfy the layered CUE field choice",
+        sources: joinSources([reference.span], expected.sources),
+      };
+    } else if (reference.operation === "predicate") {
       let reader: DataReader | undefined;
       let readers: ScalarArgumentReaders | undefined;
       const expected = runPredicate(reference.plan, (source, structural) => {
@@ -1241,7 +1256,7 @@ function matchesAliasedValue(
   return source === actual;
 }
 
-function readDefinitionProjection(reference: AliasReference, fuel: Fuel, budget: Budget): Choice {
+function readDefinitionProjection(reference: AliasReference | ScalarChoiceReference, fuel: Fuel, budget: Budget): Choice {
   const { span } = reference;
   if (fuel.scope === undefined) fail("unsupported", "Compiled CUE definition projection needs its lexical receiver", span);
 
@@ -1943,6 +1958,8 @@ class Compiler {
               this.registerListTransformScopes(reference);
             } else if (reference.operation === "comprehension") {
               this.registerReferenceScopes(reference.plan.source);
+            } else if (reference.operation === "scalarChoice") {
+              for (const read of reference.reads) this.registerReferenceScopes(read);
             } else if (reference.operation === "stringJoin") {
               const { input, separator } = reference.plan;
               this.registerScalarCallScopes([separator], reference.span);
