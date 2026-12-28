@@ -9,8 +9,10 @@
 | `program.compile(name)` | Specializes the semantic model into reusable closures. `check(input)` returns a boolean. `validate(input)` returns the first failure with an input path and contributing CUE spans. Reuse the compiled result across records. |
 | `program.complete(name, input)` | Unifies a named schema with a plain JSON-compatible JavaScript value and returns an evaluation result. A successful result contains a new concrete value with applicable defaults resolved. The input is left intact. |
 | `program.jsonSchema(name)` | Exports a deterministic JSON Schema draft 2020-12 object for the compiled validation shape. This describes decoded JSON, not CUE defaults/completion or evaluation. Use a Unicode-enabled, draft-2020-12 validator on plain parsed JSON with mutation/coercion disabled; runtime depth, aggregate work / UTF-16 text limits and host checks remain Cuerill responsibilities. |
-| `program.types(name)` | Returns a deterministic `Cue_Name` alias and `runtimeOnly` list. Save the declaration as TypeScript or in a declaration file. The alias describes data accepted by the shape validator and leaves numeric refinements, exact keys, defaults and regexes to runtime. |
+| `program.types(nameOrNames, options?)` | Returns one or more deterministic aliases and a combined `runtimeOnly` list. A definition such as `#Document` exports `Document`. A name reserved in TypeScript uses a `$` prefix, such as `$number`. Update imports of previously generated `Cue_Name` aliases when regenerating declarations. Pass a selection name or a nonempty list of names with distinct generated aliases. Save the declaration as TypeScript or in a declaration file. The alias describes data accepted by the shape validator and leaves numeric refinements, exact keys, defaults and regexes to runtime. |
 | `compileCueValidator(text, name)` | Shortcut for `load(text).compile(name).check`. |
+
+Pass `{ normalizeUnions: true }` to make properties accessible across unions of closed structs without pattern fields. A variant that forbids a property found on another variant receives an optional `never` property. Enable TypeScript's `exactOptionalPropertyTypes` to reject a forbidden property explicitly set to `undefined`. Open structs and pattern maps keep their existing projection. Inherited TypeScript `Object` members such as `constructor` retain their usual projection on other variants. This option affects declaration generation only.
 
 ## Data and trust boundaries
 
@@ -23,12 +25,6 @@ To apply configuration layers, load multiple files from the same named package. 
 Completion treats supplied object fields as concrete data. A missing regular field can be filled by a concrete schema value or default. A required field declared with `!` still needs a value. A missing optional field remains absent, even if its constraint contains a default. Explicit values, including `null`, participate in unification. Invalid data returns a diagnostic, and unsuccessful completion yields no partial output.
 
 Completion accepts finite numbers with safe integral values, well-formed strings, booleans, null, dense arrays, and plain objects with enumerable string-keyed data properties. It rejects accessors and cycles. Data diagnostics use a synthetic `<data>` source and an input path. Unification conflicts can be reported at the selected schema root. As with evaluation and compile, unknown selections throw `CueError`.
-
-## Numbers
-
-Decimal literals such as `.25`, `1.0`, `1.`, and `2e-3` retain CUE’s float kind during evaluation and unification. Bounds such as `>=.25` can constrain both integers and floats. A decimal must represent the same value after conversion to a JavaScript number and back to decimal text. Numeric literals outside the safe integer range or available decimal precision fail explicitly. An exponent makes a source literal a CUE float even without a decimal point. Base-10 digits can use CUE digit separators, as in `1_000` and `1.2e-1_0`. Numeric suffixes and non-decimal bases remain outside the supported subset.
-
-For JavaScript input, `compile()` and `complete()` treat integral numbers as CUE integers and fractional numbers as CUE floats. JavaScript cannot retain the spelling distinction between `1` and `1.0`. Evaluation returns JavaScript numbers, and canonical JSON uses JavaScript numeric serialization. TypeScript declarations represent numeric values with `number` or numeric literal types, with CUE float kind and bounds listed as runtime constraints.
 
 ## Local field references
 

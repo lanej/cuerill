@@ -54,7 +54,7 @@ test('compiled validation and source-addressed errors', () => {
     assert.equal(validate.validate(data).ok, false);
   }
   const types = schema.types('#Document');
-  assert.match(types.declaration, /^export type Cue_Document/);
+  assert.match(types.declaration, /^export type Document/);
   assert.match(types.declaration, /"kind": "stand"/);
   assert.deepEqual(types.runtimeOnly, ['exact object keys', 'integer and safe range', 'numeric bounds', 'regular expressions']);
 });
@@ -242,29 +242,122 @@ test('checks and diagnostics enforce the text budget across retries', () => {
   }
 });
 
-test('types preserve required and optional fields on pattern structs', () => {
-  const schema = load('#Map: {[string]: int} & {id!: int, revision?: int}');
-  const validate = schema.compile('#Map').check;
-  assert.equal(validate({ id: 1, revision: 2, extension: 3 }), true);
-  assert.equal(validate({}), false);
-
+function typeDiagnostics(source) {
   const file = 'projection.ts';
-  const source = schema.types('#Map').declaration + `
-const withId: Cue_Map = { id: 1, revision: 2, extension: 3 };
-const withoutOptional: Cue_Map = { id: 1 };
-// @ts-expect-error id is required
-const missingId: Cue_Map = {};
-// @ts-expect-error extension values must be numeric
-const invalidExtension: Cue_Map = { id: 1, extension: "bad" };
-`;
   const options = { strict: true, noEmit: true, exactOptionalPropertyTypes: true };
   const host = ts.createCompilerHost(options);
   const readSource = host.getSourceFile.bind(host);
   host.getSourceFile = (name, version, ...rest) => name === file
     ? ts.createSourceFile(name, source, version)
     : readSource(name, version, ...rest);
-  const diagnostics = ts.getPreEmitDiagnostics(ts.createProgram([file], options, host));
-  assert.deepEqual(diagnostics.map(d => ts.flattenDiagnosticMessageText(d.messageText, '\n')), []);
+  return ts.getPreEmitDiagnostics(ts.createProgram([file], options, host))
+    .map(diagnostic => ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n'));
+}
+
+test('types preserve required and optional fields on pattern structs', () => {
+  const schema = load('#Map: {[string]: int} & {id!: int, revision?: int}');
+  const validate = schema.compile('#Map').check;
+  assert.equal(validate({ id: 1, revision: 2, extension: 3 }), true);
+  assert.equal(validate({}), false);
+
+  const source = schema.types('#Map').declaration + `
+const withId: Map = { id: 1, revision: 2, extension: 3 };
+const withoutOptional: Map = { id: 1 };
+// @ts-expect-error id is required
+const missingId: Map = {};
+// @ts-expect-error extension values must be numeric
+const invalidExtension: Map = { id: 1, extension: "bad" };
+`;
+  assert.deepEqual(typeDiagnostics(source), []);
+});
+
+test('type generation optionally normalizes closed unions and combines selections', () => {
+  const schema = load(`
+#Entry: {kind: "observation", supersedes?: string, confidence?: int & >0} | {kind: "alias", target!: string}
+#Batch: {entries!: [...#Entry], limit: *10 | int}
+#Map: {kind: "map", values!: int} | {[string]: string}
+openUnion: {kind: "open"} | {kind: "other", tag!: string}
+`);
+  const options = { normalizeUnions: true };
+  const selected = schema.types(['#Entry', '#Batch'], options);
+  assert.deepEqual(selected, schema.types(['#Batch', '#Entry'], options));
+  assert.match(selected.declaration, /^export type Batch = /);
+  assert.deepEqual(selected.runtimeOnly, [
+    'default selection', 'exact object keys', 'integer and safe range', 'numeric bounds',
+  ]);
+  assert.doesNotMatch(schema.types('#Entry').declaration, /supersedes"\?: never/);
+  assert.match(schema.types('#Entry', options).declaration, /supersedes"\?: never/);
+  for (const name of ['#Map', 'openUnion']) {
+    assert.deepEqual(schema.types(name, options), schema.types(name));
+  }
+  assert.throws(() => schema.types(['#Entry', '#Entry']), /Duplicate generated type Entry/);
+  assert.throws(() => schema.types([]), CueError);
+  const deferred = load('#Deferred: {source!: int, alias: source}');
+  assert.throws(() => deferred.types(['#Deferred', '#Deferred']), /Duplicate generated type Deferred/);
+
+  const access = `
+function previous(entry: Entry): string | undefined {
+  return entry.supersedes;
+}
+`;
+  assert.match(typeDiagnostics(schema.types('#Entry').declaration + access).join(' '), /Property 'supersedes' does not exist/);
+  assert.deepEqual(typeDiagnostics(selected.declaration + access + `
+function target(batch: Batch): string[] {
+  return batch.entries.map(entry => entry.kind === "alias" ? entry.target : entry.supersedes ?? "");
+}
+const alias: Entry = { kind: "alias", target: "ok" };
+// @ts-expect-error the alias branch forbids supersedes
+const forbidden: Entry = { kind: "alias", target: "ok", supersedes: "old" };
+// @ts-expect-error exact optional properties also reject explicit undefined
+const undefinedField: Entry = { kind: "alias", target: "ok", supersedes: undefined };
+// @ts-expect-error alias requires target
+const missing: Entry = { kind: "alias" };
+`), []);
+});
+
+test('type declarations preserve schema names and escape reserved identifiers', () => {
+  const schema = load(`
+#Document: int
+#Record: {empty!: {}}
+#number: int
+#class: string
+config: bool
+Document: string
+`);
+  assert.equal(schema.types('#Document').declaration, 'export type Document = number;\n');
+  const names = ['#Record', '#number', '#class', 'config'];
+  const { declaration } = schema.types(names);
+  assert.equal(declaration, schema.types([...names].reverse()).declaration);
+  assert.deepEqual(typeDiagnostics(declaration + `
+const record: Record = { empty: {} };
+// @ts-expect-error the nested struct is closed and empty
+const invalid: Record = { empty: { unexpected: 1 } };
+const count: $number = 1;
+const text: $class = "name";
+const flag: config = true;
+`), []);
+  assert.throws(() => schema.types(['#Document', 'Document']), /Duplicate generated type Document/);
+});
+
+test('normalized unions preserve assignment of objects with inherited members', () => {
+  const schema = load('#Entry: {kind: "custom", "constructor"!: string} | {kind: "plain", value!: int}');
+  const { declaration } = schema.types('#Entry', { normalizeUnions: true });
+  const validator = schema.compile('#Entry');
+  assert.equal(validator.check({ kind: 'plain', value: 1 }), true);
+  assert.equal(validator.check({ kind: 'plain', value: 1, constructor: 'custom' }), false);
+  assert.deepEqual(typeDiagnostics(declaration + `
+const plain: Entry = { kind: "plain", value: 1 };
+const custom: Entry = { kind: "custom", constructor: "value" };
+`), []);
+});
+
+test('bounds type generation across normalized branches', () => {
+  const variants = Array.from({ length: 48 }, (_, index) =>
+    `{${JSON.stringify('x'.repeat(1000) + index)}!: string}`);
+  const schema = load('#Wide: ' + variants.join(' | '));
+  assert.match(schema.types('#Wide').declaration, /^export type Wide = /);
+  assert.throws(() => schema.types('#Wide', { normalizeUnions: true }), error =>
+    error instanceof CueError && error.diagnostic.code === 'limit');
 });
 
 test('completing external data leaves the source and reusable schema intact', () => {
