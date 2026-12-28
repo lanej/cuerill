@@ -6305,6 +6305,12 @@ test('compiled dispatch proves disjoint finite JSON scalar tag sets', () => {
       }
     }
   }
+
+  const oversizedTag = {version:1, mode:'x'.repeat(1_000_001), n:4, total:8};
+  assert.equal(validator.check(oversizedTag), false);
+  const checked = validator.validate(oversizedTag);
+  assert.equal(checked.ok, false);
+  assert.deepEqual(checked.error.path, ['mode']);
 });
 
 test('boolean conditionals and finite tagged length sources support live validation', () => {

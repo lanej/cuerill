@@ -738,11 +738,18 @@ class Compiler {
     if (tagged !== undefined) {
       const { key, tags } = tagged;
       const dispatch = new Map<unknown, Compiled>();
+      let maxTagLength = 0;
       for (const [tag, index] of tags) {
+        if (typeof tag === "string") maxTagLength = Math.max(maxTagLength, tag.length);
+
         dispatch.set(tag, present(alternatives[index]));
       }
-      const select = (input: unknown) =>
-        record(input) && Object.hasOwn(input, key) ? dispatch.get(input[key]) : undefined;
+      const select = (input: unknown) => {
+        if (!record(input) || !Object.hasOwn(input, key)) return undefined;
+
+        const tag = input[key];
+        return typeof tag === "string" && tag.length > maxTagLength ? undefined : dispatch.get(tag);
+      };
 
       return {
         check: (input, fuel, level) => select(input)?.check(input, fuel, level) ?? false,
