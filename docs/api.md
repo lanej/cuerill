@@ -88,7 +88,7 @@ If the root host supplies `cue.mod/local-module.cue`, its dependency list takes 
 
 A replacement can also name a versioned module such as `example.test/fork@v1.2.0`. A pin for that target in the local dependency list takes precedence over the version in `replaceWith`. A major-only target needs a pin, and a bare target also needs a declared default major. The existing `resolveModule({ module, version })` callback supplies that snapshot. Imports under the replacement target link through the original namespace, including its subpackages. If a direct import of the target has no corresponding original package in the discovered graph, the loader reports a reference error.
 
-The host owns I/O, trust, and snapshot retrieval. The adapter supports named packages and canonical module metadata. Manifest field unification and legacy vendored packages remain unsupported. For a nested module, supply a host rooted at that module. Hidden, test, and tool files are skipped under normal package loading.
+The host owns I/O, trust, and snapshot retrieval. The adapter supports named packages and canonical module metadata. Repeated declarations in module manifests unify under CUE’s data-only rules. Struct fields compose, matching values agree, and conflicts report their source spans. Legacy vendored packages remain unsupported. For a nested module, supply a host rooted at that module. Hidden, test, and tool files are skipped under normal package loading.
 
 ## File embeddings and root values
 

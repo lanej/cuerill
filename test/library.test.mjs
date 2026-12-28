@@ -2079,6 +2079,88 @@ test('local module overlays change pins through the host and validate replacemen
     error.diagnostic?.code === 'reference' && error.diagnostic.sources[0].file === 'cue.mod/local-module.cue');
 });
 
+test('manifest data unifies repeated root and local dependency declarations', () => {
+  const identity = 'module:"example.test/app@v0"';
+  const manifest = [
+    identity,
+    'language:version:"v0.17.0"',
+    identity,
+    'language:{version:"v0.17.0"}',
+    'deps:"dep.test/lib@v1":v:"v1.2.0"',
+    'deps:"dep.test/lib@v1":default:true',
+    'custom:"example.test/tool":{items:[{a:1}], hidden?:_|_}',
+    'custom:"example.test/tool":{items:[{b:2}], _owner:true}',
+  ].join('\n');
+  const local = [
+    'deps:"dep.test/lib@v1":{}',
+    'deps:"dep.test/lib@v1":v:"v1.2.0"',
+    'deps:"dep.test/lib@v1":replaceWith:"./lib"',
+  ].join('\n');
+  const files = moduleTree({
+    'cue.mod/module.cue': manifest,
+    'cue.mod/local-module.cue': local,
+    'app.cue': 'package app\nimport "dep.test/lib"\nvalue:lib.value',
+  });
+  const replacement = moduleTree({
+    'cue.mod/module.cue': '{module:"dep.test/lib@v1",language:{version:"v0.17.0"}}',
+    'lib.cue': 'package lib\nvalue:42',
+  });
+  const host = {...files,resolveLocalModule(request) {
+    assert.deepEqual(request,{module:'dep.test/lib@v1',directory:'./lib'});
+    return replacement;
+  }};
+  assert.equal(loadModule(host).exportJson(),'{"value":42}');
+  assert.equal(loadModule(host).exportJson(),'{"value":42}');
+
+  const invalid = {...host,readFile(path) {
+    if (path === 'cue.mod/local-module.cue') return local+'\ndeps:"dep.test/lib@v1":v:"v1.3.0"';
+    return files.readFile(path);
+  }};
+  assert.throws(() => loadModule(invalid),error => {
+    const {code,path,sources} = error.diagnostic;
+    assert.equal(code,'conflict');
+    assert.deepEqual(path,['deps']);
+    assert.ok(sources.every(span => span.file === 'cue.mod/local-module.cue'));
+    assert.ok(sources.some(span => span.line === 2));
+    assert.ok(sources.some(span => span.line === 4));
+    return true;
+  });
+  const incompatibleLanguage = {...host,readFile(path) {
+    if (path === 'cue.mod/local-module.cue') return local+'\nlanguage?:version:"v0.16.0"';
+    return files.readFile(path);
+  }};
+  assert.throws(() => loadModule(incompatibleLanguage),error => {
+    assert.equal(error.diagnostic.code,'conflict');
+    assert.deepEqual(error.diagnostic.path,['language']);
+    assert.deepEqual(new Set(error.diagnostic.sources.map(({file}) => file)),
+      new Set(['cue.mod/local-module.cue','cue.mod/module.cue']));
+    return true;
+  });
+});
+
+test('module manifests reject expressions even in ignored metadata and keep declaration provenance', () => {
+  const base = 'module:"example.test/app@v0"\nlanguage:version:"v0.17.0"';
+  const inputs = (manifest) => moduleTree({'cue.mod/module.cue':manifest,'app.cue':'package app\nvalue:42'});
+  for (const source of [
+    'package _\n'+base,
+    base+'\ndescription:"a"+"b"',
+    base+'\ndeps:"dep.test/lib@v1":{v:"v1.0.0"} & {default:true}',
+    base+'\ncustom:"example.test/tool":{value?:(1)}',
+    base+'\ncustom:"example.test/tool":{value:--1}',
+  ]) {
+    assert.throws(() => loadModule(inputs(source)),error =>
+      error.diagnostic?.code === 'unsupported' && error.diagnostic.sources[0].file === 'cue.mod/module.cue');
+  }
+  const signed = base+'\ncustom:"example.test/tool":{value:-//'+'/'.repeat(30000)+'\n1}';
+  assert.equal(loadModule(inputs(signed)).exportJson(),'{"value":42}');
+  assert.throws(() => loadModule(inputs(base+'\nmodule:"example.test/other@v0"')),error => {
+    assert.equal(error.diagnostic.code,'conflict');
+    assert.deepEqual(error.diagnostic.path,['module']);
+    assert.deepEqual(error.diagnostic.sources.map(({line}) => line),[1,3]);
+    return true;
+  });
+});
+
 test('module lookup tries root pins before the transitive minimum version graph', () => {
   const common = value => moduleTree({
     'cue.mod/module.cue':'module:"dep.test/common@v1"\nlanguage: version:"v0.17.0"',
