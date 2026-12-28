@@ -779,10 +779,17 @@ class Parser {
       case "true":
       case "false":
         return { kind: "literal", value: text === "true", span };
-      case "=~": {
-        const token = this.take();
-        const pattern = token.parts ? this.interpolation(token) : this.string(token);
-        return { kind: "regex", pattern, span: this.span(span) };
+      case "=~":
+      case "!~": {
+        if (++this.depth > limits.depth) {
+          fail("limit", "CUE syntax nesting limit exceeded", span);
+        }
+
+        const operand = this.unary();
+        this.depth--;
+        const pattern = operand.kind === "literal" && typeof operand.value === "string" ? operand.value : operand;
+
+        return { kind: "regex", pattern, span: this.span(span), ...(text === "!~" ? { negated: true } : {}) };
       }
       case "<":
       case "<=":

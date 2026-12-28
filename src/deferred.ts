@@ -5,7 +5,7 @@ import { DataReader, inputSpan } from "./data.js";
 import { interpolationScalar, literalInterpolation, renderInterpolation } from "./interpolation.js";
 import type { InterpolationPart } from "./interpolation.js";
 import { concreteOperand } from "./concrete.js";
-import { arithmeticSource, scalarSource } from "./comparison.js";
+import { arithmeticSource, matchOperator, scalarSource } from "./comparison.js";
 import type { ComparisonOperand } from "./comparison.js";
 import { authoredNumber, exactNumber } from "./arithmetic.js";
 import {
@@ -18,18 +18,20 @@ import {
   runArithmetic,
   runFinalArithmetic,
 } from "./arithmetic-plan.js";
-import type { ArithmeticInput, ArithmeticStep, FinalArithmeticInput } from "./arithmetic-plan.js";
+import type { ArithmeticInput, ArithmeticStep, ArithmeticValue, FinalArithmeticInput } from "./arithmetic-plan.js";
 import { CueError, fail, limits, present } from "./ast.js";
-import type { Diagnostic, ErrorCode, Path, Span } from "./ast.js";
+import type { Diagnostic, ErrorCode, Path, RegexOperator, Span } from "./ast.js";
 import { incompletePredicate, mapPredicateOperands, runFinalPredicate, runPredicate } from "./predicate.js";
 import { sameAlternative } from "./equivalence.js";
 import { discriminator, guardDiscriminator } from "./discriminator.js";
+import { RegexCompileError } from "./re2-syntax.js";
 import { listLengthRange } from "./list-length.js";
 import { stringOrderWork } from "./ordering.js";
 import { builtinLength, builtinOperand, fixedLength } from "./builtins.js";
 import {
   activateConditionalDefaults,
   bound,
+  regexBound,
   Budget,
   capturedNestedDefinitions,
   fieldReferenceSteps,
@@ -61,6 +63,7 @@ import type {
   FieldReference,
   FieldValue,
   InterpolationReference,
+  Kind,
   LengthReference,
   OperandReference,
   Struct,
@@ -206,6 +209,7 @@ class DeferredFields {
   private readonly untagged: UntaggedAlternatives[] = [];
   private pendingFinalFields?: WeakSet<FieldValue>;
   private finalPendingCount = 0;
+  private inspectNamedConstraints = false;
   private rootAlternativeInspection?: { allSurvivorsPending: boolean };
   private readonly indexProofs = new WeakMap<Atom, Map<number, IndexedProof>>();
 
@@ -217,7 +221,8 @@ class DeferredFields {
     private inspectingDefinition = false,
   ) {}
 
-  inspectFinal(value: Choice): { value: Choice; allRootArmsPending: boolean } {
+  inspectFinal(value: Choice, named: boolean): { value: Choice; allRootArmsPending: boolean } {
+    this.inspectNamedConstraints = named;
     // Guard-generated arms belong to a single authored struct. JSON validation
     // already checks their selector defaults independently of authored disjunctions.
     if (
@@ -643,7 +648,7 @@ class DeferredFields {
         this.requireConcrete ||
         field.presence === "regular" ||
         requiredConstraint ||
-        (this.inspectingDefinition && field.presence === "required")
+        ((this.inspectingDefinition || this.inspectNamedConstraints) && field.presence === "required")
       ) {
         result = this.field(frame, name, field);
         const value = this.resolve(result.value, [...path, name], frame, depth + 1);
@@ -964,7 +969,9 @@ class DeferredFields {
           continue;
         }
 
-        const computedBound = reference.bound !== undefined;
+        const operator = reference.bound;
+        const computedBound = operator !== undefined;
+        const regex = operator !== undefined && matchOperator(operator);
         const result = this.finalValidation
           ? runFinalArithmetic(reference.plan, (source) => this.finalArithmeticInput(frame, source, path), this.budget)
           : runArithmetic(
@@ -980,17 +987,17 @@ class DeferredFields {
         if (result === undefined) {
           value = { branches: [], sources: [span] };
         } else if (typeof result === "object" && "input" in result) {
-          value = meet(
-            value,
-            choice({ kind: "scalar", type: result.input, sources: [span] }),
-            this.budget,
-            path.length,
-          );
+          const pending = regex && result.input !== "string"
+            ? { branches: [], sources: [span] }
+            : choice({ kind: "scalar", type: result.input, sources: [span] });
+          value = meet(value, pending, this.budget, path.length);
           live.push(reference);
+        } else if (regex) {
+          value = this.regexComputation(value, operator, result, span, path.length);
         } else {
-          const constraint = reference.bound === undefined
+          const constraint = operator === undefined
             ? arithmeticResult(result, span)
-            : bound(reference.bound, typeof result === "string" || result instanceof CueBytes ? result : authoredNumber(result), span);
+            : bound(operator, typeof result === "string" || result instanceof CueBytes ? result : authoredNumber(result), span);
           value = meet(value, choice(constraint), this.budget, path.length);
         }
       } catch (error) {
@@ -1001,6 +1008,10 @@ class DeferredFields {
           error.diagnostic.code === "incomplete"
         ) {
           throw new IncompleteBound(frame.atom, error.diagnostic.message, path, span);
+        }
+
+        if (error instanceof RegexCompileError) {
+          throw new RegexCompileError({ ...error.diagnostic, path: diagnosticPath(path) });
         }
 
         if (error instanceof CueError && error.diagnostic.path.length === 0) {
@@ -1018,6 +1029,30 @@ class DeferredFields {
       value,
       ...(live.length > 0 && value.branches.length > 0 ? { references: live } : {}),
     };
+  }
+
+  private regexComputation(value: Choice, op: RegexOperator, pattern: ArithmeticValue, span: Span, depth: number): Choice {
+    if (!this.finalValidation) {
+      return typeof pattern === "string"
+        ? meet(choice(regexBound(op, pattern, span, this.budget)), value, this.budget, depth)
+        : { branches: [], sources: [span] };
+    }
+
+    // CUE Final unifies the bound's kind even when there is no concrete
+    // subject on which to run the regex operator.
+    let type: Kind = "number";
+    if (typeof pattern === "string") type = "string";
+    else if (pattern instanceof CueBytes) type = "bytes";
+
+    const typed = meet(value, choice({ kind: "scalar", type, sources: [span] }), this.budget, depth);
+    const abstract = typed.branches.filter((branch) => branch.kind === "scalar" && !("literal" in branch));
+    if (abstract.length === typed.branches.length) return typed;
+
+    if (typeof pattern !== "string") {
+      return replaceBranches(typed, abstract, new Map(abstract.map((branch) => [branch, branch])), this.budget);
+    }
+
+    return meet(choice(regexBound(op, pattern, span, this.budget)), typed, this.budget, depth);
   }
 
   private interpolation(
@@ -2613,8 +2648,11 @@ export function resolveDeferred(value: Choice): Choice {
 }
 
 
-export function inspectFinalDeferred(value: Choice, budget: Budget): { value: Choice; allRootArmsPending: boolean } {
-  return new DeferredFields(false, true, budget, false).inspectFinal(value);
+export function inspectFinalDeferred(value: Choice, budget: Budget, named: boolean): {
+  value: Choice;
+  allRootArmsPending: boolean;
+} {
+  return new DeferredFields(false, true, budget, false).inspectFinal(value, named);
 }
 
 export function resolveFinalDeferred(value: Choice, budget: Budget, requireFields = true): Choice {

@@ -3,7 +3,7 @@ import { arithmeticScalar, runArithmetic, scalarArithmeticOperand } from "./arit
 import type { ArithmeticStep } from "./arithmetic-plan.js";
 import { compareNumeric, isNumeric, sameScalar } from "./numeric.js";
 import { fail, present } from "./ast.js";
-import type { ComparisonOperator, Scalar, Span } from "./ast.js";
+import type { ComparisonOperator, RegexOperator, Scalar, Span } from "./ast.js";
 import type { Concrete } from "./concrete.js";
 import { compileRegex, regexWork } from "./regex.js";
 import type { RegexExpression } from "./regex.js";
@@ -40,7 +40,6 @@ export function equal(left: Concrete, right: Concrete, budget: Budget, span: Spa
   return true;
 }
 
-type RegexOperator = "=~" | "!~";
 type ScalarOperator = Exclude<ComparisonOperator, RegexOperator>;
 
 export interface ArithmeticComparisonOperand {

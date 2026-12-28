@@ -155,9 +155,11 @@ Generated TypeScript reports match counts as a runtime constraint. JSON Schema p
 
 ## Regular expressions
 
-Use CUE's `=~` constraint for strings and pattern-field labels. Concrete comparisons also support `!~`. For example, `=~"^([A-Z]+[0-9]+|none)$"` matches `"AB123"` and `"none"`. An unanchored expression searches for a substring. Matching uses Unicode code points, with RE2's ASCII behavior for Perl classes and word boundaries.
+Use CUE's `=~` and `!~` constraints for strings and pattern-field labels. For example, `=~"^([A-Z]+[0-9]+|none)$"` matches `"AB123"` and `"none"`. An unanchored expression searches for a substring. Matching uses Unicode code points, with RE2's ASCII behavior for Perl classes and word boundaries.
 
 Expanded expressions share the operation's work budget across fields and alternatives. A single match is charged against the pattern size and input length. Budget exhaustion produces a `limit` diagnostic. JSON Schema export supports expressions that can be projected to bounded ECMAScript patterns and reports `unsupported` for the others. The [compatibility matrix](compatibility.md) lists the supported RE2 forms.
+
+Unary `=~pattern` and `!~pattern` constrain a string field. The pattern can be a string literal or, inside a struct, a string supplied through a lexical field reference, a supported selector, or concatenation. For example, `#Rule: {prefix!: string, name!: =~("^" + prefix) & !~"test$"}` checks a field against both bounds. Completion resolves the pattern from authored fields, defaults, or supplied data. Compiled validation checks concrete inputs, including the pattern sources. TypeScript projects the string type and reports live bounds under `runtimeOnly`. JSON Schema projects portable fixed bounds and rejects live bounds it cannot resolve.
 
 ## JSON schema validation with CUE
 

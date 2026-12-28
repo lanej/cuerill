@@ -51,7 +51,6 @@ import { authoredLiteralChoice } from "./literal-defaults.js";
 import { conflictsAtPresentListConstraints, definitionNeedsBranchEvaluation } from "./list-constraints.js";
 import { violatesPresentListLength } from "./list-length.js";
 import { isNumeric, sameScalar } from "./numeric.js";
-import { compileRegex } from "./regex.js";
 import { marshalJson } from "./json-marshal.js";
 import type { FieldOrders } from "./json-marshal.js";
 import { callJson, jsonMember, validateJson } from "./stdlib-json.js";
@@ -63,6 +62,7 @@ import {
   activateConditionalDefaults,
   activateConditionalGuards,
   bound,
+  regexBound,
   Budget,
   capturedNestedDefinitions,
   conditionalGuardDefault,
@@ -1413,6 +1413,7 @@ class Analyzer {
     const operand = (value: Expr, allowPackageReceiver = false) =>
       this.labelString(value, scope) ??
       (scope.parent === undefined ? undefined : this.fieldBound(value, scope, references)) ??
+      this.fieldRegex(value, scope, references) ??
       this.fieldArithmetic(value, scope, references) ??
       this.fieldPredicate(value, scope, references) ??
       this.fieldInterpolation(value, scope, references) ??
@@ -2111,6 +2112,24 @@ class Analyzer {
     return choice({ kind: "scalar", type: "any", sources: [expr.span] });
   }
 
+  private fieldRegex(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
+    if (scope.parent === undefined || expr.kind !== "regex" || typeof expr.pattern === "string") return undefined;
+
+    const arithmetic = this.arithmeticPlan(expr.pattern, scope, (node) => this.deferredOperand(node, scope));
+    if (!arithmetic || arithmetic.reads.length === 0) return undefined;
+
+    this.registerArithmeticScopes(arithmetic.reads);
+    this.deferred = true;
+    references.push({
+      operation: "arithmetic",
+      plan: arithmetic.plan,
+      bound: expr.negated === true ? "!~" : "=~",
+      span: expr.span,
+    });
+
+    return choice({ kind: "scalar", type: "any", sources: [expr.span] });
+  }
+
   private fieldArithmetic(
     expr: Expr,
     scope: Scope,
@@ -2631,6 +2650,7 @@ class Analyzer {
       value.kind === "integerArithmetic" ||
       value.kind === "sign" ||
       value.kind === "comparison" ||
+      value.kind === "regex" ||
       value.kind === "not" ||
       value.kind === "logicalAnd" ||
       value.kind === "logicalOr" ||
@@ -5658,18 +5678,13 @@ class Analyzer {
             ? expr.pattern
             : this.literalOperand(expr.pattern, scope, "regex operand")?.literal;
 
-        return typeof pattern === "string"
-          ? choice({
-              kind: "scalar",
-              type: "string",
-              regex: [
-                compileRegex(pattern, expr.span, (units) => {
-                  this.budget.consume(expr.span, units);
-                }),
-              ],
-              sources,
-            })
-          : { branches: [], sources };
+        if (pattern === undefined) return { branches: [], sources };
+
+        if (typeof pattern !== "string") {
+          fail("unsupported", "A fixed unary CUE regex bound requires a string pattern", expr.span);
+        }
+
+        return choice(regexBound(expr.negated === true ? "!~" : "=~", pattern, expr.span, this.budget));
       }
       case "reference":
         return this.recursiveReference(expr, scope) ?? this.reference(expr, scope, allowStructReference);

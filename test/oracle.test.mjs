@@ -11636,3 +11636,128 @@ test('JSON final comparison checks a resolved match before an incomplete compari
     }
   }
 });
+
+test('unary regex bounds resolve patterns in authored values, completion, and compiled validation', () => {
+  const cases = [
+    ['{pattern!:string, value!: =~pattern}', [
+      {pattern: '^a', value: 'abc'}, {pattern: '^a', value: 'ba'}, {pattern: '^a', value: 1},
+      {pattern: '[', value: 'a'}, {pattern: '^a'}, {value: 'a'}, {pattern: '^\\p{Greek}$', value: 'Ω'},
+    ]],
+    ['{prefix!:string, let P = "^" + prefix, value!: !~P & =~"z$"}', [
+      {prefix: 'a', value: 'bz'}, {prefix: 'a', value: 'az'}, {prefix: 'a', value: 'b'},
+    ]],
+    ['{options!: {pattern!:string}, result!: {value!: =~options.pattern}}', [
+      {options: {pattern: 'b'}, result: {value: 'abc'}}, {options: {pattern: '^b'}, result: {value: 'abc'}},
+    ]],
+    ['{key!:string, patterns!:{[string]:string}, value!: =~patterns[key]}', [
+      {key: 'chosen', patterns: {chosen: 'b'}, value: 'abc'}, {key: 'missing', patterns: {other: 'b'}, value: 'abc'},
+    ]],
+    ['{pattern?:string, let Bound = !~pattern, value?: Bound}', [
+      {}, {pattern: '['}, {pattern: 'a', value: 'b'}, {pattern: 'a', value: 'a'}, {value: 'b'},
+    ]],
+    ['{pattern: *"^a"|string, value!: =~pattern}', [
+      {value: 'abc'}, {value: 'zzz'}, {pattern: '^z', value: 'zzz'},
+    ]],
+  ];
+  for (const [shape, inputs] of cases) {
+    const schema = '#Rule: ' + shape;
+    const program = load(schema);
+    const validator = program.compile('#Rule');
+    assert.match(program.types('#Rule').declaration, /"value"\??: string/);
+    assert.ok(program.types('#Rule').runtimeOnly.includes('computed field bounds'));
+    assert.throws(() => program.jsonSchema('#Rule'), error => error.diagnostic?.code === 'unsupported');
+    for (const input of inputs) {
+      const source = schema + '\nx: #Rule & ' + JSON.stringify(input);
+      const official = reference(source, ['export', '-e', 'x', '-']);
+      const valid = official.status === 0;
+      const evaluated = load(source).evaluate('x');
+      const completion = program.complete('#Rule', input);
+      assert.equal(evaluated.ok, valid, source + '\n' + official.stderr);
+      assert.equal(completion.ok, valid, source);
+      // compile() checks supplied values while completion may fill defaults.
+      const concrete = valid ? JSON.parse(official.stdout) : input;
+      if (valid) {
+        assert.deepEqual(JSON.parse(JSON.stringify(evaluated.value)), concrete, source);
+        assert.deepEqual(JSON.parse(JSON.stringify(completion.value)), concrete, source);
+      }
+      assert.equal(validator.check(concrete), valid, source);
+      assert.equal(validator.validate(concrete).ok, valid, source);
+    }
+  }
+});
+
+test('CUE Final distinguishes an unresolved unary regex subject from a value that must match', () => {
+  const cases = [
+    ['{pattern:string, value: =~pattern}', [
+      [{}, true], [{value: 1}, true], [{pattern: '['}, true], [{pattern: '^a'}, true],
+      [{pattern: '[', value: 'a'}, false], [{pattern: '^a', value: 'a'}, true], [{pattern: '^a', value: 1}, false],
+    ]],
+    ['{pattern:_, value: int & !~pattern}', [
+      [{pattern: '['}, false], [{pattern: 1}, true], [{pattern: 1, value: 2}, false],
+    ]],
+    ['{pattern?:string, value?: !~pattern}', [
+      [{}, true], [{value: 'a'}, true], [{pattern: '['}, true],
+      [{pattern: '^a', value: 'a'}, false], [{pattern: '^a', value: 'z'}, true],
+    ]],
+    ['{pattern:string, value!: !~pattern}', [
+      [{pattern: '['}, false], [{pattern: '^a', value: 'z'}, true],
+    ]],
+  ];
+  for (const [shape, inputs] of cases) {
+    const schema = 'import "encoding/json"\n#Rule: ' + shape + '\n#Doc: {text!: json.Validate(#Rule)}';
+    const program = load(schema);
+    const validator = program.compile('#Doc');
+    for (const [input, valid] of inputs) {
+      const data = {text: JSON.stringify(input)};
+      const source = schema + '\nx: #Doc & ' + JSON.stringify(data);
+      const official = reference(source, ['export', '-e', 'x', '-']);
+      assert.equal(official.status === 0, valid, source + '\n' + official.stderr);
+      assert.equal(program.complete('#Doc', data).ok, valid, source);
+      assert.equal(validator.check(data), valid, source);
+      assert.equal(validator.validate(data).ok, valid, source);
+    }
+  }
+});
+
+test('fixed negative unary regex bounds preserve matches in unions and intersections', () => {
+  for (const expression of ['=~"^a$" | !~"^a$"', '=~"^a$" & !~"^a$"', '!~"^a$"', '!~"^(a|b)+$"']) {
+    const schema = '#Rule: {value!: ' + expression + '}';
+    const program = load(schema);
+    for (const value of ['a', 'b', 'a\n', 'abba', 'é', 4]) {
+      const input = {value};
+      const source = schema + '\nx: #Rule & ' + JSON.stringify(input);
+      const valid = reference(source, ['export', '-e', 'x', '-']).status === 0;
+      assert.equal(program.complete('#Rule', input).ok, valid, source);
+      assert.equal(program.compile('#Rule').check(input), valid, source);
+    }
+  }
+});
+
+test('a named JSON validation schema checks resolved regex constraints before applying data', () => {
+  const cases = [
+    ['[', 'value: "a" & =~pattern', {pattern: 'a'}, false],
+    ['[', 'value: "b" & !~pattern', {pattern: 'a'}, false],
+    ['[', 'matches: "a" =~ pattern', {pattern: 'a'}, false],
+    ['[', 'value!: "a" & =~pattern', {pattern: 'a', value: 'a'}, false],
+    ['[', 'value?: "a" & =~pattern', {pattern: 'a', value: 'a'}, true],
+    ['^b', 'value!: "a" & =~pattern', {pattern: 'a', value: 'a'}, false],
+    ['^a', 'value!: "a" & =~pattern', {pattern: 'a', value: 'a'}, true],
+  ];
+  for (const [pattern, constraint, input, namedValid] of cases) {
+    const shape = '{pattern: *' + JSON.stringify(pattern) + ' | string, ' + constraint + '}';
+    const schema = 'import "encoding/json"\n#Rule: ' + shape;
+    const text = JSON.stringify(JSON.stringify(input));
+    for (const [argument, valid] of [[shape, true], ['#Rule', namedValid]]) {
+      const source = schema + '\nx: json.Validate(' + text + ', ' + argument + ')';
+      const official = reference(source, ['export', '-e', 'x', '-']);
+      assert.equal(official.status === 0, valid, source + '\n' + official.stderr);
+      if (valid || pattern !== '[') {
+        assert.equal(load(source).evaluate('x').ok, valid, source);
+      } else {
+        assert.throws(() => load(source).evaluate('x'), error => {
+          return error.diagnostic?.code === 'unsupported' && /RE2 expression/.test(error.diagnostic.message);
+        }, source);
+      }
+    }
+  }
+});

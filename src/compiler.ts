@@ -7,7 +7,7 @@ import type { ArithmeticStep } from "./arithmetic-plan.js";
 import { CueError, fail, limits, wellFormed, present } from "./ast.js";
 import type { Diagnostic, Path, Scalar, Span } from "./ast.js";
 import { interpolationScalar, renderInterpolation } from "./interpolation.js";
-import { arithmeticSource, scalarSource } from "./comparison.js";
+import { arithmeticSource, matchOperator, scalarSource } from "./comparison.js";
 import { concreteOperand } from "./concrete.js";
 import { utf8ByteCount } from "./builtins.js";
 import { mapPredicateOperands, runPredicate } from "./predicate.js";
@@ -18,7 +18,7 @@ import type { LabelMatcher } from "./label.js";
 import { satisfiesOrder, stringOrder, stringOrderWork } from "./ordering.js";
 import { listLengthRange } from "./list-length.js";
 import { dataStringOrder } from "./string-list-order.js";
-import { regexConstraintsWork, regexWork } from "./regex.js";
+import { regexConstraintsWork, regexWork, testRegex } from "./regex.js";
 import { stringTestsWork } from "./string-tests.js";
 import { dataMembership, dataUniqueness } from "./list-equality.js";
 import { DataReader } from "./data.js";
@@ -29,6 +29,7 @@ import type { CaptureFrame } from "./deferred.js";
 import { matchesList } from "./list-match.js";
 import {
   acceptsScalar,
+  regexBound,
   Budget,
   invalidDefinition,
   missingHiddenRequirement,
@@ -290,14 +291,14 @@ function matchScalar(atom: Constraint): ScalarCheck {
       const checkText = first.asciiOnly ? spendText : string;
       const expression = first.expression;
       if (expression.work === undefined) {
-        return (input, fuel) => typeof input === "string" && checkText(input, fuel) && expression.test(input);
+        return (input, fuel) => typeof input === "string" && checkText(input, fuel) && testRegex(first, input);
       }
 
       return (input, fuel) => {
         if (typeof input !== "string" || !checkText(input, fuel)) return false;
 
         fuel.remaining -= regexWork(expression, input);
-        return fuel.remaining >= 0 && expression.test(input);
+        return fuel.remaining >= 0 && testRegex(first, input);
       };
     }
 
@@ -664,6 +665,16 @@ function checkFieldComputation(
         budget,
       );
       if (reference.bound !== undefined) {
+        if (matchOperator(reference.bound)) {
+          if (typeof result === "string" && typeof actual === "string") {
+            const constraint = regexBound(reference.bound, result, reference.span, budget);
+            budget.consume(reference.span, regexConstraintsWork(constraint.regex, actual));
+            if (acceptsScalar(actual, constraint, budget)) return undefined;
+          }
+
+          return { code: "conflict", message: "Value does not satisfy the computed CUE regex constraint" };
+        }
+
         if (typeof result === "string" && typeof actual === "string") {
           budget.consume(reference.span, stringOrderWork(actual, result));
           if (satisfiesOrder(reference.bound, stringOrder(actual, result))) return undefined;

@@ -4,7 +4,7 @@ import type { InterpolationPart } from "./interpolation.js";
 import type { PredicatePlan } from "./predicate.js";
 import type { ArithmeticStep } from "./arithmetic-plan.js";
 import { fail, limits, present } from "./ast.js";
-import type { Bound, Presence, Scalar, Span } from "./ast.js";
+import type { Bound, Presence, RegexOperator, Scalar, Span } from "./ast.js";
 import { labelRegexWork, labelSteps, testLabel } from "./label.js";
 import { compareNumeric, ExactDecimal, isNumeric, sameScalar } from "./numeric.js";
 import type { CueNumber } from "./numeric.js";
@@ -22,7 +22,7 @@ import { intersectListLength, violatesPresentListLength } from "./list-length.js
 import type { ListLength } from "./list-length.js";
 import { satisfiesOrder, stringOrder, stringOrderWork } from "./ordering.js";
 import type { StringLimit } from "./ordering.js";
-import { regexConstraintsWork } from "./regex.js";
+import { compileRegex, regexConstraintsWork, testRegex } from "./regex.js";
 import type { RegexConstraint } from "./regex.js";
 import { matchesStringTests, stringTestsWork } from "./string-tests.js";
 import type { StringTest } from "./string-tests.js";
@@ -111,7 +111,7 @@ export type DirectReference = OperandReference | BoundReference;
 
 export interface ArithmeticReference {
   readonly operation: "arithmetic";
-  readonly bound?: Bound;
+  readonly bound?: Bound | RegexOperator;
   readonly span: Span;
   readonly plan: readonly ArithmeticStep[];
 }
@@ -544,8 +544,22 @@ function satisfiesRefinements(value: unknown, scalar: Constraint, budget?: Budge
 
   return (
     (!scalar.stringTests || (typeof value === "string" && matchesStringTests(value, scalar.stringTests, budget))) &&
-    (!scalar.regex || (typeof value === "string" && scalar.regex.every((regex) => regex.expression.test(value))))
+    (!scalar.regex || (typeof value === "string" && scalar.regex.every((regex) => testRegex(regex, value))))
   );
+}
+
+export function regexBound(op: RegexOperator, pattern: string, span: Span, budget: Budget): Constraint {
+  budget.consume(span, 1 + pattern.length);
+  const regex = compileRegex(pattern, span, (units) => {
+    budget.consume(span, units);
+  });
+
+  return {
+    kind: "scalar",
+    type: "string",
+    regex: [op === "=~" ? regex : { ...regex, asciiOnly: false, negated: true }],
+    sources: [span],
+  };
 }
 
 export function bound(op: Bound, value: CueNumber | string | CueBytes, span: Span): Constraint {

@@ -4,7 +4,8 @@ import { inspectFinalDeferred, resolveFinalDeferred } from "./deferred.js";
 import { finalValidationBudget, isFinalValidationBudget, validFinal } from "./final-validation.js";
 import { jsonDocumentValue, parseJsonDocument } from "./json-document.js";
 import { validJson } from "./json-text.js";
-import { activateConditionalDefaults, joinSources, meet } from "./value.js";
+import { RegexCompileError } from "./re2-syntax.js";
+import { activateConditionalDefaults, joinSources, meet, viable } from "./value.js";
 import type { Budget, Choice } from "./value.js";
 
 export interface JsonSchemaTest {
@@ -27,9 +28,13 @@ export function checkJsonSchemaBeforeData(
   const validation = finalValidationBudget(budget, span);
   let inspected: ReturnType<typeof inspectFinalDeferred>;
   try {
-    inspected = inspectFinalDeferred(schema, validation);
+    inspected = inspectFinalDeferred(schema, validation, named);
   } catch (error) {
     if (!(error instanceof CueError) || error.diagnostic.code === "limit") throw error;
+
+    // Named schemas have already attempted to compile this pattern. Data
+    // cannot repair that error by overriding a default.
+    if (named && error instanceof RegexCompileError) throw error;
 
     // A schema that still needs its input is checked after unification.
     return named && (error.diagnostic.code === "conflict" || error.diagnostic.code === "type") ? "conflict" : undefined;
@@ -37,7 +42,11 @@ export function checkJsonSchemaBeforeData(
 
   if (inspected.allRootArmsPending) return "unsupported";
 
-  return named && !validFinal(inspected.value, validation, 0, false) ? "conflict" : undefined;
+  if (!named) return undefined;
+
+  const viableSchema = inspected.value.branches.some((branch) => viable(branch, validation));
+
+  return viableSchema && validFinal(inspected.value, validation, 0, false) ? undefined : "conflict";
 }
 
 export function validJsonAgainstSchema(text: string, test: JsonSchemaTest, budget: Budget): boolean {

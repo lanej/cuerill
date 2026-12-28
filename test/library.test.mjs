@@ -1702,3 +1702,40 @@ test('repeated heterogeneous live indexes reuse the bounded shape inspection', (
   assert.equal(validator.check(data), true);
   assert.equal(validator.validate(data).ok, true);
 });
+
+test('portable negative unary regex bounds project to JSON Schema', async () => {
+  const { default: Ajv2020 } = await import('ajv/dist/2020.js');
+  const program = load('#Rule: {name!: !~"^bad", tag!: !~"^a$" & =~"[[:alpha:]]"}');
+  const compiled = program.compile('#Rule');
+  const validate = new Ajv2020({strict: false, ownProperties: true}).compile(program.jsonSchema('#Rule'));
+  for (const [name, tag] of [['badger', 'ab'], ['good', 'a'], ['good', 'b'], ['good', 'é'], ['good', 'ab']]) {
+    assert.equal(validate({name, tag}), compiled.check({name, tag}), JSON.stringify({name, tag}));
+  }
+});
+
+test('resolved unary regex constraints preserve source diagnostics and share the work limit', () => {
+  const program = load([{file: 'pattern.cue', text: '#Rule: {pattern!:string, value!: =~pattern}'}]);
+  const validator = program.compile('#Rule');
+  for (const [pattern, value, code] of [
+    ['[', 'x', 'unsupported'],
+    ['x'.repeat(513), 'x', 'limit'],
+    ['^(x|xx)+$', 'x'.repeat(50_000), 'limit'],
+  ]) {
+    const input = {pattern, value};
+    assert.equal(validator.check(input), false);
+    for (const result of [validator.validate(input), program.complete('#Rule', input)]) {
+      assert.equal(result.ok, false);
+      assert.equal(result.error.code, code);
+      assert.deepEqual(result.error.path, ['value']);
+      assert.ok(result.error.sources.some(source => source.file === 'pattern.cue'));
+    }
+  }
+});
+
+test('fixed non-string unary regex patterns fail explicitly', () => {
+  for (const bound of ["=~2", "!~'a'"]) {
+    assert.throws(() => load('#Rule: {value?: ' + bound + '}'), error => {
+      return error.diagnostic?.code === 'unsupported' && /string pattern/.test(error.diagnostic.message);
+    });
+  }
+});

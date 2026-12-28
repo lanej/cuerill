@@ -120,10 +120,11 @@ export function sameAlternative(
       sameStringLimit(left.stringUpper, right.stringUpper, spend) &&
       sameStringTests(left.stringTests, right.stringTests, spend) &&
       left.regex?.length === right.regex?.length &&
-      (left.regex?.every(({ expression }, index) => {
+      (left.regex?.every(({ expression, negated }, index) => {
         budget.consume(span, 1 + Math.ceil(expression.source.length / 32));
 
-        return expression.source === right.regex?.[index]?.expression.source;
+        const other = right.regex?.[index];
+        return expression.source === other?.expression.source && negated === other.negated;
       }) ??
         true)
     );
