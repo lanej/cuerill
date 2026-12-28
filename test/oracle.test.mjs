@@ -8416,6 +8416,79 @@ test('live interpolation explicitly rejects numeric spelling lost through eager 
   }
 });
 
+test('computed list indexes and map keys agree with official CUE', () => {
+  const cases = [
+    ['{offset!:int,items!:[...string],pick:items[offset+1]}', [
+      {offset:0,items:['a','b']}, {offset:0,items:['a','b'],pick:'b'},
+      {offset:0,items:['a','b'],pick:'a'}, {offset:2,items:['a']},
+      {offset:-2,items:['a'],pick:'a'}, {offset:-1,items:['a']},
+    ]],
+    ['{prefix!:string, tier!:string, routes!:{[string]:{ports!:[...int]}}, port:routes[prefix+tier].ports[0]}', [
+      {prefix:'prod-',tier:'web',routes:{'prod-web':{ports:[80,81]}}},
+      {prefix:'prod-',tier:'web',routes:{'prod-web':{ports:[]}},port:80},
+      {prefix:'prod-',tier:'web',routes:{'prod-api':{ports:[80]}},port:80},
+      JSON.parse('{"prefix":"__","tier":"proto__","routes":{"__proto__":{"ports":[80]}}}'),
+    ]],
+    ['{key!:string, options!:({kind:"a", data:{[string]:{port:int}}}|{kind:"b", data:{[string]:{port:int}}}), selected:options.data[key+"1"]}', [
+      {key:'a',options:{kind:'a',data:{a1:{port:80}}}},
+      {key:'b',options:{kind:'b',data:{b1:{port:81}}},selected:{port:81}},
+      {key:'a',options:{kind:'b',data:{b1:{port:81}}},selected:{port:81}},
+    ]],
+    ['{seen!:[...int], items!:[...string], pick:items[len(seen)-1]}', [
+      {seen:[1,2],items:['a','b']}, {seen:[],items:['a'],pick:'a'},
+    ]],
+    ['{seen!:[...int], items!:[...string], pick:items[len(seen)]}', [
+      {seen:[1],items:['a','b']}, {seen:[1,2],items:['a','b'],pick:'b'},
+    ]],
+    ['{offset!:int, items!:[...string], pick:items[quo(offset,2)]}', [
+      {offset:3,items:['a','b']}, {offset:9,items:['a','b'],pick:'b'},
+    ]],
+    ['{offset!:int, items!:[...string], pick:items[offset+1.0]}', [
+      {offset:0,items:['a','b'],pick:'b'},
+    ]],
+    ['{offset!:int, items!:[...string], pick:items[offset/1]}', [
+      {offset:1,items:['a','b'],pick:'b'},
+    ]],
+    ['{offset:*0|int,items!:[...string],pick:items[+offset+1]}', [
+      {items:['a','b']}, {offset:1,items:['a','b','c']},
+    ]],
+    ['{start!:{offset!:int}, rows!:[...{delta!:int, items!:[...int], pick:items[start.offset+delta]}]}', [
+      {start:{offset:1},rows:[{delta:0,items:[1,2]},{delta:1,items:[3,4,5]}]},
+      {start:{offset:1},rows:[{delta:1,items:[1,2],pick:2}]},
+    ]],
+  ];
+  for (const [shape, inputs] of cases) {
+    const schema = '#D:' + shape;
+    const program = load(schema);
+    const compiled = program.compile('#D');
+    for (const input of inputs) {
+      const source = schema + '\nx:#D & ' + JSON.stringify(input);
+      const official = reference(source, ['export','-e','x','-']);
+      const result = program.complete('#D', input);
+      const valid = official.status === 0;
+      assert.equal(result.ok, valid, source + '\n' + official.stderr);
+      if (result.ok) {
+        const expected = JSON.parse(official.stdout);
+        assert.deepEqual(JSON.parse(JSON.stringify(result.value)), expected, source);
+        assert.deepEqual(JSON.parse(load(source).exportJson('x')), expected, source);
+        assert.equal(compiled.check(expected), true, source);
+        assert.equal(compiled.validate(expected).ok, true, source);
+      } else {
+        assert.equal(compiled.check(input), false, source);
+        assert.equal(compiled.validate(input).ok, false, source);
+      }
+    }
+  }
+
+  const bad = load([{file:'indexes.cue',text:'#D:{i!:int,items!:[...string],pick:items[i+1.0] & string}'}]);
+  const error = bad.compile('#D').validate({i:0,items:['a','b'],pick:'b'}).error;
+  assert.equal(error.code, 'type');
+  assert.deepEqual(error.path, ['pick']);
+  assert.equal(error.sources[0].file, 'indexes.cue');
+  assert.ok(bad.types('#D').runtimeOnly.includes('field alias equality'));
+  assert.throws(() => bad.jsonSchema('#D'), error => error.diagnostic?.code === 'unsupported');
+});
+
 test('data-dependent indexes agree with CUE during completion and compiled validation', () => {
   const cases = [
     ['{key!: string, routes!: {[string]: {target!: string}}, target: routes[key].target}', [

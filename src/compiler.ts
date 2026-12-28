@@ -1,6 +1,6 @@
 // See NOTICE for attribution.
 import { roundTrip } from "./arithmetic.js";
-import { runArithmetic, scalarArithmeticOperand } from "./arithmetic-plan.js";
+import { arithmeticIndexKey, runArithmetic, scalarArithmeticOperand } from "./arithmetic-plan.js";
 import type { ArithmeticStep } from "./arithmetic-plan.js";
 import { CueError, fail, limits, wellFormed, present } from "./ast.js";
 import type { Diagnostic, Path, Scalar } from "./ast.js";
@@ -344,11 +344,11 @@ function readFieldSelectors(
 function readIndexedAlias(
   input: Record<string, unknown>,
   reference: AliasReference,
+  key: unknown,
   fuel: Fuel,
   level: number,
 ): unknown {
   const index = present(reference.index);
-  const key = readFieldSource(input, index.key, fuel, level);
   if (key === fieldWorkLimit || key === missingFieldSource) return key;
 
   if (typeof key !== "string" && (typeof key !== "number" || !Number.isSafeInteger(key) || key < 0)) {
@@ -423,6 +423,44 @@ function withCapturedDefinitions(shape: Compiled, atom: Struct): Compiled {
   };
 }
 
+function fieldOperandReader(
+  input: Record<string, unknown>,
+  fuel: Fuel,
+  level: number,
+  operation: string,
+  limit: string,
+): (source: OperandReference) => Scalar {
+  return (source: OperandReference): Scalar => {
+    const value = readFieldSource(input, source, fuel, level + 1);
+    if (value === fieldWorkLimit) fail("limit", limit, source.span);
+
+    if (value === missingFieldSource) {
+      fail("required", `Missing source field for CUE ${operation}`, source.span);
+    }
+
+    if (source.operation === "length") {
+      const size = fieldLength(value, fuel, level + 1);
+      if (size === fieldWorkLimit) fail("limit", limit, source.span);
+
+      if (size === undefined) fail("type", "A CUE length source must be a string, list, or struct", source.span);
+
+      return size;
+    }
+
+    if (value === null || typeof value === "boolean" || isNumber(value)) return value;
+
+    if (typeof value === "string" && string(value, fuel)) return value;
+
+    if (fuel.text < 0) fail("limit", limit, source.span);
+
+    if (operation === "arithmetic" || operation === "index") {
+      fail("type", `Invalid source value for CUE ${operation}`, source.span);
+    }
+
+    return fail("unsupported", `A deferred CUE ${operation} needs a scalar source`, source.span);
+  };
+}
+
 function checkFieldComputation(
   input: Record<string, unknown>,
   actual: unknown,
@@ -438,35 +476,7 @@ function checkFieldComputation(
     if (fuel.remaining < 0) fail("limit", limit, reference.span);
   });
   try {
-    const read = (source: OperandReference): Scalar => {
-      const value = readFieldSource(input, source, fuel, level + 1);
-      if (value === fieldWorkLimit) fail("limit", limit, source.span);
-
-      if (value === missingFieldSource) {
-        fail("required", `Missing source field for CUE ${operation}`, source.span);
-      }
-
-      if (source.operation === "length") {
-        const size = fieldLength(value, fuel, level + 1);
-        if (size === fieldWorkLimit) fail("limit", limit, source.span);
-
-        if (size === undefined) fail("type", "A CUE length source must be a string, list, or struct", source.span);
-
-        return size;
-      }
-
-      if (value === null || typeof value === "boolean" || isNumber(value)) return value;
-
-      if (typeof value === "string" && string(value, fuel)) return value;
-
-      if (fuel.text < 0) fail("limit", limit, source.span);
-
-      if (reference.operation === "arithmetic") {
-        fail("type", "Invalid source value for CUE arithmetic", source.span);
-      }
-
-      return fail("unsupported", `A deferred CUE ${operation} needs a scalar source`, source.span);
-    };
+    const read = fieldOperandReader(input, fuel, level, operation, limit);
     if (reference.operation === "predicate") {
       const expected = runPredicate(reference.plan, read, budget);
       if (expected !== undefined && expected === actual) return undefined;
@@ -607,10 +617,34 @@ function withFieldRules(
         continue;
       }
 
-      const boundary =
-        reference.operation === undefined && reference.index !== undefined
-          ? readIndexedAlias(input, reference, fuel, level + 1)
-          : readFieldSource(input, reference, fuel, level + 1);
+      let boundary: unknown;
+      if (reference.operation === undefined && reference.index !== undefined) {
+        const indexKey = reference.index.key;
+        let value: unknown;
+        if ("plan" in indexKey) {
+          const budget = new Budget((units) => {
+            fuel.remaining -= units;
+            if (fuel.remaining < 0) fail("limit", limit, indexKey.span);
+          });
+          const read = fieldOperandReader(input, fuel, level, "index", limit);
+          try {
+            const result = runArithmetic(indexKey.plan, (source) => scalarArithmeticOperand(read(source)), budget);
+            value = arithmeticIndexKey(result);
+          } catch (error) {
+            if (!(error instanceof CueError)) throw error;
+
+            if (error.diagnostic.code === "limit") fuel.remaining = -1;
+
+            return { key, reference, code: error.diagnostic.code, message: error.diagnostic.message };
+          }
+        } else {
+          value = readFieldSource(input, indexKey, fuel, level + 1);
+        }
+
+        boundary = readIndexedAlias(input, reference, value, fuel, level + 1);
+      } else {
+        boundary = readFieldSource(input, reference, fuel, level + 1);
+      }
 
       if (boundary === invalidFieldIndex) {
         return {
@@ -1130,7 +1164,8 @@ class Compiler {
 
             if (reference.operation === undefined && reference.index !== undefined) {
               const { key: indexKey } = reference.index;
-              if (indexKey.scope !== undefined) this.liveScopes.add(indexKey.scope);
+              if ("plan" in indexKey) this.registerArithmeticScopes(indexKey.plan);
+              else if (indexKey.scope !== undefined) this.liveScopes.add(indexKey.scope);
 
               this.remaining -= fieldReferenceSteps(reference) - 1;
             }

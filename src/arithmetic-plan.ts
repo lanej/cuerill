@@ -71,6 +71,15 @@ export function concreteArithmeticOperand(
   return arithmeticOperand(sameSpelling ? first : { ...first, numberText: null });
 }
 
+export function arithmeticIndexKey(value: ArithmeticInput | undefined): string | number | undefined {
+  if (typeof value === "string") return value;
+
+  if (value === undefined || "input" in value || value.float) return undefined;
+
+  const index = authoredNumber(value);
+  return typeof index === "number" && Number.isSafeInteger(index) && index >= 0 ? index : undefined;
+}
+
 export function arithmeticResult(result: ArithmeticValue, span: Span): Constraint {
   const sources = [span];
   if (typeof result === "string") return { kind: "scalar", type: "string", literal: result, sources };

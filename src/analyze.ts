@@ -83,8 +83,8 @@ import type {
   AliasReference,
   FieldReference,
   LengthReference,
+  LiveIndex,
   OperandReference,
-  PathReference,
   RecursiveDefinition,
   Struct,
 } from "./value.js";
@@ -1504,12 +1504,25 @@ class Analyzer {
     allowPackageReceiver: boolean,
   ): Choice | undefined {
     const indexes = expr.selectors?.filter(
-      (selector): selector is IndexSelector => "index" in selector && selector.index.kind === "reference",
+      (selector): selector is IndexSelector =>
+        "index" in selector &&
+        (selector.index.kind === "reference" ||
+          selector.index.kind === "arithmetic" ||
+          selector.index.kind === "integerArithmetic" ||
+          selector.index.kind === "sign" ||
+          (selector.index.kind === "builtin" && selector.index.name === "len")),
     );
     if (indexes?.length !== 1) return undefined;
 
     const selector = present(indexes[0]);
-    const key = this.deferredOperand(selector.index, scope);
+    const operand = selector.index;
+    const arithmetic = operand.kind === "reference"
+      ? undefined
+      : this.arithmeticPlan(operand, scope, (node) => this.deferredOperand(node, scope));
+    let key: LiveIndex["key"] | undefined;
+    if (operand.kind === "reference") key = this.deferredOperand(operand, scope);
+    else if (arithmetic && arithmetic.reads.length > 0) key = { plan: arithmetic.plan, span: operand.span };
+
     if (key === undefined) {
       const resolved = this.resolveSelector(selector, scope);
       if (!("key" in resolved) || resolved.key === undefined) return undefined;
@@ -1528,7 +1541,8 @@ class Analyzer {
     if (source === undefined) return undefined;
 
     this.referencedScopes.add(source.scope);
-    if (key.scope !== undefined) this.referencedScopes.add(key.scope);
+    if ("plan" in key) this.registerArithmeticScopes(present(arithmetic).reads);
+    else if (key.scope !== undefined) this.referencedScopes.add(key.scope);
 
     this.deferred = true;
     references.push(source);
@@ -1839,7 +1853,7 @@ class Analyzer {
     expr: Reference,
     destination: Scope,
     allowPackageSelf = true,
-    indexed?: { readonly selector: IndexSelector; readonly key: PathReference },
+    indexed?: { readonly selector: IndexSelector; readonly key: LiveIndex["key"] },
   ): (AliasReference & { readonly scope: symbol }) | undefined {
     if (expr.name.startsWith("#")) return undefined;
 
