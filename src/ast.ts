@@ -30,6 +30,7 @@ export type Expr = Located &
     | { readonly kind: "regex"; readonly pattern: string }
     | { readonly kind: "and" | "or"; readonly values: readonly Expr[] }
     | { readonly kind: "default"; readonly value: Expr }
+    | { readonly kind: "close"; readonly value: Expr }
     | { readonly kind: "struct"; readonly declarations: readonly Declaration[] }
     | { readonly kind: "list"; readonly prefix: readonly Expr[]; readonly rest: Expr | undefined }
   );

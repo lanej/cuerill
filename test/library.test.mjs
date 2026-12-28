@@ -544,3 +544,117 @@ open: { x!: int }
     }
   }
 });
+
+test('numeric bases and multipliers preserve source spans, integer kind, and resource limits', () => {
+  const text = 'mask: -0x_Ff\ncapacity: 1.125Ki\nthreshold: >=.0009765625Ki';
+  const ast = parse(text, 'numbers.cue');
+  const mask = ast.declarations[0].value;
+  const capacity = ast.declarations[1].value;
+  const threshold = ast.declarations[2].value;
+  assert.equal(mask.value, -255);
+  assert.equal(capacity.value, 1152);
+  assert.equal(mask.decimal, undefined);
+  assert.equal(capacity.decimal, undefined);
+  assert.equal(threshold.value, 1);
+  assert.equal(text.slice(mask.span.start, mask.span.end), '-0x_Ff');
+  assert.equal(text.slice(capacity.span.start, capacity.span.end), '1.125Ki');
+
+  for (const form of ['0x' + '0'.repeat(512), '0.' + '0'.repeat(512) + 'Ki']) {
+    assert.throws(() => parse('x: ' + form), error =>
+      error instanceof CueError && error.diagnostic.code === 'limit');
+  }
+  assert.throws(() => parse('x: 9.007199254740992P'), error =>
+    error instanceof CueError && error.diagnostic.code === 'unsupported');
+});
+
+test('close() marks an outer struct, preserving optional fields, source locations and nested openness', () => {
+  const source = 'base: {settings: {mode: *"auto" | string}, note?: string}\nconfig: close(base)';
+  const parsed = parse(source);
+  const call = parsed.declarations[1].value;
+  assert.equal(call.kind, 'close');
+  assert.equal(source.slice(call.span.start, call.span.end), 'close(base)');
+  assert.equal(call.value.kind, 'reference');
+
+  const program = load(source);
+  const validator = program.compile('config');
+  const valid = { settings: { mode: 'auto', level: 1 } };
+  assert.equal(validator.check(valid), true);
+  assert.equal(validator.validate(valid).ok, true);
+  const invalid = { ...valid, unexpected: 1 };
+  const checked = validator.validate(invalid);
+  assert.equal(validator.check(invalid), false);
+  assert.equal(checked.ok, false);
+  assert.deepEqual(checked.error.path, ['unexpected']);
+  assert.equal(checked.error.sources[0].line, 2);
+
+  const completed = program.complete('config', { settings: { level: 1 } });
+  assert.equal(completed.ok, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), valid);
+  assert.equal(program.complete('config', invalid).ok, false);
+  // Closing the alias must not mutate the source struct.
+  assert.equal(program.compile('base').check(invalid), true);
+});
+
+test('close() keeps unsupported closure provenance explicit and bounds nested calls', () => {
+  for (const source of [
+    'x: close(*{a: 1} | {b: 2})',
+    'x: close(({a: 1} | {a: 2}) & {a: 1})',
+    '#T: {n: {a: 1}}\nx: close(#T)',
+    'a: #T\n#T: {x: 1}\nb: close(a)',
+    'close: 1\nx: close({a: 1})',
+    'x: close(_)',
+  ]) {
+    assert.throws(() => load(source), error => error instanceof CueError && error.diagnostic.code === 'unsupported');
+  }
+  assert.throws(() => load('x: ' + 'close('.repeat(100) + '{}' + ')'.repeat(100)),
+    error => error instanceof CueError && error.diagnostic.code === 'limit');
+  assert.throws(() => load('x: close({}, {})'), CueError);
+});
+
+test('close() refuses nested aliases and bounds provenance through package aliases', () => {
+  for (const source of [
+    'x: {base: {a: 1}, copy: close(base)} & {base: {b: 1}}',
+    '#T: {a: {n: {x: 1}}, b: close(a)}\nx: #T & {b: {n: {extra: 1}}}',
+  ]) {
+    assert.throws(() => load(source), error =>
+      error instanceof CueError && error.diagnostic.code === 'unsupported' &&
+      /unqualified package field/.test(error.message));
+  }
+
+  const lines = ['item0: close({})'];
+  for (let index = 1; index < 1000; index++) lines.push(`item${index}: close(item${index - 1})`);
+  const result = load(lines.join('\n')).compile('item999').validate({ extra: true });
+  assert.equal(result.ok, false);
+  assert.equal(result.error.sources.length, 16);
+  assert.equal(result.error.sources[0].line, 1000);
+});
+
+test('multiline strings retain UTF-16 spans and use the closing line for separator checks', () => {
+  const text = 'message: #"""\r\n  😀\r\n  """#\r\nnext: 3';
+  const ast = parse(text, 'strings.cue');
+  const message = ast.declarations[0].value;
+  assert.equal(message.value, '😀');
+  assert.deepEqual(message.span, { file: 'strings.cue', start: 9, end: text.indexOf('\r\nnext'), line: 1, column: 10 });
+  assert.equal(ast.declarations[1].span.line, 4);
+  assert.throws(() => parse('message: """\n  😀\n  """ next: 3'), error =>
+    error instanceof CueError && error.diagnostic.code === 'syntax' &&
+    error.diagnostic.sources[0].line === 3 && error.diagnostic.sources[0].column === 7);
+});
+
+test('string parsing rejects interpolation explicitly and bounds delimiter handling', () => {
+  for (const text of [String.raw`x: "\(1)"`, String.raw`x: #"\#(1)"#`]) {
+    assert.throws(() => parse(text), error => error instanceof CueError &&
+      error.diagnostic.code === 'unsupported' && /interpolation/.test(error.message));
+  }
+  for (const text of [String.raw`x: '\xFF'`, String.raw`x: #"\##n"#`]) {
+    assert.throws(() => parse(text), CueError);
+  }
+
+  const hashes = '#'.repeat(50_000);
+  const body = 'prefix"' + hashes.slice(1) + 'suffix';
+  const text = 'x: ' + hashes + '"' + body + '"' + hashes;
+  assert.equal(parse(text).declarations[0].value.value, body);
+  assert.throws(() => parse(text.slice(0, -1)), CueError);
+  assert.throws(() => parse('x: ' + '#'.repeat(1_000_001)), error =>
+    error instanceof CueError && error.diagnostic.code === 'limit');
+});

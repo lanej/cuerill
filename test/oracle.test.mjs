@@ -370,3 +370,279 @@ test('closed unions projected to TypeScript still agree with CUE validation', ()
     assert.equal(validator.validate(input).ok, expected, data);
   }
 });
+
+test('base-prefixed and scaled integer literals agree with official CUE', () => {
+  const forms = [
+    '0xBad_Face', '-0X_Ff', '0b_0101_0001', '0o_0755', '-0b_1', '-0o755', '0x0', '-0x0',
+    '0x1f_ffff_ffff_ffff', '-0x1f_ffff_ffff_ffff', '0o' + Number.MAX_SAFE_INTEGER.toString(8),
+    '0b' + Number.MAX_SAFE_INTEGER.toString(2), '0x1e', '0x1E',
+    '0K', '-0Ki', '1K', '1Mi', '1G', '1Ti', '1P', '1Pi', '1_0Ki',
+    '-1.5Ki', '00.1K', '01.K', '1._2K', '.1K', '.0009765625Ki',
+    '9.007199254740991P', '7.99999999999999911182158029987476766109466552734375Pi',
+    '0.00000000000000088817841970012523233890533447265625Pi',
+  ];
+  for (const value of [1, 2, 7, 15, 32, 64, 95, 255, 1024, 90_071, 2 ** 32 + 15]) {
+    for (const [base, prefix] of [[2, '0b'], [8, '0o'], [16, '0x']]) {
+      const digits = value.toString(base).split('').join('_');
+      forms.push(prefix + digits, '-' + prefix + digits);
+    }
+  }
+
+  const source = 'values: [' + forms.join(', ') + ']';
+  const expected = reference(source);
+  assert.equal(expected.status, 0, expected.stderr);
+  assert.deepEqual(JSON.parse(load(source).exportJson()), JSON.parse(expected.stdout));
+
+  for (const expression of [
+    'int & 1.5Ki', 'float & 1.5Ki', 'float & 0x1e', '0b10 & 2.0',
+    '>=1.5Ki & 1536.0', '>=1.5Ki & 1535.9999', 'int & > -0o_10 & -7', '*0x10 | int',
+  ]) {
+    const authored = 'x: ' + expression;
+    const oracle = reference(authored);
+    const program = load(authored);
+    assert.equal(program.evaluate().ok, oracle.status === 0, authored);
+    if (oracle.status === 0) assert.deepEqual(JSON.parse(program.exportJson()), JSON.parse(oracle.stdout), authored);
+  }
+});
+
+test('malformed bases and multipliers fail explicitly, including precision loss', () => {
+  for (const form of [
+    '0b2', '0b10_2', '0o8', '0O1', '0B1', '0x', '0b_', '0x__1', '0xF_', '0x_F__F', '0xFG',
+    '00K', '0_1K', '1_K', '1__0K', '.1_K', '1e2K', '1Ki2', '0x1Ki', '1k', '1KI', '1Ei',
+    '1.3Ki', '-1.3Ki', '.0001K',
+  ]) {
+    const source = 'x: ' + form;
+    assert.notEqual(reference(source).status, 0, source);
+    assert.throws(() => load(source), CueError, source);
+  }
+
+  // Official CUE accepts the extended range and can round the product at 34 significant digits.
+  for (const form of ['0x20_0000_0000_0000', '-0x20000000000000', '9.007199254740992P',
+    '0.0009765625000000000000000000000000001Ki']) {
+    const source = 'x: ' + form;
+    assert.equal(reference(source).status, 0, source);
+    assert.throws(() => load(source), error =>
+      error instanceof CueError && error.diagnostic.code === 'unsupported', source);
+  }
+});
+
+test('base-prefixed and scaled bounds agree across compilation and completion', () => {
+  const schema = '#Config: {size!: int & >=0x_FF & <=2Ki, offset!: int & > -0o_10, bucket: *0.5Ki | int}';
+  const program = load(schema);
+  const validator = program.compile('#Config');
+  for (const input of [
+    { size: 255, offset: -7 },
+    { size: 2048, offset: 0, bucket: 3 },
+    { size: 254, offset: -7, bucket: 1 },
+    { size: 2049, offset: -7, bucket: 1 },
+    { size: 1024, offset: -8, bucket: 1 },
+    { size: 255.5, offset: 0, bucket: 1 },
+  ]) {
+    const data = JSON.stringify(input);
+    const oracle = reference(schema + '\nx: #Config & ' + data, ['export', '-e', 'x', '-']);
+    const completed = program.complete('#Config', input);
+    assert.equal(completed.ok, oracle.status === 0, data);
+    if (completed.ok) {
+      const value = JSON.parse(JSON.stringify(completed.value));
+      assert.deepEqual(value, JSON.parse(oracle.stdout), data);
+      assert.equal(validator.check(value), true, data);
+      assert.equal(validator.validate(value).ok, true, data);
+    } else {
+      assert.equal(validator.check(input), false, data);
+      assert.equal(validator.validate(input).ok, false, data);
+    }
+  }
+});
+
+test('shallow close() agrees with official CUE for values, conjunctions, and package struct operands', () => {
+  for (const source of [
+    'x: close({nested: {a: 1}}) & {nested: {b: 2}}',
+    'x: close({a: 1}) & {b: 2}',
+    'x: close({}) & {a?: int}',
+    'x: close({}) & {a!: int}',
+    'x: close({[string]: int}) & {a: 2}',
+    'x: close({[string]: int}) & {a: "no"}',
+    'x: close({[string]: {a: 1}}) & {n: {b: 2}}',
+    'x: close({a: 1} & {b: 2})',
+    'x: close({a: 1} & {b: 2}) & {extra: 3}',
+    'x: close({a: 1}) & close({b: 2})',
+    'x: close(close({n: {a: 1}})) & {n: {b: 2}}',
+    'x: close({n: close({a: 1})}) & {n: {b: 2}}',
+    'x: close({n: {a: 1}}) & {n: {b!: 2}}',
+    '#T: close({x: {a: 1}})\nx: #T & {x: {b: 2}}',
+    '#Nested: {a: 1}\nx: close({n: #Nested}) & {n: {b: 2}}',
+    'base: {n: {a: 1}}\nx: close(base) & {n: {b: 2}}',
+    'base: {a: 1}\nbase: {b: 2}\nx: close(base) & {c: 3}',
+    '"close": 3\nx: close({a: 1})',
+    'x: close(\n{a: 1},\n)',
+    'x: close(3)',
+    'x: close(3) | {ok: 1}',
+    'x: close({a: 1} & {a: 2}) | {ok: 1}',
+    'x: close(3 | 4) | {ok: 1}',
+    '#T: {a: close({n: {x: 1}})}\nx: #T & {a: {n: {y: 2}}}',
+    '#D: close({n: {a: 1}})\n#T: close({#D})\nx: #T & {n: {b: 2}}',
+    '#D: close({n: {a: 1}})\n#T: #D\nx: #T & {n: {b: 2}}',
+    '#D: close({n: {a: 1}})\n#T: {a: #D}\nx: #T & {a: {n: {b: 2}}}',
+    '#T: (close({n: {a: 1}}) | {z: 2}) & {n: {c: 3}}\nx: #T & {n: {b: 2}}',
+    '#T: close({n: {a: 1}}) & {n: {b: 2}}\nx: #T & {n: {c: 3}}',
+    '#T: {s: close({[string]: {a: 1}})}\nx: #T & {s: {x: {b: 2}}}',
+    'base: {a: {n: {x: 1}}}\n#T: close(base)\nx: #T & {a: {n: {y: 2}}}',
+    'x: {config: close({input!: int, output: input})} & {config: {input: 3}}',
+  ]) {
+    const expected = reference(source, ['export', '-e', 'x', '-']);
+    const program = load(source);
+    assert.equal(program.evaluate('x').ok, expected.status === 0, source + '\n' + expected.stderr);
+    if (expected.status === 0) assert.deepEqual(JSON.parse(program.exportJson('x')), JSON.parse(expected.stdout), source);
+  }
+});
+
+test('close() agrees with official CUE for external shapes', () => {
+  const schema = '#Config: close({nested!: {name!: string}, count?: int})';
+  const program = load(schema);
+  const validator = program.compile('#Config');
+  for (const input of [
+    { nested: { name: 'test' } },
+    { nested: { name: 'test', note: 'nested fields stay open' }, count: 2 },
+    { nested: { name: 'test' }, extra: true },
+    { nested: { name: 'test' }, count: 'two' },
+    { nested: {} },
+  ]) {
+    const json = JSON.stringify(input);
+    const oracle = reference(schema + '\nvalue: #Config & ' + json, ['export', '-e', 'value', '-']);
+    assert.equal(validator.check(input), oracle.status === 0, json);
+    assert.equal(validator.validate(input).ok, oracle.status === 0, json);
+    assert.equal(program.complete('#Config', input).ok, oracle.status === 0, json);
+  }
+});
+
+test('raw and multiline strings agree with official CUE on escapes, indentation and composition', () => {
+  const cases = [
+    String.raw`x: #"first "quoted" \(literal) \#n \#U0001F604"#`,
+    String.raw`x: ##"\#n\##n"#more"##`,
+    String.raw`x: #"a\#"#b"#`,
+    'one: #"""#\nempty: ##""##\nleading: ##""quote"##',
+    'x: """\n"""',
+    'x: """\n\n"""',
+    'x: """\n  a\n\n  b\n  """',
+    'x: """\n  a\n    \n  b\n  """',
+    'x: """\n\t a\n\t  b\n\t """',
+    'x: """\r\n  a\r\n  b\r\n  """',
+    'x: """\n  a """ b\n  """',
+    'x: #"""\n  """\n  a\\n\\#n\n  """#',
+    'x: ("""\n  alpha\n  """) & "alpha"\ny: ["x", """\n  beta\n  """, "z"]',
+    'x: *"""\n  alpha\n  """ | string\ny: 1',
+    '#"quoted key"#: 1\n"""\n  another key\n  """: 2',
+    String.raw`#Pattern: =~#"^\d+$"#` + '\nx: #Pattern & "12"',
+    String.raw`x: "\a\v\U0001F604\uD800\uDC00\u0000\uFEFF"`,
+    'x: "a\rb"\ny: #"a\rb"#\nz: "a\rb\\t"',
+    'x: #"a\\\r#n"#',
+    'x: #"""\n  \\\r#n\n  """#',
+  ];
+  for (const source of cases) {
+    const expected = reference(source);
+    assert.equal(expected.status, 0, source + '\n' + expected.stderr);
+    const program = load(source);
+    assert.deepEqual(JSON.parse(program.exportJson()), JSON.parse(expected.stdout), source);
+  }
+
+  const invalid = [
+    'x: "unterminated',
+    'x: ##"bad"#',
+    'x: """missing opening newline"""',
+    'x: """\nmissing closing newline"""',
+    'x: """\n  a\n \n  """',
+    'x: """\n  a\n""" y: 1',
+    'x: """\n  a\r\n\r\n  b\r\n  """',
+    'x: """\n  a\\\n  b\n  """',
+    'x: """\n  a\\\n  """',
+    'x: #"""\n  a\\#\n  b\n  """#',
+    String.raw`x: #"\#q"#`,
+    String.raw`x: "\uD800"`,
+    'x: "\\uD800\r\\uDC00"',
+    'x: "\\u0\r041"',
+    String.raw`x: "\U00110000"`,
+    String.raw`x: "\xff"`,
+    'x: "a\u0000b"',
+    'x: "a\ufeffb"',
+    'obj: {"a": 1}\nx: obj.#"a"#',
+    'obj: {"a": 1}\nx: obj."""\na\n"""',
+  ];
+  for (const source of invalid) {
+    assert.notEqual(reference(source).status, 0, source);
+    assert.throws(() => load(source), { name: 'CueError' }, source);
+  }
+});
+
+test('raw string literals enforce the same value in validation and external completion', () => {
+  const schema = '#Config: {message: *#"""\n  literal \\n and "quotes"\n  """# | string, id!: #"a\\"#}';
+  const program = load(schema);
+  const validator = program.compile('#Config');
+  for (const input of [
+    { id: 'a\\' },
+    { id: 'a\\', message: 'override' },
+    { id: 'a' },
+    { id: 'a\\', message: 1 },
+  ]) {
+    const authored = schema + '\nx: #Config & ' + JSON.stringify(input);
+    const expected = reference(authored, ['export', '-e', 'x', '-']);
+    const actual = program.complete('#Config', input);
+    assert.equal(actual.ok, expected.status === 0, JSON.stringify(input));
+    if (actual.ok) {
+      const value = JSON.parse(JSON.stringify(actual.value));
+      assert.deepEqual(value, JSON.parse(expected.stdout), JSON.stringify(input));
+      assert.equal(validator.check(value), true);
+      assert.equal(validator.validate(value).ok, true);
+    } else {
+      assert.equal(validator.check(input), false);
+      assert.equal(validator.validate(input).ok, false);
+    }
+  }
+});
+
+test('combined configuration agrees across CUE, completion, compiled validation, and JSON Schema', async () => {
+  const { default: Ajv2020 } = await import('ajv/dist/2020.js');
+  const authored = String.raw`
+#Route: {kind!: "direct", retry?: int} | {kind!: "queued", queue!: string}
+#Config: close({
+  capacity: *1.5Ki | (int & >=0x100)
+  greeting: *#"""
+    literal \n and "quotes"
+    """# | string
+  settings!: {mode!: string}
+  route!: #Route
+})
+`;
+  const program = load(authored);
+  const compiled = program.compile('#Config');
+  const jsonSchema = program.jsonSchema('#Config');
+  const checkJson = new Ajv2020({ strict: false, ownProperties: true }).compile(jsonSchema);
+  const { declaration } = program.types(['#Route', '#Config'], { normalizeUnions: true });
+  assert.match(declaration, /^export type Config = /m);
+  assert.match(declaration, /^export type Route = /m);
+  assert.match(declaration, /"queue"\?: never/);
+  const direct = { settings: { mode: 'fast', extension: 1 }, route: { kind: 'direct' } };
+  const cases = [
+    [direct, true],
+    [{ ...direct, capacity: 256, greeting: 'custom', route: { kind: 'queued', queue: 'test' } }, true],
+    [{ ...direct, capacity: 255 }, false],
+    [{ ...direct, extra: true }, false],
+    [{ ...direct, route: { kind: 'direct', queue: 'forbidden' } }, false],
+    [{ ...direct, route: { kind: 'queued' } }, false],
+    [{ ...direct, settings: {} }, false],
+  ];
+  for (const [data, valid] of cases) {
+    const input = JSON.stringify(data);
+    const oracle = reference(authored + '\nx: #Config & ' + input, ['export', '-e', 'x', '-']);
+    assert.equal(oracle.status === 0, valid, input + '\n' + oracle.stderr);
+    const completed = program.complete('#Config', data);
+    assert.equal(completed.ok, oracle.status === 0, input + '\n' + oracle.stderr);
+    const value = completed.ok ? JSON.parse(JSON.stringify(completed.value)) : data;
+    if (completed.ok) {
+      assert.deepEqual(value, JSON.parse(oracle.stdout), input);
+    }
+
+    assert.equal(compiled.check(value), oracle.status === 0, input);
+    assert.equal(compiled.validate(value).ok, oracle.status === 0, input);
+    assert.equal(checkJson(value), oracle.status === 0, input);
+  }
+});
