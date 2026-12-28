@@ -8416,6 +8416,98 @@ test('live interpolation explicitly rejects numeric spelling lost through eager 
   }
 });
 
+test('chained live selectors agree with CUE across lists, maps, and tagged receivers', () => {
+  const cases = [
+    ['{row!:int,col!:int,grid!:[...[...string]],value:grid[row][col]}', [
+      {row:1,col:0,grid:[['a'],['b','c']]},
+      {row:1,col:0,grid:[['a'],['b','c']],value:'a'},
+      {row:1,col:3,grid:[['a'],['b','c']],value:'b'},
+      {row:-1,col:0,grid:[['a']],value:'a'},
+      {row:1,col:0,grid:[['a']],value:'a'},
+    ]],
+    ['{zone!:string,slot!:int,groups!:{[string]:{items!:[...string]}},value:groups[zone].items[slot-1]}', [
+      {zone:'east',slot:2,groups:{east:{items:['a','b']}}},
+      {zone:'west',slot:2,groups:{east:{items:['a','b']}},value:'b'},
+      {zone:'east',slot:2,groups:{east:{items:['a']}},value:'b'},
+      JSON.parse('{"zone":"__proto__","slot":1,"groups":{"__proto__":{"items":["own"]}}}'),
+    ]],
+    ['{row:*0|int,col:*0|int,data!:[...[[...int]]],value:data[row+1][0][col]}', [
+      {data:[[[1]],[[2,3]]]}, {row:1,col:1,data:[[[1]],[[2]],[[3,4]]]},
+    ]],
+    ['{region!:string,key!:string,branches!:{[string]:({tag:"a",data!:{[string]:int}}|{tag:"b",data!:{[string]:string}})},value:branches[region].data[key]}', [
+      {region:'east',key:'web',branches:{east:{tag:'a',data:{web:80}},west:{tag:'b',data:{web:'http'}}}},
+      {region:'west',key:'web',branches:{east:{tag:'a',data:{web:80}},west:{tag:'b',data:{web:'http'}}}},
+      {region:'west',key:'web',branches:{west:{tag:'b',data:{web:'http'}}},value:'wrong'},
+    ]],
+    ['{offset!:int,rows!:[...{key!:string,data!:[...{[string]:int}],out:data[offset][key]}]}', [
+      {offset:1,rows:[{key:'a',data:[{a:1},{a:2}]},{key:'b',data:[{b:3},{b:4}]}]},
+      {offset:1,rows:[{key:'a',data:[{a:1},{a:2}],out:1}]},
+    ]],
+    ['{x!:int,y!:int,grid!:[...[...int]],value:grid[x][y/1]}', [
+      {x:0,y:0,grid:[[1]],value:1},
+    ]],
+  ];
+  for (const [shape, inputs] of cases) {
+    const schema = '#D:' + shape;
+    const model = load(schema);
+    const validator = model.compile('#D');
+    for (const input of inputs) {
+      const source = schema + '\nx:#D & ' + JSON.stringify(input);
+      const official = reference(source, ['export','-e','x','-']);
+      const completed = model.complete('#D', input);
+      const valid = official.status === 0;
+      assert.equal(completed.ok, valid, source + '\n' + official.stderr);
+      if (completed.ok) {
+        const expected = JSON.parse(official.stdout);
+        assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected, source);
+        assert.deepEqual(JSON.parse(load(source).exportJson('x')), expected, source);
+        assert.equal(validator.check(expected), true, source);
+        assert.equal(validator.validate(expected).ok, true, source);
+      } else {
+        assert.equal(validator.check(input), false, source);
+        assert.equal(validator.validate(input).ok, false, source);
+      }
+    }
+  }
+});
+
+test('a chain can transfer a uniform composite contract and report invalid stages', () => {
+  const schema = '#D:{row!:int,col!:int,grid!:[...[...{port!:int,note?:string}]],copy:grid[row][col]}';
+  const model = load([{file:'grid.cue',text:schema}]);
+  const check = model.compile('#D');
+  assert.match(model.types('#D').declaration, /"copy": \{ "note"\?: string; "port": number \}/);
+  assert.ok(model.types('#D').runtimeOnly.includes('composite field unification'));
+  assert.throws(() => model.jsonSchema('#D'), error => error.diagnostic?.code === 'unsupported');
+  const grid = [[{port:80,note:'source'}]];
+  for (const [input, valid] of [
+    [{row:0,col:0,grid,copy:{port:80,note:'source'}}, true],
+    [{row:0,col:0,grid,copy:{port:80}}, true],
+    [{row:0,col:0,grid,copy:{port:81,note:'source'}}, false],
+    [{row:0,col:-1,grid,copy:{port:80}}, false],
+    [{row:0,col:1,grid,copy:{port:80}}, false],
+    [{row:1,col:0,grid,copy:{port:80}}, false],
+  ]) {
+    const source = schema + '\nx:#D & ' + JSON.stringify(input);
+    const official = reference(source, ['export','-e','x','-']);
+    const result = model.complete('#D', input);
+    assert.equal(result.ok, official.status === 0, source + '\n' + official.stderr);
+    if (result.ok) {
+      assert.deepEqual(JSON.parse(JSON.stringify(result.value)), JSON.parse(official.stdout), source);
+      assert.equal(check.check(result.value), true, source);
+    }
+
+    // Validation checks an already completed copy, including fields present in its source.
+    const concrete = result.ok && input.copy.note === undefined ? result.value : input;
+    assert.equal(check.check(concrete), valid);
+    assert.equal(check.validate(concrete).ok, valid);
+  }
+  const error = check.validate({row:0,col:-1,grid,copy:{port:80}}).error;
+  assert.equal(error.code, 'type');
+  assert.deepEqual(error.path, ['copy']);
+  assert.equal(error.sources[0].file, 'grid.cue');
+  assert.equal(check.check({row:0,col:0,grid,copy:{port:80}}), false);
+});
+
 test('computed list indexes and map keys agree with official CUE', () => {
   const cases = [
     ['{offset!:int,items!:[...string],pick:items[offset+1]}', [
