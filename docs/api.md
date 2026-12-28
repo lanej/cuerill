@@ -82,7 +82,9 @@ program.exportJson(); // {"name":"dev","port":8080}
 
 The host returns module-relative POSIX files and lists immediate file basenames. Use `resolveModule({ module, version })` to provide the exact dependency snapshot, including that snapshot’s `cue.mod/module.cue`. The adapter tries root requirements before consulting the dependency graph as CUE v0.17 does. It opens snapshots as needed, uses each importing module’s major-version defaults, and retries with root defaults when the package is absent. Explicit major versions and package qualifiers participate in package identity. It passes each package’s `language.version` to the existing loader.
 
-The host owns I/O, trust, and snapshot retrieval. The adapter supports named packages and canonical module metadata. It reports unsupported build attributes, manifest field unification, local manifest overrides, and legacy vendored packages. For a nested module, supply a host rooted at that module. Hidden, test, and tool files are skipped under normal package loading.
+Pass `buildTags: ["prod"]` to enable tags in the root module. Files with `@if(prod && !debug)` are selected when that expression holds. Tags are unset by default and stay unset in dependency snapshots, matching official CUE. `@ignore()` excludes a file. Selection runs before files contribute to the package, including inherited files from ancestor directories. The host may supply tags that no loaded file uses. Excluded files still need valid syntax in Cuerill’s supported parser subset. Build tags select files only. Field-value injection with `@tag`, automatic system tags, and other file attributes are unsupported.
+
+The host owns I/O, trust, and snapshot retrieval. The adapter supports named packages and canonical module metadata. It reports unsupported manifest field unification, local manifest overrides, and legacy vendored packages. For a nested module, supply a host rooted at that module. Hidden, test, and tool files are skipped under normal package loading.
 
 ## File embeddings and root values
 

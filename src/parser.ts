@@ -17,7 +17,7 @@ import type {
   Selector,
   Span,
 } from "./ast.js";
-import { isNumeric, negateNumeric, parseNumeric } from "./numeric.js";
+import { isNumeric, negateNumeric, numericToken, parseNumeric } from "./numeric.js";
 import { isHiddenName, normalizeFieldName, streamSafeLabelLimit } from "./field-name.js";
 import { CueBytes } from "./bytes.js";
 import { scanString } from "./string.js";
@@ -58,8 +58,12 @@ const specialBindingNames = new Set([
 const definition = /^_?#[A-Za-z_][A-Za-z_0-9]*$/;
 const hiddenField = /^_[A-Za-z0-9][A-Za-z_0-9]*$/;
 
-const lexeme =
-  /[ \t\r\n]+|\/\/[^\r\n]*|@version\b|_\|_|_?#[A-Za-z_][A-Za-z_0-9]*|[A-Za-z_][A-Za-z_0-9]*|(?:0(?:[xX][0-9a-fA-F_]*|[bo][\d_]*)|(?:\d[\d_]*(?:\.(?!\.)[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?[\d_]+|[KMGTP]i?)?)|\.\.\.|&&|\|\||==|=~|!~|!=|>=|<=|<-|[{}[\]():,!?&|<>=*+./-]/gy;
+const lexeme = new RegExp(
+  /[ \t\r\n]+|\/\/[^\r\n]*|@version\b|_\|_|_?#[A-Za-z_][A-Za-z_0-9]*|[A-Za-z_][A-Za-z_0-9]*|/.source +
+    numericToken.source +
+    /|\.\.\.|&&|\|\||==|=~|!~|!=|>=|<=|<-|[{}[\]():,!?&|<>=*+./-]/.source,
+  "gy",
+);
 
 function isScopedMember(name: string): boolean {
   return definition.test(name) || hiddenField.test(name);
@@ -285,6 +289,7 @@ class Parser {
     const languageVersion = this.fileLanguageVersion(source);
     let packageName: string | undefined;
     if (this.accept("package")) {
+      this.sameLine("a package name");
       const name = this.take();
       if (name.text !== "_" && !identifier.test(name.text)) {
         fail("syntax", "Expected package name", name.span);

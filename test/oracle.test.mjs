@@ -16103,11 +16103,16 @@ test('module adapter agrees with CUE on inherited package instances and a pinned
     ['cue.mod/local-module.cue','deps: {"dep.test/net@v1": {v:"v1.2.0",replaceWith:"./net"}, "dep.test/shared@v1": {v:"v1.0.0",replaceWith:"./shared1"}, "dep.test/shared@v2": {v:"v2.0.0",replaceWith:"./shared2"}}'],
     ['defaults.cue','package app\n#Config:{port!:int,name:*"app"|string}\nregion:"default"'],
     ['env/policy.cue','package app\nlayer:"inherited"'],
+    ['prod.cue','@if(prod &&\n (!audit || inspect))\npackage app\nmode:"prod"'],
+    ['env/dev/local.cue','@if(!prod || (audit && !inspect)),package app\nmode:"local"'],
+    ['env/dev/ignored.cue','@ignore(")")\npackage app\nimport skipped "ignored.test/not-installed"\nmode:skipped.name'],
     ['env/dev/app.cue','package app\nimport "dep.test/net/ports@v1:limits"\nx:#Config & {port:limits.#HTTPS}'],
     ['env/dev/preview.cue','package preview\npreview:true'],
     ['env/dev/_ignored.cue','package app\nignored:true'],
     ['net/cue.mod/module.cue','module:"dep.test/net@v1"\nlanguage: version:"v0.17.0"\ndeps: "dep.test/shared@v2": v:"v2.0.0"'],
     ['net/shared.cue','package limits\n#HTTPS:443'],
+    ['net/ports/prod.cue','@if(prod)\npackage limits\n#HTTPS:9'],
+    ['net/ports/default.cue','@if(!prod)\npackage limits\n#HTTPS:443'],
     ['net/ports/port.cue','package limits\nimport "dep.test/shared/flags"\n#HTTP:80\n#HTTPS:flags.port'],
     ['shared1/cue.mod/module.cue','module:"dep.test/shared@v1"\nlanguage: version:"v0.17.0"'],
     ['shared1/flags/flags.cue','package flags\nport:443'],
@@ -16150,17 +16155,72 @@ test('module adapter agrees with CUE on inherited package instances and a pinned
         return path === undefined ? undefined : disk(join(temp,path));
       },
     };
-    for (const name of ['app','preview']) {
-      const actual = loadModule(packages,{directory:'env/dev',packageName:name});
-      const expected = spawnSync(cue,['export','./env/dev:'+name],{
+    for (const [name, buildTags, mode] of [
+      ['app',[],'local'], ['app',['prod'],'prod'], ['app',['prod','audit'],'local'],
+      ['app',['prod','audit','inspect'],'prod'], ['preview',[],undefined],
+    ]) {
+      const options = {directory:'env/dev',packageName:name,buildTags};
+      const actual = loadModule(packages, options);
+      const expected = spawnSync(cue,['export',...buildTags.flatMap(tag => ['-t',tag]),'./env/dev:'+name],{
         cwd:temp,encoding:'utf8',timeout:10_000,env:{...process.env,CUE_REGISTRY:'none'},
       });
       assert.equal(expected.status,0,expected.stderr);
       assert.deepEqual(JSON.parse(actual.exportJson()),JSON.parse(expected.stdout));
-      assert.equal(actual.exportJson(),loadModule(packages,{directory:'env/dev',packageName:name}).exportJson());
+      assert.equal(actual.exportJson(),loadModule(packages,options).exportJson());
       if (name === 'app') {
+        assert.deepEqual(JSON.parse(actual.exportJson('mode')),mode);
         assert.deepEqual(JSON.parse(JSON.stringify(actual.complete('#Config',{port:443}).value)),{name:'app',port:443});
         assert.equal(actual.compile('#Config').check({name:'app',port:443}),true);
+      }
+    }
+  } finally {
+    rmSync(temp,{recursive:true,force:true});
+  }
+});
+
+
+test('build attributes preserve official CUE package discovery and syntax errors', () => {
+  const temp = mkdtempSync(join(tmpdir(), 'cuerill-build-attrs-'));
+  const manifest = 'module:"example.test/app@v0"\nlanguage: version:"v0.17.0"';
+  const defaultRoot = 'package app\nx:1';
+  try {
+    mkdirSync(join(temp,'cue.mod'));
+    mkdirSync(join(temp,'sub'));
+    for (const [leaf, sibling, qualifier, accepted, root = defaultRoot] of [
+      ['@if(prod)\npackage app\ny:2', undefined, ':app', true],
+      ['@ignore(@meta(")"); 123)\npackage other\ny:2', undefined, ':app', true],
+      ['@if(prod)\npackage app\ny:2', undefined, '', false],
+      ['@if(prod)\npackage app\ny:2', 'package other\nz:3', '', false],
+      ['package sub\ny:2', 'package other\nz:3', '', false],
+      ['@if(prod)\npackage sub\ny:2', 'package other\nz:3', '', true, 'package sub\nx:1'],
+      ['@ignore()\npackage sub\ny:2', 'package other\nz:3', '', true, 'package sub\nx:1'],
+      ['@if(prod)\npackage app\ny: {', 'package other\nz:3', '', false],
+      ['@ignore()\npackage app\nimport (', 'package other\nz:3', '', false],
+      ['@ignore(2e)\npackage app', 'package other\nz:3', '', false],
+      ['\uFEFF@if(!π && !_# && !#)\npackage app\ny:2', undefined, '', true],
+    ]) {
+      const files = new Map([['cue.mod/module.cue',manifest],['root.cue',root],['sub/a.cue',leaf]]);
+      if (sibling !== undefined) files.set('sub/b.cue',sibling);
+      else rmSync(join(temp,'sub/b.cue'),{force:true});
+
+      for (const [relative,text] of files) writeFileSync(join(temp,relative),text);
+      const expected = spawnSync(cue,['export','./sub'+qualifier],{
+        cwd:temp,encoding:'utf8',timeout:10_000,env:{...process.env,CUE_REGISTRY:'none'},
+      });
+      assert.equal(expected.status === 0,accepted,leaf+'\n'+expected.stderr);
+      const host = {
+        readFile: file => files.get(file),
+        listFiles: directory => [...files.keys()].flatMap(path => {
+          const index = path.lastIndexOf('/');
+          return (index === -1 ? '.' : path.slice(0,index)) === directory ? [path.slice(index+1)] : [];
+        }),
+      };
+      const options = {directory:'sub',...(qualifier ? {packageName:qualifier.slice(1)} : {})};
+      if (accepted) {
+        assert.deepEqual(JSON.parse(loadModule(host,options).exportJson()),JSON.parse(expected.stdout),leaf);
+      } else {
+        assert.throws(() => loadModule(host,options),err =>
+          ['syntax','conflict','reference'].includes(err.diagnostic?.code),leaf);
       }
     }
   } finally {
