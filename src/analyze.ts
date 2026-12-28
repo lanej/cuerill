@@ -2,6 +2,7 @@ import { literalInterpolation, renderInterpolation } from "./interpolation.js";
 import { cyclicGroups } from "./recursive-graph.js";
 import type { InterpolationPart } from "./interpolation.js";
 import { checkLabelBinding } from "./label-binding.js";
+import type { LabelPart } from "./label-binding.js";
 import { authoredNumber, negate } from "./arithmetic.js";
 import { applyArithmetic, arithmeticOperand, arithmeticResult, runArithmetic } from "./arithmetic-plan.js";
 import type { ArithmeticStep, ArithmeticValue } from "./arithmetic-plan.js";
@@ -323,7 +324,7 @@ class Analyzer {
   private readonly checkedComprehensions = new WeakSet<Expr>();
   private readonly shallowEmbeddingValues = new WeakSet<Choice>();
   private readonly checkedEmbeddedClosures = new WeakSet<Struct>();
-  private readonly labelValues = new WeakSet<Reference>();
+  private readonly labelValues = new WeakSet<Expr>();
   private readonly scalarCycleReferences = new WeakMap<Scope, WeakSet<Reference>>();
   private readonly inspectedRecursiveScopes = new WeakSet<Scope>();
   private recursiveDefinitions?: WeakMap<
@@ -629,7 +630,7 @@ class Analyzer {
         if (edge !== "lazy") present(group.eager.get(owner)).add(atom.definition);
       }
 
-      if (atom.kind === "scalar" && atom.labelKeys !== undefined) {
+      if (atom.kind === "scalar" && atom.labelTerms !== undefined) {
         fail("unsupported", "Label bindings inside recursive CUE definitions are unsupported", span);
       }
 
@@ -797,9 +798,13 @@ class Analyzer {
         if (matcher.kind === "all" && bindings === undefined) {
           pattern = pattern ? this.meet(pattern, value, true) : value;
         } else {
-          if (bindings !== undefined) checkLabelBinding(value, bindings, this.budget);
-
-          labelRules.push({ matcher, value, ...(bindings === undefined ? {} : { bindings }) });
+          const computed = bindings !== undefined && checkLabelBinding(value, bindings, this.budget);
+          labelRules.push({
+            matcher,
+            value,
+            ...(bindings === undefined ? {} : { bindings }),
+            ...(computed ? { computedBinding: true } : {}),
+          });
         }
       }
 
@@ -814,6 +819,15 @@ class Analyzer {
     this.budget.consume(expr.span);
     if (expr.kind === "reference" && expr.selectors === undefined) {
       this.labelValues.add(expr);
+    } else if (expr.kind === "interpolation") {
+      this.labelValues.add(expr);
+      for (const part of expr.parts) {
+        if (typeof part !== "string") this.markLabelValues(part);
+      }
+    } else if (expr.kind === "arithmetic" && expr.terms.every(({ op }) => op === "+")) {
+      this.labelValues.add(expr);
+      this.markLabelValues(expr.first);
+      for (const term of expr.terms) this.markLabelValues(term.value);
     } else if (expr.kind === "struct") {
       for (const declaration of expr.declarations) {
         this.budget.consume(declaration.span);
@@ -826,6 +840,93 @@ class Analyzer {
     } else if (expr.kind === "and") {
       for (const operand of expr.values) this.markLabelValues(operand);
     }
+  }
+
+  private labelString(expr: Expr, scope: Scope): Choice | undefined {
+    if (
+      scope.hasLabelBinding !== true ||
+      !this.labelValues.has(expr) ||
+      (expr.kind !== "arithmetic" && expr.kind !== "interpolation")
+    ) {
+      return undefined;
+    }
+
+    const reads = new Map<Expr, NonNullable<Scope["labelBinding"]>>();
+    const computed = new Set<Expr>();
+    const inspect = (node: Expr): boolean => {
+      this.budget.consume(node.span);
+      if (!this.labelValues.has(node)) return false;
+
+      if (node.kind === "reference") {
+        const binding = this.findLexicalScope(scope, node.name, node.span)?.labelBinding;
+        if (binding?.name !== node.name) return false;
+
+        reads.set(node, binding);
+
+        return true;
+      }
+
+      let dependent = false;
+      if (node.kind === "arithmetic") {
+        dependent = inspect(node.first);
+        for (const term of node.terms) dependent = inspect(term.value) || dependent;
+      } else if (node.kind === "interpolation") {
+        for (const part of node.parts) dependent = (typeof part !== "string" && inspect(part)) || dependent;
+      }
+
+      if (dependent) computed.add(node);
+
+      return dependent;
+    };
+    if (!inspect(expr)) return undefined;
+
+    const parts: LabelPart[] = [];
+    let length = 0;
+    const append = (text: string, span: Span): void => {
+      this.budget.consume(span, 1 + Math.ceil(text.length / 32));
+      length += text.length;
+      if (length > limits.string) fail("limit", "CUE computed label value exceeds the string limit", span);
+
+      if (text.length > 0) parts.push(text);
+    };
+    const lower = (node: Expr, interpolation = false): boolean => {
+      const binding = reads.get(node);
+      if (binding !== undefined) {
+        binding.used = true;
+        parts.push(binding.token);
+
+        return true;
+      }
+
+      if (computed.has(node)) {
+        if (node.kind === "arithmetic") {
+          return lower(node.first) && node.terms.every(({ value }) => lower(value));
+        }
+
+        if (node.kind === "interpolation") {
+          for (const part of node.parts) {
+            if (typeof part === "string") append(part, node.span);
+            else if (!lower(part, true)) return false;
+          }
+
+          return true;
+        }
+      }
+
+      const role = interpolation ? "interpolation operand" : "arithmetic operand";
+      const operand = this.literalOperand(node, scope, role);
+      const text = interpolation ? literalInterpolation(operand, node.span) : operand?.literal;
+      if (typeof text !== "string") return false;
+
+      append(text, node.span);
+
+      return true;
+    };
+
+    const sources = [expr.span];
+    if (!lower(expr)) return { branches: [], sources };
+
+    return choice({ kind: "scalar", type: "string", labelTerms: [parts], sources });
   }
 
   private fieldPattern(name: string, patterns: Patterns | undefined): Choice | undefined {
@@ -1136,6 +1237,7 @@ class Analyzer {
     const expr = declaration.value;
     if (scope.parent !== undefined && (expr.kind === "and" || expr.kind === "bound")) {
       const operand = (value: Expr) =>
+        this.labelString(value, scope) ??
         this.fieldBound(value, scope, references) ??
         this.fieldArithmetic(value, scope, references) ??
         this.fieldPredicate(value, scope, references) ??
@@ -1150,6 +1252,7 @@ class Analyzer {
     }
 
     return (
+      this.labelString(expr, scope) ??
       this.fieldArithmetic(expr, scope, references) ??
       this.fieldPredicate(expr, scope, references) ??
       this.fieldInterpolation(expr, scope, references) ??
@@ -1315,6 +1418,9 @@ class Analyzer {
 
     const operand = expr.arguments[0];
     if (operand?.kind !== "reference") return undefined;
+
+    const binding = this.findLexicalScope(scope, operand.name, operand.span)?.labelBinding;
+    if (binding?.name === operand.name) fail("unsupported", "A CUE len() call on a label binding is unsupported", operand.span);
 
     const sibling = operand.selectors === undefined ? this.sibling(operand, scope) : undefined;
     const indexed = this.indexedReference(operand, scope);
@@ -1499,7 +1605,7 @@ class Analyzer {
     this.budget.consume(expr.span, value.branches.length);
 
     return value.branches.every(
-      (atom) => atom.kind === "scalar" && atom.type !== "any" && atom.labelKeys === undefined,
+      (atom) => atom.kind === "scalar" && atom.type !== "any" && atom.labelTerms === undefined,
     );
   }
 
@@ -1707,7 +1813,7 @@ class Analyzer {
       }
 
       const literal = concreteOperand(this.operandValue(node, scope), this.budget, node.span);
-      if (literal?.kind === "scalar" && literal.labelKeys === undefined) return literal.literal;
+      if (literal?.kind === "scalar" && literal.labelTerms === undefined) return literal.literal;
 
       if (scalarOnly) fail("unsupported", "A deferred CUE comparison needs a scalar operand", node.span);
 
@@ -2077,7 +2183,7 @@ class Analyzer {
       return undefined;
     }
 
-    if (!("literal" in first) || first.labelKeys !== undefined) {
+    if (!("literal" in first) || first.labelTerms !== undefined) {
       fail("unsupported", `A CUE ${role} must resolve to a single concrete value`, expr.span);
     }
 
@@ -2794,7 +2900,7 @@ class Analyzer {
         }
 
         binding.used = true;
-        return choice({ kind: "scalar", type: "string", labelKeys: [binding.token], sources: [span] });
+        return choice({ kind: "scalar", type: "string", labelTerms: [binding.token], sources: [span] });
       }
 
       const letBinding = this.visibleLet(origin, name, span);
@@ -2852,7 +2958,7 @@ class Analyzer {
     }
 
     const atom = field.value.branches[0];
-    const concreteScalar = atom?.kind === "scalar" && atom.labelKeys === undefined && "literal" in atom;
+    const concreteScalar = atom?.kind === "scalar" && atom.labelTerms === undefined && "literal" in atom;
     const singleStruct = allowStruct && selectors === undefined && atom?.kind === "struct";
     const indexed = selectors?.some((selector) => !("name" in selector)) === true;
     const last = selectors?.at(-1);
@@ -3375,7 +3481,7 @@ class Analyzer {
     }
 
     return value.branches.every((atom) => {
-      if (atom.kind === "scalar") return atom.labelKeys === undefined;
+      if (atom.kind === "scalar") return atom.labelTerms === undefined;
 
       if (value.branches.length !== 1) return false;
 
@@ -4504,6 +4610,10 @@ class Analyzer {
   private builtinArgument(name: BuiltinCall["name"], argument: Expr, scope: Scope, span: Span): Choice {
     if (argument.kind === "reference" && argument.selectors === undefined && !argument.name.startsWith("#")) {
       const origin = this.lexicalScope(scope, argument.name, argument.span);
+      if (origin.labelBinding?.name === argument.name) {
+        fail("unsupported", `A CUE ${name} call on a label binding is unsupported`, argument.span);
+      }
+
       if (
         origin !== this.root &&
         origin !== this.importScope &&
@@ -4761,7 +4871,7 @@ class Analyzer {
         });
       }
       case "interpolation":
-        return this.interpolate(expr, scope);
+        return this.labelString(expr, scope) ?? this.interpolate(expr, scope);
       case "bottom":
         return { branches: [], sources };
       case "primitive":
@@ -4813,6 +4923,9 @@ class Analyzer {
       case "sign":
       case "integerArithmetic":
       case "arithmetic": {
+        const label = this.labelString(expr, scope);
+        if (label !== undefined) return label;
+
         const value = this.arithmeticValue(expr, scope);
         if (value === undefined) {
           return { branches: [], sources };

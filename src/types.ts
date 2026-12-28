@@ -176,7 +176,7 @@ export function generate(
 
         for (const rule of atom.labelRules ?? []) notePatternBounds(rule.value, depth + 1);
       } else if (atom.kind === "scalar") {
-        if (atom.labelKeys !== undefined) runtimeOnly.add("field label equality");
+        if (atom.labelTerms !== undefined) runtimeOnly.add("field label equality");
 
         if (atom.stringLower || atom.stringUpper) runtimeOnly.add("string ordering bounds");
 
@@ -240,7 +240,7 @@ export function generate(
           return name;
         }
         case "scalar":
-          if (atom.labelKeys !== undefined) runtimeOnly.add("field label equality");
+          if (atom.labelTerms !== undefined) runtimeOnly.add("field label equality");
 
           if (atom.type === "float") {
             runtimeOnly.add("CUE float kind");

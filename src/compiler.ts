@@ -1,3 +1,4 @@
+import { nonCanonicalLabel } from "./label-binding.js";
 // See NOTICE for attribution.
 import { authoredNumber, chargeArithmetic, exactNumber, roundTrip } from "./arithmetic.js";
 import { compareNumeric } from "./numeric.js";
@@ -151,27 +152,56 @@ function withLabel<T>(fuel: Fuel, bindings: ReadonlySet<symbol>, key: string, ch
   }
 }
 
-function matchLabelKeys(keys: readonly symbol[], input: unknown, fuel: Fuel, depth: number): boolean {
+function findLabel(binding: symbol, fuel: Fuel, depth: number): LabelFrame | undefined {
+  let frame = fuel.label;
+  while (frame && !frame.bindings.has(binding)) {
+    if (!spend(fuel, depth)) return undefined;
+
+    frame = frame.parent;
+  }
+
+  return spend(fuel, depth) ? frame : undefined;
+}
+
+function matchLabelTerms(
+  constraint: Constraint,
+  input: unknown,
+  fuel: Fuel,
+  depth: number,
+): boolean {
   if (typeof input !== "string") return false;
 
   let compared: LabelFrame | undefined;
-  for (const binding of keys) {
-    let frame = fuel.label;
-    while (frame && !frame.bindings.has(binding)) {
-      if (!spend(fuel, depth)) return false;
+  for (const term of present(constraint.labelTerms)) {
+    if (typeof term === "symbol") {
+      const frame = findLabel(term, fuel, depth);
+      if (!frame) return false;
 
-      frame = frame.parent;
+      if (frame === compared) continue;
+
+      fuel.remaining -= Math.ceil(Math.min(input.length, frame.key.length) / 32);
+      if (fuel.remaining < 0 || input !== frame.key) return false;
+
+      compared = frame;
+      continue;
     }
 
-    if (!spend(fuel, depth) || !frame) return false;
+    let offset = 0;
+    for (const part of term) {
+      if (!spend(fuel, depth)) return false;
 
-    if (frame === compared) continue;
+      const text = typeof part === "string" ? part : findLabel(part, fuel, depth)?.key;
+      if (text === undefined || text.length > input.length - offset) return false;
 
-    fuel.remaining -= Math.ceil(Math.min(input.length, frame.key.length) / 32);
-    if (fuel.remaining < 0 || input !== frame.key) return false;
+      fuel.remaining -= Math.ceil(text.length / 32);
+      if (fuel.remaining < 0 || !input.startsWith(text, offset)) return false;
 
-    compared = frame;
+      offset += text.length;
+    }
+
+    if (offset !== input.length) return false;
   }
+
   return true;
 }
 
@@ -1011,11 +1041,11 @@ class Compiler {
       }
       case "scalar": {
         const scalar = matchScalar(atom);
-        const keys = atom.labelKeys;
+        const terms = atom.labelTerms;
         const matches: ScalarCheck =
-          keys === undefined
+          terms === undefined
             ? scalar
-            : (input, fuel, level, report) => scalar(input, fuel, level, report) && matchLabelKeys(keys, input, fuel, level);
+            : (input, fuel, level, report) => scalar(input, fuel, level, report) && matchLabelTerms(atom, input, fuel, level);
 
         return {
           check: (input, fuel, level) => spend(fuel, level) && matches(input, fuel, level),
@@ -1254,6 +1284,12 @@ class Compiler {
         }
 
         const pattern = atom.pattern && this.choice(atom.pattern, depth + 1);
+        const computedKeys = atom.labelRules?.some((rule) => rule.computedBinding === true) === true;
+        const canonicalKey = (key: string, fuel: Fuel) => {
+          fuel.remaining -= 1 + Math.ceil(key.length / 32);
+
+          return fuel.remaining >= 0 && key.normalize("NFC") === key;
+        };
         const rules = atom.labelRules?.map(({ matcher, bindings, value }) => ({
           matcher,
           bindings,
@@ -1279,6 +1315,8 @@ class Compiler {
               if (!Object.hasOwn(input, key)) {
                 continue;
               }
+
+              if (computedKeys && !canonicalKey(key, fuel)) return false;
 
               const named = fields.get(key);
               if (named?.required === true) {
@@ -1347,6 +1385,12 @@ class Compiler {
             }
             for (const key of Object.keys(input)) {
               const at = [...path, key];
+              if (computedKeys && !canonicalKey(key, fuel)) {
+                return fuel.remaining < 0
+                  ? failure(at, "limit", "Validation work limit exceeded")
+                  : failure(at, "unsupported", nonCanonicalLabel);
+              }
+
               const named = fields.get(key);
               const field = named ?? pattern;
               if (!named && !string(key, fuel)) {

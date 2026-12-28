@@ -106,7 +106,7 @@ export function fixedLength(atom: Atom | undefined, span: Span, budget: Budget):
   }
 
   // A concrete scalar is immutable even if len() ultimately rejects its kind.
-  return atom?.kind === "scalar" && "literal" in atom && atom.labelKeys === undefined;
+  return atom?.kind === "scalar" && "literal" in atom && atom.labelTerms === undefined;
 }
 
 const elementKinds = ["int", "float", "string", "bool", "null", "struct", "list"] as const;
