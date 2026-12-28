@@ -1799,24 +1799,31 @@ class Analyzer {
     const name = this.standardMember(expr.callee, scope, "list");
     if (!isNumericReducer(name)) return undefined;
 
-    const source = this.liveListSource(present(expr.arguments[0]), scope);
-    if (source === undefined) return undefined;
+    const argument = present(expr.arguments[0]);
+    const candidate = this.liveLetExpression(argument, scope) ?? argument;
+    const input = this.liveListSource(candidate, scope) ?? this.listTransformReference(candidate, scope);
+    if (input === undefined) return undefined;
 
     this.deferred = true;
-    references.push({ operation: "numericReduction", span: expr.span, plan: { name, source } });
+    references.push({ operation: "numericReduction", span: expr.span, plan: { name, input } });
     return choice({ kind: "scalar", type: "any", sources: [expr.span] });
   }
 
   private fieldListTransform(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
     if (scope.parent === undefined) return undefined;
 
+    const reference = this.listTransformReference(expr, scope);
+    if (reference === undefined) return undefined;
+
+    this.deferred = true;
+    references.push(reference);
+    return choice({ kind: "scalar", type: "any", sources: [expr.span] });
+  }
+
+  private listTransformReference(expr: Expr, scope: Scope): ListTransformReference | undefined {
     try {
       const plan = this.listTransformPlan(expr, scope, 0);
-      if (plan === undefined) return undefined;
-
-      this.deferred = true;
-      references.push({ operation: "listTransform", span: expr.span, plan });
-      return choice({ kind: "scalar", type: "any", sources: [expr.span] });
+      return plan === undefined ? undefined : { operation: "listTransform", span: expr.span, plan };
     } catch (error) {
       if (error instanceof CueError && error.diagnostic.code === "cycle") {
         fail("unsupported", "A cyclic CUE list transform needs a supplied-value fixpoint", expr.span);
