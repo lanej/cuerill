@@ -112,7 +112,7 @@ export function compileRegex(pattern: string, span: Span, charge: (units: number
   const fast = compileNativeRegex(pattern);
   if (fast) return fast;
 
-  const syntax = parseRegex(pattern, span);
+  const syntax = parseRegex(pattern, span, charge);
   const source = regexSource(syntax);
   const program = compileRegexProgram(syntax, span, charge);
   if (nativeBranches(syntax) <= 1) {

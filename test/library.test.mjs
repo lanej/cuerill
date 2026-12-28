@@ -857,7 +857,7 @@ test('selective label matching rejects unsupported syntax and charges key work',
   for (const source of [
     '#D: {[string & <"m"]: int}',
     '#D: {[*"x" | "z"]: int}',
-    '#D: {[=~"(?i)x"]: int}',
+    '#D: {[=~"(?P<label>x)"]: int}',
     '#D: {[=~"(?=x)x"]: int}',
   ]) {
     assert.throws(() => load(source), (error) => error.diagnostic?.code === 'unsupported', source);
