@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import fc from 'fast-check';
 import ts from 'typescript';
-import { compileCueValidator, CueError, load, parse } from 'cuerill';
+import { compileCueValidator, CueError, load, loadModule, parse } from 'cuerill';
 
 test('struct ellipses retain source spans and remain distinct from quoted labels and list tails', () => {
   const source = 'options: {..., "...": 1, values: [...int]}';
@@ -1895,4 +1895,111 @@ test('module language version is authoritative for the root and each resolved im
     {file:'future.cue',text:'package app\ny:2'},
   ], {languageVersion: 'v0.18.0'}), error =>
     error.diagnostic?.code === 'unsupported' && error.diagnostic.sources[0].file === 'future.cue');
+});
+
+function moduleTree(files) {
+  return {
+    readFile: path => files[path],
+    listFiles: directory => Object.keys(files).reverse().flatMap(path => {
+      const parts = path.split('/');
+      const file = parts.pop();
+      return (parts.join('/') || '.') === directory ? [file] : [];
+    }),
+  };
+}
+
+test('module host loads named entry instances, pins dependencies and inherits only matching ancestor files', () => {
+  const host = moduleTree({
+    'cue.mod/module.cue': 'module: "example.test/app@v0"\nlanguage: version: "v0.17.0"\ndeps: "dep.test/net@v1": {v:"v1.2.0",default:true}',
+    'defaults.cue': 'package app\n#Config: {port!: int, name: *"default" | string}',
+    'env/policy.cue': 'package app\nlabel:"enforced"',
+    'env/dev/app.cue': 'package app\nimport "dep.test/net/ports:limits"\nx: #Config & {port:limits.#HTTPS}',
+    'env/dev/other.cue': 'package other\nfuture: @notImplemented',
+    'env/dev/_ignored.cue': 'package app\n@notImplemented',
+    'env/dev/unit_test.cue': 'package app\n@notImplemented',
+    'env/dev/dev_tool.cue': 'package app\n@notImplemented',
+  });
+  const dependency = moduleTree({
+    'cue.mod/module.cue':'module:"dep.test/net@v1"\nlanguage: version:"v0.17.0"',
+    'root.cue':'package limits\n#HTTPS:443',
+    'ports/package.cue':'package limits\n#HTTP:80',
+  });
+  const requests = [];
+  const input = {...host,resolveModule: req => { requests.push(req); return dependency; }};
+  assert.throws(() => loadModule(input, {directory:'env/dev'}), error => error.diagnostic?.code === 'conflict');
+  for (const index of [0, 1]) {
+    const program = loadModule(input, {directory:'env/dev',packageName:'app'});
+    assert.deepEqual(requests[index], {module:'dep.test/net@v1',version:'v1.2.0'});
+    assert.equal(program.languageVersion, 'v0.17.0');
+    assert.equal(program.exportJson(), '{"label":"enforced","x":{"name":"default","port":443}}');
+    assert.equal(program.compile('#Config').check({port:443,name:'default'}), true);
+  }
+  assert.equal(requests.length, 2);
+  assert.throws(() => loadModule(input, {directory:'env/no-package',packageName:'app'}), error =>
+    error.diagnostic?.code === 'reference');
+});
+
+test('module host reports unsupported versions, pin mismatches, missing sources, and import cycles', () => {
+  const root = moduleTree({
+    'cue.mod/module.cue':'module:"example.test/root@v0"\nlanguage: version:"v0.17.0"\ndeps: "dep.test/lib@v1": v:"v1.2.0"',
+    'root.cue':'package root\nimport "dep.test/lib@v1"\nx:lib.value',
+  });
+  assert.throws(() => loadModule(root), error =>
+    error.diagnostic?.code === 'reference' && /v1\.2\.0/.test(error.diagnostic.message));
+  const invalid = (module,version) => ({...root, resolveModule: () => moduleTree({
+    'cue.mod/module.cue':'module:'+JSON.stringify(module)+'\nlanguage: version:' + JSON.stringify(version),
+    'lib.cue':'package lib\nvalue:3',
+  })});
+  assert.throws(() => loadModule(invalid('dep.test/wrong@v1','v0.17.0')), error => error.diagnostic?.code === 'conflict');
+  assert.throws(() => loadModule(invalid('dep.test/lib@v1','v0.18.0')), error =>
+    error.diagnostic?.code === 'unsupported' && error.diagnostic.sources[0].file === 'dep.test/lib@v1.2.0/cue.mod/module.cue');
+  assert.throws(() => loadModule(moduleTree({
+    'cue.mod/module.cue':'module:"example.test/root@v0"\nlanguage: version:"v0.17.0"\ndeps: "dep.test/lib@v1": v:"v2.0.0"',
+    'root.cue':'package root\nx:1',
+  })), error => error.diagnostic?.code === 'conflict');
+  assert.throws(() => loadModule(moduleTree({
+    'cue.mod/module.cue':'module:"example.test/root@v0"\nlanguage: version:"v0.17.0"',
+    'root.cue':'package root\nimport "example.test/root/sub"\nx:sub.value',
+    'sub/sub.cue':'package sub\nimport "example.test/root@v0:root"\nvalue:root.x',
+  })), error => error.diagnostic?.code === 'cycle' && error.diagnostic.sources[0].file === 'sub/sub.cue');
+});
+
+test('module host leaves unused dependency snapshots unopened and checks module metadata', () => {
+  const base = 'module:"example.test/root@v0"\nlanguage: version:"v0.17.0"';
+  const input = moduleTree({
+    'cue.mod/module.cue': base + '\ndeps: "dep.test/unused@v0": v:"v0.1.0"',
+    'root.cue':'package root\nx:1',
+  });
+  assert.equal(loadModule({...input,resolveModule: () => assert.fail('unused dependency was opened')}).exportJson('x'), '1');
+  assert.throws(() => loadModule(moduleTree({
+    'cue.mod/module.cue': base + '\ncustom: x: 42',
+    'root.cue':'package root\nx:1',
+  })), error => error.diagnostic?.code === 'type');
+});
+
+test('module lookup tries root pins before the transitive minimum version graph', () => {
+  const common = value => moduleTree({
+    'cue.mod/module.cue':'module:"dep.test/common@v1"\nlanguage: version:"v0.17.0"',
+    'common.cue':'package common\nvalue:' + value,
+  });
+  const bridge = (name, required) => moduleTree({
+    'cue.mod/module.cue':`module:"dep.test/${name}@v0"\nlanguage: version:"v0.17.0"\ndeps: {"dep.test/common@v1": v:"${required}", "dep.test/unused@v0": v:"v0.2.0"}`,
+    [name+'.cue']:`package ${name}\nimport "dep.test/common"\nvalue:common.value`,
+  });
+  const mounts = new Map([
+    ['dep.test/left@v0:v0.1.0',bridge('left','v1.2.0')],
+    ['dep.test/right@v0:v0.1.0',bridge('right','v1.10.0')],
+    ['dep.test/common@v1:v1.2.0',common(12)],
+    ['dep.test/common@v1:v1.10.0',common(110)],
+  ]);
+  for (const pinned of [true, false]) {
+    const root = moduleTree({
+      'cue.mod/module.cue': 'module:"example.test/root@v0"\nlanguage: version:"v0.17.0"\n' +
+        'deps: {"dep.test/left@v0": v:"v0.1.0","dep.test/right@v0": v:"v0.1.0"' +
+        (pinned ? ',"dep.test/common@v1": v:"v1.2.0"' : '') + '}',
+      'root.cue':'package root\nimport ("dep.test/left"\n"dep.test/right")\nx:left.value & right.value',
+    });
+    const program = loadModule({...root,resolveModule: ({module,version}) => mounts.get(module+':'+version)});
+    assert.equal(program.exportJson('x'), pinned ? '12' : '110');
+  }
 });

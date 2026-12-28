@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { CueError, load } from 'cuerill';
+import { CueError, load, loadModule } from 'cuerill';
 
 const cue = process.env.CUE_BIN ?? 'cue';
 function reference(source, args = ['export', '-']) {
@@ -14459,5 +14459,77 @@ test('standalone version metadata selects older semantics in the official v0.18 
     assert.throws(() => load('@version(v0.17.0)\n' + source, opts), err => err.diagnostic?.code === 'conflict');
   } finally {
     rmSync(directory, {recursive:true,force:true});
+  }
+});
+
+test('module adapter agrees with CUE on inherited package instances and a pinned dependency snapshot', () => {
+  const temp = mkdtempSync(join(tmpdir(), 'cuerill-modules-'));
+  const files = new Map([
+    ['cue.mod/module.cue','module:"example.test/app@v0"\nlanguage: version:"v0.17.0"\ndeps: {"dep.test/net@v1": v:"v1.2.0", "dep.test/shared@v1": {v:"v1.0.0",default:true}, "dep.test/shared@v2": v:"v2.0.0"}'],
+    ['cue.mod/local-module.cue','deps: {"dep.test/net@v1": {v:"v1.2.0",replaceWith:"./net"}, "dep.test/shared@v1": {v:"v1.0.0",replaceWith:"./shared1"}, "dep.test/shared@v2": {v:"v2.0.0",replaceWith:"./shared2"}}'],
+    ['defaults.cue','package app\n#Config:{port!:int,name:*"app"|string}\nregion:"default"'],
+    ['env/policy.cue','package app\nlayer:"inherited"'],
+    ['env/dev/app.cue','package app\nimport "dep.test/net/ports@v1:limits"\nx:#Config & {port:limits.#HTTPS}'],
+    ['env/dev/preview.cue','package preview\npreview:true'],
+    ['env/dev/_ignored.cue','package app\nignored:true'],
+    ['net/cue.mod/module.cue','module:"dep.test/net@v1"\nlanguage: version:"v0.17.0"\ndeps: "dep.test/shared@v2": v:"v2.0.0"'],
+    ['net/shared.cue','package limits\n#HTTPS:443'],
+    ['net/ports/port.cue','package limits\nimport "dep.test/shared/flags"\n#HTTP:80\n#HTTPS:flags.port'],
+    ['shared1/cue.mod/module.cue','module:"dep.test/shared@v1"\nlanguage: version:"v0.17.0"'],
+    ['shared1/flags/flags.cue','package flags\nport:443'],
+    ['shared2/cue.mod/module.cue','module:"dep.test/shared@v2"\nlanguage: version:"v0.17.0"'],
+    ['shared2/root.cue','package shared\nport:80'],
+  ]);
+  try {
+    for (const [relative, text] of files) {
+      const parent = relative.split('/').slice(0,-1).join('/');
+      mkdirSync(join(temp,parent),{recursive:true});
+      writeFileSync(join(temp,relative),text);
+    }
+    const disk = root => ({
+      readFile(path) {
+        try {
+          return readFileSync(join(root,path),'utf8');
+        } catch (error) {
+          if (error.code === 'ENOENT') return undefined;
+          throw error;
+        }
+      },
+      listFiles(directory) {
+        try {
+          return readdirSync(join(root,directory),{withFileTypes:true}).filter(entry=>entry.isFile()).map(entry=>entry.name);
+        } catch (error) {
+          if (error.code === 'ENOENT') return undefined;
+          throw error;
+        }
+      },
+    });
+    const root = disk(temp);
+    const packages = {...root,
+      readFile: path => path === 'cue.mod/local-module.cue' ? undefined : root.readFile(path),
+      resolveModule: ({module,version}) => {
+        const path = new Map([
+          ['dep.test/net@v1:v1.2.0','net'],
+          ['dep.test/shared@v1:v1.0.0','shared1'],
+          ['dep.test/shared@v2:v2.0.0','shared2'],
+        ]).get(module+':'+version);
+        return path === undefined ? undefined : disk(join(temp,path));
+      },
+    };
+    for (const name of ['app','preview']) {
+      const actual = loadModule(packages,{directory:'env/dev',packageName:name});
+      const expected = spawnSync(cue,['export','./env/dev:'+name],{
+        cwd:temp,encoding:'utf8',timeout:10_000,env:{...process.env,CUE_REGISTRY:'none'},
+      });
+      assert.equal(expected.status,0,expected.stderr);
+      assert.deepEqual(JSON.parse(actual.exportJson()),JSON.parse(expected.stdout));
+      assert.equal(actual.exportJson(),loadModule(packages,{directory:'env/dev',packageName:name}).exportJson());
+      if (name === 'app') {
+        assert.deepEqual(JSON.parse(JSON.stringify(actual.complete('#Config',{port:443}).value)),{name:'app',port:443});
+        assert.equal(actual.compile('#Config').check({name:'app',port:443}),true);
+      }
+    }
+  } finally {
+    rmSync(temp,{recursive:true,force:true});
   }
 });
