@@ -277,6 +277,24 @@ const wrongId: Node = { id: 1, children: [], next: { id: "nested", children: [] 
 `), []);
 });
 
+test('large guarded recursive groups prepare without growing the JavaScript call stack', () => {
+  const length = 600;
+  const source = Array.from({length}, (_, index) =>
+    `#N${index}: { next?: #N${(index + 1) % length} }`
+  ).join('\n');
+  const program = load(source);
+  const validator = program.compile('#N0');
+  assert.equal(validator.check({next:{next:{}}}), true);
+  assert.equal(validator.check({next:{next:1}}), false);
+  assert.equal(Object.keys(program.jsonSchema('#N0').$defs).length, length + 1);
+  assert.match(program.types('#N0').declaration, /type N599 = \{ "next"\?: N0 \}/);
+
+  const cyclic = {};
+  cyclic.next = cyclic;
+  assert.equal(validator.check(cyclic), false);
+  assert.equal(validator.validate(cyclic).error.code, 'limit');
+});
+
 test('types preserve required and optional fields on pattern structs', () => {
   const schema = load('#Map: {[string]: int} & {id!: int, revision?: int}');
   const validate = schema.compile('#Map').check;

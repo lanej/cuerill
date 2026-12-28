@@ -1,4 +1,5 @@
 import { literalInterpolation, renderInterpolation } from "./interpolation.js";
+import { cyclicGroups } from "./recursive-graph.js";
 import type { InterpolationPart } from "./interpolation.js";
 import { checkLabelBinding } from "./label-binding.js";
 import { negate } from "./arithmetic.js";
@@ -167,6 +168,16 @@ interface Patterns {
   readonly labelRules?: readonly LabelRule[];
 }
 
+interface RecursiveGroup {
+  readonly definitions: ReadonlySet<RecursiveDefinition>;
+  readonly mandatory: Map<RecursiveDefinition, Set<RecursiveDefinition>>;
+  readonly eager: Map<RecursiveDefinition, Set<RecursiveDefinition>>;
+  remaining: number;
+  preparing: boolean;
+}
+
+type RecursionEdge = "mandatory" | "optional" | "lazy";
+
 interface ProjectionCheck {
   readonly binding: Binding;
   readonly definition?: true;
@@ -295,12 +306,13 @@ class Analyzer {
   private readonly checkedEmbeddedClosures = new WeakSet<Struct>();
   private readonly labelValues = new WeakSet<Reference>();
   private readonly scalarCycleReferences = new WeakMap<Scope, WeakSet<Reference>>();
+  private readonly inspectedRecursiveScopes = new WeakSet<Scope>();
   private recursiveDefinitions?: WeakMap<
     Binding,
     {
       readonly definition: RecursiveDefinition;
+      readonly group: RecursiveGroup;
       readonly edges: WeakSet<Reference>;
-      used: boolean;
     }
   >;
   private readonly patterns = new WeakMap<Scope, Patterns>();
@@ -427,23 +439,42 @@ class Analyzer {
       fail("reference", `Unknown CUE definition ${name}`, span);
     }
 
-    return this.resolve(declarations, name, span, () => {
-      const first = present(declarations[0]).value;
-      if (declarations.length === 1) this.registerRecursiveDefinition(first, name, declarations);
+    this.registerRecursiveDefinitions(scope, span);
+    const recursive = this.recursiveDefinitions?.get(declarations);
+    const group = recursive?.group;
 
-      let result = this.expr(first, true, scope, declarations);
+    if (group !== undefined && !group.preparing) {
+      // A caller can refine this definition immediately, so every recursive
+      // body must be available before the first member leaves the group.
+      group.preparing = true;
+      try {
+        for (const member of group.definitions) {
+          this.budget.consume(span);
+          this.definition(scope, member.name, span);
+        }
+      } finally {
+        group.preparing = false;
+      }
+
+      return present(scope.definitions.get(name));
+    }
+
+    return this.resolve(declarations, name, span, () => {
+      let result = this.expr(present(declarations[0]).value, true, scope, declarations);
       for (const declaration of declarations.slice(1)) {
         result = this.meet(result, this.expr(declaration.value, true, scope, declarations));
       }
       result = this.close(result, 0);
-      const recursive = this.recursiveDefinitions?.get(declarations);
-      if (recursive?.used === true) {
+      if (recursive !== undefined) {
         if (result.branches.length !== 1 || result.branches[0]?.kind !== "struct") {
           fail("unsupported", "A recursive CUE definition needs a single struct body", span);
         }
 
-        this.checkRecursiveDefinition(result, recursive.definition, false, 0);
+        const { group } = recursive;
+        this.checkRecursiveDefinition(result, group, recursive.definition, "mandatory", 0);
         recursive.definition.body = result;
+
+        if (--group.remaining === 0) this.checkRecursiveGroup(group, span);
       }
 
       if (this.context.shallowClosed.has(result)) {
@@ -469,54 +500,106 @@ class Analyzer {
     });
   }
 
-  private registerRecursiveDefinition(expr: Expr, name: string, binding: Binding): void {
-    if (expr.kind !== "struct") return;
+  private registerRecursiveDefinitions(scope: Scope, span: Span): void {
+    if (this.inspectedRecursiveScopes.has(scope)) return;
 
-    const edges: Reference[] = [];
-    const visit = (value: Expr, guarded: boolean): void => {
+    this.inspectedRecursiveScopes.add(scope);
+    const structs = new Map<string, StructExpr>();
+    for (const [name, declarations] of scope.definitionGroups) {
+      this.budget.consume(span);
+      const body = declarations[0]?.value;
+      if (declarations.length === 1 && body?.kind === "struct") structs.set(name, body);
+    }
+
+    const references = new Map<string, Reference[]>();
+    const graph = new Map<string, Set<string>>();
+    const visit = (value: Expr, hidden: ReadonlySet<string>, edges: Reference[]): void => {
       this.budget.consume(value.span);
-      if (value.kind === "reference" && guarded && value.name === name && value.selectors === undefined) {
+      if (
+        value.kind === "reference" &&
+        value.selectors === undefined &&
+        structs.has(value.name) &&
+        !hidden.has(value.name)
+      ) {
         edges.push(value);
       } else if (value.kind === "struct") {
+        let local: Set<string> | undefined;
         for (const field of value.declarations) {
           this.budget.consume(field.span);
-          if (field.kind === "field") {
-            visit(field.value, guarded || field.presence === "optional");
-          } else if (field.kind === "pattern") {
-            visit(field.value, true);
+          if (field.kind === "definition" && structs.has(field.name)) {
+            if (local === undefined) {
+              this.budget.consume(field.span, hidden.size);
+              local = new Set(hidden);
+            }
+
+            local.add(field.name);
+          }
+        }
+
+        for (const field of value.declarations) {
+          this.budget.consume(field.span);
+          if (field.kind === "field" || field.kind === "pattern") {
+            visit(field.value, local ?? hidden, edges);
           }
         }
       } else if (value.kind === "list") {
-        for (const item of value.prefix) visit(item, guarded);
-        if (value.rest) visit(value.rest, true);
+        for (const item of value.prefix) visit(item, hidden, edges);
+        if (value.rest) visit(value.rest, hidden, edges);
       } else if (value.kind === "or") {
-        for (const member of value.values) visit(member.kind === "default" ? member.value : member, guarded);
+        for (const member of value.values) visit(member.kind === "default" ? member.value : member, hidden, edges);
       }
     };
-    visit(expr, false);
-    if (edges.length === 0) return;
+    const visible = new Set<string>();
+    for (const [name, body] of structs) {
+      const edges: Reference[] = [];
+      visit(body, visible, edges);
+      references.set(name, edges);
+      graph.set(name, new Set(edges.map((edge) => edge.name)));
+    }
 
-    this.recursiveDefinitions ??= new WeakMap();
-    this.recursiveDefinitions.set(binding, { definition: { name }, edges: new WeakSet(edges), used: false });
+    for (const component of cyclicGroups(graph, this.budget, span)) {
+      const members = new Map(
+        component.map((name) => [name, { definition: { name }, edges: new WeakSet<Reference>() }]),
+      );
+      const group: RecursiveGroup = {
+        definitions: new Set([...members.values()].map((member) => member.definition)),
+        mandatory: new Map([...members.values()].map((member) => [member.definition, new Set()])),
+        eager: new Map([...members.values()].map((member) => [member.definition, new Set()])),
+        remaining: members.size,
+        preparing: false,
+      };
+      this.recursiveDefinitions ??= new WeakMap();
+      for (const [name, member] of members) {
+        this.budget.consume(span);
+        this.recursiveDefinitions.set(present(scope.definitionGroups.get(name)), { ...member, group });
+        for (const edge of present(references.get(name))) {
+          this.budget.consume(edge.span);
+          members.get(edge.name)?.edges.add(edge);
+        }
+      }
+    }
   }
 
   private checkRecursiveDefinition(
     value: Choice,
-    definition: RecursiveDefinition,
-    guarded: boolean,
+    group: RecursiveGroup,
+    owner: RecursiveDefinition,
+    edge: RecursionEdge,
     depth: number,
   ): void {
     const span = present(value.sources[0]);
     this.budget.consume(span);
     if (depth > limits.depth) fail("limit", "CUE recursive definition nesting limit exceeded", span);
 
-    const check = (item: Choice, optional = guarded) => {
-      this.checkRecursiveDefinition(item, definition, optional, depth + 1);
+    const check = (item: Choice, mode = edge) => {
+      this.checkRecursiveDefinition(item, group, owner, mode, depth + 1);
     };
     for (const atom of value.branches) {
       this.budget.consume(span);
-      if (atom.kind === "recursive" && atom.definition === definition && !guarded) {
-        fail("cycle", "A recursive CUE struct needs an optional field, pattern, or open list tail", span);
+      if (atom.kind === "recursive" && group.definitions.has(atom.definition)) {
+        if (edge === "mandatory") present(group.mandatory.get(owner)).add(atom.definition);
+
+        if (edge !== "lazy") present(group.eager.get(owner)).add(atom.definition);
       }
 
       if (atom.kind === "scalar" && atom.labelKeys !== undefined) {
@@ -533,19 +616,40 @@ class Analyzer {
             fail("unsupported", "Live field references inside recursive CUE definitions are unsupported", span);
           }
 
-          check(field.value, guarded || field.presence === "optional");
+          check(field.value, edge === "mandatory" && field.presence === "optional" ? "optional" : edge);
         }
 
-        if (atom.pattern) check(atom.pattern, true);
+        if (atom.pattern) check(atom.pattern, "lazy");
 
-        for (const rule of atom.labelRules ?? []) check(rule.value, true);
+        for (const rule of atom.labelRules ?? []) check(rule.value, "lazy");
       } else if (atom.kind === "list") {
         if (atom.matches !== undefined) {
           fail("unsupported", "list.MatchN inside recursive CUE definitions is unsupported", span);
         }
 
         for (const item of atom.prefix) check(item);
-        if (atom.rest) check(atom.rest, true);
+        if (atom.rest) check(atom.rest, "lazy");
+      }
+    }
+  }
+
+  private checkRecursiveGroup(group: RecursiveGroup, span: Span): void {
+    if (cyclicGroups(group.mandatory, this.budget, span).length > 0) {
+      fail("cycle", "A recursive CUE struct cycle needs an optional field, pattern, or open list tail", span);
+    }
+
+    // CUE can report a structural cycle on a mandatory edge that closes a
+    // cycle through optional fields, depending on which definition it reads
+    // first. List tails and patterns delay expansion independently of order.
+    for (const component of cyclicGroups(group.eager, this.budget, span)) {
+      const members = new Set(component);
+      for (const source of component) {
+        for (const target of present(group.mandatory.get(source))) {
+          this.budget.consume(span);
+          if (members.has(target)) {
+            fail("unsupported", "A CUE cycle through optional and mandatory fields depends on evaluation order", span);
+          }
+        }
       }
     }
   }
@@ -560,7 +664,6 @@ class Analyzer {
     const state = binding === undefined ? undefined : this.recursiveDefinitions.get(binding);
     if (state?.edges.has(expr) !== true) return undefined;
 
-    state.used = true;
     return choice({ kind: "recursive", definition: state.definition, sources: [expr.span] });
   }
 

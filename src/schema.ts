@@ -34,6 +34,7 @@ export function generateSchema(value: Choice): { [key: string]: Json } {
   const budget = new Budget();
   const recursiveNames = new Map<RecursiveDefinition, string>();
   const recursiveSchemas: Record<string, Schema> = {};
+  const recursiveBodies: { name: string; value: Choice }[] = [];
   let size = 0;
 
   function spend(amount: number, depth: number): void {
@@ -192,7 +193,7 @@ export function generateSchema(value: Choice): { [key: string]: Json } {
         if (name === undefined) {
           name = `Recursive${String(recursiveNames.size + 1)}`;
           recursiveNames.set(input.definition, name);
-          recursiveSchemas[name] = choice(recursiveBody(input), 0);
+          recursiveBodies.push({ name, value: recursiveBody(input) });
         }
 
         return { $ref: `#/$defs/${name}` };
@@ -444,6 +445,8 @@ export function generateSchema(value: Choice): { [key: string]: Json } {
   }
 
   const root = choice(value, 0);
+  for (const body of recursiveBodies) recursiveSchemas[body.name] = choice(body.value, 0);
+
   const schema = {
     $schema: "https://json-schema.org/draft/2020-12/schema",
     $defs: {

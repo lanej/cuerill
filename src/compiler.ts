@@ -688,12 +688,19 @@ function withFieldRules(
 class Compiler {
   private readonly cache = new Map<Choice, Compiled>();
   private readonly recursion = new Map<RecursiveDefinition, Compiled>();
+  private readonly recursiveBodies: (() => void)[] = [];
   private readonly liveScopes = new Set<symbol>();
   private remaining: number = limits.work;
   private readonly definitionBudget = new Budget();
   private readonly definitionViability = new WeakMap<Atom, boolean>();
 
-  choice(value: Choice, depth: number): Compiled {
+  compile(value: Choice): Compiled {
+    const entry = this.choice(value, 0);
+    for (const prepare of this.recursiveBodies) prepare();
+    return entry;
+  }
+
+  private choice(value: Choice, depth: number): Compiled {
     if (--this.remaining < 0 || depth > limits.depth) {
       fail("limit", "CUE compiler work limit exceeded", present(value.sources[0]));
     }
@@ -818,12 +825,16 @@ class Compiler {
         const cached = this.recursion.get(atom.definition);
         if (cached !== undefined) return cached;
 
+        const slot: { body?: Compiled } = {};
         const recursive: Compiled = {
-          check: (input, fuel, level) => body.check(input, fuel, level),
-          explain: (input, fuel, path) => body.explain(input, fuel, path),
+          check: (input, fuel, level) => present(slot.body).check(input, fuel, level),
+          explain: (input, fuel, path) => present(slot.body).explain(input, fuel, path),
         };
         this.recursion.set(atom.definition, recursive);
-        const body = this.choice(recursiveBody(atom), 0);
+        // Compile each body once without nesting compiler calls along recursive edges.
+        this.recursiveBodies.push(() => {
+          slot.body = this.choice(recursiveBody(atom), 0);
+        });
         return recursive;
       }
       case "scalar": {
@@ -1246,7 +1257,7 @@ class Compiler {
 }
 
 export function compile(value: Choice): Validator {
-  const compiled = new Compiler().choice(value, 0);
+  const compiled = new Compiler().compile(value);
   const budget = (): Fuel => ({ remaining: limits.work, text: limits.source * 8, tryingAlternatives: false });
   const check = (input: unknown) => {
     const fuel = budget();
