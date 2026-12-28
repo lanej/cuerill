@@ -1,6 +1,8 @@
 import { CueBytes } from "./bytes.js";
 import { CueError, limits, present } from "./ast.js";
 import type { Path, Span } from "./ast.js";
+import { inputSpan } from "./data.js";
+import { literalInterpolation } from "./interpolation.js";
 import { resolveDeferred } from "./deferred.js";
 import { encodeJson, issue, projectExport } from "./evaluate.js";
 import type { ExportProjection, Json } from "./evaluate.js";
@@ -140,15 +142,13 @@ function conjunctionOrder(orders: FieldOrders, budget: Budget, span: Span): stri
   return result;
 }
 
-export function marshalJson(
+export function marshalJsonText(
   value: Choice,
   stream: boolean,
-  deferred: boolean,
   budget: Budget,
   span: Span,
-  fieldOrders: Pick<WeakMap<Struct, FieldOrders>, "get">,
-): Choice {
-  const sources = [span];
+  fieldOrders?: Pick<WeakMap<Struct, FieldOrders>, "get">,
+): string {
   const checkSize = (size: number, path: Path, at: readonly Span[]) => {
     if (size > limits.string) throw issue("limit", "JSON marshaling exceeds the string limit", path, at);
 
@@ -160,11 +160,13 @@ export function marshalJson(
     scalar(value, constraint, path) {
       let text: string;
       if (isNumeric(value)) {
-        if (constraint.numberText === null || (constraint.type === "float" && constraint.numberText === undefined)) {
+        const external = fieldOrders === undefined && constraint.numberText === undefined &&
+          constraint.sources.includes(inputSpan);
+        if (constraint.numberText === null || (constraint.type === "float" && constraint.numberText === undefined && !external)) {
           throw issue("unsupported", "JSON marshaling cannot establish the CUE number spelling", path, constraint.sources);
         }
 
-        text = constraint.numberText ?? String(value);
+        text = constraint.numberText ?? (external ? present(literalInterpolation(constraint, span, true)) : String(value));
       } else {
         text = value instanceof CueBytes
           ? quote(value.toBase64())
@@ -184,8 +186,9 @@ export function marshalJson(
     },
     struct(entries, atom, path) {
       let ordered = entries;
-      if (entries.length > 1 && atom.authoredFieldOrder !== true) {
-        const orders = fieldOrders.get(atom);
+      const external = fieldOrders === undefined && atom.sources.length === 1 && atom.sources[0] === inputSpan;
+      if (entries.length > 1 && atom.authoredFieldOrder !== true && !external) {
+        const orders = fieldOrders?.get(atom);
         if (orders === undefined) {
           throw issue("unsupported", "JSON marshaling cannot establish the authored CUE field order", path, atom.sources);
         }
@@ -215,8 +218,20 @@ export function marshalJson(
     },
   };
 
+  return projectExport(value, projection);
+}
+
+export function marshalJson(
+  value: Choice,
+  stream: boolean,
+  deferred: boolean,
+  budget: Budget,
+  span: Span,
+  fieldOrders: Pick<WeakMap<Struct, FieldOrders>, "get">,
+): Choice {
+  const sources = [span];
   try {
-    const literal = projectExport(deferred ? resolveDeferred(value) : value, projection);
+    const literal = marshalJsonText(deferred ? resolveDeferred(value) : value, stream, budget, span, fieldOrders);
     return choice({ kind: "scalar", type: "string", literal, sources });
   } catch (error) {
     if (!(error instanceof CueError)) throw error;

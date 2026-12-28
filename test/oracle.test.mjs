@@ -13321,3 +13321,135 @@ test('live JSON decoding accepts UTF-8 bytes and rejects malformed encodings exp
   assert.equal(model.complete('#Rule', {raw: invalid}).error.code, 'unsupported');
   assert.equal(model.compile('#Rule').validate({raw: invalid,out: 'x'}).error.code, 'unsupported');
 });
+
+test('live JSON marshaling agrees in authored evaluation, completion and compiled validation', () => {
+  const cases = [
+    ['src!:_,out:json.Marshal(src)', [
+      {src: {z: 1, a: {b: 2, a: 3}}}, {src: {'2': 2, '10': 10}},
+      {src: [0.25, -0.1, 8e-7, -1e-7, null, true]}, {src: '<>&\u2028\u2029\n'}, {src: null},
+      {src: {z: 1, a: 2}, out: '{"a":2,"z":1}'}, {},
+    ]],
+    ['src!:[..._],out:json.MarshalStream(src)', [
+      {src: [1, {z: 1, a: 2}, 'a\nb', null]}, {src: []}, {src: [1], out: '1'}, {src: '1'},
+    ]],
+    ['src: *3|int,out:json.Marshal(src)', [{}, {src: 8}, {src: 3, out: '3.0'}]],
+    ['key!:string, cfg!:{[string]:_},nested:{let Raw=cfg[key],out:json.Marshal(Raw)}', [
+      {key: 'p', cfg: {p: {z: 1, a: 2}}}, {key: 'p', cfg: {q: 3}},
+    ]],
+    ['src!:_,first:json.Marshal(src),second:json.Marshal(first)', [{src: {z: 1, a: 2}}]],
+  ];
+  for (const [fields, inputs] of cases) {
+    const schema = 'import "encoding/json"\n#Rule:{' + fields + '}';
+    const model = load(schema);
+    const compiled = model.compile('#Rule');
+    assert.ok(model.types('#Rule').runtimeOnly.includes('marshaled JSON equality'));
+    assert.throws(() => model.jsonSchema('#Rule'), error => error.diagnostic?.code === 'unsupported');
+    for (const input of inputs) {
+      const source = schema + '\nx:#Rule & ' + JSON.stringify(input);
+      const official = reference(source, ['export', '-e', 'x', '-']);
+      const valid = official.status === 0;
+      const evaluated = load(source).evaluate('x');
+      const completed = model.complete('#Rule', input);
+      assert.equal(evaluated.ok, valid, source + '\n' + JSON.stringify(evaluated) + '\n' + official.stderr);
+      assert.equal(completed.ok, valid, source + '\n' + JSON.stringify(completed) + '\n' + official.stderr);
+      const concrete = valid ? JSON.parse(official.stdout) : input;
+      if (valid) {
+        assert.deepEqual(JSON.parse(JSON.stringify(evaluated.value)), concrete, source);
+        assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), concrete, source);
+      }
+      assert.equal(compiled.check(concrete), valid, source);
+      assert.equal(compiled.validate(concrete).ok, valid, source);
+    }
+  }
+});
+
+test('live JSON marshaling preserves authored numbers and bytes', () => {
+  const schema = 'import "encoding/json"\n#Rule:{src!:_,out:json.Marshal(src)}';
+  const model = load(schema);
+  for (const [operand, external] of [
+    ["'\\xff\\x00'", new Uint8Array([255, 0])],
+    ['[9223372036854775807,1.0,1e-400]', undefined],
+    ['*[0.25,{"é":true}] | int', [0.25, {é: true}]],
+  ]) {
+    const source = schema + '\nx:#Rule & {src:' + operand + '}';
+    const official = reference(source, ['export', '-e', 'x.out', '-']);
+    assert.equal(official.status, 0, source + '\n' + official.stderr);
+    const expected = JSON.parse(official.stdout);
+    assert.equal(JSON.parse(load(source).exportJson('x')).out, expected, source);
+    if (external !== undefined) {
+      const completed = model.complete('#Rule', {src: external});
+      assert.equal(completed.ok && completed.value.out, expected);
+      assert.equal(model.compile('#Rule').check({src: external, out: expected}), true);
+    }
+  }
+});
+
+test('live JSON marshaling distinguishes incomplete operands from conflicts in JSON Final', () => {
+  for (const fn of ['Marshal', 'MarshalStream']) {
+    for (const [named, explicit] of [[false, false], [true, false], [true, true]]) {
+      const rule = '{src:_,out:' + (explicit ? 'string & ' : '') + 'json.' + fn + '(src)}';
+      const declaration = named ? '#Rule:' + rule + '\n' : '';
+      const target = named ? '#Rule' : rule;
+      for (const input of [
+        {}, {out: 'unsettled'}, {out: 1}, {out: true}, {src: 'x'}, {src: [1]}, {src: [1], out: '[1]'}, {src: [1], out: '1\n'},
+        {src: {z: 1, a: 2}, out: '{"z":1,"a":2}'},
+      ]) {
+        const source = 'import "encoding/json"\n' + declaration +
+          'x:json.Validate(' + JSON.stringify(JSON.stringify(input)) + ',' + target + ')';
+        const official = reference(source, ['export', '-e', 'x', '-']);
+        const evaluated = load(source).evaluate('x');
+        assert.equal(evaluated.ok, official.status === 0, source + '\n' + JSON.stringify(evaluated) + '\n' + official.stderr);
+      }
+    }
+  }
+});
+
+test('live JSON marshaling distinguishes pending selectors from invalid named selectors', () => {
+  for (const [selector, shape, inputs] of [
+    ['.key', '_', [{}, {src: {}}, {src: {other: 1}}, {src: {key: 1}}, {src: 'bad'}]],
+    ['[0]', '_', [{}, {src: [1]}, {src: 'bad'}]],
+    ['.key', '*{}|_', [{}, {src: {key: 1}}]],
+    ['[0]', '*[]|_', [{}, {src: [1]}]],
+    ['.key', '{...}', [{}, {src: {}}, {src: {key: 1}}]],
+    ['.key', '{[string]:_}', [{}, {src: {}}, {src: {key: 1}}]],
+    ['[0]', '[..._]', [{}, {src: [1]}]],
+  ]) {
+    const rule = '{src:' + shape + ',out:json.Marshal(src' + selector + ')}';
+    for (const named of [false, true]) {
+      const schema = 'import "encoding/json"\n' + (named ? '#Rule:' + rule + '\n' : '');
+      for (const input of inputs) {
+        const source = schema + 'x:json.Validate(' + JSON.stringify(JSON.stringify(input)) + ',' + (named ? '#Rule' : rule) + ')';
+        const official = reference(source, ['export', '-e', 'x', '-']);
+        const evaluated = load(source).evaluate('x');
+        assert.equal(evaluated.ok, official.status === 0, source + '\n' + JSON.stringify(evaluated) + '\n' + official.stderr);
+      }
+    }
+  }
+});
+
+test('live JSON marshaling rejects ambiguous field order and reports validation provenance', () => {
+  const schema = 'import "encoding/json"\n#Rule:{src!:_,out:json.Marshal(src)}';
+  const model = load(schema);
+  const compiled = model.compile('#Rule');
+  const invalid = compiled.validate({src: {z: 1, a: 2}, out: '{"a":2,"z":1}'});
+  assert.equal(invalid.error.code, 'conflict');
+  assert.deepEqual(invalid.error.path, ['out']);
+  assert.ok(invalid.error.sources.some(span => schema.slice(span.start, span.end) === 'json.Marshal(src)'));
+
+  const shaped = schema.replace('src!:_', 'src!:{z!:int,a!:int}');
+  const actual = load(shaped).complete('#Rule', {src: {a: 2, z: 1}});
+  assert.equal(actual.error.code, 'unsupported');
+  assert.throws(() => load(shaped).compile('#Rule'), error => error.diagnostic?.code === 'unsupported');
+
+  const decoded = schema.replace('src!:_', 'raw!:string,src:json.Unmarshal(raw)');
+  const official = reference(decoded + '\nx:#Rule & {raw:"{\\"z\\":1,\\"a\\":2}"}', ['export', '-e', 'x', '-']);
+  assert.equal(official.status, 0, official.stderr);
+  const completed = load(decoded).complete('#Rule', {raw: '{"z":1,"a":2}'});
+  assert.equal(completed.ok && completed.value.out, JSON.parse(official.stdout).out);
+  assert.throws(() => load(decoded).compile('#Rule'), error => error.diagnostic?.code === 'unsupported');
+
+  const data = {src: 'x'.repeat(1_000_000), out: ''};
+  assert.equal(compiled.check(data), false);
+  assert.equal(compiled.validate(data).error.code, 'limit');
+  assert.equal(model.complete('#Rule', {src: data.src}).error.code, 'limit');
+});

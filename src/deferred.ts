@@ -2,6 +2,7 @@ import { memberName } from "./field-name.js";
 import { CueBytes } from "./bytes.js";
 import { isNumeric, sameScalar } from "./numeric.js";
 import { DataReader, inputSpan } from "./data.js";
+import { marshalJsonText } from "./json-marshal.js";
 import { interpolateArithmetic, interpolationScalar, invalidInterpolationValue, literalInterpolation, renderInterpolation } from "./interpolation.js";
 import type { InterpolationPart } from "./interpolation.js";
 import { concreteOperand } from "./concrete.js";
@@ -89,6 +90,7 @@ import type {
   FieldValue,
   InterpolationReference,
   JsonDecodeReference,
+  JsonMarshalReference,
   Kind,
   LengthReference,
   ListValidatorReference,
@@ -218,6 +220,7 @@ interface Source {
   readonly parent: StructFrame;
   readonly mayBeAbsent: boolean;
   readonly pendingFinal?: true;
+  readonly computedMarshalSource?: true;
   readonly projected?: true;
   readonly pendingIndex?: true;
 }
@@ -419,6 +422,8 @@ class DeferredFields {
         else inspectPath(operand);
       } else if (ref.operation === "scalarCall") {
         inspectScalarCall(ref.plan.arguments, ref.span);
+      } else if (ref.operation === "jsonMarshal") {
+        inspectPath(ref.plan.operand);
       } else if (ref.operation === "jsonDecode") {
         inspectScalarCall([ref.plan.argument], ref.span);
       } else if (ref.operation === "predicate") {
@@ -1195,7 +1200,7 @@ class DeferredFields {
 
   private scalarComputation(
     frame: StructFrame,
-    reference: InterpolationReference | PredicateReference | ScalarCallReference | ListValidatorReference | JsonDecodeReference,
+    reference: InterpolationReference | PredicateReference | ScalarCallReference | ListValidatorReference | JsonDecodeReference | JsonMarshalReference,
     path: Path,
   ) {
     switch (reference.operation) {
@@ -1209,7 +1214,73 @@ class DeferredFields {
         return this.listValidator(frame, reference, path);
       case "jsonDecode":
         return this.jsonDecode(frame, reference, path);
+      case "jsonMarshal":
+        return this.jsonMarshal(frame, reference, path);
     }
+  }
+
+  private jsonMarshal(
+    frame: StructFrame,
+    reference: JsonMarshalReference,
+    path: Path,
+  ): { constraint: Choice; pending?: JsonMarshalReference } {
+    const { span, plan: { operand, stream } } = reference;
+    const sources = [span];
+    const pending = (): { constraint: Choice; pending: JsonMarshalReference } => ({
+      constraint: choice({ kind: "scalar", type: "any", sources }),
+      pending: reference,
+    });
+    const source = this.source(frame, operand, path, "marshal");
+    if (source.value.branches.length === 0 && source.pendingIndex !== true) {
+      return { constraint: { branches: [], sources } };
+    }
+
+    if (this.requireConcrete) {
+      return {
+        constraint: choice({ kind: "scalar", type: "string", sources }),
+        pending: !source.computedMarshalSource && this.canMarshalCompiledInput(source.value, span)
+          ? reference
+          : { ...reference, needsSourceRepresentation: true },
+      };
+    }
+
+    if (source.mayBeAbsent || source.pendingFinal) {
+      if (this.finalValidation) return pending();
+
+      return reject("incomplete", "CUE JSON marshaling needs a supplied source", path, sources);
+    }
+
+    try {
+      const value = this.resolve(source.value, source.path, source.parent, source.path.length);
+      const literal = marshalJsonText(value, stream, this.budget, span);
+      return { constraint: choice({ kind: "scalar", type: "string", literal, sources }) };
+    } catch (error) {
+      if (!(error instanceof CueError)) throw error;
+
+      const { code, message } = error.diagnostic;
+      const provenance = joinSources(sources, error.diagnostic.sources);
+      if (this.finalValidation && (code === "incomplete" || code === "required")) {
+        return pending();
+      }
+
+      if (code === "type" || code === "conflict") return { constraint: { branches: [], sources: provenance } };
+
+      return reject(code, message, path, provenance);
+    }
+  }
+
+  private canMarshalCompiledInput(value: Choice, span: Span): boolean {
+    return value.branches.every((atom) => {
+      this.budget.consume(span);
+      if (atom.kind === "scalar") {
+        return atom.numberText === undefined ||
+          (atom.type === "int" && typeof atom.literal === "number" && atom.numberText === String(atom.literal));
+      }
+
+      return atom.kind === "list" &&
+        atom.prefix.every((item) => this.canMarshalCompiledInput(item, span)) &&
+        (atom.rest === undefined || this.canMarshalCompiledInput(atom.rest, span));
+    });
   }
 
   private needsPendingJsonClosure(value: Choice, span: Span, depth = 0): boolean {
@@ -2951,7 +3022,7 @@ class DeferredFields {
     reference: DirectReference,
     destination: Path,
     preparePath?:
-      "alias" | "arithmetic" | "bound" | "indexReceiver" | "interpolation" | "length" | "membership" | "predicate",
+      "alias" | "arithmetic" | "bound" | "indexReceiver" | "interpolation" | "length" | "marshal" | "membership" | "predicate",
   ): Source {
     if (reference.indexPath !== undefined) {
       const selected = this.indexedAlias(frame, reference, destination);
@@ -3020,11 +3091,24 @@ class DeferredFields {
       return { presence: "regular", value };
     };
     const target = hidden?.index === 0 ? readHidden(owner.atom, hidden.key) : owner.atom.fields.get(name);
-    if (!available(target)) return unavailable(`CUE field ${name} has no supplied value`);
+    const pendingMarshal = this.finalValidation && preparePath === "marshal";
+    const pendingMarshaledSource = (path: Path, parent: StructFrame, computed = false): Source => ({
+      value: choice({ kind: "scalar", type: "any", sources: [span] }),
+      path,
+      parent,
+      mayBeAbsent: true,
+      ...(computed ? { computedMarshalSource: true } : {}),
+    });
+    if (!available(target)) {
+      if (pendingMarshal) return pendingMarshaledSource(sourcePath, owner);
+
+      return unavailable(`CUE field ${name} has no supplied value`);
+    }
 
     const selectors = reference.selectors ?? [];
     let pendingFinal = false;
     let decodedBeforeData = false;
+    let computedMarshalSource = false;
     const recordPending = () => {
       pendingFinal = true;
     };
@@ -3056,7 +3140,15 @@ class DeferredFields {
         return resolved.value;
       }
 
-      return this.referencedValue(receiver, key, field, bound, next === undefined && preparePath === "alias" ? recordPending : undefined);
+      if (this.requireConcrete && preparePath === "marshal" && field.references !== undefined) {
+        this.budget.consume(span, field.references.length);
+        computedMarshalSource ||= field.references.some((reference) =>
+          reference.operation !== "jsonMarshal" && reference.operation !== "interpolation",
+        );
+      }
+
+      const readsPending = next === undefined && (preparePath === "alias" || preparePath === "marshal");
+      return this.referencedValue(receiver, key, field, bound, readsPending ? recordPending : undefined);
     };
 
     const project = (source: Source, start: number, projecting = false): Source => {
@@ -3109,7 +3201,12 @@ class DeferredFields {
             parent,
             mayBeAbsent: missing,
             projected: true,
+            ...(computedMarshalSource ? { computedMarshalSource: true } : {}),
           };
+        }
+
+        if (preparePath === "marshal" && atom.kind === "scalar" && atom.type === "any") {
+          return pendingMarshaledSource([...path, ...selectors.slice(index)], parent, computedMarshalSource);
         }
 
         if (atom.kind === "struct" && typeof key === "string") {
@@ -3127,11 +3224,25 @@ class DeferredFields {
 
             if (prepareSelector || projecting) field = this.patternSource(atom, key, path.length, span);
           }
-          if (field === undefined && decodedBeforeData && !permitsLabel(atom, key, this.budget)) {
-            return reject("type", "A named CUE schema selects a missing decoded JSON field before unification", destination, [span]);
+
+          if (field === undefined && (decodedBeforeData || pendingMarshal)) {
+            // Data-only structs enter through top without closure flags. In a definition
+            // the receiver still inherits closure when it has no open field constraints.
+            const dataClosed = pendingMarshal && atom.authoredFieldOrder === true && !atom.hasEllipsis &&
+              atom.pattern === undefined && atom.labelRules === undefined && this.copyUsesRecursiveClosure(parent, span);
+            if (dataClosed || !permitsLabel(atom, key, this.budget)) {
+              const message = decodedBeforeData
+                ? "A named CUE schema selects a missing decoded JSON field before unification"
+                : "CUE JSON marshaling selects a prohibited field";
+              return reject("type", message, destination, [span]);
+            }
           }
 
-          if (!available(field)) return unavailable(`CUE field ${key} has no supplied value`);
+          if (!available(field)) {
+            if (pendingMarshal) return pendingMarshaledSource([...path, key], parent);
+
+            return unavailable(`CUE field ${key} has no supplied value`);
+          }
 
           mayBeAbsent ||= field.presence === "optional";
           value = read(parent, key, field, selectors[index + 1]);
@@ -3146,7 +3257,15 @@ class DeferredFields {
             return { value: { branches: [], sources: [span] }, path: [...path, key], parent, mayBeAbsent: true };
           }
 
-          if (!item) return unavailable("A deferred CUE index needs a supplied element");
+          if (!item) {
+            if (pendingMarshal) {
+              if (key >= maximum) return reject("type", "CUE JSON marshaling selects an out-of-range index", destination, [span]);
+
+              return pendingMarshaledSource([...path, key], parent);
+            }
+
+            return unavailable("A deferred CUE index needs a supplied element");
+          }
 
           mayBeAbsent ||= key >= minimum;
           value = item;
@@ -3170,7 +3289,14 @@ class DeferredFields {
         this.checkIndexedReceivers(value, destination, span);
       }
 
-      return { value, path, parent, mayBeAbsent, ...(pendingFinal ? { pendingFinal: true } : {}) };
+      return {
+        value,
+        path,
+        parent,
+        mayBeAbsent,
+        ...(pendingFinal ? { pendingFinal: true } : {}),
+        ...(computedMarshalSource ? { computedMarshalSource: true } : {}),
+      };
     };
 
     return project(
