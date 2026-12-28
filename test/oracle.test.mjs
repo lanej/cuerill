@@ -14186,3 +14186,100 @@ test('JSON Final reports pending named list transform closure explicitly', () =>
     assert.equal(load(inline).evaluate('x').ok, referenceInline.status === 0, inline + '\n' + referenceInline.stderr);
   }
 });
+
+test('nested live list transforms share authored, completion, and compiled semantics', () => {
+  for (const [fields, inputs] of [
+    ['xs!:[...int],n!:int,out:list.Reverse(list.Take(xs,n))', [
+      {xs:[1,2,3],n:2}, {xs:[1,2,3],n:0}, {xs:[1],n:-1},
+      {xs:[1,2,3],n:2,out:[1,2]}, {xs:[1,2,3],n:2,out:[2,1]},
+    ]],
+    ['xs!:[...[...int]],n!:int,out:list.Slice(list.Concat(list.Reverse(xs)),n,n+1)', [
+      {xs:[[3,4],[],[1,2]],n:0}, {xs:[[3,4],[],[1,2]],n:3},
+      {xs:[[1]],n:1}, {xs:[[],[]],n:0},
+    ]],
+    ['xs!:[...string],n!:int,out:list.SortStrings(list.Repeat(list.Drop(xs,1),n))', [
+      {xs:['unused','β','a'],n:2}, {xs:['unused','é','💫'],n:1}, {xs:[],n:3},
+      {xs:['unused','b','a'],n:2,out:['a','b','a','b']},
+    ]],
+    ['table!:{[string]:[..._]},key!:string,n!:int,node:{let Flat=list.FlattenN(table[key],n),out:list.Take(Flat,2)}', [
+      {table:{a:[[1],[2,3]]},key:'a',n:1}, {table:{a:[[1,[2]]]},key:'a',n:2},
+      {table:{a:[[1]]},key:'missing',n:1},
+    ]],
+    ['n!:_,m!:int,out:list.Drop(list.Repeat([1,2],n),m)', [
+      {n:2,m:1}, {n:0,m:1}, {n:0.5,m:0,out:[1,2]}, {n:1,m:-1},
+    ]],
+    ['xs!:[...int],out:list.Take(list.Reverse(xs),2) & out', [
+      {xs:[1,2,3]}, {xs:[1,2,3],out:[3,2]}, {xs:[1,2,3],out:[1,2]},
+    ]],
+  ]) {
+    const schema = 'import "list"\n#Rule:{' + fields + '}';
+    const model = load(schema);
+    const compiled = model.compile('#Rule');
+    if (fields.startsWith('xs!:[...[...int]]')) {
+      assert.match(model.types('#Rule').declaration, /"out": \[\.\.\.\(number\)\[\]\]/);
+    }
+
+    for (const input of inputs) {
+      const source = schema + '\nx:#Rule & ' + JSON.stringify(input);
+      const oracle = reference(source, ['export', '-e', 'x', '-']);
+      const valid = oracle.status === 0;
+      const evaluated = load(source).evaluate('x');
+      const completed = model.complete('#Rule', input);
+      assert.equal(evaluated.ok, valid, source + '\n' + JSON.stringify(evaluated) + '\n' + oracle.stderr);
+      assert.equal(completed.ok, valid, source + '\n' + JSON.stringify(completed) + '\n' + oracle.stderr);
+      const data = valid ? JSON.parse(oracle.stdout) : input;
+      if (valid) {
+        assert.deepEqual(JSON.parse(JSON.stringify(evaluated.value)), data, source);
+        assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), data, source);
+      }
+
+      assert.equal(compiled.check(data), valid, source);
+      assert.equal(compiled.validate(data).ok, valid, source);
+    }
+  }
+});
+
+test('JSON Final retains pending and conflicting stages of a list transform chain', () => {
+  for (const [fields, inputs] of [
+    ['xs:_,n:_,out:list.Reverse(list.Take(xs,n))', [
+      {}, {out:true}, {xs:[1,2],out:true}, {xs:[1,2],n:1,out:[1]}, {xs:[1,2],n:-1}, {xs:[1,2],n:1,out:[2]},
+    ]],
+    ['xs:_,out:list.Take(list.Reverse(xs),"bad")', [{}, {out:true}, {xs:[1]}, {xs:1}]],
+    ['xs:_,n:int,m:int,out:list.Repeat(list.Take(xs,n),div(m,0))', [{}, {m:1}, {xs:[1],n:1,m:1}]],
+    ['xs:_,n:int,m:string,out:list.Repeat(list.Take(xs,n),time.ParseDuration(m))', [
+      {}, {m:'bad'}, {m:'1ns'}, {xs:[1],n:1,m:'1ns',out:[1]}, {xs:[1],n:1,m:'bad'},
+    ]],
+    ['xs:[string],out:list.Reverse(list.SortStrings(xs))', [{}, {out:true}, {xs:['a'],out:['a']}, {xs:['a'],out:[]}]],
+    ['xs:[string],out:list.Take(list.Reverse(xs),0)', [{}, {out:true}, {out:[]}, {xs:['a'],out:['a']}]],
+    ['xs:[[...int]&list.MinItems(2)],out:list.Reverse(list.FlattenN(xs,1))', [
+      {}, {out:[]}, {out:[[1,2]]}, {xs:[[1,2]],out:[2,1]},
+    ]],
+  ]) {
+    const rule = '{' + fields + '}';
+    for (const named of [true, false]) {
+      for (const input of inputs) {
+        const timeImport = fields.includes('time.') ? '\n"time"' : '';
+        const source = 'import ("encoding/json"\n"list"' + timeImport + ')\n' + (named ? '#Rule:' + rule + '\n' : '') +
+          'x:json.Validate(' + JSON.stringify(JSON.stringify(input)) + ',' + (named ? '#Rule' : rule) + ')';
+        const oracle = reference(source, ['export', '-e', 'x', '-']);
+        const result = load(source).evaluate('x');
+        assert.equal(result.ok, oracle.status === 0, source + '\n' + JSON.stringify(result) + '\n' + oracle.stderr);
+      }
+    }
+  }
+});
+
+test('nested list transforms charge intermediate expansion even when the result is empty', () => {
+  const schema = 'import "list"\n#Rule:{xs!:[...int],n!:int,out:list.Take(list.Repeat(xs,n),0)}';
+  const model = load(schema);
+  const compiled = model.compile('#Rule');
+  const small = {xs:[1,2],n:8,out:[]};
+  const oracle = reference(schema + '\nx:#Rule & ' + JSON.stringify(small), ['export', '-e', 'x', '-']);
+  assert.equal(oracle.status, 0, oracle.stderr);
+  assert.equal(compiled.check(small), true);
+
+  const oversized = {xs:[1,2],n:250000,out:[]};
+  assert.equal(model.complete('#Rule', oversized).error.code, 'limit');
+  assert.equal(compiled.check(oversized), false);
+  assert.equal(compiled.validate(oversized).error.code, 'limit');
+});

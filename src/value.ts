@@ -209,13 +209,18 @@ export interface NumericReductionReference {
   readonly plan: { readonly name: NumericReducer; readonly source: AliasReference };
 }
 
+export interface ListTransformStep {
+  readonly name: ListTransform;
+  readonly span: Span;
+  readonly arguments: readonly ScalarCallArgument[];
+}
+
 export interface ListTransformReference {
   readonly operation: "listTransform";
   readonly span: Span;
   readonly plan: {
-    readonly name: ListTransform;
     readonly source: AliasReference | Choice;
-    readonly arguments: readonly ScalarCallArgument[];
+    readonly steps: readonly ListTransformStep[];
   };
 }
 
