@@ -909,9 +909,10 @@ test('dynamic label AST spans, lexical scope, and generated fields stay distinct
   assert.throws(() => load('x: {("only"): 1, b: only}'), (error) => error.diagnostic?.code === 'reference');
 });
 
-test('labels requiring late data or an unresolved dependency fail explicitly', () => {
+test('labels requiring an unsupported late dependency fail explicitly', () => {
+  const candidate = load('x: {(key): 1, key: "a" | "b"}');
+  assert.equal(candidate.evaluate('x').error.code, 'incomplete');
   for (const source of [
-    'x: {(key): 1, key: "a" | "b"}',
     'x: {(key): 1, key: *"a" | string}',
     'x: {(key): 1, key?: "a"}',
     'x: {(1): 1}',
