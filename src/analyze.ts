@@ -1147,6 +1147,7 @@ class Analyzer {
       } else {
         references.push(packageReceiver ? { ...target, packageReceiver: true } : target);
       }
+
       return choice({ kind: "scalar", type: "any", sources: [expr.span] });
     }
 
