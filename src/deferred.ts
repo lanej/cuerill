@@ -33,7 +33,7 @@ import {
   unresolvedCallArgument,
 } from "./call-argument.js";
 import type { CallArgument, CallArgumentKind } from "./call-argument.js";
-import { createStringTest, runScalarStringCall } from "./stdlib-strings.js";
+import { createStringTest } from "./stdlib-strings.js";
 import { RegexCompileError } from "./re2-syntax.js";
 import { listMembershipConstraint } from "./list-equality.js";
 import { hasListTests } from "./list-constraints.js";
@@ -80,7 +80,7 @@ import type {
   LengthReference,
   ListValidatorReference,
   OperandReference,
-  StringCallReference,
+  ScalarCallReference,
   Struct,
 } from "./value.js";
 
@@ -393,7 +393,7 @@ class DeferredFields {
         const { operand } = ref.plan;
         if (arithmeticSource(operand)) inspectArithmetic(operand.steps);
         else inspectPath(operand);
-      } else if (ref.operation === "stringCall") {
+      } else if (ref.operation === "scalarCall") {
         for (const argument of ref.plan.arguments) {
           this.budget.consume(ref.span);
           if (typeof argument === "object") inspectPath(argument);
@@ -964,7 +964,7 @@ class DeferredFields {
     const live: FieldReference[] = [];
     const hasListValidator = references.some((reference) => reference.operation === "listValidator");
     const hasValidator = hasListValidator || references.some(
-      (reference) => reference.operation === "stringCall" && reference.plan.validator !== undefined,
+      (reference) => reference.operation === "scalarCall" && reference.plan.validator !== undefined,
     );
     const combinesWithBounds = hasValidator || references.some(
       (reference) => reference.operation === "arithmetic" && reference.bound !== undefined,
@@ -1039,7 +1039,7 @@ class DeferredFields {
           const { constraint, pending } = result;
           const atom = constraint.branches[0];
           const validator = reference.operation === "listValidator" ||
-            (reference.operation === "stringCall" && reference.plan.validator !== undefined);
+            (reference.operation === "scalarCall" && reference.plan.validator !== undefined);
           if (validator && (atom?.kind === "scalar" || atom?.kind === "list")) {
             if ("abstractOnly" in result) {
               meetConstraint(constraint);
@@ -1150,7 +1150,7 @@ class DeferredFields {
 
   private scalarComputation(
     frame: StructFrame,
-    reference: InterpolationReference | PredicateReference | StringCallReference | ListValidatorReference,
+    reference: InterpolationReference | PredicateReference | ScalarCallReference | ListValidatorReference,
     path: Path,
   ) {
     switch (reference.operation) {
@@ -1158,8 +1158,8 @@ class DeferredFields {
         return this.predicate(frame, reference, path);
       case "interpolation":
         return this.interpolation(frame, reference, path);
-      case "stringCall":
-        return this.stringCall(frame, reference, path);
+      case "scalarCall":
+        return this.scalarCall(frame, reference, path);
       case "listValidator":
         return this.listValidator(frame, reference, path);
     }
@@ -1218,11 +1218,11 @@ class DeferredFields {
     return { constraint: { branches: [], sources } };
   }
 
-  private stringCall(
+  private scalarCall(
     frame: StructFrame,
-    reference: StringCallReference,
+    reference: ScalarCallReference,
     path: Path,
-  ): { constraint: Choice; pending?: StringCallReference; abstractOnly?: true; unsettled?: true } {
+  ): { constraint: Choice; pending?: ScalarCallReference; abstractOnly?: true; unsettled?: true } {
     const { span, plan } = reference;
     if (plan.fixed !== undefined) return { constraint: plan.fixed };
 
@@ -1263,17 +1263,17 @@ class DeferredFields {
 
     if (args.some((arg) => typeof arg === "symbol")) {
       if (this.requireConcrete) {
-        return reject("unsupported", "A compiled CUE strings call needs a concrete or live argument", path, sources);
+        return reject("unsupported", "A compiled CUE scalar call needs a concrete or live argument", path, sources);
       }
 
       if (!this.finalValidation) {
-        return reject("incomplete", "A CUE strings call needs a concrete argument", path, sources);
+        return reject("incomplete", "A CUE scalar call needs a concrete argument", path, sources);
       }
 
       return { constraint: choice({ kind: "scalar", type: pendingType, sources }), pending: reference };
     }
 
-    if (!args.every((arg) => typeof arg === "string" || typeof arg === "number")) {
+    if (!args.every((arg) => typeof arg === "string" || typeof arg === "number" || typeof arg === "bigint")) {
       const type = validator === undefined && !this.finalValidation ? plan.call.result : pendingType;
       const constraint = choice({ kind: "scalar", type, sources });
 
@@ -1288,7 +1288,7 @@ class DeferredFields {
       };
     }
 
-    const value = runScalarStringCall(plan.call, args, span, this.budget);
+    const value = plan.call.run(args, span, this.budget);
 
     return {
       constraint: value === undefined ? bottom : choice({ kind: "scalar", type: plan.call.result, literal: value, sources }),
@@ -1307,7 +1307,7 @@ class DeferredFields {
 
       if (value === undefined) return undefined;
 
-      if (kind !== "int") return invalidCallArgument;
+      if (kind === "string") return invalidCallArgument;
 
       return value === "live" ? operand : value;
     }

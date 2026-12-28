@@ -55,8 +55,21 @@ function checkFinalValidatorGroups(schema: Choice, budget: Budget, seen = new We
           );
         }
 
+        if (
+          field.references.some(
+            (reference) => reference.operation === "scalarCall" && reference.plan.call?.module === "time",
+          ) &&
+          field.value.branches.some((branch) => branch.kind === "scalar" && branch.stringTests !== undefined)
+        ) {
+          fail(
+            "unsupported",
+            "CUE JSON validation needs deferred built-in tests alongside a live duration conversion on the same field",
+            present(field.value.sources[0]),
+          );
+        }
+
         const validators = field.references.filter(
-          (reference) => reference.operation === "stringCall" && reference.plan.validator !== undefined,
+          (reference) => reference.operation === "scalarCall" && reference.plan.validator !== undefined,
         );
         if (
           validators.length > 1 &&

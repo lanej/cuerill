@@ -145,7 +145,7 @@ export function generate(
       consume(field.value, depth);
       if (reference.operation === "listValidator") {
         runtimeOnly.add(reference.plan.operator === "Contains" ? "required list members" : "list length bounds");
-      } else if (reference.operation === "stringCall" && reference.plan.validator !== undefined) {
+      } else if (reference.operation === "scalarCall" && reference.plan.validator !== undefined) {
         runtimeOnly.add("computed string constraints");
       } else if (isComputationReference(reference)) {
         runtimeOnly.add(

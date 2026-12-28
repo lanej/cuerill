@@ -5,9 +5,10 @@ import { violatesPresentListConstraints } from "./list-constraints.js";
 import { matchesStringTests, runeCount, stringTestsWork } from "./string-tests.js";
 import type { ContentTest } from "./string-tests.js";
 import { readCallArgument, readTextArgument as text } from "./call-argument.js";
-import type { CallArgument, CallArgumentKind } from "./call-argument.js";
+import type { CallArgumentKind } from "./call-argument.js";
 import { choice } from "./value.js";
 import type { Atom, Budget, Choice, Kind } from "./value.js";
+import type { ScalarCall } from "./scalar-call.js";
 
 function whitespace(code: number): boolean {
   // Go's unicode.IsSpace includes NEL and excludes the byte-order mark.
@@ -108,36 +109,22 @@ export function createStringTest(kind: ContentTest["kind"], argument: Scalar | u
   return typeof argument === "string" ? { kind, text: argument } : undefined;
 }
 
-export interface ScalarStringCall {
-  readonly name: string;
-  readonly parameters: readonly CallArgumentKind[];
-  readonly result: CallArgumentKind | "bool";
-  readonly test?: ContentTest["kind"];
-}
-
-export type StringCallPlan =
-  | {
-      readonly call: ScalarStringCall;
-      readonly validator?: ContentTest["kind"];
-      readonly arguments: readonly CallArgument[];
-      readonly fixed?: never;
-    }
-  | {
-      readonly validator: ContentTest["kind"];
-      readonly fixed: Choice;
-      readonly call?: never;
-      readonly arguments: readonly [];
-    };
-
-const scalarCalls = new Map<string, ScalarStringCall>();
+const scalarCalls = new Map<string, ScalarCall>();
 function defineScalarCalls(
   names: readonly string[],
   parameters: readonly CallArgumentKind[],
-  result: ScalarStringCall["result"],
+  result: ScalarCall["result"],
 ): void {
   for (const name of names) {
     const test = testName(name);
-    scalarCalls.set(name, { name, parameters, result, ...(test === undefined ? {} : { test }) });
+    scalarCalls.set(name, {
+      module: "strings",
+      name,
+      parameters,
+      result,
+      run: (args, span, budget) => runScalarStringCall(name, parameters, test, args, span, budget),
+      ...(test === undefined ? {} : { test }),
+    });
   }
 }
 
@@ -149,7 +136,7 @@ defineScalarCalls(["Count", "Index", "LastIndex"], ["string", "string"], "int");
 defineScalarCalls(["Contains", "HasPrefix", "HasSuffix"], ["string", "string"], "bool");
 defineScalarCalls(["MinRunes", "MaxRunes"], ["string", "int"], "bool");
 
-export function scalarStringCall(name: string): ScalarStringCall | undefined {
+export function scalarStringCall(name: string): ScalarCall | undefined {
   return scalarCalls.get(name);
 }
 
@@ -169,13 +156,14 @@ export function runStringValidator(
   return matchesStringTests(value, tests);
 }
 
-export function runScalarStringCall(
-  call: ScalarStringCall,
+function runScalarStringCall(
+  name: string,
+  parameters: readonly CallArgumentKind[],
+  test: ContentTest["kind"] | undefined,
   args: readonly (Scalar | undefined)[],
   span: Span,
   budget: Budget,
 ): boolean | string | number | undefined {
-  const { name, parameters } = call;
   for (let index = 0; index < parameters.length; index++) {
     budget.consume(span);
     const argument = args[index];
@@ -187,7 +175,7 @@ export function runScalarStringCall(
   const [value, second, replacement, count] = args;
   if (typeof value !== "string") return undefined;
 
-  if (call.test !== undefined) return runStringValidator(call.test, value, second, span, budget);
+  if (test !== undefined) return runStringValidator(test, value, second, span, budget);
 
   budget.consume(span, 1 + Math.ceil(value.length / 32));
   if (name === "TrimSpace") return trimSpace(value);
@@ -262,15 +250,21 @@ export function callStrings(name: string, args: readonly (Atom | undefined)[], s
     const argument = readCallArgument(kind === "minRunes" || kind === "maxRunes" ? "int" : "string", args[0]);
     const test = createStringTest(kind, argument);
 
-    return test === undefined ? bottom : choice({ kind: "scalar", type: "string", stringTests: [test], sources });
+    return test === undefined
+      ? bottom
+      : choice({
+          kind: "scalar",
+          type: "string",
+          stringTests: [test],
+          sources,
+        });
   }
 
   const call = scalarStringCall(name);
   if (call !== undefined) {
     if (call.parameters.length !== args.length) return bottom;
 
-    const result = runScalarStringCall(
-      call,
+    const result = call.run(
       call.parameters.map((parameter, index) => readCallArgument(parameter, args[index])),
       span,
       budget,

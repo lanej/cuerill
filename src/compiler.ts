@@ -18,7 +18,7 @@ import type { LabelMatcher } from "./label.js";
 import { satisfiesOrder, stringOrder, stringOrderWork } from "./ordering.js";
 import { listLengthRange, satisfiesListLength } from "./list-length.js";
 import { dataStringOrder } from "./string-list-order.js";
-import { runScalarStringCall, runStringValidator } from "./stdlib-strings.js";
+import { runStringValidator } from "./stdlib-strings.js";
 import { regexConstraintsWork, regexWork, testRegex } from "./regex.js";
 import { stringTestsWork } from "./string-tests.js";
 import { dataMembership, dataUniqueness, listNeedle } from "./list-equality.js";
@@ -718,7 +718,7 @@ function checkFieldComputation(
       }
 
       return { code: "conflict", message: "List length does not satisfy its CUE bounds" };
-    } else if (reference.operation === "stringCall") {
+    } else if (reference.operation === "scalarCall") {
       const { call, validator, arguments: operands } = reference.plan;
       if (call === undefined) fail("unsupported", "A fixed CUE string constraint must be resolved before compilation", reference.span);
 
@@ -737,7 +737,7 @@ function checkFieldComputation(
         return { code: "conflict", message: "Value does not satisfy the computed CUE string constraint" };
       }
 
-      const expected = runScalarStringCall(call, args, reference.span, budget);
+      const expected = call.run(args, reference.span, budget);
       if (expected !== undefined && expected === actual) return undefined;
     } else {
       const result = runArithmetic(
@@ -1512,7 +1512,7 @@ class Compiler {
               const { operand } = reference.plan;
               if (arithmeticSource(operand)) this.registerArithmeticScopes(operand.steps);
               else this.registerReferenceScopes(operand);
-            } else if (reference.operation === "stringCall") {
+            } else if (reference.operation === "scalarCall") {
               for (const operand of reference.plan.arguments) {
                 if (--this.remaining < 0) fail("limit", "CUE compiler work limit exceeded", reference.span);
 
