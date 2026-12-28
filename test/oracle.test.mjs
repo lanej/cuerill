@@ -11761,3 +11761,106 @@ test('a named JSON validation schema checks resolved regex constraints before ap
     }
   }
 });
+
+test('arithmetic in live string interpolation uses CUE numeric spelling and lexical field paths', () => {
+  const cases = [
+    [String.raw`{n!:int, result:"x\(n+1)y"}`, [{n: 4}, {n: -5}]],
+    [String.raw`{n!:number, result:"x\(n+0.20)y"}`, [{n: 1.2}, {n: 0}, {n: -0.2}, {n: 1e-7}]],
+    [String.raw`{n!:number, result:"x\(n*3)y"}`, [{n: 1e-7}, {n: 1.234567}, {n: -1.5}]],
+    [String.raw`{n!:int, result:"x\(n/3)y-\(div(n, 3))"}`, [{n: 1}, {n: -4}, {n: 9}]],
+    [String.raw`{n!:number, result:"x\(-n)y"}`, [{n: 1.25}, {n: 0}, {n: -1.25}]],
+    [String.raw`{parts!:[...string], result:"x\(len(parts)+2)y"}`, [{parts: []}, {parts: ['a', 'b']}]],
+    [String.raw`{n!:number, node!:{m!:number, let Sum = n+m, result:"x\(Sum)y"}}`, [{n: 1.5, node: {m: 0.25}}]],
+    [String.raw`{a!:string, b!:string, result:"x\(a+b)y-\(a)"}`, [{a: 'α', b: '🙂'}]],
+    [String.raw`{index!:int, values!:[...int], result:"x\(values[index]+2)y"}`, [{index: 1, values: [9, 11]}]],
+    [String.raw`{n:1.200, add!:number, result:"x\(n+add)y"}`, [{add: 0.2}]],
+    [String.raw`{n: *1.20|number, result:"x\(n+0.2)y"}`, [{}, {n: 2}]],
+  ];
+  const run = (schema, data) => {
+    const source = schema + '\nx: #Rule & ' + JSON.stringify(data);
+    const expected = reference(source, ['export', '-e', 'x', '-']);
+    assert.equal(expected.status, 0, source + '\n' + expected.stderr);
+
+    return {source, value: JSON.parse(expected.stdout)};
+  };
+  for (const [shape, inputs] of cases) {
+    const schema = '#Rule:' + shape;
+    const program = load(schema);
+    const compiled = program.compile('#Rule');
+    const types = program.types('#Rule');
+    assert.match(types.declaration, /"result": string/);
+    assert.ok(types.runtimeOnly.includes('computed field equality'));
+    assert.throws(() => program.jsonSchema('#Rule'), error => error.diagnostic?.code === 'unsupported');
+    for (const input of inputs) {
+      const {source, value} = run(schema, input);
+      const result = program.complete('#Rule', input);
+      assert.equal(result.ok, true, source + '\n' + JSON.stringify(result));
+      assert.deepEqual(JSON.parse(JSON.stringify(result.value)), value, source);
+      assert.deepEqual(JSON.parse(load(source).exportJson('x')), value, source);
+
+      const container = value.node ?? value;
+      delete container.result;
+      const {value: concrete} = run(schema, value);
+      assert.equal(compiled.check(concrete), true, source + '\n' + JSON.stringify(compiled.validate(concrete)));
+      (concrete.node ?? concrete).result += '!';
+      assert.equal(compiled.check(concrete), false, source);
+      assert.deepEqual(compiled.validate(concrete).error.path, value.node ? ['node', 'result'] : ['result'], source);
+    }
+  }
+});
+
+test('JSON Final preserves arithmetic interpolation spelling and checks definite operand failures', () => {
+  const cases = [
+    [String.raw`{n:number,m:number,result:"\(n*m)"}`, '{}', true],
+    [String.raw`{n:number,m:number,result:"\(n*m)"}`, '{"n":1.20,"m":2.0,"result":"2.400"}', true],
+    [String.raw`{n:number,m:number,result:"\(n*m)"}`, '{"n":1.20,"m":2.0,"result":"2.4"}', false],
+    [String.raw`{n:number,m:number,result:"\(n*m)"}`, '{"n":1.20,"result":3}', true],
+    [String.raw`{n:number,m:number,result:string & "\(n*m)"}`, '{"n":1.20,"result":3}', false],
+    [String.raw`{n:int,m:int,result:"\(n + div(m, 0))"}`, '{"m":2}', false],
+    [String.raw`{n:int,m:int,result:"\(n + div(m, 0))"}`, '{"n":1,"m":2,"result":"3"}', false],
+  ];
+  for (const [shape, text, valid] of cases) {
+    const schema = 'import "encoding/json"\n#Rule:' + shape + '\n#Doc:{text!:json.Validate(#Rule)}';
+    const input = {text};
+    const source = schema + '\nx:#Doc & ' + JSON.stringify(input);
+    const expected = reference(source, ['export', '-e', 'x', '-']);
+    assert.equal(expected.status === 0, valid, source + '\n' + expected.stderr);
+    const program = load(schema);
+    assert.equal(program.complete('#Doc', input).ok, valid, source);
+    const compiled = program.compile('#Doc');
+    assert.equal(compiled.check(input), valid, source);
+    assert.equal(compiled.validate(input).ok, valid, source);
+  }
+});
+
+test('arithmetic interpolation renders byte results through CUE string conversion', () => {
+  const schema = String.raw`#Rule:{left!:bytes,right!:bytes,text:"\(left+right)"}`;
+  const program = load(schema);
+  const validator = program.compile('#Rule');
+  for (const [cue, left, right] of [
+    ["{left:'α',right:'β'}", [206, 177], [206, 178]],
+    [String.raw`{left:'\xff',right:'x'}`, [255], [120]],
+  ]) {
+    const source = schema + '\nx: #Rule & ' + cue;
+    const expected = reference(source, ['export', '-e', 'x', '-']);
+    assert.equal(expected.status, 0, expected.stderr);
+    const value = JSON.parse(expected.stdout);
+    const input = {left: Uint8Array.from(left), right: Uint8Array.from(right)};
+    assert.equal(program.complete('#Rule', input).value.text, value.text, source);
+    assert.equal(validator.check({...input, text: value.text}), true, source);
+    assert.equal(validator.check({...input, text: value.text + '?'}), false, source);
+  }
+});
+
+test('already concrete interpolation arithmetic preserves authored decimal spelling', () => {
+  for (const shape of [
+    String.raw`{n:[1.200],text:"\(n[0]*1.00)"}`,
+    String.raw`{base:1.2,n:base+0.01,text:"\(n+0.5)"}`,
+    String.raw`{n:1.200,m:n,text:"\(m+0.5)"}`,
+  ]) {
+    const source = '#Rule:' + shape + '\nx:#Rule';
+    const expected = reference(source, ['export', '-e', 'x', '-']);
+    assert.equal(expected.status, 0, expected.stderr);
+    assert.deepEqual(JSON.parse(load(source).exportJson('x')), JSON.parse(expected.stdout), source);
+  }
+});

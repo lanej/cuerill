@@ -352,6 +352,8 @@ A struct field can use CUE interpolation with sibling and enclosing scalars or s
 
 External JavaScript numbers use the spelling CUE derives from their JSON decimal tokens. Authored CUE can retain additional precision in the spelling, such as trailing zeros. Compiled validation rejects a live schema that depends on an authored spelling it cannot recover from JavaScript data. TypeScript records live string equality as a runtime constraint and JSON Schema reports `unsupported` for live interpolation. Dynamic labels, deferred arithmetic inside interpolation, live templates that depend on authored numeric spelling from an eagerly derived field or a list element, and unresolved structural alternatives remain outside this subset.
 
+Interpolated arithmetic such as `label: "item-\(start + offset)"` can read live fields, supported selectors, and supported lengths. The same expression runs during completion and compiled validation. Authored and JSON text operands carry CUE decimal spellings, while supplied JavaScript numbers use the shortest decimal spelling of their value. Computations that require choosing between conflicting authored spellings report `unsupported`.
+
 ## Arithmetic
 
 Concrete operands can use unary signs, numeric `+`, `-`, `*`, and `/`, integer `div`, `mod`, `quo`, and `rem`, and string concatenation with `+`. Use parentheses for calculated numeric bounds such as `>= (base * 2)`. Arithmetic keeps CUE's integer and float kinds and rejects numbers that would require rounding.

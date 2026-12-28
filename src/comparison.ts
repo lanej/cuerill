@@ -1,6 +1,6 @@
 import { CueBytes } from "./bytes.js";
-import { arithmeticScalar, runArithmetic, scalarArithmeticOperand } from "./arithmetic-plan.js";
-import type { ArithmeticStep } from "./arithmetic-plan.js";
+import { arithmeticScalar, arithmeticSource, runArithmetic, scalarArithmeticOperand } from "./arithmetic-plan.js";
+import type { ArithmeticExpression } from "./arithmetic-plan.js";
 import { compareNumeric, isNumeric, sameScalar } from "./numeric.js";
 import { fail, present } from "./ast.js";
 import type { ComparisonOperator, RegexOperator, Scalar, Span } from "./ast.js";
@@ -42,15 +42,9 @@ export function equal(left: Concrete, right: Concrete, budget: Budget, span: Spa
 
 type ScalarOperator = Exclude<ComparisonOperator, RegexOperator>;
 
-export interface ArithmeticComparisonOperand {
-  readonly kind: "arithmetic";
-  readonly steps: readonly ArithmeticStep[];
-  readonly span: Span;
-}
-
 export type CompositeOperand = Exclude<Concrete, { kind: "scalar" }>;
 export type ComparisonValue = Scalar | CompositeOperand;
-export type ComparisonOperand = ComparisonValue | OperandReference | ArithmeticComparisonOperand | undefined;
+export type ComparisonOperand = ComparisonValue | OperandReference | ArithmeticExpression | undefined;
 export type ComparisonReader = (reference: OperandReference, structural?: boolean) => ComparisonValue | undefined;
 
 export function compositeOperand(value: ComparisonValue | undefined): value is CompositeOperand {
@@ -83,10 +77,6 @@ export interface ComparisonPlan {
 
 export function scalarSource(value: ComparisonOperand): value is OperandReference {
   return typeof value === "object" && value !== null && "name" in value;
-}
-
-export function arithmeticSource(value: ComparisonOperand): value is ArithmeticComparisonOperand {
-  return typeof value === "object" && value !== null && "steps" in value;
 }
 
 export function resolveComparisonOperand(
