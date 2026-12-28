@@ -9,6 +9,7 @@ import type { ArithmeticInput } from "./arithmetic-plan.js";
 import { CueError, fail, limits, present } from "./ast.js";
 import type { ErrorCode, Path, Span } from "./ast.js";
 import { mapPredicateOperands, runPredicate } from "./predicate.js";
+import { sameAlternative } from "./equivalence.js";
 import { dispatchKey } from "./discriminator.js";
 import { listLengthRange } from "./list-length.js";
 import { stringOrderWork } from "./ordering.js";
@@ -48,7 +49,16 @@ import type {
 // their concrete labels or indexes exist. Neither can prove a required path.
 const patternField = -1;
 const openListItem = -2;
-const pendingIndex = Symbol("pending CUE index");
+interface PendingIndex {
+  readonly pending: true;
+  readonly value?: Choice;
+}
+
+class IndexedProof {
+  readonly suffixes = new Map<string | number, IndexedProof>();
+  inspected = false;
+  value: Choice | undefined;
+}
 
 function diagnosticPath(path: Path): Path {
   return path.map((key) => {
@@ -121,6 +131,7 @@ class DeferredFields {
   private activeFields = 0;
   private alternativeDepth = 0;
   private readonly untagged: UntaggedAlternatives[] = [];
+  private readonly indexProofs = new WeakMap<Atom, Map<number, IndexedProof>>();
 
   constructor(private readonly requireConcrete: boolean) {}
 
@@ -847,12 +858,12 @@ class DeferredFields {
     const indexed = reference.operation === undefined && reference.index !== undefined;
     const selection = indexed ? this.indexedAlias(frame, reference, path) : reference;
 
-    if (selection === pendingIndex) return { ...field, references: [reference] };
-
     if (selection === undefined) return { presence: field.presence, value: { branches: [], sources: [span] } };
 
-    const source = this.source(frame, selection, path, "alias");
+    const source = "pending" in selection ? selection : this.source(frame, selection, path, "alias");
     const constraint = source.value;
+    if (constraint === undefined) return { ...field, references: [reference] };
+
     this.budget.consume(span, constraint.branches.length);
     const copy: CompositeCopy = { copiesStruct: false, unsupportedShape: false, unresolvedStructural: false };
     if (constraint.branches.some((branch) => branch.kind !== "scalar")) {
@@ -866,11 +877,15 @@ class DeferredFields {
       );
     }
 
+    const pending = "pending" in source;
+    if (pending && (!copy.copiesStruct || copy.unsupportedShape)) return { ...field, references: [reference] };
+
     const first = constraint.branches[0];
     const live =
       this.requireConcrete &&
       first !== undefined &&
-      (source.mayBeAbsent ||
+      (pending ||
+        source.mayBeAbsent ||
         constraint.branches.length !== 1 ||
         first.kind !== "scalar" ||
         first.labelKeys !== undefined ||
@@ -1064,7 +1079,7 @@ class DeferredFields {
     frame: StructFrame,
     reference: AliasReference,
     path: Path,
-  ): AliasReference | typeof pendingIndex | undefined {
+  ): AliasReference | PendingIndex | undefined {
     const index = present(reference.index);
     const source = this.source(frame, index.key, path, "alias");
     const { span } = index.key;
@@ -1106,8 +1121,8 @@ class DeferredFields {
       const container = receiver.value.branches[0];
       if (!container) return undefined;
 
-      this.checkIndexedReceiver(container, index.suffix, path, reference.span);
-      return pendingIndex;
+      const value = this.inspectIndexedReceiver(container, index.suffix, path, reference.span);
+      return value === undefined ? { pending: true } : { pending: true, value };
     }
 
     if (
@@ -1122,25 +1137,109 @@ class DeferredFields {
     return { ...reference, selectors: [...(reference.selectors ?? []), key, ...index.suffix] };
   }
 
-  private checkIndexedReceiver(container: Atom, suffix: readonly (string | number)[], path: Path, span: Span): void {
-    if (suffix.length === 0) return;
-
-    // A runtime lookup knows the concrete key but cannot resolve competing CUE container branches.
-    if (container.kind === "struct") {
-      for (const field of container.fields.values()) this.checkIndexedSuffix(field.value, suffix, path, span);
-      if (container.pattern) this.checkIndexedSuffix(container.pattern, suffix, path, span);
-
-      for (const rule of container.labelRules ?? []) this.checkIndexedSuffix(rule.value, suffix, path, span);
-    } else if (container.kind === "list") {
-      for (const item of container.prefix) this.checkIndexedSuffix(item, suffix, path, span);
-      if (container.rest) this.checkIndexedSuffix(container.rest, suffix, path, span);
+  private inspectIndexedReceiver(
+    container: Atom,
+    suffix: readonly (string | number)[],
+    path: Path,
+    span: Span,
+  ): Choice | undefined {
+    this.budget.consume(span);
+    let depths = this.indexProofs.get(container);
+    if (!depths) {
+      depths = new Map();
+      this.indexProofs.set(container, depths);
     }
+
+    let proof = depths.get(path.length);
+    if (!proof) {
+      proof = new IndexedProof();
+      depths.set(path.length, proof);
+    }
+
+    for (const key of suffix) {
+      this.budget.consume(span, typeof key === "string" ? 1 + Math.ceil(key.length / 32) : 1);
+      let tail: IndexedProof | undefined = proof.suffixes.get(key);
+      if (!tail) {
+        tail = new IndexedProof();
+        proof.suffixes.set(key, tail);
+      }
+
+      proof = tail;
+    }
+
+    if (!proof.inspected) {
+      proof.value = this.proveIndexedShape(container, suffix, path, span);
+      proof.inspected = true;
+    }
+
+    return proof.value;
   }
 
-  private checkIndexedSuffix(source: Choice, suffix: readonly (string | number)[], path: Path, span: Span): void {
+  private proveIndexedShape(
+    container: Atom,
+    suffix: readonly (string | number)[],
+    path: Path,
+    span: Span,
+  ): Choice | undefined {
+    // The runtime rule reads the concrete selection. Project its constraints only when
+    // every possible key leads to the same complete schema at the end of the path.
+    let uniform =
+      container.kind === "list" ||
+      (container.kind === "struct" &&
+        (container.closed || container.pattern !== undefined) &&
+        container.labelRules === undefined &&
+        container.labelClosures?.some((closure) => closure.matchers.length > 0) !== true);
+    let representative: Choice | undefined;
+    const inspect = (candidate: Choice): void => {
+      this.budget.consume(span);
+      const selected = this.inspectIndexedSuffix(candidate, suffix, path, span);
+      if (!uniform) return;
+
+      const atom = selected?.branches[0];
+      if (selected?.branches.length !== 1 || atom === undefined || atom.kind === "scalar") {
+        uniform = false;
+      } else if (representative === undefined) {
+        representative = selected;
+      } else if (!sameAlternative(present(representative.branches[0]), atom, this.budget, span, "constraints")) {
+        uniform = false;
+      }
+    };
+
+    if (!uniform && suffix.length === 0) return undefined;
+
+    if (container.kind === "struct") {
+      for (const field of container.fields.values()) {
+        if (field.references !== undefined) uniform = false;
+
+        inspect(field.value);
+        if (!uniform && suffix.length === 0) return undefined;
+      }
+
+      if (container.pattern) inspect(container.pattern);
+
+      for (const rule of container.labelRules ?? []) inspect(rule.value);
+    } else if (container.kind === "list") {
+      for (const item of container.prefix) {
+        inspect(item);
+        if (!uniform && suffix.length === 0) return undefined;
+      }
+
+      if (container.rest) inspect(container.rest);
+    }
+
+    return uniform ? representative : undefined;
+  }
+
+  private inspectIndexedSuffix(
+    source: Choice,
+    suffix: readonly (string | number)[],
+    path: Path,
+    span: Span,
+  ): Choice | undefined {
     let current: Choice | undefined = source;
+    let provable = true;
     for (const key of suffix) {
-      if (!current) return;
+      if (!current) return undefined;
 
       this.budget.consume(span, 1 + current.branches.length);
       if (current.branches.length > 1 || current.pendingListDefaults !== undefined) {
@@ -1149,14 +1248,18 @@ class DeferredFields {
 
       const atom: Atom | undefined = current.branches[0];
       if (atom?.kind === "struct" && typeof key === "string") {
-        current =
-          atom.fields.get(key)?.value ?? labelConstraint(key, atom.pattern, atom.labelRules, this.budget, path.length);
+        const field = atom.fields.get(key);
+        if (field?.references !== undefined || atom.labelRules !== undefined) provable = false;
+
+        current = field?.value ?? labelConstraint(key, atom.pattern, atom.labelRules, this.budget, path.length);
       } else if (atom?.kind === "list" && typeof key === "number") {
         current = atom.prefix[key] ?? atom.rest;
       } else {
-        return;
+        return undefined;
       }
     }
+
+    return provable ? current : undefined;
   }
 
   private length(frame: StructFrame, field: FieldValue, reference: LengthReference, path: Path): FieldValue {
