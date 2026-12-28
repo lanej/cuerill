@@ -1996,6 +1996,112 @@ x: {if true {for i, v in values let n = i+v if n>1 {("p\(n)"): {"n": n + v}}}}`,
   }
 });
 
+test('standalone let bindings follow CUE lexical and comprehension scope', () => {
+  const cases = [
+    'let base = limit + 1\nlet limit = 79\nx: base',
+    'let n =\n  7\nx: n',
+    'let n = // continue on the next line\n  7\nx: n',
+    'let n = 1\nx: {let n = n+1, value: n}',
+    'let settings = {port: 80}\nx: {let n = settings.port, value: n}',
+    'let name = "alias"\n"name": "field"\nx: name',
+    'x: [for n in [1,2] {let next = n+1, value: next}]',
+    'x: [for n in [1] let next=n+1 {next: 4, value: next}]',
+    'x: {if false {let skip = 1/0, value: skip}}',
+    'let list = [1,2,3]\nx: [for n in list {n+2}]',
+    'x: {let list = [1,2], count: len(list)}',
+    'import "strings"\nlet joined = strings.Join(["a","b"], "-")\nx: joined',
+    String.raw`x: "\({let n = 2, output: n}.output)"`,
+    String.raw`let authored = 1.20
+let copy = authored
+x: "\(copy)"`,
+  ];
+  for (const source of cases) {
+    const official = reference(source);
+    assert.equal(official.status, 0, source + '\n' + official.stderr);
+    assert.deepEqual(JSON.parse(load(source).exportJson()), JSON.parse(official.stdout), source);
+  }
+});
+
+test('standalone let bindings stay private to their CUE file', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'cuerill-let-files-'));
+  try {
+    const files = [
+      { file: join(directory, 'first.cue'), text: 'package cfg\nlet k = 1\na: k\nshared: 8' },
+      { file: join(directory, 'second.cue'), text: 'package cfg\nlet k = shared + 1\nb: k' },
+    ];
+    const args = ['export', ...files.map((entry) => entry.file)];
+    for (const { file, text } of files) writeFileSync(file, text);
+
+    const official = reference(undefined, args);
+    assert.equal(official.status, 0, official.stderr);
+    assert.deepEqual(JSON.parse(load(files).exportJson()), JSON.parse(official.stdout));
+    assert.deepEqual(JSON.parse(load([...files].reverse()).exportJson()), JSON.parse(official.stdout));
+
+    files[1].text = 'package cfg\nb: k';
+    writeFileSync(files[1].file, files[1].text);
+    assert.match(reference(undefined, args).stderr, /reference "k" not found/);
+    assert.throws(() => load(files), (error) => error instanceof CueError && error.diagnostic.code === 'reference');
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('standalone lets supply reusable constraints to completion and generated contracts', () => {
+  const schema = `
+let ceiling = 100
+let validPort = int & >0 & <=ceiling
+#Service: {port!: validPort, let preset = "local", mode: *preset | string}
+`;
+  const program = load(schema);
+  const { check } = program.compile('#Service');
+  for (const input of [{port: 1}, {port: 100, mode: 'custom'}, {port: 101}, {port: 0}]) {
+    const label = JSON.stringify(input);
+    const official = reference(schema + '\nx: #Service & ' + label, ['export', '-e', 'x', '-']);
+    const result = program.complete('#Service', input);
+    assert.equal(result.ok, official.status === 0, label + '\n' + official.stderr);
+    assert.equal(check({ mode: 'local', ...input }), result.ok, label);
+    if (result.ok) assert.deepEqual({ ...result.value }, JSON.parse(official.stdout), label);
+  }
+  assert.match(program.types('#Service').declaration, /"port": number/);
+  assert.equal(program.jsonSchema('#Service').properties.port.maximum, 100);
+});
+
+test('standalone let errors agree with CUE even in inactive bodies', () => {
+  for (const [source, code] of [
+    ['let bad = 2\nx: 1', 'reference'],
+    ['let n = 1\nlet n = 2\nx: n', 'reference'],
+    ['let n = n\nx: n', 'reference'],
+    ['let a = b\nlet b = a\nx: 1', 'cycle'],
+    ['x: {if false {let a = b, let b = a, v: a}}', 'cycle'],
+    ['x: {if false {let bad = unknown, v: bad}}', 'reference'],
+    ['x: {if false {let unused = 1, v: 1}}', 'reference'],
+    ['let n = 1\nx: {n: 2}\ny: n', 'reference'],
+    ['n: 1\nx: {let n = 2, v: n}', 'reference'],
+    ['x: [for n in [1] {let n = n+1, v: n}]', 'reference'],
+    ['x: [for n in [1] let v=n+1 {let v = v+1, out: v}]', 'reference'],
+    ['let n = 1\nx: [for n in [2] {v: n}]\ny: n', 'reference'],
+  ]) {
+    const official = reference(source);
+    assert.notEqual(official.status, 0, source);
+    assert.throws(() => load(source), (error) => error instanceof CueError && error.diagnostic.code === code, source);
+  }
+});
+
+test('standalone let capture cannot freeze a float spelling before CUE unification', () => {
+  const options = [
+    String.raw`value: 1.20, let proxy = value, copy: "\(proxy)"`,
+    String.raw`value: 1.20, let proxy = {v: value}, copy: "\(proxy.v)"`,
+    String.raw`value: 1.20, let proxy = "\(value)", copy: proxy`,
+  ];
+  for (const fields of options) {
+    const schema = '#Config: {' + fields + '}';
+    const result = reference(schema + '\nx: #Config & {value: 1.2, copy: "1.20"}', ['export', '-e', 'x', '-']);
+    assert.notEqual(result.status, 0, schema);
+    assert.throws(() => load(schema), (error) => error instanceof CueError &&
+      error.diagnostic.code === 'unsupported' && /numeric spelling/.test(error.message), schema);
+  }
+});
+
 test('struct comprehensions preserve closed definitions and authored field patterns', () => {
   const schema = String.raw`
 #Service: {

@@ -21,7 +21,7 @@ import type {
 import { builtinLength, builtinOperand, fixedLength, incompatibleElementKinds } from "./builtins.js";
 import { compare, regexComparison } from "./comparison.js";
 import type { ComparisonOperand, ComparisonTermPlan } from "./comparison.js";
-import { checkComprehension, checkNames } from "./comprehension.js";
+import { checkComprehension, checkDeclarations, checkNames } from "./comprehension.js";
 import { concreteOperand } from "./concrete.js";
 import { booleanValue, combineLogical } from "./predicate.js";
 import type { PredicatePlan } from "./predicate.js";
@@ -80,6 +80,11 @@ type FieldDecl = Extract<Declaration, { kind: "field" }>;
 type DynamicFieldDecl = Extract<Declaration, { kind: "dynamicField" }>;
 type PatternDecl = Extract<Declaration, { kind: "pattern" }>;
 type DefDecl = Extract<Declaration, { kind: "definition" }>;
+type LetDecl = Extract<Declaration, { kind: "let" }>;
+interface LetBinding {
+  readonly declaration: LetDecl;
+  value: Choice | undefined;
+}
 type StructExpr = Extract<Expr, { kind: "struct" }>;
 type Reference = Extract<Expr, { kind: "reference" }>;
 type BuiltinCall = Extract<Expr, { kind: "builtin" }>;
@@ -117,6 +122,7 @@ interface Scope {
   readonly definitions: Map<string, Choice>;
   readonly definitionReads: Set<string>;
   readonly locals?: ReadonlyMap<string, () => Choice>;
+  readonly lets?: ReadonlyMap<string, LetBinding>;
   readonly hasLabelBinding?: true;
   readonly labelBinding?: { readonly name: string; readonly token: symbol; used: boolean };
   readonly comprehensions?: {
@@ -183,8 +189,11 @@ function namedField(declaration: DynamicFieldDecl, name: string): FieldDecl {
 function fieldScope(declarations: readonly Declaration[], closed: boolean, parent?: Scope, owner?: Binding): Scope {
   const ordered: (FieldDecl | DynamicFieldDecl)[] = [];
   const pending: DynamicFieldDecl[] = [];
+  let lets: Map<string, LetBinding> | undefined;
   for (const declaration of declarations) {
-    if (declaration.kind === "field") {
+    if (declaration.kind === "let") {
+      (lets ??= new Map()).set(declaration.name, { declaration, value: undefined });
+    } else if (declaration.kind === "field") {
       ordered.push(declaration);
     } else if (declaration.kind === "dynamicField") {
       const { label } = declaration;
@@ -213,6 +222,7 @@ function fieldScope(declarations: readonly Declaration[], closed: boolean, paren
     definitionGroups: declarationsByName(declarations.filter((declaration) => declaration.kind === "definition")),
     definitions: new Map(),
     definitionReads: new Set(),
+    ...(lets ? { lets } : {}),
     ...(comprehensions.length > 0
       ? {
           comprehensions: { declarations: comprehensions, fields: undefined, reads: undefined, failure: undefined },
@@ -259,8 +269,10 @@ class Analyzer {
   private readonly labelValues = new WeakSet<Reference>();
   private readonly patterns = new WeakMap<Scope, Patterns>();
   private readonly root: Scope;
+  private readonly fileLets = new Map<string, Scope>();
   private readonly importScope = fieldScope([], false);
   private deferred = false;
+  private letEvaluationDepth = 0;
 
   constructor(
     private readonly declarations: readonly Declaration[],
@@ -272,40 +284,48 @@ class Analyzer {
     this.root = fieldScope(declarations, false);
   }
 
-  checkImportUsage(files: readonly CueFile[]): void {
+  checkBindings(files: readonly CueFile[]): void {
     for (const file of files) {
       const imports = this.imports.get(file.span.file);
-      if (!imports) {
+      if (!imports && !file.hasLetDeclarations) {
         continue;
       }
 
       const used = new Set<string>();
-      const known = (name: string, span: Span) => {
-        if (imports.has(name)) {
-          used.add(name);
-          return true;
+      const localFields = new Set(
+        file.declarations.flatMap((decl) => (decl.kind === "field" && !decl.quoted ? [decl.name] : [])),
+      );
+      const known = (name: string, span: Span, use = true) => {
+        if (imports?.has(name) === true) {
+          if (use) used.add(name);
+
+          return "field";
         }
+
+        if (localFields.has(name)) return "field";
 
         return this.findLexicalScope(this.root, name, span) !== undefined;
       };
 
-      for (const declaration of file.declarations) {
-        if (declaration.kind === "comprehension") {
-          checkComprehension(declaration, known, this.budget);
-          continue;
-        }
+      checkDeclarations(file.declarations, known, this.budget);
 
-        if (declaration.kind === "dynamicField") {
-          checkNames(declaration.label, known, this.budget);
-        }
-
-        checkNames(declaration.value, known, this.budget);
-      }
-
-      for (const [alias, { spec }] of imports) {
+      for (const [alias, { spec }] of imports ?? []) {
         if (!used.has(alias)) {
           fail("reference", `Unused CUE import ${spec.path} as ${alias}`, spec.span);
         }
+      }
+    }
+
+    for (const file of files) {
+      if (file.declarations.some((declaration) => declaration.kind === "let")) {
+        this.fileLets.set(
+          file.span.file,
+          fieldScope(
+            file.declarations.filter((d) => d.kind === "let"),
+            false,
+            this.root,
+          ),
+        );
       }
     }
   }
@@ -389,7 +409,7 @@ class Analyzer {
         result = definition;
       }
 
-      if (scope.parent !== undefined && this.deferred && this.definitionNeedsDeferred(result)) {
+      if (scope.parent !== undefined && this.deferred && this.containsDeferredValues(result, false)) {
         fail("unsupported", "Deferred field references inside nested CUE definitions are unsupported", span);
       }
 
@@ -399,17 +419,24 @@ class Analyzer {
     });
   }
 
-  private definitionNeedsDeferred(value: Choice, seen = new WeakSet<Choice>(), depth = 0): boolean {
+  private containsDeferredValues(
+    value: Choice,
+    includeSpelling: boolean,
+    seen = new WeakSet<Choice>(),
+    depth = 0,
+  ): boolean {
     const span = present(value.sources[0]);
     this.budget.consume(span);
-    if (depth > limits.depth) fail("limit", "CUE nested definition depth limit exceeded", span);
+    if (depth > limits.depth) fail("limit", "CUE deferred value inspection depth limit exceeded", span);
 
     if (seen.has(value)) return false;
 
     seen.add(value);
-    const check = (child: Choice) => this.definitionNeedsDeferred(child, seen, depth + 1);
+    const check = (child: Choice) => this.containsDeferredValues(child, includeSpelling, seen, depth + 1);
     for (const atom of value.branches) {
       this.budget.consume(span);
+      if (includeSpelling && atom.kind === "scalar" && atom.derivedNumberSpelling === true) return true;
+
       if (atom.kind === "struct") {
         for (const field of atom.fields.values()) {
           if (field.references !== undefined || check(field.value)) return true;
@@ -855,7 +882,13 @@ class Analyzer {
       expr,
       (name, span) => {
         const origin = this.findLexicalScope(scope, name, span);
-        if (origin && origin !== this.root && origin !== this.importScope && !name.startsWith("#")) {
+        if (
+          origin &&
+          origin !== this.root &&
+          origin !== this.importScope &&
+          !name.startsWith("#") &&
+          this.visibleLet(origin, name, span) === undefined
+        ) {
           dependency.local = true;
         }
 
@@ -1685,13 +1718,17 @@ class Analyzer {
   private findLexicalScope(start: Scope, name: string, span: Span): Scope | undefined {
     for (let scope: Scope | undefined = start; scope; scope = scope.parent) {
       this.budget.consume(span);
-      if (scope === this.root && this.imports.get(span.file)?.has(name) === true) {
-        return this.importScope;
+      if (scope === this.root) {
+        const fileScope = this.fileLets.get(span.file);
+        if (fileScope && this.visibleLet(fileScope, name, span)) return fileScope;
+
+        if (this.imports.get(span.file)?.has(name) === true) return this.importScope;
       }
 
       if (
         scope.names.has(name) ||
         scope.definitionGroups.has(name) ||
+        this.visibleLet(scope, name, span) !== undefined ||
         scope.locals?.has(name) === true ||
         scope.labelBinding?.name === name
       ) {
@@ -1699,6 +1736,40 @@ class Analyzer {
       }
     }
     return undefined;
+  }
+
+  private visibleLet(scope: Scope, name: string, span: Span): LetBinding | undefined {
+    const binding = scope.lets?.get(name);
+    if (binding === undefined) return undefined;
+
+    const initializer = binding.declaration.value.span;
+
+    // The declaration's own initializer can see an outer binding with the same name.
+    return initializer.file === span.file && initializer.start <= span.start && span.end <= initializer.end
+      ? undefined
+      : binding;
+  }
+
+  private letValue(binding: LetBinding, scope: Scope, span: Span): Choice {
+    const declaration = binding.declaration;
+
+    return (binding.value ??= this.resolve(declaration, declaration.name, span, () => {
+      this.letEvaluationDepth++;
+      try {
+        const value = this.markDerivedNumberSpelling(
+          this.expr(declaration.value, scope.closed, scope),
+          declaration.value,
+          scope,
+        );
+        if (this.containsDeferredValues(value, true)) {
+          fail("unsupported", "A CUE let value needs deferred field or numeric spelling resolution", declaration.span);
+        }
+
+        return value;
+      } finally {
+        this.letEvaluationDepth--;
+      }
+    }));
   }
 
   private lexicalScope(start: Scope, name: string, span: Span): Scope {
@@ -2230,11 +2301,13 @@ class Analyzer {
         return choice({ kind: "scalar", type: "string", labelKeys: [binding.token], sources: [span] });
       }
 
+      const letBinding = this.visibleLet(origin, name, span);
       const local = origin.locals?.get(name);
-      if (local) {
-        const selected = this.select({ presence: "regular", value: local() }, selectors ?? [], 0);
+      if (letBinding || local) {
+        const value = letBinding ? this.letValue(letBinding, origin, span) : present(local)();
+        const selected = this.select({ presence: "regular", value }, selectors ?? [], 0);
         if (selected.presence !== "regular" || selected.references !== undefined) {
-          fail("unsupported", "A CUE comprehension binding must select a regular value", span);
+          fail("unsupported", "A CUE lexical binding must select a regular value", span);
         }
 
         return selected.value;
@@ -3137,6 +3210,14 @@ class Analyzer {
         if (typeof part === "string") return part;
 
         const operand = this.literalOperand(part, scope, "interpolation operand", resolved?.get(part));
+        if (
+          this.letEvaluationDepth > 0 &&
+          operand?.type === "float" &&
+          this.containsDeferredValues(this.markDerivedNumberSpelling(choice(operand), part, scope), true)
+        ) {
+          fail("unsupported", "A CUE let interpolation needs deferred numeric spelling resolution", part.span);
+        }
+
         const text = literalInterpolation(operand, part.span);
         if (text === undefined) sources.push(part.span);
 
@@ -3230,7 +3311,11 @@ class Analyzer {
   private iterationSource(expr: Expr, scope: Scope): Choice {
     if (expr.kind === "reference" && expr.selectors === undefined && !expr.name.startsWith("#")) {
       const origin = this.lexicalScope(scope, expr.name, expr.span);
-      if (origin !== this.root && origin.locals?.has(expr.name) !== true) {
+      if (
+        origin !== this.root &&
+        origin.locals?.has(expr.name) !== true &&
+        this.visibleLet(origin, expr.name, expr.span) === undefined
+      ) {
         const field = this.field(origin, expr.name, expr.span);
         if (field.presence === "regular" && field.references === undefined && this.fixedProjection(field.value)) {
           return field.value;
@@ -3477,7 +3562,12 @@ class Analyzer {
   private builtinArgument(name: BuiltinCall["name"], argument: Expr, scope: Scope, span: Span): Choice {
     if (argument.kind === "reference" && argument.selectors === undefined && !argument.name.startsWith("#")) {
       const origin = this.lexicalScope(scope, argument.name, argument.span);
-      if (origin !== this.root && origin !== this.importScope && origin.locals?.has(argument.name) !== true) {
+      if (
+        origin !== this.root &&
+        origin !== this.importScope &&
+        origin.locals?.has(argument.name) !== true &&
+        this.visibleLet(origin, argument.name, argument.span) === undefined
+      ) {
         const { presence, references, value } = this.field(origin, argument.name, argument.span);
         if (presence === "regular" && references === undefined) {
           if (value.branches.length === 0) {
@@ -3974,9 +4064,9 @@ export function analyze(
 
   const declarations: Declaration[] = [];
   for (const file of files) {
-    declarations.push(...file.declarations);
+    declarations.push(...file.declarations.filter((declaration) => declaration.kind !== "let"));
   }
   const analyzer = new Analyzer(declarations, first.span, imports, context);
-  analyzer.checkImportUsage(files);
+  analyzer.checkBindings(files);
   return analyzer.model();
 }
