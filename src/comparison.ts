@@ -1,5 +1,6 @@
 import { CueBytes } from "./bytes.js";
 import { arithmeticScalar, arithmeticSource, runArithmetic, scalarArithmeticOperand } from "./arithmetic-plan.js";
+import type { ArithmeticInput } from "./arithmetic-plan.js";
 import type { ArithmeticExpression } from "./arithmetic-plan.js";
 import { compareNumeric, isNumeric, sameScalar } from "./numeric.js";
 import { fail, present } from "./ast.js";
@@ -88,12 +89,15 @@ export function scalarSource(value: ComparisonOperand): value is OperandReferenc
   return typeof value === "object" && value !== null && "name" in value;
 }
 
+export type ComparisonArithmeticReader = (source: OperandReference) => ArithmeticInput | undefined;
+
 export function resolveComparisonOperand(
   operand: ComparisonOperand,
   read: ComparisonReader,
   budget: Budget,
   structural = false,
   readCall?: ComparisonCallReader,
+  readArithmetic?: ComparisonArithmeticReader,
 ): ComparisonValue | undefined {
   if (isNestedScalarCall(operand)) {
     if (readCall === undefined) {
@@ -106,10 +110,11 @@ export function resolveComparisonOperand(
   if (arithmeticSource(operand)) {
     const result = runArithmetic(
       operand.steps,
-      (source) => {
-        const value = read(source);
-        return compositeOperand(value) ? undefined : scalarArithmeticOperand(value);
-      },
+      readArithmetic ??
+        ((source) => {
+          const value = read(source);
+          return compositeOperand(value) ? undefined : scalarArithmeticOperand(value);
+        }),
       budget,
       readCall === undefined ? undefined : (call) => scalarArithmeticOperand(readCall(call)),
     );
@@ -209,15 +214,16 @@ export function runComparison(
   read: ComparisonReader,
   budget: Budget,
   readCall?: ComparisonCallReader,
+  readArithmetic?: ComparisonArithmeticReader,
 ): boolean | undefined {
   const structural = plan.structuralEquality === true;
-  let left = resolveComparisonOperand(plan.first, read, budget, structural, readCall);
+  let left = resolveComparisonOperand(plan.first, read, budget, structural, readCall, readArithmetic);
   let result: boolean | undefined;
   for (const term of plan.terms) {
     const { span } = term;
     budget.consume(span);
     if ("right" in term) {
-      const right = resolveComparisonOperand(term.right, read, budget, structural, readCall);
+      const right = resolveComparisonOperand(term.right, read, budget, structural, readCall, readArithmetic);
       if (left === undefined || right === undefined) {
         result = undefined;
       } else if (matchOperator(term.op)) {
