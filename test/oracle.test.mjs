@@ -810,6 +810,63 @@ test('close() with selected structs agrees with CUE during completion and compil
   }
 });
 
+test('close() resolves package selectors and replaces only inherited definition closure', () => {
+  for (const source of [
+    'base: {nested:{n:{a:1}}}\nx: close(base.nested) & {extra:2}',
+    'base: {nested:{n:{a:1}}}\nx: close(base.nested) & {n:{b:2}}',
+    'base: {nested:{n:{a:1}}}\nx: close(base["nested"]) & {n:{b:2}}',
+    'base: [{n:{a:1}}]\nx: close(base[0]) & {n:{b:2}}',
+    'base: [{n:{a:1}}]\nx: close(base[0]) & {extra:2}',
+    'base: close({nested:{n:{a:1}}})\nx: close(base.nested) & {n:{b:2}}',
+    'base: {n:{a:1}}\n#T: close(base.n)\nbase: {n:{b:2}}\nx: #T',
+    'base: {n:{a:1}}\nx: close(base.n & {b:1}) & {c:1}',
+    'base: {n:*{a:1}|{b:2}}\nx: close(base.n) & {extra:2}',
+    'base: {n:close(*{a:1}|{b:2})}\nx: close(base.n) & {extra:2}',
+    '#T: {n:{a:1}}\nx: close(#T) & {n:{b:2}}',
+    '#T: {n:{deep:{a:1}}}\nx: close(#T.n) & {deep:{b:2}}',
+    '#T: {n:{deep:{a:1}}}\nbase: #T\nx: close(base.n) & {deep:{b:2}}',
+    '#T: {#Nested:{n:{a:1}}}\nx: close(#T.#Nested) & {n:{b:2}}',
+    '#T: {n:{a:1}}\nbase: #T\nx: close(base) & {n:{b:2}}',
+    '#T: {n:close({a:1})}\nx: close(#T) & {n:{b:2}}',
+    '#Inner: {a:1}\n#T: {n:#Inner}\nx: close(#T) & {n:{b:2}}',
+    '#T: {n:{a:1}}\nx: close(#T & {n:{a:1}}) & {n:{b:2}}',
+    '#T: {n:{a:1}}\n#R: close(#T)\nx: #R & {n:{b:2}}',
+    '#T: {n:{a:1}}\n#R: close(#T)\nx: {#R} & {n:{b:2}}',
+    '#T: {a:1,b!:int}\nx: close(#T)',
+    '#T: {a:1,b!:int}\nx: close(#T) & {b:2}',
+    '#T: {a:1,[=~"^b"]:int}\nx: close(#T) & {b:2}',
+    '#T: {a:1,[=~"^b"]:int}\nx: close(#T) & {c:2}',
+  ]) {
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    const program = load(source);
+    assert.equal(program.evaluate('x').ok, oracle.status === 0, source + '\n' + oracle.stderr);
+    if (oracle.status === 0) assert.deepEqual(JSON.parse(program.exportJson('x')), JSON.parse(oracle.stdout), source);
+  }
+});
+
+test('close() references agree with CUE through completion and compiled validation', () => {
+  const schema = '#Template: {nested: {key!: string}, count?: int}\nbase: [#Template]\n#Config: close(base[0])';
+  const program = load(schema);
+  const validator = program.compile('#Config');
+  for (const data of [
+    { nested: { key: 'test' } },
+    { nested: { key: 'test', note: 'nested remains open' }, count: 2 },
+    { nested: { key: 'test' }, extra: true },
+    { nested: { key: 'test' }, count: 'bad' },
+    { nested: {} },
+    {},
+  ]) {
+    const source = schema + '\nx: #Config & ' + JSON.stringify(data);
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    const expected = oracle.status === 0;
+    assert.equal(validator.check(data), expected, source + '\n' + oracle.stderr);
+    assert.equal(validator.validate(data).ok, expected, source);
+    const completed = program.complete('#Config', data);
+    assert.equal(completed.ok, expected, source);
+    if (completed.ok) assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), JSON.parse(oracle.stdout), source);
+  }
+});
+
 test('close() agrees with official CUE for external shapes', () => {
   const schema = '#Config: close({nested!: {name!: string}, count?: int})';
   const program = load(schema);

@@ -641,8 +641,7 @@ test('close() marks an outer struct, preserving optional fields, source location
 test('close() keeps unsupported closure provenance explicit and bounds nested calls', () => {
   for (const source of [
     'x: close(*close({a: 1}) | {b: 2})',
-    '#T: {n: {a: 1}}\nx: close(#T)',
-    'a: #T\n#T: {x: 1}\nb: close(a)',
+    '#T: {n: {a: 1}}\nx: close(*#T | {b: 2})',
     'close: 1\nx: close({a: 1})',
     'x: close(_)',
   ]) {
@@ -653,7 +652,7 @@ test('close() keeps unsupported closure provenance explicit and bounds nested ca
   assert.throws(() => load('x: close({}, {})'), CueError);
 });
 
-test('close() refuses nested aliases and bounds provenance through package aliases', () => {
+test('close() rejects references needing deferred closure and bounds package alias provenance', () => {
   for (const source of [
     'x: {base: {a: 1}, copy: close(base)} & {base: {b: 1}}',
     '#T: {a: {n: {x: 1}}, b: close(a)}\nx: #T & {b: {n: {extra: 1}}}',
@@ -662,6 +661,9 @@ test('close() refuses nested aliases and bounds provenance through package alias
       error instanceof CueError && error.diagnostic.code === 'unsupported' &&
       /unqualified package field/.test(error.message));
   }
+
+  assert.throws(() => load('base: {item: {a: 1}, copy: close(base.item)}'),
+    error => error instanceof CueError && error.diagnostic.code === 'unsupported' && /deferred closure/.test(error.message));
 
   const lines = ['item0: close({})'];
   for (let index = 1; index < 1000; index++) lines.push(`item${index}: close(item${index - 1})`);
