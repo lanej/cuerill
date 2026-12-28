@@ -20,6 +20,7 @@ export interface TypeOptions {
 interface TypeSelection {
   readonly name: string;
   readonly span: Span;
+  readonly value: Choice;
   readonly prepare: () => Choice;
 }
 
@@ -379,22 +380,16 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
     ...selection,
     name: reservedTypeNames.has(selection.name) ? `$${selection.name}` : selection.name,
   }));
-  for (const { name, span } of aliases) {
+  aliases.sort((a, b) => compare(a.name, b.name));
+  for (const { name, span, value } of aliases) {
     if (aliasNames.has(name)) {
       fail("unsupported", `Duplicate generated type ${name}`, span);
     }
 
     aliasNames.add(name);
+    if (!selectedNames.has(value)) selectedNames.set(value, name);
   }
 
-  const selected = aliases
-    .sort((a, b) => compare(a.name, b.name))
-    .map(({ name, span, prepare }) => {
-      const body = prepare();
-      if (!selectedNames.has(body)) selectedNames.set(body, name);
-
-      return { name, span, body };
-    });
   const declarations: string[] = [];
   const append = (prefix: string, body: Choice, span: Span) => {
     outputLength += prefix.length + 2;
@@ -409,8 +404,8 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
 
     declarations.push(`${prefix}${type};\n`);
   };
-  for (const { name, span, body } of selected) {
-    append(`export type ${name} = `, body, span);
+  for (const { name, span, prepare } of aliases) {
+    append(`export type ${name} = `, prepare(), span);
   }
   for (const { name, body } of recursiveAliases) {
     append(`type ${name} = `, body, present(body.sources[0]));
