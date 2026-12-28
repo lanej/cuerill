@@ -2,11 +2,12 @@ import { literalInterpolation, renderInterpolation } from "./interpolation.js";
 import { cyclicGroups } from "./recursive-graph.js";
 import type { InterpolationPart } from "./interpolation.js";
 import { checkLabelBinding } from "./label-binding.js";
-import { negate } from "./arithmetic.js";
+import { authoredNumber, negate } from "./arithmetic.js";
 import { applyArithmetic, arithmeticOperand, arithmeticResult, runArithmetic } from "./arithmetic-plan.js";
 import type { ArithmeticStep, ArithmeticValue } from "./arithmetic-plan.js";
 import { CueError, fail, limits, present } from "./ast.js";
 import type {
+  Bound,
   Comprehension,
   ComprehensionClause,
   CueFile,
@@ -1749,10 +1750,18 @@ class Analyzer {
     return choice({ kind: "scalar", type: "bool", sources: [expr.span] });
   }
 
-  private fieldArithmetic(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
+  private fieldArithmetic(
+    expr: Expr,
+    scope: Scope,
+    references: FieldReference[],
+    order?: { readonly op: Bound; readonly span: Span },
+  ): Choice | undefined {
     if (
       scope.parent === undefined ||
-      (expr.kind !== "arithmetic" && expr.kind !== "integerArithmetic" && expr.kind !== "sign")
+      (expr.kind !== "arithmetic" &&
+        expr.kind !== "integerArithmetic" &&
+        expr.kind !== "sign" &&
+        !(order !== undefined && expr.kind === "builtin" && expr.name === "len"))
     ) {
       return undefined;
     }
@@ -1769,15 +1778,20 @@ class Analyzer {
       );
       if (typeof staticResult === "object" && "input" in staticResult) return undefined;
 
-      return staticResult === undefined
-        ? { branches: [], sources: [expr.span] }
-        : choice(arithmeticResult(staticResult, expr.span));
+      if (staticResult === undefined) return { branches: [], sources: [order?.span ?? expr.span] };
+
+      if (order === undefined) return choice(arithmeticResult(staticResult, expr.span));
+
+      const literal = typeof staticResult === "string" ? staticResult : authoredNumber(staticResult);
+      return choice(bound(order.op, literal, order.span));
     }
 
     this.registerArithmeticScopes(reads);
     this.deferred = true;
-    references.push({ operation: "arithmetic", plan, span: expr.span });
-    return choice({ kind: "scalar", type: "any", sources: [expr.span] });
+    const span = order?.span ?? expr.span;
+    references.push({ operation: "arithmetic", plan, span, ...(order === undefined ? {} : { bound: order.op }) });
+
+    return choice({ kind: "scalar", type: "any", sources: [span] });
   }
 
   private registerArithmeticScopes(reads: readonly OperandReference[]): void {
@@ -1839,8 +1853,10 @@ class Analyzer {
   }
 
   private fieldBound(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
-    if (expr.kind !== "bound" || isNumeric(expr.value) || expr.value.kind !== "reference") {
-      return undefined;
+    if (expr.kind !== "bound" || isNumeric(expr.value)) return undefined;
+
+    if (expr.value.kind !== "reference") {
+      return this.fieldArithmetic(expr.value, scope, references, expr);
     }
 
     const placeholder = choice({ kind: "scalar", type: "any", sources: [expr.span] });

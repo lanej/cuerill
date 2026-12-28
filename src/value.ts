@@ -105,6 +105,7 @@ export type DirectReference = OperandReference | BoundReference;
 
 export interface ArithmeticReference {
   readonly operation: "arithmetic";
+  readonly bound?: Bound;
   readonly span: Span;
   readonly plan: readonly ArithmeticStep[];
 }

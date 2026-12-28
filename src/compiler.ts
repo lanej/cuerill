@@ -1,5 +1,6 @@
 // See NOTICE for attribution.
-import { roundTrip } from "./arithmetic.js";
+import { authoredNumber, chargeArithmetic, exactNumber, roundTrip } from "./arithmetic.js";
+import { compareNumeric } from "./numeric.js";
 import { arithmeticIndexKey, runArithmetic, scalarArithmeticOperand } from "./arithmetic-plan.js";
 import type { ArithmeticStep } from "./arithmetic-plan.js";
 import { CueError, fail, limits, wellFormed, present } from "./ast.js";
@@ -520,6 +521,18 @@ function checkFieldComputation(
         },
         budget,
       );
+      if (reference.bound !== undefined) {
+        if (typeof result === "string" && typeof actual === "string") {
+          budget.consume(reference.span, stringOrderWork(actual, result));
+          if (satisfiesOrder(reference.bound, stringOrder(actual, result))) return undefined;
+        } else if (typeof result === "object" && !("input" in result) && isNumber(actual)) {
+          chargeArithmetic(exactNumber(actual, !Number.isInteger(actual), null), result, false, reference.span, budget);
+          if (satisfiesOrder(reference.bound, compareNumeric(actual, authoredNumber(result)))) return undefined;
+        }
+
+        return { code: "conflict", message: "Value does not satisfy the computed CUE bound" };
+      }
+
       if (typeof result === "string" && actual === result) return undefined;
 
       if (typeof result === "object" && !("input" in result) && isNumber(actual)) {

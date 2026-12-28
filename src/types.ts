@@ -136,7 +136,11 @@ export function generate(
     for (const reference of field.references ?? []) {
       consume(field.value, depth);
       if (isComputationReference(reference)) {
-        runtimeOnly.add("computed field equality");
+        runtimeOnly.add(
+          reference.operation === "arithmetic" && reference.bound !== undefined
+            ? "computed field bounds"
+            : "computed field equality",
+        );
       }
 
       if (reference.operation === "length") runtimeOnly.add("field length equality");

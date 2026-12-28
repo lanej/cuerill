@@ -1552,6 +1552,7 @@ test('live indexed aliases share work across repeated key lookups', () => {
     ['options[key + suffix]', 'int', 1, 1],
     ['options[key][suffix]', '{[string]:int}', {'':1}, 1],
     ['options[key][suffix] + 1', '{[string]:int}', {'':1}, 2],
+    ['>=(options[key][suffix] + 1)', '{[string]:int}', {'':1}, 2],
   ]) {
     const destinations = Object.fromEntries(names.map(name => [name, expected]));
     const loads = names.map(name => name + ': ' + expression).join(',');
