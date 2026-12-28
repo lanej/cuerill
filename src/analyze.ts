@@ -293,6 +293,7 @@ class Analyzer {
   private readonly shallowEmbeddingValues = new WeakSet<Choice>();
   private readonly checkedEmbeddedClosures = new WeakSet<Struct>();
   private readonly labelValues = new WeakSet<Reference>();
+  private readonly scalarCycleReferences = new WeakMap<Scope, WeakSet<Reference>>();
   private readonly patterns = new WeakMap<Scope, Patterns>();
   private readonly root: Scope;
   private readonly fileLets = new Map<string, Scope>();
@@ -1115,7 +1116,21 @@ class Analyzer {
 
     const target = this.sibling(expr, scope);
     if (target) {
-      const known = scope.groups.has(target.name) ? this.field(scope, target.name, target.span) : undefined;
+      const group = scope.groups.get(target.name);
+      if (
+        group &&
+        expr.selectors === undefined &&
+        this.active.has(group) &&
+        this.scalarCycleReferences.get(scope)?.has(expr) !== true
+      ) {
+        this.markScalarCycle(scope, target.name);
+      }
+
+      const known =
+        group && this.scalarCycleReferences.get(scope)?.has(expr) !== true
+          ? this.field(scope, target.name, target.span)
+          : undefined;
+      const scalarCycle = this.scalarCycleReferences.get(scope)?.has(expr) === true;
       const literal = known?.value.branches[0];
       if (
         known?.presence === "regular" &&
@@ -1127,7 +1142,11 @@ class Analyzer {
       }
 
       this.deferred = true;
-      references.push(packageReceiver ? { ...target, packageReceiver: true } : target);
+      if (scalarCycle) {
+        references.push({ ...target, scalarCycle: true });
+      } else {
+        references.push(packageReceiver ? { ...target, packageReceiver: true } : target);
+      }
       return choice({ kind: "scalar", type: "any", sources: [expr.span] });
     }
 
@@ -1147,6 +1166,90 @@ class Analyzer {
     }
 
     return value;
+  }
+
+  private markScalarCycle(scope: Scope, first: string): void {
+    const seen = new Set<string>();
+    const aliases: Reference[] = [];
+    let anchored = false;
+    let name = first;
+    while (!seen.has(name)) {
+      const group = scope.groups.get(name);
+      if (!group || seen.size >= limits.depth) return;
+
+      seen.add(name);
+      let target: string | undefined;
+      for (const field of group) {
+        this.budget.consume(field.span);
+        if (field.presence !== "regular") return;
+
+        const terms = field.value.kind === "and" ? [...field.value.values] : [field.value];
+        while (terms.length > 0) {
+          const term = present(terms.pop());
+          this.budget.consume(term.span);
+          if (term.kind === "primitive" && term.type === "_") continue;
+
+          if (term.kind === "and") {
+            terms.push(...term.values);
+          } else if (term.kind === "reference" && term.selectors === undefined && scope.names.has(term.name)) {
+            if (target !== undefined && term.name !== target) return;
+
+            target = term.name;
+            aliases.push(term);
+          } else if (this.scalarCycleConstraint(term, scope)) {
+            anchored = true;
+          } else {
+            return;
+          }
+        }
+      }
+
+      if (target === undefined) return;
+
+      name = target;
+    }
+
+    if (name !== first || !anchored) return;
+
+    const references = this.scalarCycleReferences.get(scope) ?? new WeakSet<Reference>();
+    for (const alias of aliases) references.add(alias);
+    this.scalarCycleReferences.set(scope, references);
+  }
+
+  private scalarCycleConstraint(expr: Expr, scope: Scope): boolean {
+    this.budget.consume(expr.span);
+    if (expr.kind === "literal" || expr.kind === "bottom") return true;
+
+    if (expr.kind === "primitive") return expr.type !== "_";
+
+    if (expr.kind === "sign") return expr.value.kind === "literal" && typeof expr.value.value === "number";
+
+    if (expr.kind === "bound") {
+      return (
+        typeof expr.value === "number" ||
+        (expr.value.kind === "literal" &&
+          (typeof expr.value.value === "number" || typeof expr.value.value === "string")) ||
+        (expr.value.kind === "sign" && this.scalarCycleConstraint(expr.value, scope))
+      );
+    }
+
+    if (expr.kind === "regex") return typeof expr.pattern === "string";
+
+    if (expr.kind === "or") {
+      return expr.values.every((term) => {
+        const member = term.kind === "default" ? term.value : term;
+        return member.kind !== "or" && this.scalarCycleConstraint(member, scope);
+      });
+    }
+
+    if (expr.kind !== "reference" || !expr.name.startsWith("#") || expr.selectors !== undefined) return false;
+
+    const value = this.reference(expr, scope, false);
+    this.budget.consume(expr.span, value.branches.length);
+
+    return value.branches.every(
+      (atom) => atom.kind === "scalar" && atom.type !== "any" && atom.labelKeys === undefined,
+    );
   }
 
   private fieldIndexedAlias(

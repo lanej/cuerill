@@ -198,6 +198,85 @@ test('local references and static selectors agree with official CUE export', () 
   }
 });
 
+test('anchored scalar alias cycles share values and constraints across a receiver', () => {
+  const cases = [
+    ['a:b & int, b:c, c:a & >=0, doubled:a * 2', [
+      {}, {a:3}, {b:4}, {c:5}, {a:3,b:3,c:3,doubled:6}, {a:3,b:4}, {b:-1}, {c:2,doubled:5},
+    ]],
+    ['a:b & (*1|int), b:a', [{}, {a:3}, {b:4}, {a:5,b:5}, {a:5,b:6}]],
+    ['a:b & (*1|2), b:a & (2|3)', [{}, {a:2,b:2}, {b:3}]],
+    ['a:b, b:a, a:int, checksum:b', [{a:4}, {b:7}, {a:5,b:5,checksum:5}]],
+    ['a:b & =~"^job-", b:a & string', [{b:'job-1'}, {a:'bad'}, {a:'job-1',b:'job-2'}]],
+    ['a:b & bool, b:a', [{a:false}, {a:false,b:false}, {a:false,b:true}]],
+    ['a:b & null, b:a', [{}, {a:null}, {a:null,b:null}, {b:0}]],
+    ['#Port:int & >=0, a:b & #Port, b:a & _', [{a:80}, {b:443}, {b:-1}]],
+    ['a:a & >=-2', [{}, {a:-1}, {a:-3}]],
+  ];
+  for (const [shape, samples] of cases) {
+    const schema = '#D:{' + shape + '}';
+    const program = load(schema);
+    const validator = program.compile('#D');
+    for (const input of samples) {
+      const source = schema + '\nout:#D & ' + JSON.stringify(input);
+      const official = reference(source, ['export','-e','out','-']);
+      const completed = program.complete('#D', input);
+      assert.equal(completed.ok, official.status === 0, source + '\n' + official.stderr);
+      const checked = validator.validate(input);
+      assert.equal(validator.check(input), checked.ok, source);
+      if (completed.ok) {
+        const expected = JSON.parse(official.stdout);
+        assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected, source);
+        assert.deepEqual(JSON.parse(load(source).exportJson('out')), expected, source);
+        assert.equal(validator.check(expected), true, source);
+        assert.equal(checked.ok, Object.keys(expected).length === Object.keys(input).length, source);
+      } else {
+        assert.equal(checked.ok, false, source);
+        assert.ok(checked.error.sources.length > 0, source);
+      }
+    }
+  }
+});
+
+test('scalar alias cycle preparation preserves occurrence scope and reports unresolved preferences', () => {
+  const schema = '#Row:{a:b & int,b:a}\n#D:{rows!: [...#Row]}';
+  const input = {rows:[{b:2},{a:4},{b:8}]};
+  const source = schema + '\nout:#D & ' + JSON.stringify(input);
+  const official = reference(source, ['export','-e','out','-']);
+  assert.equal(official.status, 0, official.stderr);
+  const program = load(schema);
+  const completed = program.complete('#D', input);
+  assert.equal(completed.ok, true);
+  const expected = JSON.parse(official.stdout);
+  assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected);
+  const validator = program.compile('#D');
+  assert.equal(validator.check(expected), true);
+  const swapped = {rows:[{a:2,b:4},{a:4,b:2},{a:8,b:8}]};
+  assert.equal(validator.check(swapped), false);
+  assert.deepEqual(validator.validate(swapped).error.path, ['rows',0,'b']);
+  assert.match(program.types('#Row').declaration, /"a": number; "b": number/);
+  assert.ok(program.types('#Row').runtimeOnly.length > 0);
+  assert.throws(() => program.jsonSchema('#Row'), (error) => error.diagnostic?.code === 'unsupported');
+
+  const ambiguous = '#D:{a:b & (*1|int),b:a & (*2|int)}';
+  const candidate = load(ambiguous);
+  assert.notEqual(reference(ambiguous + '\nout:#D', ['export','-e','out','-']).status, 0);
+  assert.equal(candidate.evaluate('#D').error.code, 'unsupported');
+  const seeded = reference(ambiguous + '\nout:#D & {b:3}', ['export','-e','out','-']);
+  assert.equal(seeded.status, 0, seeded.stderr);
+  const seededValue = candidate.complete('#D', {b:3});
+  assert.equal(seededValue.ok, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(seededValue.value)), JSON.parse(seeded.stdout));
+  assert.equal(candidate.compile('#D').check({a:3,b:3}), true);
+
+  for (const shape of ['a!:b & int,b!:a', 'a?:b & int,b?:a', 'a:b & {n:int},b:a']) {
+    assert.throws(() => load('#D:{' + shape + '}'), (error) => error.diagnostic?.code === 'cycle', shape);
+  }
+
+  const deep = Array.from({length:110}, (_, index) =>
+    `field${index}:field${(index + 1) % 110}${index === 0 ? ' & int' : ''}`);
+  assert.throws(() => load('#D:{' + deep.join(',') + '}'), (error) => error.diagnostic?.code === 'limit');
+});
+
 test('deferred sibling references agree with official CUE after authored unification', () => {
   const cases = [
     'x: {base: int, copy: base} & {base: 7}',
