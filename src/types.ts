@@ -174,6 +174,7 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
         for (const test of atom.stringTests ?? []) {
           consume(value, depth);
           if (isTimeTest(test)) noteTimeTest(test);
+          if (test.kind === "validJson") runtimeOnly.add("JSON text validity");
         }
       } else if (atom.kind === "list") {
         for (const item of atom.prefix) notePatternBounds(item, depth + 1);
@@ -247,6 +248,8 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
             if (isTimeTest(test)) {
               consume(choice, depth);
               noteTimeTest(test);
+            } else if (test.kind === "validJson") {
+              runtimeOnly.add("JSON text validity");
             } else {
               runtimeOnly.add("count" in test ? "string rune bounds" : "string content constraints");
             }

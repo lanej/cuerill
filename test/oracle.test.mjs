@@ -4082,6 +4082,98 @@ test('folds requiring additional materialization remain explicit across aliases 
   }
 });
 
+test('encoding/json text functions and decoders agree with official CUE', () => {
+  const documents = [
+    '', ' 1\n ', '1.0', '1e+2', '-0', 'null', 'false', '{}',
+    '[1,{"name" \n : "value", "list":[true,null,[],{}]}]',
+    '{ "x":1, "x":1 }', '{ "x":1, "x":2 }', '{"x":1,"\\u0078":2}',
+    '{"__proto__":1,"#info":"public","new\\nline":1}',
+    '{"x":', '{"x":1,}', '[1,]', '"a\\u003cb\\u003e"', '"\\uD83d\\uDE04"', '"\\ud800"',
+    '"\\/"', '"\\u0000"', '"<>&\u2028\u2029"', '1true{} []', '01', '1e',
+    '{"a" : [ {}, [], false ] }\r\n',
+  ];
+  for (const member of ['Valid', 'Compact', 'Indent', 'HTMLEscape', 'Unmarshal', 'UnmarshalStream']) {
+    for (const document of documents) {
+      const args = JSON.stringify(document) + (member === 'Indent' ? ', ">", "  "' : '');
+      const source = 'import codec "encoding/json"\nx: codec.' + member + '(' + args + ')';
+      const oracle = reference(source, ['export', '-e', 'x', '-']);
+      const evaluated = load(source).evaluate('x');
+      assert.equal(evaluated.ok, oracle.status === 0, source + '\n' + oracle.stderr);
+      if (evaluated.ok) assert.deepEqual(JSON.parse(JSON.stringify(evaluated.value)), JSON.parse(oracle.stdout), source);
+    }
+  }
+
+  for (const expression of [
+    'json.Unmarshal("1.0") & float',
+    'json.Unmarshal("1.0") & int',
+    'json.Unmarshal("1") & int',
+    'json.Unmarshal("1") & float',
+    'json.UnmarshalStream("1.0 1")[0] & float',
+    'json.Unmarshal("{\\"n\\":{\\"a\\":1}}") & {n:{b:2}}',
+    'json.Unmarshal("{") | "fallback"',
+    'json.UnmarshalStream("1 {") | "fallback"',
+    'json.Compact("{") | "fallback"',
+    'json.Indent("{", "", "  ") | "fallback"',
+    'json.Valid(2) | "fallback"',
+  ]) {
+    const source = 'import "encoding/json"\nx: ' + expression;
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    const program = load(source);
+    assert.equal(program.evaluate('x').ok, oracle.status === 0, expression + '\n' + oracle.stderr);
+    if (oracle.status === 0) assert.deepEqual(JSON.parse(program.exportJson('x')), JSON.parse(oracle.stdout), expression);
+  }
+
+  for (const text of ['9007199254740993', '1e-400', '0.10000000000000001']) {
+    const prefix = 'import "encoding/json"\nx: json.';
+    const arg = JSON.stringify(text);
+    const valid = prefix + 'Valid(' + arg + ')';
+    const decoded = prefix + 'Unmarshal(' + arg + ')';
+    assert.equal(reference(valid, ['export', '-e', 'x', '-']).stdout.trim(), 'true');
+    assert.equal(load(valid).evaluate('x').value, true);
+    assert.equal(reference(decoded, ['export', '-e', 'x', '-']).status, 0);
+    assert.throws(() => load(decoded), (error) =>
+      error.diagnostic.code === 'unsupported' && error.diagnostic.sources[0].line === 2, text);
+  }
+});
+
+test('encoding/json.Valid is a bounded reusable validator', () => {
+  const schema = 'import "encoding/json"\n#Request: {body!: json.Valid, copy?: json.Valid()}\n#Batch: [...#Request]';
+  const program = load(schema);
+  const validator = program.compile('#Request');
+  for (const input of [
+    { body: '{"a": 1}', copy: '[]' }, { body: '1e99999' }, { body: '"\\ud800"' },
+    { body: 'not json' }, { body: 'true', copy: 'bad' }, { body: 1 }, {},
+  ]) {
+    const source = schema + '\nx: #Request & ' + JSON.stringify(input);
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    const expected = oracle.status === 0;
+    assert.equal(validator.check(input), expected, source + '\n' + oracle.stderr);
+    assert.equal(validator.validate(input).ok, expected, source);
+    assert.equal(program.complete('#Request', input).ok, expected, source);
+    assert.equal(load(source).evaluate('x').ok, expected, source);
+  }
+  for (const depth of [10_000, 10_001]) {
+    const text = '['.repeat(depth) + ']'.repeat(depth);
+    const source = 'import "encoding/json"\nx: json.Valid(' + JSON.stringify(text) + ')';
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    assert.equal(oracle.status, 0, oracle.stderr);
+    assert.equal(load(source).evaluate('x').value, JSON.parse(oracle.stdout), String(depth));
+  }
+
+  const deep = '['.repeat(100) + '0' + ']'.repeat(100);
+  assert.throws(() => load('import "encoding/json"\nx: json.Unmarshal(' + JSON.stringify(deep) + ')'),
+    (error) => error.diagnostic.code === 'limit');
+
+  const doc = '"' + 'a'.repeat(65_000) + '"';
+  const batch = program.compile('#Batch');
+  const input = Array.from({ length: 40 }, () => ({ body: doc }));
+  assert.equal(batch.check(input), false);
+  assert.equal(batch.validate(input).error.code, 'limit');
+  assert.equal(program.complete('#Batch', input).error.code, 'limit');
+  assert.throws(() => program.jsonSchema('#Request'), (error) => error.diagnostic.code === 'unsupported');
+  assert.ok(program.types('#Request').runtimeOnly.includes('JSON text validity'));
+});
+
 test('native strings calls agree with CUE for Unicode, counting, splitting and replacement', () => {
   const cases = [
     's.Contains("é🙂", "🙂")', 's.HasPrefix("abc","z")', String.raw`s.HasSuffix("a\n", "a")`,

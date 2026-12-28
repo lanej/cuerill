@@ -41,6 +41,7 @@ import { authoredLiteralChoice } from "./literal-defaults.js";
 import { conflictsAtPresentListConstraints, definitionNeedsBranchEvaluation } from "./list-constraints.js";
 import { violatesPresentListLength } from "./list-length.js";
 import { compileRegex } from "./regex.js";
+import { callJson, jsonMember } from "./stdlib-json.js";
 import { callList, callMatchN } from "./stdlib-list.js";
 import { callStrings } from "./stdlib-strings.js";
 import { callTime, timeMember } from "./stdlib-time.js";
@@ -267,7 +268,7 @@ function fieldScope(declarations: readonly Declaration[], closed: boolean, paren
 
 export type ImportBinding = { readonly spec: ImportDeclaration } & (
   | { readonly model: ProgramModel }
-  | { readonly standard: "strings" | "list" | "time" }
+  | { readonly standard: "strings" | "list" | "time" | "encoding/json" }
 );
 
 export type FileImports = ReadonlyMap<string, ImportBinding>;
@@ -2679,6 +2680,7 @@ class Analyzer {
           }
 
           if (binding.standard === "time" && member) return timeMember(member.name, span, this.budget);
+          if (binding.standard === "encoding/json" && member) return jsonMember(member.name, span);
 
           fail("unsupported", "CUE standard-library members are supported only as calls", span);
         }
@@ -4284,6 +4286,13 @@ class Analyzer {
     if (binding.standard === "time") {
       const values = expr.arguments.map((argument) => this.operandValue(argument, scope, true));
       return callTime(member.name, values, span, this.budget);
+    }
+
+    if (binding.standard === "encoding/json") {
+      const values = expr.arguments.map((argument) =>
+        builtinOperand(this.operandValue(argument, scope, true), this.budget, argument.span),
+      );
+      return callJson(member.name, values, span, this.budget, (document) => this.expr(document, false, scope));
     }
 
     const values = expr.arguments.map((argument, index) => {
