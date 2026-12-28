@@ -272,7 +272,7 @@ class Analyzer {
   private readonly fileLets = new Map<string, Scope>();
   private readonly importScope = fieldScope([], false);
   private deferred = false;
-  private letEvaluationDepth = 0;
+  private letEvaluation: { readsAuthoredNumber: boolean } | undefined;
 
   constructor(
     private readonly declarations: readonly Declaration[],
@@ -409,7 +409,7 @@ class Analyzer {
         result = definition;
       }
 
-      if (scope.parent !== undefined && this.deferred && this.containsDeferredValues(result, false)) {
+      if (scope.parent !== undefined && this.deferred && this.containsDeferredValues(result)) {
         fail("unsupported", "Deferred field references inside nested CUE definitions are unsupported", span);
       }
 
@@ -421,7 +421,7 @@ class Analyzer {
 
   private containsDeferredValues(
     value: Choice,
-    includeSpelling: boolean,
+    spelling?: "derived" | "authored",
     seen = new WeakSet<Choice>(),
     depth = 0,
   ): boolean {
@@ -432,10 +432,17 @@ class Analyzer {
     if (seen.has(value)) return false;
 
     seen.add(value);
-    const check = (child: Choice) => this.containsDeferredValues(child, includeSpelling, seen, depth + 1);
+    const check = (child: Choice) => this.containsDeferredValues(child, spelling, seen, depth + 1);
     for (const atom of value.branches) {
       this.budget.consume(span);
-      if (includeSpelling && atom.kind === "scalar" && atom.derivedNumberSpelling === true) return true;
+      if (
+        spelling !== undefined &&
+        atom.kind === "scalar" &&
+        (atom.derivedNumberSpelling === true ||
+          (spelling === "authored" && atom.type === "float" && typeof atom.numberText === "string"))
+      ) {
+        return true;
+      }
 
       if (atom.kind === "struct") {
         for (const field of atom.fields.values()) {
@@ -1754,22 +1761,36 @@ class Analyzer {
     const declaration = binding.declaration;
 
     return (binding.value ??= this.resolve(declaration, declaration.name, span, () => {
-      this.letEvaluationDepth++;
+      const previous = this.letEvaluation;
+      const evaluation = { readsAuthoredNumber: false };
+      this.letEvaluation = evaluation;
       try {
         const value = this.markDerivedNumberSpelling(
           this.expr(declaration.value, scope.closed, scope),
           declaration.value,
           scope,
         );
-        if (this.containsDeferredValues(value, true)) {
+        if (this.containsDeferredValues(value, evaluation.readsAuthoredNumber ? "authored" : "derived")) {
           fail("unsupported", "A CUE let value needs deferred field or numeric spelling resolution", declaration.span);
         }
 
         return value;
       } finally {
-        this.letEvaluationDepth--;
+        this.letEvaluation = previous;
       }
     }));
+  }
+
+  private readLocalOperand(value: Choice): Choice {
+    if (
+      this.letEvaluation &&
+      !this.letEvaluation.readsAuthoredNumber &&
+      this.containsDeferredValues(value, "authored")
+    ) {
+      this.letEvaluation.readsAuthoredNumber = true;
+    }
+
+    return value;
   }
 
   private lexicalScope(start: Scope, name: string, span: Span): Scope {
@@ -2378,7 +2399,7 @@ class Analyzer {
       );
     }
 
-    return field.value;
+    return origin === this.root || name.startsWith("#") ? field.value : this.readLocalOperand(field.value);
   }
 
   private authoredInterpolation(value: Choice, references: readonly FieldReference[]): Choice | undefined {
@@ -3211,9 +3232,12 @@ class Analyzer {
 
         const operand = this.literalOperand(part, scope, "interpolation operand", resolved?.get(part));
         if (
-          this.letEvaluationDepth > 0 &&
+          this.letEvaluation &&
           operand?.type === "float" &&
-          this.containsDeferredValues(this.markDerivedNumberSpelling(choice(operand), part, scope), true)
+          this.containsDeferredValues(
+            this.markDerivedNumberSpelling(choice(operand), part, scope),
+            this.letEvaluation.readsAuthoredNumber ? "authored" : "derived",
+          )
         ) {
           fail("unsupported", "A CUE let interpolation needs deferred numeric spelling resolution", part.span);
         }
@@ -3318,7 +3342,7 @@ class Analyzer {
       ) {
         const field = this.field(origin, expr.name, expr.span);
         if (field.presence === "regular" && field.references === undefined && this.fixedProjection(field.value)) {
-          return field.value;
+          return this.readLocalOperand(field.value);
         }
 
         fail("unsupported", "A local CUE comprehension source must be fixed before iteration", expr.span);
@@ -3577,7 +3601,7 @@ class Analyzer {
           const source = value.branches[0];
           const fixed = name === "len" ? fixedLength(source, span, this.budget) : this.fixedProjection(value);
           if (value.branches.length === 1 && fixed) {
-            return value;
+            return this.readLocalOperand(value);
           }
         }
 

@@ -2014,6 +2014,8 @@ test('standalone let bindings follow CUE lexical and comprehension scope', () =>
     String.raw`let authored = 1.20
 let copy = authored
 x: "\(copy)"`,
+    String.raw`let literal = [1.20]
+x: "\(literal[0])"`,
   ];
   for (const source of cases) {
     const official = reference(source);
@@ -2091,6 +2093,8 @@ test('standalone let capture cannot freeze a float spelling before CUE unificati
   const options = [
     String.raw`value: 1.20, let proxy = value, copy: "\(proxy)"`,
     String.raw`value: 1.20, let proxy = {v: value}, copy: "\(proxy.v)"`,
+    String.raw`value: 1.20, let proxy = [value], copy: "\(proxy[0])"`,
+    String.raw`value: 1.20, let proxy = [for n in [value] {n}], copy: "\(proxy[0])"`,
     String.raw`value: 1.20, let proxy = "\(value)", copy: proxy`,
   ];
   for (const fields of options) {
@@ -2100,6 +2104,11 @@ test('standalone let capture cannot freeze a float spelling before CUE unificati
     assert.throws(() => load(schema), (error) => error instanceof CueError &&
       error.diagnostic.code === 'unsupported' && /numeric spelling/.test(error.message), schema);
   }
+  const schema = String.raw`#Config: {values: [1.20], let proxy = [for n in values {n}], copy: "\(proxy[0])"}`;
+  const result = reference(schema + '\nx: #Config & {values: [1.2], copy: "1.20"}', ['export', '-e', 'x', '-']);
+  assert.notEqual(result.status, 0, schema);
+  assert.throws(() => load(schema), (error) => error instanceof CueError &&
+    error.diagnostic.code === 'unsupported' && /numeric spelling/.test(error.message), schema);
 });
 
 test('struct comprehensions preserve closed definitions and authored field patterns', () => {
