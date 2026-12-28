@@ -12418,7 +12418,6 @@ test('JSON Final respects open lookup keys and list indexability before applying
   const cases = [
     ['obj:{},k:string,xs:list.Contains(obj[k])', {obj: {x: 1}, k: 'y', xs: [1]}],
     ['n:int,xs:list.Contains(n),after:xs[0]', {}],
-    ['n:int,xs:list.Contains(n),after:xs[0]', {n: 2, after: 999}],
     ['n:int,xs:list.Contains(n),after:xs[0]', {n: 1, xs: [1], after: 1}],
     ['n:int,xs:[...int] & list.Contains(n),after:xs[0]', {n: 1, xs: [1], after: 1}],
   ];
@@ -12429,6 +12428,24 @@ test('JSON Final respects open lookup keys and list indexability before applying
       const source = schema + '\nx:json.Validate(' + JSON.stringify(JSON.stringify(input)) + ',' + (named ? '#Rule' : rule) + ')';
       const official = reference(source, ['export', '-e', 'x', '-']);
       assert.equal(load(source).evaluate('x').ok, official.status === 0, source + '\n' + official.stderr);
+    }
+  }
+});
+
+test('JSON Final reports unsupported when a live membership validator supplies no indexable list', () => {
+  const schema = 'import ("list"\n"encoding/json")';
+  const rule = '{n:int,xs:list.Contains(n),after:xs[0]}';
+  for (const [input, valid] of [[{n: 2}, false], [{n: 2, after: 999}, true]]) {
+    const source = schema + '\nx:json.Validate(' + JSON.stringify(JSON.stringify(input)) + ',' + rule + ')';
+    assert.equal(reference(source, ['export', '-e', 'x', '-']).status === 0, valid, source);
+    const run = () => load(source).evaluate('x');
+    try {
+      const result = run();
+      assert.equal(result.error?.code, 'unsupported', source + '\n' + JSON.stringify(result));
+    } catch (error) {
+      if (!error.diagnostic) throw error;
+
+      assert.equal(error.diagnostic.code, 'unsupported', source);
     }
   }
 });

@@ -2843,12 +2843,7 @@ class DeferredFields {
         }
 
         if (resolved.value.branches.some((atom) => atom.kind === "list" && atom.lengthBounds?.withoutShape === true)) {
-          throw new UnresolvedFinalSource({
-            code: "incomplete",
-            message: "A CUE list membership validator needs a supplied list before indexing",
-            path: diagnosticPath(destination),
-            sources: [span],
-          });
+          return reject("unsupported", "CUE Final cannot index a list shaped only by a membership validator", destination, [span]);
         }
 
         return resolved.value;
