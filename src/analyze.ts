@@ -18,6 +18,7 @@ import type {
   IndexSelector,
   Selector,
   SliceSelector,
+  Scalar,
   Span,
 } from "./ast.js";
 import { builtinLength, builtinOperand, fixedLength, incompatibleElementKinds } from "./builtins.js";
@@ -633,7 +634,7 @@ class Analyzer {
       }
 
       if (atom.kind === "struct") {
-        if (atom.conditionalGuard !== undefined || atom.deferredConditionalFields === true) {
+        if (atom.conditionalGuards !== undefined || atom.deferredConditionalFields === true) {
           fail("unsupported", "Live conditional fields inside recursive CUE definitions are unsupported", span);
         }
 
@@ -3079,7 +3080,7 @@ class Analyzer {
           }
 
           const atom = present(value.branches[0]);
-          if (value.branches.length !== 1 || atom.kind !== "struct" || atom.conditionalGuard !== undefined) {
+          if (value.branches.length !== 1 || atom.kind !== "struct" || atom.conditionalGuards !== undefined) {
             fail("unsupported", "A CUE struct comprehension must yield an unambiguous struct", node.body.span);
           }
 
@@ -3272,7 +3273,7 @@ class Analyzer {
         if (
           value.branches.length !== 1 ||
           atom?.kind !== "struct" ||
-          atom.conditionalGuard !== undefined ||
+          atom.conditionalGuards !== undefined ||
           atom.pattern ||
           atom.labelRules
         ) {
@@ -3397,7 +3398,7 @@ class Analyzer {
         atom.pattern ||
         atom.labelRules ||
         atom.definitions ||
-        atom.conditionalGuard !== undefined
+        atom.conditionalGuards !== undefined
       ) {
         return false;
       }
@@ -4596,14 +4597,14 @@ class Analyzer {
   }
 
   private conditionalFields(expr: StructExpr, closed: boolean, scope: Scope, owner?: Binding): Choice | undefined {
-    const guards = new Map<
+    const predicates = new Map<
       Declaration,
       {
         clause: Extract<ComprehensionClause, { kind: "if" }>;
         predicate: NonNullable<ReturnType<typeof conditionalGuard>>;
       }
     >();
-    let name: string | undefined;
+    const names = new Set<string>();
     for (const declaration of expr.declarations) {
       this.budget.consume(declaration.span);
       if (declaration.kind === "field" || declaration.kind === "ellipsis") continue;
@@ -4614,55 +4615,80 @@ class Analyzer {
       if (clause?.kind !== "if") return undefined;
 
       const predicate = conditionalGuard(clause.condition, this.budget);
-      if (predicate === undefined || (name !== undefined && name !== predicate.name)) return undefined;
+      if (predicate === undefined) return undefined;
 
-      name = predicate.name;
-      guards.set(declaration, { clause, predicate });
+      for (const name of predicate.names) names.add(name);
+
+      predicates.set(declaration, { clause, predicate });
     }
 
-    if (name === undefined) return undefined;
+    if (names.size === 0) return undefined;
 
-    const fields = expr.declarations.filter((declaration) => declaration.kind === "field" && declaration.name === name);
-    const field = fields[0];
-    if (fields.length !== 1 || field?.kind !== "field" || field.quoted || field.presence === "optional") {
-      return undefined;
-    }
-
-    const variants = conditionalDomain(field.value, this.budget);
-    if (variants === undefined) return undefined;
-
-    for (const node of guards.keys()) {
+    for (const node of predicates.keys()) {
       if (
         node.kind !== "comprehension" ||
         node.body.kind !== "struct" ||
         node.body.declarations.some(
-          (member) => member.kind !== "ellipsis" && (member.kind !== "field" || member.name === name),
+          (member) => member.kind !== "ellipsis" && (member.kind !== "field" || names.has(member.name)),
         )
       ) {
         return undefined;
       }
     }
 
-    const guard: ConditionalGuard = {
-      name,
-      domain:
+    const guards = new Map<string, ConditionalGuard>();
+    const fields = new Map<Declaration, string>();
+    const declared = new Set<string>();
+    type Literal = Extract<Expr, { kind: "literal" }>;
+    let selections: ReadonlyMap<string, Literal>[] = [new Map()];
+    for (const field of expr.declarations) {
+      this.budget.consume(field.span);
+      if (field.kind !== "field" || !names.has(field.name)) continue;
+
+      if (declared.has(field.name) || field.quoted || field.presence === "optional") return undefined;
+
+      declared.add(field.name);
+
+      const variants = conditionalDomain(field.value, this.budget);
+      if (variants === undefined) return undefined;
+
+      if (selections.length * variants.length > limits.alternatives) {
+        fail("limit", "Too many CUE conditional field alternatives", field.span);
+      }
+
+      const domain =
         field.value.kind === "primitive"
           ? {
               branches: variants.flatMap((variant) => this.expr(variant, closed, scope).branches),
               sources: [field.value.span],
             }
-          : this.expr(field.value, closed, scope),
-      regular: field.presence === "regular",
-    };
-    if (guard.domain.groupedDefaultMarks === true) {
-      fail("unsupported", "Grouped defaults in a CUE conditional guard need branch-local evaluation", field.value.span);
+          : this.expr(field.value, closed, scope);
+      if (domain.groupedDefaultMarks === true) {
+        fail("unsupported", "Grouped defaults in a CUE conditional guard need branch-local evaluation", field.value.span);
+      }
+
+      if (variants.length > 1 || field.presence === "required") {
+        guards.set(field.name, { domain, regular: field.presence === "regular" });
+        fields.set(field, field.name);
+      }
+
+      selections = selections.flatMap((selection) => variants.map((variant) => {
+        this.budget.consume(variant.span, selection.size + 1);
+
+        return new Map(selection).set(field.name, variant);
+      }));
     }
 
+    if (declared.size !== names.size || guards.size === 0) return undefined;
+
     const branches: Alternative[] = [];
-    for (const variant of variants) {
+    for (const selection of selections) {
+      const values = new Map<string, Scalar>();
+      for (const [name, variant] of selection) values.set(name, variant.value);
+
       const conditions = new Map<Declaration, Expr>();
-      for (const [node, { clause, predicate }] of guards) {
-        const result = predicate.test(variant.value);
+      for (const [node, { clause, predicate }] of predicates) {
+        const result = predicate.test(values);
         if (result === undefined) return undefined;
 
         conditions.set(node, { kind: "literal", value: result, span: clause.condition.span });
@@ -4670,36 +4696,39 @@ class Analyzer {
 
       const declarations = expr.declarations.map((declaration): Declaration => {
         this.budget.consume(declaration.span);
-        if (declaration === field) {
+        const name = fields.get(declaration);
+        if (name !== undefined && declaration.kind === "field") {
           // A synthetic branch narrows the guard but cannot supply its value as data.
-          return { ...field, presence: "required", value: variant };
+          return { ...declaration, presence: "required", value: present(selection.get(name)) };
         }
 
         const condition = conditions.get(declaration);
         if (declaration.kind !== "comprehension" || condition === undefined) return declaration;
 
-        const clause = present(guards.get(declaration)).clause;
+        const clause = present(predicates.get(declaration)).clause;
+
         return { ...declaration, clauses: [{ ...clause, condition }] };
       });
       const branch: StructExpr = { ...expr, declarations };
-      const value = this.structValue(branch, this.structScope(branch, scope, closed, owner), guard);
+      const value = this.structValue(branch, this.structScope(branch, scope, closed, owner), guards);
       branches.push({ marked: false, span: expr.span, value });
     }
 
     this.context.hasConditionalFields = true;
+
     return this.combineAlternatives(branches, false, [expr.span]);
   }
 
-  private structValue(expr: StructExpr, child: Scope, conditionalGuard?: ConditionalGuard): Choice {
+  private structValue(expr: StructExpr, child: Scope, conditionalGuards?: ReadonlyMap<string, ConditionalGuard>): Choice {
     const atom = this.struct(expr.declarations, child, expr.span);
     const failure = child.comprehensions?.failure;
 
     if (failure) return { branches: [], sources: failure };
 
-    if (conditionalGuard === undefined) return this.structOperand(atom);
+    if (conditionalGuards === undefined) return this.structOperand(atom);
 
     const deferred = this.deferred && this.containsDeferredValues(choice(atom));
-    if (deferred && conditionalGuard.domain.defaults !== undefined) {
+    if (deferred && [...conditionalGuards.values()].some((guard) => guard.domain.defaults !== undefined)) {
       fail(
         "unsupported",
         "A defaulted CUE conditional guard with live fields needs branch-local evaluation",
@@ -4707,7 +4736,7 @@ class Analyzer {
       );
     }
 
-    return this.structOperand({ ...atom, conditionalGuard, ...(deferred ? { deferredConditionalFields: true } : {}) });
+    return this.structOperand({ ...atom, conditionalGuards, ...(deferred ? { deferredConditionalFields: true } : {}) });
   }
 
   private expr(

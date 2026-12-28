@@ -144,7 +144,7 @@ function hasConditionalGuard(value: Choice, budget: Budget, depth: number): bool
 
     if (branch.kind !== "struct") return false;
 
-    if (branch.conditionalGuard !== undefined || (branch.pattern !== undefined && nested(branch.pattern))) return true;
+    if (branch.conditionalGuards !== undefined || (branch.pattern !== undefined && nested(branch.pattern))) return true;
 
     for (const field of branch.fields.values()) {
       if (nested(field.value)) return true;
@@ -345,7 +345,7 @@ class DeferredFields {
       case "scalar":
         return atom;
       case "struct":
-        if (this.requireFields && !this.inspectingDefinition && this.alternativeDepth === 0 && atom.conditionalGuard === undefined) {
+        if (this.requireFields && !this.inspectingDefinition && this.alternativeDepth === 0 && atom.conditionalGuards === undefined) {
           for (const [name, field] of atom.fields) {
             this.budget.consume(present(field.value.sources[0]));
             if (field.presence === "required") {
@@ -354,8 +354,8 @@ class DeferredFields {
           }
         }
 
-        if (!this.requireConcrete && atom.conditionalGuard !== undefined) {
-          const { name, domain, regular } = atom.conditionalGuard;
+        if (!this.requireConcrete && atom.conditionalGuards !== undefined) {
+          const [name, { domain, regular }] = present(atom.conditionalGuards.entries().next().value);
           throw new IncompleteGuard({
             code: regular ? "incomplete" : "required",
             message: regular ? "CUE conditional guard has no concrete value" : "Required field has no value",
@@ -1186,7 +1186,7 @@ class DeferredFields {
   private excludedByRequiredField(current: Atom, peer: Atom, span: Span): boolean {
     if (this.disjointContainers(current, peer)) return true;
 
-    if (current.kind !== "struct" || peer.kind !== "struct" || current.conditionalGuard !== undefined) return false;
+    if (current.kind !== "struct" || peer.kind !== "struct" || current.conditionalGuards !== undefined) return false;
 
     for (const [name, field] of peer.fields) {
       this.budget.consume(span);
@@ -1249,7 +1249,7 @@ class DeferredFields {
       return peer.rest === undefined || covered(tail, peer.rest);
     }
 
-    if (current.kind !== "struct" || peer.kind !== "struct" || current.conditionalGuard !== undefined) return false;
+    if (current.kind !== "struct" || peer.kind !== "struct" || current.conditionalGuards !== undefined) return false;
 
     const scalarPattern = (value: Choice) => covered(value, undefined);
     if (

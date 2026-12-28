@@ -1,10 +1,10 @@
-import { CueError } from "./ast.js";
+import { CueError, fail } from "./ast.js";
 import type { Span } from "./ast.js";
 import { resolveFinalDeferred } from "./deferred.js";
 import { finalValidationBudget, isFinalValidationBudget, validFinal } from "./final-validation.js";
 import { jsonDocumentValue, parseJsonDocument } from "./json-document.js";
 import { validJson } from "./json-text.js";
-import { joinSources, meet } from "./value.js";
+import { activateConditionalDefaults, joinSources, meet } from "./value.js";
 import type { Budget, Choice } from "./value.js";
 
 export interface JsonSchemaTest {
@@ -27,6 +27,24 @@ export function validJsonAgainstSchema(text: string, test: JsonSchemaTest, budge
     // still count, but missing required fields belong to its own final pass.
     const required = !isFinalValidationBudget(budget);
     const validation = finalValidationBudget(budget, span);
+    if (
+      schema.branches.length > 0 &&
+      schema.branches.every((branch) => {
+        if (branch.kind !== "struct" || branch.conditionalGuards === undefined) return false;
+
+        validation.consume(span);
+
+        return true;
+      })
+    ) {
+      // CUE evaluates direct guard conditions before applying the JSON data.
+      // Verify that the schema can select an arm without using that data.
+      const prepared = activateConditionalDefaults(schema, validation);
+      if (!prepared.branches.some((branch) => branch.kind === "struct" && branch.conditionalGuards === undefined)) {
+        fail("unsupported", "CUE JSON validation needs concrete root guards or surviving defaults", span);
+      }
+    }
+
     const unified = meet(jsonDocumentValue(document, validation), schema, validation);
     const value = deferred ? resolveFinalDeferred(unified, validation, required) : unified;
     return validFinal(value, validation, 0, required);

@@ -227,7 +227,6 @@ export interface NestedDefinitions {
 }
 
 export interface ConditionalGuard {
-  readonly name: string;
   /** Constraints on the discriminator before selecting any conditional fields. */
   readonly domain: Choice;
   readonly regular: boolean;
@@ -236,7 +235,7 @@ export interface ConditionalGuard {
 export interface Struct extends Located, NestedDefinitions {
   readonly kind: "struct";
   readonly fields: ReadonlyMap<string, FieldValue>;
-  readonly conditionalGuard?: ConditionalGuard;
+  readonly conditionalGuards?: ReadonlyMap<string, ConditionalGuard>;
   readonly deferredConditionalFields?: true;
   readonly lexicalScopes?: ReadonlySet<symbol>;
   readonly pattern: Choice | undefined;
@@ -359,49 +358,65 @@ function needsConditionalDefaultProof(domain: Choice): boolean {
   );
 }
 
-function activateConditionalGuard(atom: Atom, budget: Budget): Atom | undefined {
-  if (atom.kind !== "struct") return atom;
+function activateConditionalGuards(atom: Atom, budget: Budget): Atom | undefined {
+  if (atom.kind !== "struct" || atom.conditionalGuards === undefined) return atom;
 
-  const { conditionalGuard, ...resolved } = atom;
-  if (conditionalGuard?.regular !== true) return atom;
+  const { conditionalGuards, ...resolved } = atom;
+  let fields: Map<string, FieldValue> | undefined;
+  let pending: Map<string, ConditionalGuard> | undefined;
+  for (const [name, guard] of conditionalGuards) {
+    const { domain, regular } = guard;
+    const span = present(domain.sources[0]);
+    budget.consume(span);
+    if (!regular) continue;
 
-  const { name, domain } = conditionalGuard;
-  if (needsConditionalDefaultProof(domain)) {
-    fail(
-      "unsupported",
-      "Competing CUE conditional guard defaults need branch-local evaluation",
-      present(domain.sources[0]),
-    );
+    if (needsConditionalDefaultProof(domain)) {
+      fail("unsupported", "Competing CUE conditional guard defaults need branch-local evaluation", span);
+    }
+
+    const candidates = operandBranches(domain);
+    if (candidates === domain.branches) continue;
+
+    budget.consume(span, candidates.length);
+    const preferred = candidates[0];
+    if (
+      preferred?.kind !== "scalar" ||
+      !("literal" in preferred) ||
+      candidates.some((candidate) => !sameLiteral(candidate, preferred))
+    ) {
+      continue;
+    }
+
+    const field = atom.fields.get(name);
+    if (field === undefined || !field.value.branches.some((branch) => sameLiteral(branch, preferred))) return undefined;
+
+    if (fields === undefined) {
+      budget.consume(span, atom.fields.size + conditionalGuards.size);
+      fields = new Map(atom.fields);
+      pending = new Map(conditionalGuards);
+    }
+
+    fields.set(name, { ...field, presence: "regular" });
+    present(pending).delete(name);
   }
 
-  const candidates = operandBranches(domain);
-  if (candidates === domain.branches) return atom;
+  if (fields === undefined) return atom;
 
-  budget.consume(present(domain.sources[0]), candidates.length);
-  const preferred = candidates[0];
-  if (
-    preferred?.kind !== "scalar" ||
-    !("literal" in preferred) ||
-    candidates.some((candidate) => !sameLiteral(candidate, preferred))
-  ) {
-    return atom;
-  }
-
-  const field = atom.fields.get(name);
-  if (field === undefined || !field.value.branches.some((branch) => sameLiteral(branch, preferred))) return undefined;
-
-  budget.consume(present(atom.sources[0]), atom.fields.size);
-  const fields = new Map(atom.fields);
-  fields.set(name, { ...field, presence: "regular" });
-  return { ...resolved, fields };
+  return { ...resolved, fields, ...(present(pending).size > 0 ? { conditionalGuards: present(pending) } : {}) };
 }
 
 /** Select only guards proved by their own defaults at a concrete read. */
 export function activateConditionalDefaults(value: Choice, budget: Budget): Choice {
   if (
     !value.branches.some((atom) => {
-      const domain = atom.kind === "struct" ? atom.conditionalGuard?.domain : undefined;
-      return domain !== undefined && (domain.defaults !== undefined || needsConditionalDefaultProof(domain));
+      if (atom.kind !== "struct" || atom.conditionalGuards === undefined) return false;
+
+      for (const { domain } of atom.conditionalGuards.values()) {
+        budget.consume(present(domain.sources[0]));
+        if (domain.defaults !== undefined || needsConditionalDefaultProof(domain)) return true;
+      }
+
+      return false;
     })
   ) {
     return value;
@@ -412,7 +427,7 @@ export function activateConditionalDefaults(value: Choice, budget: Budget): Choi
   let changed = false;
   for (const atom of value.branches) {
     budget.consume(present(value.sources[0]));
-    const active = activateConditionalGuard(atom, budget);
+    const active = activateConditionalGuards(atom, budget);
     changed ||= active !== atom;
     if (active !== undefined) {
       replacements.set(atom, active);
@@ -756,7 +771,7 @@ export function closeLabels(atom: Struct): Struct {
 }
 
 export function requireResolvedConditionalFields(atom: Struct, span: Span): void {
-  if (atom.conditionalGuard !== undefined || atom.deferredConditionalFields === true) {
+  if (atom.conditionalGuards !== undefined || atom.deferredConditionalFields === true) {
     fail("unsupported", "Reading a CUE struct with unresolved conditional fields requires deferred evaluation", span);
   }
 }
@@ -921,9 +936,7 @@ function structMeet(
   depth: number,
   patternContext: boolean,
 ): Struct | undefined {
-  const guard = a.conditionalGuard ?? b.conditionalGuard;
-  const pendingGuard =
-    guard === undefined ? undefined : meetConditionalGuard(guard, a, b, present(sources[0]), budget, depth + 1);
+  let pendingGuards: Map<string, ConditionalGuard> | undefined;
   const fields = new Map<string, FieldValue>();
   const hasEllipsis = a.hasEllipsis || b.hasEllipsis;
   // Preserve universal patterns even when another operand supplies a closed
@@ -942,7 +955,13 @@ function structMeet(
     }
 
     let presence = left && right ? withPresence(left.presence, right.presence) : field.presence;
-    if (guard?.name === key) presence = pendingGuard ? "required" : "regular";
+    if (a.conditionalGuards?.has(key) === true || b.conditionalGuards?.has(key) === true) {
+      const span = present(sources[0]);
+      budget.consume(span);
+      const pending = meetConditionalGuard(key, a, b, span, budget, depth + 1);
+      presence = pending === undefined ? "regular" : "required";
+      if (pending !== undefined) (pendingGuards ??= new Map()).set(key, pending);
+    }
 
     if (
       selective
@@ -1004,7 +1023,7 @@ function structMeet(
     pattern,
     closed: a.closed || b.closed,
     ...(hasEllipsis ? { hasEllipsis: true } : {}),
-    ...(pendingGuard === undefined ? {} : { conditionalGuard: pendingGuard }),
+    ...(pendingGuards === undefined ? {} : { conditionalGuards: pendingGuards }),
     ...(a.deferredConditionalFields || b.deferredConditionalFields ? { deferredConditionalFields: true } : {}),
     ...(a.recursivelyClosed || b.recursivelyClosed ? { recursivelyClosed: true } : {}),
     sources,
@@ -1030,20 +1049,19 @@ function structMeet(
 }
 
 function meetConditionalGuard(
-  guard: ConditionalGuard,
+  name: string,
   a: Struct,
   b: Struct,
   span: Span,
   budget: Budget,
   depth: number,
 ): ConditionalGuard | undefined {
-  const other = a.conditionalGuard === undefined ? a : b;
-  const otherGuard = other.conditionalGuard;
-  if (otherGuard && otherGuard.name !== guard.name) {
-    fail("unsupported", "Combining structs with different unresolved CUE guards is unsupported", span);
-  }
-
-  const field = other.fields.get(guard.name);
+  const left = a.conditionalGuards?.get(name);
+  const right = b.conditionalGuards?.get(name);
+  const guard = present(left ?? right);
+  const other = left === undefined ? a : b;
+  const otherGuard = left === undefined ? undefined : right;
+  const field = other.fields.get(name);
   if (field?.references !== undefined) {
     fail(
       "unsupported",
@@ -1053,7 +1071,7 @@ function meetConditionalGuard(
   }
 
   const constraint =
-    otherGuard?.domain ?? field?.value ?? labelConstraint(guard.name, other.pattern, other.labelRules, budget, depth);
+    otherGuard?.domain ?? field?.value ?? labelConstraint(name, other.pattern, other.labelRules, budget, depth);
   if (constraint === undefined) return guard;
 
   const regular = guard.regular || otherGuard?.regular === true || field?.presence === "regular";
@@ -1069,7 +1087,7 @@ function meetConditionalGuard(
   }
 
   const domain =
-    a.conditionalGuard === undefined
+    left === undefined
       ? meet(constraint, guard.domain, budget, depth)
       : meet(guard.domain, constraint, budget, depth);
   if (domain.branches.length === 0) return undefined;
@@ -1098,7 +1116,7 @@ function meetConditionalGuard(
     fail("unsupported", "A defaulted CUE conditional guard with live fields needs branch-local evaluation", span);
   }
 
-  return { name: guard.name, domain, regular };
+  return { domain, regular };
 }
 
 function listMeet(
@@ -1317,7 +1335,7 @@ function flatStructDefaultGroups(value: Choice, budget: Budget, span: Span): rea
     return [];
   }
 
-  if (!value.branches.every((atom) => atom.kind === "struct" && atom.conditionalGuard === undefined)) return undefined;
+  if (!value.branches.every((atom) => atom.kind === "struct" && atom.conditionalGuards === undefined)) return undefined;
 
   return value.defaults === undefined ? [] : [new Set(value.defaults)];
 }
