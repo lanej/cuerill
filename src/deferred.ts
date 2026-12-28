@@ -20,7 +20,7 @@ import { CueError, fail, limits, present } from "./ast.js";
 import type { Diagnostic, ErrorCode, Path, Span } from "./ast.js";
 import { mapPredicateOperands, runPredicate } from "./predicate.js";
 import { sameAlternative } from "./equivalence.js";
-import { discriminator } from "./discriminator.js";
+import { discriminator, guardDiscriminator } from "./discriminator.js";
 import { listLengthRange } from "./list-length.js";
 import { stringOrderWork } from "./ordering.js";
 import { builtinLength, builtinOperand, fixedLength } from "./builtins.js";
@@ -236,10 +236,7 @@ class DeferredFields {
 
   private alternatives(value: Choice, path: Path, parent: StructFrame | undefined, depth: number): Choice {
     const span = present(value.sources[0]);
-    const tagged = discriminator(value.branches, () => {
-      this.budget.consume(span);
-    });
-    const untagged: UntaggedAlternatives | undefined = tagged === undefined
+    const untagged: UntaggedAlternatives | undefined = !this.identifiesAlternatives(value.branches, span)
       ? { path, branches: value.branches, current: present(value.branches[0]) }
       : undefined;
     if (untagged !== undefined) this.untagged.push(untagged);
@@ -1159,6 +1156,14 @@ class DeferredFields {
     };
   }
 
+  private identifiesAlternatives(branches: readonly Atom[], span: Span): boolean {
+    const spend = (units?: number) => {
+      this.budget.consume(span, units);
+    };
+
+    return discriminator(branches, spend) !== undefined || guardDiscriminator(branches, spend) !== undefined;
+  }
+
   private checkAlternativeCoverage(destination: Path, span: Span, composite: boolean): void {
     for (const alternative of this.untagged) {
       for (const peer of alternative.branches) {
@@ -1677,9 +1682,7 @@ class DeferredFields {
     if (
       (suffix && value.pendingListDefaults !== undefined) ||
       (value.branches.length > 1 &&
-        discriminator(value.branches, () => {
-          this.budget.consume(span);
-        }) === undefined)
+        !this.identifiesAlternatives(value.branches, span))
     ) {
       return reject(
         "unsupported",
@@ -1902,7 +1905,32 @@ class DeferredFields {
       !this.requireConcrete && source.value.branches.length > 1
         ? this.resolve(source.value, source.path, source.parent, source.path.length)
         : source.value;
-    const selected = builtinOperand(binding, this.budget, span);
+    const atom = binding.branches[0];
+    if (
+      this.requireConcrete &&
+      (binding.branches.length > 1 ||
+        (atom?.kind === "struct" && (atom.conditionalGuards !== undefined || atom.deferredConditionalFields === true)))
+    ) {
+      if (source.projected !== true) this.checkLengthAlternatives(binding, path, span);
+
+      return { constraint: choice({ kind: "scalar", type: "int", sources: [span] }), live: true };
+    }
+
+    let selected: Atom | undefined;
+    if (
+      binding.branches.length === 1 &&
+      atom?.kind === "struct" &&
+      atom.conditionalGuards === undefined &&
+      atom.deferredConditionalFields === true
+    ) {
+      // Once the guards resolve, length needs only the selected field names.
+      const shape = { ...atom };
+      delete shape.deferredConditionalFields;
+      selected = shape;
+    } else {
+      selected = builtinOperand(binding, this.budget, span);
+    }
+
     if (
       this.inspectingDefinition &&
       ((selected === undefined && binding.branches.length > 0) ||
@@ -1935,9 +1963,7 @@ class DeferredFields {
     if (
       records.length > 1 &&
       records.some((atom) => atom.kind === "struct") &&
-      discriminator(records, () => {
-        this.budget.consume(span);
-      }) === undefined
+      !this.identifiesAlternatives(records, span)
     ) {
       reject("unsupported", "A live CUE length needs unambiguous struct source alternatives", path, [span]);
     }
@@ -2024,9 +2050,7 @@ class DeferredFields {
         if (choices.length > 1) {
           if (
             !this.requireConcrete ||
-            discriminator(choices, () => {
-              this.budget.consume(span);
-            }) === undefined
+            !this.identifiesAlternatives(choices, span)
           ) {
             return reject("unsupported", "A deferred CUE selector needs an unambiguous receiver", destination, [span]);
           }
@@ -2073,7 +2097,7 @@ class DeferredFields {
           if (!available(field)) return unavailable(`CUE field ${key} has no supplied value`);
 
           mayBeAbsent ||= field.presence === "optional";
-          value = this.referencedValue(parent, key, field, bound);
+          value = this.referencedValue(parent, key, field, bound, destination, span);
         } else if (atom.kind === "list" && typeof key === "number") {
           const [minimum, maximum] = listLengthRange(atom);
           const item = atom.prefix[key] ?? (acceptShape && key < maximum ? atom.rest : undefined);
@@ -2110,7 +2134,7 @@ class DeferredFields {
 
     return project(
       {
-        value: this.referencedValue(owner, name, target, bound),
+        value: this.referencedValue(owner, name, target, bound, destination, span),
         path: sourcePath,
         parent: owner,
         mayBeAbsent: target.presence === "optional",
@@ -2132,7 +2156,18 @@ class DeferredFields {
     name: string,
     field: FieldValue,
     bound: BoundReference | undefined,
+    destination: Path,
+    span: Span,
   ): Choice {
+    if (field.defaultedGuard === true) {
+      return reject(
+        "unsupported",
+        "A live CUE field reading its defaulted conditional guard needs branch-local evaluation",
+        destination,
+        [span],
+      );
+    }
+
     // A bound can read a supplied literal before testing the source field's
     // own constraints. Materialization also checks the source field itself.
     const raw = field.value;

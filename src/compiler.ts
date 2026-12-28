@@ -9,7 +9,8 @@ import { interpolationScalar, renderInterpolation } from "./interpolation.js";
 import { arithmeticSource, scalarSource } from "./comparison.js";
 import { utf8ByteCount } from "./builtins.js";
 import { mapPredicateOperands, runPredicate } from "./predicate.js";
-import { discriminator } from "./discriminator.js";
+import type { GuardDiscriminator } from "./discriminator.js";
+import { discriminator, guardDiscriminator } from "./discriminator.js";
 import { labelRegexWork, labelSteps, testLabel } from "./label.js";
 import type { LabelMatcher } from "./label.js";
 import { satisfiesOrder, stringOrder, stringOrderWork } from "./ordering.js";
@@ -863,9 +864,11 @@ class Compiler {
     }
 
     const alternatives = value.branches.map((atom) => this.atom(atom, depth));
-    const tagged = discriminator(value.branches, () => {
-      if (--this.remaining < 0) fail("limit", "CUE compiler work limit exceeded", present(value.sources[0]));
-    });
+    const spendProof = (units = 1) => {
+      this.remaining -= units;
+      if (this.remaining < 0) fail("limit", "CUE compiler work limit exceeded", present(value.sources[0]));
+    };
+    const tagged = discriminator(value.branches, spendProof);
     if (tagged !== undefined) {
       const { key, tags } = tagged;
       const dispatch = new Map<unknown, Compiled>();
@@ -900,6 +903,9 @@ class Compiler {
       };
     }
 
+    const guarded = guardDiscriminator(value.branches, spendProof);
+    if (guarded !== undefined) return this.guardAlternatives(guarded, alternatives, value.sources);
+
     return {
       check: (input, fuel, level) => {
         if (!spend(fuel, level)) {
@@ -931,6 +937,51 @@ class Compiler {
           }
         }
         return best;
+      },
+    };
+  }
+
+  private guardAlternatives(
+    { keys, root, maxTagLengths }: GuardDiscriminator,
+    members: readonly Compiled[],
+    sources: Choice["sources"],
+  ): Compiled {
+    const select = (input: unknown, fuel: Fuel, level: number) => {
+      if (!record(input)) return present(keys[0]);
+
+      let node = root;
+      for (const [position, key] of keys.entries()) {
+        if (!spend(fuel, level)) return fieldWorkLimit;
+
+        if (!Object.hasOwn(input, key)) return key;
+
+        const tag = input[key];
+        if (typeof tag === "string" && tag.length > (maxTagLengths[position] ?? 0)) return key;
+
+        const next = node.branches.get(tag);
+        if (next === undefined) return key;
+
+        node = next;
+      }
+
+      return present(members[present(node.index)]);
+    };
+
+    return {
+      check: (input, fuel, level) => {
+        const branch = select(input, fuel, level);
+
+        return typeof branch === "object" && branch.check(input, fuel, level);
+      },
+      explain: (input, fuel, path) => {
+        const branch = select(input, fuel, path.length);
+        if (typeof branch === "object") return branch.explain(input, fuel, path);
+
+        if (branch === fieldWorkLimit) {
+          return { code: "limit", message: "Validation work limit exceeded", path, sources };
+        }
+
+        return { code: "type", message: "Missing or unknown conditional guard value", path: [...path, branch], sources };
       },
     };
   }

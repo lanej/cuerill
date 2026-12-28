@@ -47,3 +47,68 @@ function discriminatorTags(
   }
   return tags;
 }
+
+interface GuardNode {
+  readonly branches: Map<unknown, GuardNode>;
+  index?: number;
+}
+
+export interface GuardDiscriminator {
+  readonly keys: readonly string[];
+  readonly root: GuardNode;
+  readonly maxTagLengths: readonly number[];
+}
+
+/** A finite guard product can identify arms by a tuple of literal fields. */
+export function guardDiscriminator(
+  values: readonly Atom[],
+  spend: (units?: number) => void,
+): GuardDiscriminator | undefined {
+  const first = values[0];
+  if (first?.kind !== "struct" || first.conditionalGuards === undefined || first.conditionalGuards.size < 2) {
+    return undefined;
+  }
+
+  const keys = [...first.conditionalGuards.keys()];
+  const root: GuardNode = { branches: new Map() };
+  const maxTagLengths = keys.map(() => 0);
+  for (const [index, value] of values.entries()) {
+    if (value.kind !== "struct") return undefined;
+
+    let node = root;
+    for (const [position, key] of keys.entries()) {
+      spend();
+      const field = value.fields.get(key);
+      const tag = field?.value.branches[0];
+      if (
+        field === undefined ||
+        field.presence === "optional" ||
+        field.value.branches.length !== 1 ||
+        tag?.kind !== "scalar" ||
+        tag.literal === undefined ||
+        isExtendedNumber(tag.literal)
+      ) {
+        return undefined;
+      }
+
+      if (typeof tag.literal === "string") {
+        spend(Math.ceil(tag.literal.length / 32));
+        maxTagLengths[position] = Math.max(maxTagLengths[position] ?? 0, tag.literal.length);
+      }
+
+      let next = node.branches.get(tag.literal);
+      if (next === undefined) {
+        next = { branches: new Map() };
+        node.branches.set(tag.literal, next);
+      }
+
+      node = next;
+    }
+
+    if (node.index !== undefined) return undefined;
+
+    node.index = index;
+  }
+
+  return { keys, root, maxTagLengths };
+}

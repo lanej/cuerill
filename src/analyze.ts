@@ -4728,14 +4728,6 @@ class Analyzer {
     if (conditionalGuards === undefined) return this.structOperand(atom);
 
     const deferred = this.deferred && this.containsDeferredValues(choice(atom));
-    if (deferred && [...conditionalGuards.values()].some((guard) => guard.domain.defaults !== undefined)) {
-      fail(
-        "unsupported",
-        "A defaulted CUE conditional guard with live fields needs branch-local evaluation",
-        expr.span,
-      );
-    }
-
     return this.structOperand({ ...atom, conditionalGuards, ...(deferred ? { deferredConditionalFields: true } : {}) });
   }
 

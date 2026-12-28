@@ -7899,6 +7899,126 @@ test('boolean conditionals and finite tagged length sources support live validat
   }
 });
 
+test('compiled guard tuples preserve live computations and diagnostics', () => {
+  const schema = '#D: {enabled!:bool, mode!:"batch"|"interactive", if enabled && mode=="batch" {amount!:int, total:amount*2}}';
+  const model = load([{file:'jobs.cue', text:schema}]);
+  const validator = model.compile('#D');
+  for (const [input, valid] of [
+    [{enabled:true,mode:'batch',amount:3,total:6}, true],
+    [{enabled:true,mode:'batch',amount:3,total:7}, false],
+    [{enabled:true,mode:'batch',amount:3}, false],
+    [{enabled:true,mode:'interactive'}, true],
+    [{enabled:true,mode:'interactive',amount:3,total:6}, false],
+    [{enabled:false,mode:'batch'}, true],
+    [{enabled:false,mode:'interactive'}, true],
+    [{enabled:false,mode:'unsupported'}, false],
+    [{enabled:true,amount:3,total:6}, false],
+  ]) {
+    const source = schema + '\nx: #D & ' + JSON.stringify(input);
+    const official = reference(source, ['export', '-e', 'x', '-']);
+    const completed = model.complete('#D', input);
+    assert.equal(completed.ok, official.status === 0, source + '\n' + official.stderr);
+    if (completed.ok) {
+      const expected = JSON.parse(official.stdout);
+      assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected, source);
+      assert.equal(validator.check(expected), true, source);
+      if (valid) assert.deepEqual(expected, input, source);
+    }
+
+    assert.equal(validator.check(input), valid, source);
+    assert.equal(validator.validate(input).ok, valid, source);
+  }
+
+  const failure = validator.validate({enabled:true,mode:'batch',amount:3,total:7}).error;
+  assert.deepEqual(failure.path, ['total']);
+  assert.equal(failure.code, 'conflict');
+  assert.equal(failure.sources[0].file, 'jobs.cue');
+  const oversized = {enabled:true, mode:'b'.repeat(1_000_001), amount:3,total:6};
+  assert.equal(validator.check(oversized), false);
+  assert.deepEqual(validator.validate(oversized).error.path, ['mode']);
+  assert.ok(model.types('#D').runtimeOnly.includes('computed field equality'));
+  assert.throws(() => model.jsonSchema('#D'), error => error.diagnostic?.code === 'unsupported');
+});
+
+test('compound guarded receivers support nested reads and copied values', () => {
+  const schema = [
+    '#Job: {enabled!:bool, mode!:"batch"|"interactive",',
+    'if enabled && mode=="batch" {detail:{id!:int, code:id+1}, options:{priority!:int}}}',
+    '#D: {job!: #Job, result?: job.detail.code, copy?: job.options, size:len(job)}',
+  ].join('\n');
+  const model = load(schema);
+  const validator = model.compile('#D');
+  const batch = {enabled:true,mode:'batch',detail:{id:2,code:3},options:{priority:1}};
+  const quiet = {enabled:false,mode:'batch'};
+  for (const [input, valid] of [
+    [{job:batch,result:3,copy:{priority:1},size:4}, true],
+    [{job:batch,result:4,size:4}, false],
+    [{job:batch,copy:{priority:2},size:4}, false],
+    [{job:batch,size:2}, false],
+    [{job:quiet,size:2}, true],
+    [{job:quiet,result:3,size:2}, false],
+  ]) {
+    const source = schema + '\nx: #D & ' + JSON.stringify(input);
+    const official = reference(source, ['export', '-e', 'x', '-']);
+    assert.equal(official.status === 0, valid, source + '\n' + official.stderr);
+    assert.equal(validator.check(input), valid, source);
+    assert.equal(validator.validate(input).ok, valid, source);
+    assert.equal(model.complete('#D', input).ok, valid, source);
+  }
+});
+
+test('defaulted conditional guards complete independent live fields and validate JSON data', () => {
+  const schema = 'import "encoding/json"\n' +
+    '#D: {enabled:*true|bool, mode:*"batch"|"interactive", ' +
+    'if enabled && mode=="batch" {n!:int, total:n*2}}\n#Wrap: {doc!:json.Validate(#D)}';
+  const model = load(schema);
+  const validator = model.compile('#D');
+  const json = model.compile('#Wrap');
+  for (const input of [
+    {n:3}, {n:3,total:6}, {n:3,total:7}, {enabled:true,mode:'batch',n:3,total:6},
+    {enabled:false}, {enabled:false,n:3}, {mode:'interactive'}, {},
+  ]) {
+    const source = schema + '\nx: #D & ' + JSON.stringify(input);
+    const official = reference(source, ['export', '-e', 'x', '-']);
+    const result = model.complete('#D', input);
+    assert.equal(result.ok, official.status === 0, source + '\n' + official.stderr);
+    if (result.ok) {
+      const expected = JSON.parse(official.stdout);
+      assert.deepEqual(JSON.parse(JSON.stringify(result.value)), expected, source);
+      assert.deepEqual(JSON.parse(load(source).exportJson('x')), expected, source);
+      assert.equal(validator.check(expected), true, source);
+    }
+
+    const wrapper = {doc:JSON.stringify(input)};
+    const jsonSource = schema + '\nx: #Wrap & ' + JSON.stringify(wrapper);
+    const jsonOfficial = reference(jsonSource, ['export', '-e', 'x', '-']);
+    const valid = jsonOfficial.status === 0;
+    assert.equal(model.complete('#Wrap', wrapper).ok, valid, jsonSource + '\n' + jsonOfficial.stderr);
+    assert.equal(json.check(wrapper), valid, jsonSource);
+    assert.equal(json.validate(wrapper).ok, valid, jsonSource);
+  }
+});
+
+test('reading a guard distinguishes its supplied value from an implicit default', () => {
+  const schema = '#D: {k:*"a"|"b", if k=="a" {p:k}}';
+  const model = load(schema);
+  const validator = model.compile('#D');
+  for (const [input, valid] of [[{k:'a',p:'a'}, true], [{k:'a',p:'b'}, false], [{k:'b'}, true]]) {
+    const source = schema + '\nx: #D & ' + JSON.stringify(input);
+    const official = reference(source, ['export', '-e', 'x', '-']);
+    assert.equal(official.status === 0, valid, source + '\n' + official.stderr);
+    assert.equal(model.complete('#D', input).ok, valid, source);
+    assert.equal(validator.check(input), valid, source);
+  }
+
+  const input = {p:'b'};
+  const source = schema + '\nx: #D & ' + JSON.stringify(input);
+  const official = reference(source, ['export', '-e', 'x', '-']);
+  assert.equal(official.status, 0, official.stderr);
+  assert.deepEqual(JSON.parse(official.stdout), {k:'a',p:'b'});
+  assert.equal(model.complete('#D', input).error.code, 'unsupported');
+});
+
 test('overlapping tag sets preserve branch checks without requiring scalar dispatch', () => {
   for (const [first, second, tag] of [['1|2', '2|3', 2], ['1.0', '1', 1], ['-0', '0', 0], ['"a"|string', '"b"', 'b']]) {
     const schema = '#D:{tag:' + first + ',n!:int,result:n*2}|{tag:' + second + ',m!:int,result:m+1}';
