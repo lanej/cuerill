@@ -1,7 +1,7 @@
 import { fail, limits, present } from "./ast.js";
 import { complete } from "./complete.js";
 import { compile } from "./compiler.js";
-import { resolveDeferred } from "./deferred.js";
+import { prepareDeferred } from "./deferred.js";
 import { evaluate, exportJson } from "./evaluate.js";
 import { loadPackage } from "./load-package.js";
 import type { LoadOptions, Source } from "./load-package.js";
@@ -104,7 +104,7 @@ export function load(source: string | readonly Source[], options: LoadOptions = 
   };
 
   const resolve = program.deferred || program.hasConditionalFields;
-  const compileTime = (value: Choice) => (resolve ? resolveDeferred(value, true) : value);
+  const prepare = () => (resolve ? prepareDeferred() : (value: Choice) => value);
 
   return {
     /** Project concrete fields and resolve defaults. Omit optional fields. */
@@ -112,11 +112,11 @@ export function load(source: string | readonly Source[], options: LoadOptions = 
     /** Export compact JSON with UTF-16-sorted object keys. Throws CueError on failure. */
     exportJson: (name?: string) => exportJson(select(name), resolve),
     /** Compile a reusable shape validator for already parsed JSON-compatible input. */
-    compile: (name: string) => compile(compileTime(select(name))),
+    compile: (name: string) => compile(select(name), prepare()),
     /** Unify external JSON-compatible data with a named schema and return a concrete value. */
     complete: (name: string, input: unknown) => complete(select(name), input, resolve),
     /** Export the selected compiled shape as JSON Schema draft 2020-12. */
-    jsonSchema: (name: string) => generateSchema(compileTime(select(name))),
+    jsonSchema: (name: string) => generateSchema(select(name), prepare()),
     /** Generate TypeScript declarations and list constraints left to runtime. */
     types: (nameOrNames: string | readonly string[], options?: TypeOptions) => {
       const names = typeof nameOrNames === "string" ? [nameOrNames] : nameOrNames;
@@ -136,10 +136,9 @@ export function load(source: string | readonly Source[], options: LoadOptions = 
           name: label.replace(/^#/, ""),
           span: present(value.sources[0]),
           value,
-          prepare: () => compileTime(value),
         };
       });
-      return generate(selections, options);
+      return generate(selections, prepare(), options);
     },
   };
 }

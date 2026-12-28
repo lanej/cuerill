@@ -278,7 +278,103 @@ test('recursive definitions retain lexical identity, closure, and depth limits',
   assert.equal(recursive.check(cyclic), false);
   assert.equal(node.complete('#Node', cyclic).error.code, 'cycle');
   assert.throws(() => load('#Node:{id!:int,next:#Node}'), (error) => error.diagnostic?.code === 'cycle');
-  assert.throws(() => load('#Node:{id!:int,next?:#Node,copy:id}'), (error) => error.diagnostic?.code === 'unsupported');
+});
+
+test('recursive nodes resolve live fields in their own lexical occurrence', () => {
+  const schema = String.raw`
+#Node: {
+  n!: int
+  twice: n*2
+  copy: n
+  valid: n > 0
+  text: "\(n)"
+  meta: {again:n*3}
+  next?: #Node
+  children: [...#Node]
+  count: len(children)
+  cap?: >=n
+  branches?: {[string]: #Node}
+}
+`;
+  const program = load(schema);
+  const validator = program.compile('#Node');
+  const good = {n:1,next:{n:2,cap:2},children:[{n:3}],branches:{a:{n:4}}};
+  for (const input of [
+    good,
+    {n:0,next:{n:-2,next:{n:3}}},
+    {...good,next:{n:2,twice:3}},
+    {...good,next:{n:2,meta:{again:3}}},
+    {...good,children:[{n:3,count:1}]},
+    {...good,branches:{a:{n:4,copy:1}}},
+    {...good,next:{n:2,cap:1}},
+    {...good,next:{n:2,extra:true}},
+    {...good,next:{}},
+  ]) {
+    const source = schema + '\nx:#Node & ' + JSON.stringify(input);
+    const official = reference(source, ['export','-e','x','-']);
+    const completed = program.complete('#Node', input);
+    assert.equal(completed.ok, official.status === 0, source + '\n' + official.stderr);
+    if (!completed.ok) continue;
+
+    const expected = JSON.parse(official.stdout);
+    assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected, source);
+    assert.deepEqual(JSON.parse(load(source).exportJson('x')), expected, source);
+    assert.equal(validator.check(expected), true, source);
+    assert.equal(validator.validate(expected).ok, true, source);
+  }
+
+  const completed = program.complete('#Node', good).value;
+  const wrong = {...completed,next:{...completed.next,meta:{again:3}}};
+  assert.equal(validator.check(wrong), false);
+  assert.deepEqual(validator.validate(wrong).error.path, ['next','meta','again']);
+  assert.throws(() => program.jsonSchema('#Node'), error => error.diagnostic?.code === 'unsupported');
+  const generated = program.types('#Node');
+  assert.match(generated.declaration, /"next"\?: Node/);
+  assert.match(generated.declaration, /"twice": number/);
+  assert.ok(generated.runtimeOnly.includes('computed field equality'));
+  assert.ok(generated.runtimeOnly.includes('field alias equality'));
+
+  let deep = {n:1, twice:2, copy:1, valid:true, text:'1', meta:{again:3}, children:[], count:0};
+  for (let depth = 0; depth < 110; depth++) deep = {...deep,next:deep};
+  assert.equal(validator.check(deep), false);
+  assert.equal(validator.validate(deep).error.code, 'limit');
+  assert.equal(program.complete('#Node', deep).error.code, 'limit');
+});
+
+test('JSON validation follows computations reachable through mutual recursion', () => {
+  const schema = `
+import "encoding/json"
+#A:{name!:string, next?:#B}
+#B:{n!:int, out:n*2, next?:#A}
+#Envelope:{doc!:json.Validate(#A)}
+`;
+  const program = load(schema);
+  const validator = program.compile('#A');
+  const json = program.compile('#Envelope');
+  assert.throws(() => program.jsonSchema('#A'), error => error.diagnostic?.code === 'unsupported');
+  const generated = program.types(['#A', '#B']);
+  assert.match(generated.declaration, /"out": number/);
+  assert.deepEqual(generated.declaration.match(/type [AB] =/g), ['type A =', 'type B =']);
+  const fixture = {name:'root',next:{n:2,next:{name:'leaf',next:{n:5}}}};
+  const completed = program.complete('#A', fixture);
+  assert.equal(completed.ok, true);
+  assert.equal(validator.check(completed.value), true);
+  assert.equal(validator.check({...fixture,next:{n:2,out:7}}), false);
+  for (const tree of [
+    fixture,
+    completed.value,
+    {name:'root',next:{n:5,out:7}},
+    {name:'root',next:{out:4}},
+    {name:'root',next:{n:2,next:{name:'leaf',next:{n:5,out:9}}}},
+  ]) {
+    const input = {doc:JSON.stringify(tree)};
+    const source = schema + '\nx:#Envelope & ' + JSON.stringify(input);
+    const official = reference(source, ['export','-e','x','-']);
+    const valid = official.status === 0;
+    assert.equal(json.check(input), valid, source + '\n' + official.stderr);
+    assert.equal(json.validate(input).ok, valid, source);
+    assert.equal(program.complete('#Envelope', input).ok, valid, source);
+  }
 });
 
 test('mutually recursive definitions validate optional links and required links through list and map guards', async () => {

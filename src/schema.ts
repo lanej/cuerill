@@ -31,7 +31,7 @@ const unicode = { not: { pattern: "[\\uD800-\\uDFFF]" } };
 const stringSchema = { type: "string", ...unicode };
 
 /** Project the external JSON shape validator, not CUE's completion semantics. */
-export function generateSchema(value: Choice): { [key: string]: Json } {
+export function generateSchema(value: Choice, prepare: (value: Choice) => Choice): { [key: string]: Json } {
   const budget = new Budget();
   const recursiveNames = new Map<RecursiveDefinition, string>();
   const recursiveSchemas: Record<string, Schema> = {};
@@ -461,8 +461,8 @@ export function generateSchema(value: Choice): { [key: string]: Json } {
     }
   }
 
-  const root = choice(value, 0);
-  for (const body of recursiveBodies) recursiveSchemas[body.name] = choice(body.value, 0);
+  const root = choice(prepare(value), 0);
+  for (const body of recursiveBodies) recursiveSchemas[body.name] = choice(prepare(body.value), 0);
 
   const schema = {
     $schema: "https://json-schema.org/draft/2020-12/schema",

@@ -713,8 +713,10 @@ class Compiler {
   private readonly definitionBudget = new Budget();
   private readonly definitionViability = new WeakMap<Atom, boolean>();
 
+  constructor(private readonly prepare: (value: Choice) => Choice) {}
+
   compile(value: Choice): Compiled {
-    const entry = this.choice(value, 0);
+    const entry = this.choice(this.prepare(value), 0);
     for (const prepare of this.recursiveBodies) prepare();
     return entry;
   }
@@ -852,7 +854,7 @@ class Compiler {
         this.recursion.set(atom.definition, recursive);
         // Compile each body once without nesting compiler calls along recursive edges.
         this.recursiveBodies.push(() => {
-          slot.body = this.choice(recursiveBody(atom), 0);
+          slot.body = this.choice(this.prepare(recursiveBody(atom)), 0);
         });
         return recursive;
       }
@@ -1278,8 +1280,8 @@ class Compiler {
   }
 }
 
-export function compile(value: Choice): Validator {
-  const compiled = new Compiler().compile(value);
+export function compile(value: Choice, prepare: (value: Choice) => Choice): Validator {
+  const compiled = new Compiler(prepare).compile(value);
   const budget = (): Fuel => ({ remaining: limits.work, text: limits.source * 8, tryingAlternatives: false });
   const check = (input: unknown) => {
     const fuel = budget();

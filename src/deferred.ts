@@ -1717,8 +1717,23 @@ class DeferredFields {
   }
 }
 
-export function resolveDeferred(value: Choice, requireConcrete = false): Choice {
-  return new DeferredFields(requireConcrete).resolve(value, []);
+// A projection prepares the entry and each reachable recursive body under one budget.
+export function prepareDeferred(): (value: Choice) => Choice {
+  const resolver = new DeferredFields(true);
+  const prepared = new WeakMap<Choice, Choice>();
+
+  return (value) => {
+    const known = prepared.get(value);
+    if (known !== undefined) return known;
+
+    const result = resolver.resolve(value, []);
+    prepared.set(value, result);
+    return result;
+  };
+}
+
+export function resolveDeferred(value: Choice): Choice {
+  return new DeferredFields(false).resolve(value, []);
 }
 
 
