@@ -259,7 +259,7 @@ export function sameAlternative(
 
   for (const [name, guard] of left.conditionalGuards ?? []) {
     const other = right.conditionalGuards?.get(name);
-    if (other?.regular !== guard.regular || !sameChild(guard.domain, other.domain)) return false;
+    if (other?.regular !== guard.regular || other.ordered !== guard.ordered || !sameChild(guard.domain, other.domain)) return false;
   }
 
   if (mode !== "declaredFields" && !sameChild(left.pattern, right.pattern)) return false;

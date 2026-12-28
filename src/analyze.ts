@@ -323,7 +323,8 @@ export type ImportBinding = { readonly spec: ImportDeclaration } & (
 export type FileImports = ReadonlyMap<string, ImportBinding>;
 
 export class AnalysisContext {
-  readonly budget = new Budget();
+  constructor(readonly budget = new Budget()) {}
+
   readonly closed = new WeakMap<Choice, Choice>();
   /** Named embeddings can recombine a shape before inherited recursive closure. */
   readonly beforeInheritedClosure = new WeakMap<Choice, Choice>();
@@ -1455,6 +1456,7 @@ class Analyzer {
       this.fieldListValidator(value, scope, references) ??
       this.fieldNumericReduction(value, scope, references) ??
       this.fieldListTransform(value, scope, references) ??
+      this.fieldComprehension(value, scope, references) ??
       this.fieldLength(value, scope, references) ??
       this.fieldAlias(value, scope, references, allowPackageReceiver, expr.kind !== "and");
 
@@ -1856,6 +1858,83 @@ class Analyzer {
       source: source ?? this.operandValue(argument, scope, true),
       steps: [...(nested?.steps ?? []), { name, span: expr.span, arguments: args }],
     };
+  }
+
+  private fieldComprehension(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
+    if (scope.parent === undefined || (expr.kind !== "comprehensionList" && expr.kind !== "struct")) return undefined;
+
+    const items = expr.kind === "comprehensionList" ? expr.prefix : expr.declarations;
+    const node = items[0];
+    const first = node?.kind === "comprehension" ? node.clauses[0] : undefined;
+    if (first?.kind !== "for" || first.source.kind !== "reference" || first.source.selectors !== undefined) {
+      return undefined;
+    }
+
+    const input = first.source;
+    const source = this.scopedReference(input, scope);
+    if (source === undefined || node?.kind !== "comprehension") return undefined;
+
+    const origin = present(this.findLexicalScope(scope, input.name, input.span));
+    const declared = this.field(origin, input.name, input.span);
+    if (declared.presence === "regular" && declared.references === undefined && this.fixedProjection(declared.value)) {
+      return undefined;
+    }
+
+    const shape = expr.kind === "comprehensionList" ? "list" : "struct";
+    if (items.length !== 1 || (expr.kind === "comprehensionList" && expr.rest !== undefined)) {
+      fail("unsupported", "A deferred CUE comprehension must supply the whole destination", expr.span);
+    }
+
+    if (shape === "struct") {
+      // A map from source keys has unique output labels regardless of source iteration order.
+      const field = node.body.kind === "struct" ? node.body.declarations[0] : undefined;
+      const key = field?.kind === "dynamicField" && field.label.kind === "interpolation"
+        ? field.label.parts.filter((part) => part !== "")
+        : [];
+      const label = key[0];
+      if (node.body.kind !== "struct" || node.body.declarations.length !== 1 || key.length !== 1 ||
+        first.key === undefined || first.key === "_" || typeof label !== "object" || label.kind !== "reference" ||
+        label.name !== first.key || label.selectors !== undefined || node.clauses.slice(1).some((clause) => clause.kind !== "if")) {
+        fail("unsupported", "A deferred CUE map comprehension must generate one field per source key", expr.span);
+      }
+    }
+
+    const imports = this.imports;
+    checkNames(expr, (name, span) => {
+      const owner = this.findLexicalScope(scope, name, span);
+      if (owner === undefined) return false;
+
+      const binding = this.imports.get(span.file)?.get(name);
+      const sourceUse = name === input.name && span.start === input.span.start && span.file === input.span.file;
+      if (sourceUse || (owner === this.importScope && binding !== undefined && "standard" in binding)) return true;
+
+      fail("unsupported", "A deferred CUE comprehension can only capture its iteration source", span);
+    }, this.budget);
+
+    this.deferred = true;
+    this.referencedScopes.add(source.scope);
+    references.push({
+      operation: "comprehension",
+      span: expr.span,
+      plan: {
+        source,
+        shape,
+        expand(value, closed, budget) {
+          const replay = new Analyzer([], expr.span, imports, new AnalysisContext(budget));
+          const atom = value.branches[0];
+          const iterationValue = atom?.kind === "struct" && value.branches.length === 1
+            ? choice({ ...atom, authoredFieldOrder: true })
+            : value;
+          const locals = new Map([[input.name, () => iterationValue]]);
+          const receiver = { ...fieldScope([], closed, replay.root), locals };
+          const result = replay.expr(expr, closed, receiver);
+
+          return closed ? replay.close(result, 0) : result;
+        },
+      },
+    });
+
+    return choice({ kind: "scalar", type: "any", sources: [expr.span] });
   }
 
   private fieldListSlice(
@@ -5311,7 +5390,16 @@ class Analyzer {
   private closeStructAtom(atom: Struct, depth: number): Struct {
     const fields = new Map<string, FieldValue>();
     for (const [name, field] of atom.fields) {
-      fields.set(name, this.markClosedAliasDestination({ ...field, value: this.close(field.value, depth + 1) }));
+      const references = field.references?.some((reference) => reference.operation === "comprehension") === true
+        ? field.references.map((reference): FieldReference =>
+          reference.operation === "comprehension" ? { ...reference, closed: true as const } : reference,
+        )
+        : field.references;
+      fields.set(name, this.markClosedAliasDestination({
+        ...field,
+        value: this.close(field.value, depth + 1),
+        ...(references === undefined ? {} : { references }),
+      }));
     }
     const patterns = this.closePatterns(atom, depth);
     let definitions = atom.definitions;
@@ -6193,6 +6281,81 @@ class Analyzer {
     return value;
   }
 
+  private orderedConditionalFields(expr: StructExpr, child: Scope, scope: Scope): Choice | undefined {
+    const nodes = child.comprehensions?.declarations;
+    const node = nodes?.[0];
+    const clause = node?.clauses[0];
+    const condition = clause?.kind === "if" ? clause.condition : undefined;
+    if (nodes?.length !== 1 || node?.clauses.length !== 1 || condition?.kind !== "comparison" ||
+      condition.terms.length !== 1 || child.dynamic !== undefined || child.embeddings !== undefined ||
+      child.patterns.length > 0 || child.definitionGroups.size > 0 || child.lets !== undefined) return undefined;
+
+    const { first } = condition;
+    const term = present(condition.terms[0]);
+    const bound = term.value;
+    if (first.kind !== "reference" || first.selectors !== undefined || bound.kind !== "literal" ||
+      (!isNumeric(bound.value) && typeof bound.value !== "string")) return undefined;
+
+    const opposite = { ">": "<=", ">=": "<", "<": ">=", "<=": ">" } as const;
+    const { op } = term;
+    if (op !== ">" && op !== ">=" && op !== "<" && op !== "<=") return undefined;
+
+    const group = child.groups.get(first.name);
+    const source = group?.[0];
+    if (group?.length !== 1 || source === undefined || source.quoted || source.presence === "optional" ||
+      node.body.kind !== "struct" || node.body.declarations.some(
+        (member) => member.kind !== "field" || member.name === first.name,
+      )) return undefined;
+
+    checkComprehension(node, (name, span) => this.findLexicalScope(child, name, span) !== undefined, this.budget);
+    checkNames(source.value, (name, span) => {
+      if (this.findLexicalScope(child, name, span) === undefined) return false;
+
+      fail("unsupported", "An ordered CUE guard needs an independent scalar domain", span);
+    }, this.budget);
+    const domain = this.expr(source.value, child.closed, scope);
+    const fixed = domain.branches[0];
+    if (source.presence === "regular" && domain.branches.length === 1 &&
+      fixed?.kind === "scalar" && fixed.literal !== undefined) return undefined;
+
+    const numeric = isNumeric(bound.value);
+    if (domain.branches.length === 0 || !domain.branches.every((atom) =>
+      atom.kind === "scalar" && (numeric ? atom.type === "int" || atom.type === "float" || atom.type === "number" : atom.type === "string"),
+    )) return undefined;
+
+    const guard = new Map<string, ConditionalGuard>([
+      [first.name, { domain, regular: source.presence === "regular", ordered: true }],
+    ]);
+    const branches: Alternative[] = [];
+    for (const active of [true, false]) {
+      const comparison: Expr = { kind: "bound", op: active ? op : opposite[op], value: bound, span: term.span };
+      const declarations = expr.declarations.map((declaration): Declaration => {
+        this.budget.consume(declaration.span);
+        if (declaration === source) {
+          const narrowed: Expr = { kind: "and", values: [source.value, comparison], span: source.value.span };
+          return { ...source, presence: "required", value: narrowed };
+        }
+
+        if (declaration === node) {
+          const fixed: Expr = { kind: "literal", value: active, span: condition.span };
+          return { ...node, clauses: [{ kind: "if", condition: fixed, span: condition.span }] };
+        }
+
+        return declaration;
+      });
+      const branch: StructExpr = { ...expr, declarations };
+      const value = this.structValue(branch, this.structScope(branch, scope, child.closed, child.owner), guard);
+      branches.push({ marked: false, span: expr.span, value });
+    }
+
+    this.context.hasConditionalFields = true;
+    const value = this.combineAlternatives(branches, false, [expr.span]);
+    this.context.closeDisjunctions.delete(value);
+    this.context.structOperands.add(value);
+
+    return value;
+  }
+
   private structValue(expr: StructExpr, child: Scope, conditionalGuards?: ReadonlyMap<string, ConditionalGuard>): Choice {
     const atom = this.struct(expr.declarations, child, expr.span);
     const failure = child.comprehensions?.failure;
@@ -6381,7 +6544,7 @@ class Analyzer {
       case "struct": {
         const child = this.structScope(expr, scope, closed, owner);
         const finite = (child.comprehensions || child.dynamic) && this.finiteFields(expr, closed, scope, owner);
-        return finite ?? this.structValue(expr, child);
+        return finite ?? this.orderedConditionalFields(expr, child, scope) ?? this.structValue(expr, child);
       }
       case "close":
         return this.closeStruct(expr, closed, scope, owner);

@@ -104,6 +104,7 @@ import type {
   ListTransformReference,
   ListTransformStep,
   ComputationReference,
+  ComprehensionReference,
   OperandReference,
   ScalarCallReference,
   Struct,
@@ -453,6 +454,8 @@ class DeferredFields {
         else inspectPath(ref.plan.input);
       } else if (ref.operation === "listTransform") {
         inspectListTransform(ref);
+      } else if (ref.operation === "comprehension") {
+        inspectPath(ref.plan.source);
       } else if (ref.operation === "listSlice") {
         inspectPath(ref.plan.source);
         for (const bound of [ref.plan.start, ref.plan.end]) {
@@ -806,26 +809,45 @@ class DeferredFields {
     return undefined;
   }
 
-  validateCaptures(atom: Struct, input: unknown, parent: CaptureFrame | undefined, path: Path): Diagnostic | undefined {
+  private suppliedFrame(
+    schema: Struct,
+    data: unknown,
+    path: Path,
+    parent: StructFrame | undefined,
+    reader: DataReader,
+  ): StructFrame {
+    const value = meet(choice(schema), reader.read(data, path), this.budget, path.length);
+    const receiver = value.branches[0];
+    if (receiver?.kind !== "struct") {
+      return reject("conflict", "Incompatible CUE lexical receiver", path, value.sources);
+    }
+
+    return this.frame(receiver, path, parent);
+  }
+
+  private suppliedAncestors(
+    parent: CaptureFrame | undefined,
+    path: Path,
+    createReader: () => DataReader,
+  ): StructFrame | undefined {
     const ancestors: CaptureFrame[] = [];
-    for (let cursor = parent; cursor; cursor = cursor.parent) ancestors.push(cursor);
+    for (let cursor = parent; cursor; cursor = cursor.parent) {
+      this.budget.consume(present(cursor.atom.sources[0]));
+      ancestors.push(cursor);
+    }
 
-    const supplied = (schema: Struct, data: unknown, at: Path) => {
-      const value = meet(choice(schema), new DataReader(this.budget).read(data, at), this.budget, at.length);
-      const receiver = value.branches[0];
-      if (receiver?.kind !== "struct") {
-        return reject("conflict", "Incompatible CUE definition receiver", at, value.sources);
-      }
-
-      return receiver;
-    };
     let frame: StructFrame | undefined;
     for (const source of ancestors.reverse()) {
       const at = path.slice(0, source.level);
-      frame = this.frame(supplied(source.atom, source.input, at), at, frame);
+      frame = this.suppliedFrame(source.atom, source.input, at, frame, createReader());
     }
 
-    const receiver = this.frame(supplied(atom, input, path), path, frame);
+    return frame;
+  }
+
+  validateCaptures(atom: Struct, input: unknown, parent: CaptureFrame | undefined, path: Path): Diagnostic | undefined {
+    const frame = this.suppliedAncestors(parent, path, () => new DataReader(this.budget));
+    const receiver = this.suppliedFrame(atom, input, path, frame, new DataReader(this.budget));
     const invalid = this.capturedConflict(receiver, path.length);
 
     return invalid === undefined
@@ -1040,6 +1062,18 @@ class DeferredFields {
     let value = field.value;
     let waiting = false;
     const live: FieldReference[] = [];
+    const closedComprehension = references.find(
+      (reference) => reference.operation === "comprehension" && reference.closed === true,
+    );
+    if (closedComprehension !== undefined && this.hasClosedComprehensionDestination(value, closedComprehension.span)) {
+      return reject(
+        "unsupported",
+        "A deferred CUE comprehension combined with a closed destination needs shared closure",
+        path,
+        [closedComprehension.span],
+      );
+    }
+
     const hasListValidator = references.some((reference) => reference.operation === "listValidator");
     const hasValidator = hasListValidator || references.some(
       (reference) => reference.operation === "scalarCall" && reference.plan.validator !== undefined,
@@ -1274,7 +1308,69 @@ class DeferredFields {
         return this.numericReduction(frame, reference, path);
       case "listTransform":
         return this.listTransform(frame, reference, path);
+      case "comprehension":
+        return this.comprehension(frame, reference, path);
     }
+  }
+
+  private hasClosedComprehensionDestination(value: Choice, span: Span, depth = 0): boolean {
+    this.budget.consume(span, 1 + value.branches.length);
+    if (depth > limits.depth) fail("limit", "CUE comprehension destination exceeds the nesting limit", span);
+
+    const nested = (part: Choice) => this.hasClosedComprehensionDestination(part, span, depth + 1);
+
+    return value.branches.some((atom) => {
+      if (atom.kind === "list") {
+        return atom.prefix.some(nested) || (atom.rest !== undefined && nested(atom.rest));
+      }
+
+      return atom.kind === "recursive" || (atom.kind === "struct" && (atom.closed || atom.recursivelyClosed === true));
+    });
+  }
+
+  resolveSuppliedComprehension(
+    reference: ComprehensionReference,
+    context: CaptureFrame,
+    reader: DataReader,
+  ): Choice {
+    const path = Array.from({ length: context.level }, () => patternField);
+    const frame = present(this.suppliedAncestors(context, path, () => reader));
+
+    return this.comprehension(frame, reference, [...path, patternField]).constraint;
+  }
+
+  private comprehension(
+    frame: StructFrame,
+    reference: ComprehensionReference,
+    path: Path,
+  ): { constraint: Choice; pending?: ComprehensionReference } {
+    const { span, plan } = reference;
+    const sources = [span];
+    if (this.finalValidation) {
+      return reject("unsupported", "CUE JSON Final cannot resolve a deferred comprehension", path, sources);
+    }
+
+    if (this.requireConcrete) {
+      const constraint = plan.shape === "list"
+        ? choice({ kind: "list", prefix: [], rest: choice({ kind: "scalar", type: "any", sources }), sources })
+        : choice({ kind: "struct", fields: new Map(), pattern: undefined, closed: false, sources });
+
+      this.source(frame, plan.source, path, "alias");
+      return { constraint, pending: reference };
+    }
+
+    const source = this.source(frame, plan.source, path);
+    const resolved = this.resolve(source.value, source.path, source.parent, source.path.length);
+    const atom = builtinOperand(resolved, this.budget, span);
+    if (source.mayBeAbsent || atom === undefined || (atom.kind === "scalar" && atom.literal === undefined)) {
+      return reject("incomplete", "A deferred CUE comprehension needs an unambiguous iteration source", path, [span]);
+    }
+
+    if (atom.kind !== plan.shape) {
+      return reject("unsupported", "A deferred CUE comprehension requires a list for list output or a struct for map output", path, [span]);
+    }
+
+    return { constraint: plan.expand(choice(atom), reference.closed === true, this.budget) };
   }
 
   private listTransform(
@@ -2741,7 +2837,22 @@ class DeferredFields {
       this.budget.consume(span, units);
     };
 
-    return discriminator(branches, spend) !== undefined || guardDiscriminator(branches, spend) !== undefined;
+    if (discriminator(branches, spend) !== undefined || guardDiscriminator(branches, spend) !== undefined) return true;
+
+    const [left, right] = branches;
+    if (branches.length !== 2 || left?.kind !== "struct" || right?.kind !== "struct") return false;
+
+    for (const [name, guard] of left.conditionalGuards ?? []) {
+      spend();
+      if (guard.ordered !== true || right.conditionalGuards?.get(name)?.ordered !== true) continue;
+
+      const a = left.fields.get(name);
+      const b = right.fields.get(name);
+      if (a !== undefined && b !== undefined && a.references === undefined && b.references === undefined &&
+        meet(a.value, b.value, this.budget).branches.length === 0) return true;
+    }
+
+    return false;
   }
 
   private checkAlternativeCoverage(destination: Path, span: Span, composite: boolean): void {
@@ -4078,8 +4189,17 @@ export function resolveCloseFields(atom: Struct, budget: Budget): Struct {
   return new DeferredFields(false, false, budget).readForClose(atom);
 }
 
-export function resolveDeferred(value: Choice): Choice {
-  return new DeferredFields(false).resolve(value, []);
+export function resolveCompiledComprehension(
+  reference: ComprehensionReference,
+  context: CaptureFrame,
+  reader: DataReader,
+  budget: Budget,
+): Choice {
+  return new DeferredFields(false, false, budget).resolveSuppliedComprehension(reference, context, reader);
+}
+
+export function resolveDeferred(value: Choice, budget?: Budget): Choice {
+  return new DeferredFields(false, false, budget).resolve(value, []);
 }
 
 

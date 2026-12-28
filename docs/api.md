@@ -379,6 +379,28 @@ A parenthesized field label such as `(key): value` resolves to a string and can 
 
 A label can depend on a local regular or required field with an explicit finite string domain, including one supplied by a named definition. Direct references, string concatenation, and interpolation over those fields are supported. For example, `load('#D: {name: "blue" | "green", ("slot-" + name): *3 | int}').complete('#D', {name: "green"})` fills `"slot-green": 3`. A regular selector’s default can choose a name. Incoming field names alone cannot choose the selector. Compiled validation requires the selected concrete shape, and TypeScript and JSON Schema project its finite alternatives. Nonfinite and optional selectors, overlapping selector patterns, and labels that write any discriminator remain unsupported.
 
+A field can derive a list from a lexical input list using a comprehension. A struct-valued field can derive a map with the source keys as output labels. Supply the inputs in a later CUE conjunct or through `complete()`. Compiled validators check the resulting fields against the same comprehension, including the order of list items and the presence of generated fields.
+
+```cue
+#Routes: {
+  ports!: {[string]: int}
+  routes: {
+    for name, sourcePort in ports if sourcePort > 0 {
+      "\(name)": {port: sourcePort}
+    }
+  }
+}
+
+#Listener: {
+  port!: int
+  if port > 1024 {
+    tls: *true | bool
+  }
+}
+```
+
+A deferred comprehension occupies an entire field and reads one lexical iteration source. A map preserves each retained source key. An ordered conditional guard compares one local numeric or string field with a literal and can introduce named fields. TypeScript reports comprehension expansion as a runtime constraint. JSON Schema and JSON Final report `unsupported` for deferred comprehensions.
+
 When a selector default activates conditional or dynamic fields, a direct alias can still use the selector’s original constraint. For example, with `#D: {k: *"a" | "b", if k == "a" {p: k}}`, completing `{p: "b"}` yields `{k: "a", p: "b"}`. A computation such as `p: "prefix-" + k` reads `"a"` as its operand. A compiled validator checks each selector in the supplied object, so passing `{k: "a", p: "b"}` back as input conflicts with the alias.
 
 Quoted declaration labels, quoted dot selectors, and object keys supplied through JSON text, `complete()`, or `compile()` use Unicode NFC. Keys that normalize to the same name unify recursively, and conflicting values report an error. Computed field labels, bracket selectors, literal label predicates, and string values preserve their spelling. Use bracket selection to read a computed label whose spelling differs from NFC. Generated TypeScript and JSON Schema describe exact property names. To apply a generated contract to external data, use the value returned by completion or supply keys in canonical form. Authored export can also contain computed labels whose spelling differs from NFC. Quoted and external keys use the host's Unicode data and reject long runs of combining characters that may need CUE’s stream-safe normalization.
