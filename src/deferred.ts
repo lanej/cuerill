@@ -312,7 +312,14 @@ class DeferredFields {
 
     if (!changed) return value;
 
-    if (!this.requireConcrete && surviving.length > 1 && value.disjunctiveConjuncts?.marked === true) {
+    // A disjunct with an incomplete deferred operand is an error candidate.
+    // Keep its diagnostic in case every arm fails.
+    if (surviving.length === 0 && incomplete !== undefined) throw incomplete;
+
+    const resolved = replaceBranches(value, surviving, replacements, this.budget);
+    if (this.requireConcrete || surviving.length <= 1 || value.disjunctiveConjuncts?.marked !== true) return resolved;
+
+    if (this.finalValidation || resolved.conjunctDefaultGroups === undefined) {
       return reject(
         "unsupported",
         "Recomputing defaults across disjunctive CUE conjuncts needs branch-local evaluation",
@@ -321,11 +328,15 @@ class DeferredFields {
       );
     }
 
-    // A disjunct with an incomplete deferred operand is an error candidate.
-    // Keep its diagnostic in case every arm fails.
-    if (surviving.length === 0 && incomplete !== undefined) throw incomplete;
+    // When every original mark in a conjunct is eliminated, all surviving
+    // products are neutral with respect to that conjunct's preference.
+    const active = resolved.conjunctDefaultGroups.filter((group) => group.size > 0);
+    this.budget.consume(span, surviving.length * active.length);
+    const defaults = active.length === 0
+      ? []
+      : surviving.filter((branch) => active.every((group) => group.has(branch)));
 
-    return replaceBranches(value, surviving, replacements, this.budget);
+    return { ...resolved, defaults };
   }
 
   private atom(atom: Atom, path: Path, parent: StructFrame | undefined, depth: number): Atom {

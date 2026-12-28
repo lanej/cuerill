@@ -52,6 +52,8 @@ export interface Choice extends Located {
   readonly importClosure?: "shallow" | "merged" | "view";
   readonly literalDefaultClauses?: readonly LiteralDefaultClause[];
   readonly patternDefaults?: "unmarked" | "marked" | "ambiguous";
+  /** Product members that carry the original marks of each flat struct disjunction. */
+  readonly conjunctDefaultGroups?: readonly ReadonlySet<Atom>[];
   readonly disjunctiveConjuncts?: {
     readonly count: number;
     readonly marked: boolean;
@@ -313,12 +315,16 @@ export function replaceBranches(
   budget: Budget,
 ): Choice {
   const span = present(value.sources[0]);
-  const remap = (members: readonly Atom[]) =>
-    members.flatMap((member) => {
+  const remap = (members: Iterable<Atom>): Atom[] => {
+    const mapped: Atom[] = [];
+    for (const member of members) {
       budget.consume(span);
       const replacement = replacements.get(member);
-      return replacement === undefined ? [] : [replacement];
-    });
+      if (replacement !== undefined) mapped.push(replacement);
+    }
+
+    return mapped;
+  };
 
   return {
     ...value,
@@ -326,6 +332,9 @@ export function replaceBranches(
     ...(value.defaults ? { defaults: remap(value.defaults) } : {}),
     ...(value.lastMarked ? { lastMarked: remap(value.lastMarked) } : {}),
     ...(value.pendingListDefaults ? { pendingListDefaults: remap(value.pendingListDefaults) } : {}),
+    ...(value.conjunctDefaultGroups
+      ? { conjunctDefaultGroups: value.conjunctDefaultGroups.map((group) => new Set(remap(group))) }
+      : {}),
   };
 }
 
@@ -1286,6 +1295,33 @@ function literalDefault(value: Choice): Constraint | undefined {
   return undefined;
 }
 
+function flatStructDefaultGroups(value: Choice, budget: Budget, span: Span): readonly ReadonlySet<Atom>[] | undefined {
+  if (
+    value.patternDefaults !== undefined ||
+    value.groupedDefaultMarks === true ||
+    value.nestedDefaults === true ||
+    value.unresolvedDefaults === true ||
+    value.unresolvedListDefaults === true ||
+    value.pendingListDefaults !== undefined
+  ) {
+    return undefined;
+  }
+
+  if (value.conjunctDefaultGroups !== undefined) return value.conjunctDefaultGroups;
+
+  if (value.disjunctiveConjuncts?.marked === true || value.conjoinedDefaults !== undefined) return undefined;
+
+  budget.consume(span, value.branches.length + (value.defaults?.length ?? 0));
+  const first = value.branches[0];
+  if (value.defaults === undefined && value.branches.length === 1 && first?.kind === "scalar" && first.type === "any") {
+    return [];
+  }
+
+  if (!value.branches.every((atom) => atom.kind === "struct" && atom.conditionalGuard === undefined)) return undefined;
+
+  return value.defaults === undefined ? [] : [new Set(value.defaults)];
+}
+
 export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPattern = false): Choice {
   if (a === b) {
     return a;
@@ -1304,6 +1340,15 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPatter
 
   const hasAlternatives = a.branches.length > 1 || b.branches.length > 1;
   const patternContext = fromPattern || a.patternDefaults !== undefined || b.patternDefaults !== undefined;
+  const trackGroups = !patternContext &&
+    (a.conjunctDefaultGroups !== undefined || b.conjunctDefaultGroups !== undefined ||
+      (hasAlternatives && (a.defaults !== undefined || b.defaults !== undefined)));
+  const leftGroups = trackGroups ? flatStructDefaultGroups(a, budget, span) : undefined;
+  const rightGroups = trackGroups ? flatStructDefaultGroups(b, budget, span) : undefined;
+  const groupCount = (leftGroups?.length ?? 0) + (rightGroups?.length ?? 0);
+  const groups = leftGroups !== undefined && rightGroups !== undefined && groupCount > 0 && groupCount <= 2
+    ? Array.from({ length: groupCount }, () => new Set<Atom>())
+    : undefined;
   const preferences: { result: Atom; left: boolean; right: boolean }[] = [];
   let leftSurvives = false;
   let rightSurvives = false;
@@ -1327,7 +1372,7 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPatter
 
       // Keep each product separate when multiple pairs produce the same atom.
       const pending = a.pendingListDefaults?.includes(left) === true || b.pendingListDefaults?.includes(right) === true;
-      const branch = a.defaults || b.defaults || pending ? { ...result } : result;
+      const branch = a.defaults || b.defaults || pending || groups !== undefined ? { ...result } : result;
       if (pending) {
         if (
           conflictsAtPresentListConstraints(branch, (units) => {
@@ -1341,6 +1386,17 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPatter
       }
 
       branches.push(branch);
+      if (groups !== undefined && leftGroups !== undefined && rightGroups !== undefined) {
+        budget.consume(span, groups.length);
+        for (const [index, group] of leftGroups.entries()) {
+          if (group.has(left)) present(groups[index]).add(branch);
+        }
+
+        for (const [index, group] of rightGroups.entries()) {
+          if (group.has(right)) present(groups[leftGroups.length + index]).add(branch);
+        }
+      }
+
       if (a.defaults || b.defaults) {
         const leftPreferred = a.defaults?.includes(left) ?? false;
         const rightPreferred = b.defaults?.includes(right) ?? false;
@@ -1440,6 +1496,7 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPatter
     ...(patternDefaults !== undefined ? { patternDefaults } : {}),
     ...(nestedPattern ? { nestedDefaults: true } : {}),
     ...(a.groupedDefaultMarks || b.groupedDefaultMarks ? { groupedDefaultMarks: true } : {}),
+    ...(groups === undefined ? {} : { conjunctDefaultGroups: groups }),
     ...(branches.length > 1 && conjunctCount > 1
       ? { disjunctiveConjuncts: { count: conjunctCount, marked, ...(commonDefault ? { commonDefault } : {}) } }
       : {}),
