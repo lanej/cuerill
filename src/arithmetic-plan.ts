@@ -183,17 +183,16 @@ function runArithmeticSteps(
         break;
       case "sign": {
         const operand = stack.pop();
+        let result: FinalArithmeticInput | undefined;
         if (operand === incompleteArithmetic) {
-          stack.push(operand);
+          result = operand;
         } else if (operand === undefined || operand === invalidArithmeticOperand || inputType(operand) !== "number") {
           if (!final) return undefined;
-
-          stack.push(undefined);
         } else {
-          stack.push(typeof operand === "object" && !dynamic(operand) && step.op === "-" ? negate(operand) : operand);
+          result = typeof operand === "object" && !dynamic(operand) && step.op === "-" ? negate(operand) : operand;
         }
 
-
+        stack.push(result);
         break;
       }
       case "binary": {
