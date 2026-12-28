@@ -370,6 +370,7 @@ class Analyzer {
   private readonly importScope = fieldScope([], false);
   private deferred = false;
   private letEvaluation: { readsAuthoredNumber: boolean } | undefined;
+  private hasLetDeclarations = false;
 
   constructor(
     private readonly declarations: readonly Declaration[],
@@ -383,6 +384,8 @@ class Analyzer {
   }
 
   checkBindings(files: readonly CueFile[]): void {
+    this.hasLetDeclarations = files.some((file) => file.hasLetDeclarations === true);
+
     for (const file of files) {
       const imports = this.imports.get(file.span.file);
       if (!imports && !file.hasLetDeclarations) {
@@ -1391,45 +1394,42 @@ class Analyzer {
     const previous = this.staticLengthArguments;
     this.staticLengthArguments = undefined;
     try {
-      const value = this.lowerFieldConstraint(declaration, scope, owner, references);
-      return this.markDerivedNumberSpelling(value, declaration.value, scope);
+      const expr = this.liveLetExpression(declaration.value, scope) ?? declaration.value;
+      const value = this.lowerFieldConstraint(expr, declaration, scope, owner, references);
+      return this.markDerivedNumberSpelling(value, expr, scope);
     } finally {
       this.staticLengthArguments = previous;
     }
   }
 
   private lowerFieldConstraint(
+    expr: Expr,
     declaration: FieldDecl,
     scope: Scope,
     owner: Binding,
     references: FieldReference[],
   ): Choice {
-    const expr = declaration.value;
-    if (scope.parent !== undefined && (expr.kind === "and" || expr.kind === "bound")) {
-      const operand = (value: Expr) =>
-        this.labelString(value, scope) ??
-        this.fieldBound(value, scope, references) ??
-        this.fieldArithmetic(value, scope, references) ??
-        this.fieldPredicate(value, scope, references) ??
-        this.fieldInterpolation(value, scope, references) ??
-        this.fieldLength(value, scope, references) ??
-        this.fieldAlias(value, scope, references) ??
-        this.expr(value, scope.closed, scope, owner);
-      if (expr.kind === "bound") return operand(expr);
+    const operand = (value: Expr, allowPackageReceiver = false) =>
+      this.labelString(value, scope) ??
+      (scope.parent === undefined ? undefined : this.fieldBound(value, scope, references)) ??
+      this.fieldArithmetic(value, scope, references) ??
+      this.fieldPredicate(value, scope, references) ??
+      this.fieldInterpolation(value, scope, references) ??
+      this.fieldLength(value, scope, references) ??
+      this.fieldAlias(value, scope, references, allowPackageReceiver);
 
+    if (scope.parent !== undefined && expr.kind === "and") {
       this.budget.consume(expr.span);
-      return this.conjunction(expr.values, operand);
+
+      return this.conjunction(expr.values, (value) => {
+        const candidate = this.liveLetExpression(value, scope) ?? value;
+
+        return operand(candidate) ?? this.expr(value, scope.closed, scope, owner);
+      });
     }
 
-    return (
-      this.labelString(expr, scope) ??
-      this.fieldArithmetic(expr, scope, references) ??
-      this.fieldPredicate(expr, scope, references) ??
-      this.fieldInterpolation(expr, scope, references) ??
-      this.fieldLength(expr, scope, references) ??
-      this.fieldAlias(expr, scope, references, declaration.presence === "regular") ??
-      this.expr(expr, scope.closed, scope, owner)
-    );
+    return operand(expr, declaration.presence === "regular" && expr.kind !== "bound") ??
+      this.expr(declaration.value, scope.closed, scope, owner);
   }
 
   private markDerivedNumberSpelling(value: Choice, expr: Expr, scope: Scope): Choice {
@@ -1586,8 +1586,9 @@ class Analyzer {
       return undefined;
     }
 
-    const operand = expr.arguments[0];
-    if (operand?.kind !== "reference") return undefined;
+    const original = present(expr.arguments[0]);
+    const operand = this.liveLetExpression(original, scope) ?? original;
+    if (operand.kind !== "reference") return undefined;
 
     const binding = this.findLexicalScope(scope, operand.name, operand.span)?.labelBinding;
     if (binding?.name === operand.name) fail("unsupported", "A CUE len() call on a label binding is unsupported", operand.span);
@@ -1917,8 +1918,11 @@ class Analyzer {
   ): OperandReference | undefined {
     if (expr.kind === "builtin") {
       const source = this.lengthSource(expr, scope);
-      const argument = expr.arguments[0];
-      if (!source || argument?.kind !== "reference") return undefined;
+      const original = expr.arguments[0];
+      if (!source || original?.kind !== "reference") return undefined;
+
+      const argument = this.liveLetExpression(original, scope) ?? original;
+      if (argument.kind !== "reference") return undefined;
 
       if (source.indexPath !== undefined) return source;
 
@@ -1943,6 +1947,9 @@ class Analyzer {
         return source;
       }
     }
+
+    const initializer = this.liveLetExpression(expr, scope);
+    if (initializer?.kind === "reference") expr = initializer;
 
     if (expr.kind !== "reference") return undefined;
 
@@ -1986,12 +1993,17 @@ class Analyzer {
 
     const sources = new Map<Expr, OperandReference>();
     const liveNodes = new Set<Expr>();
+    const initializers = new Map<Expr, Expr>();
     const detect = (node: Expr, depth: number, comparisonOperand = false): boolean => {
       this.budget.consume(node.span);
       if (depth > limits.depth) fail("limit", "CUE predicate nesting limit exceeded", node.span);
 
       let live = false;
-      if (!comparisonOperand && node.kind === "comparison") {
+      const initializer = this.liveLetExpression(node, scope);
+      if (initializer && initializer.kind !== "reference") {
+        initializers.set(node, initializer);
+        live = detect(initializer, depth + 1, comparisonOperand);
+      } else if (!comparisonOperand && node.kind === "comparison") {
         live = detect(node.first, depth + 1, true);
         for (const { value } of node.terms) live = detect(value, depth + 1, true) || live;
       } else if (!comparisonOperand && node.kind === "not") {
@@ -2020,7 +2032,8 @@ class Analyzer {
     };
     if (!detect(expr, 0)) return undefined;
 
-    const operand = (node: Expr, scalarOnly: boolean): ComparisonOperand => {
+    const operand = (original: Expr, scalarOnly: boolean): ComparisonOperand => {
+      const node = initializers.get(original) ?? original;
       const source = sources.get(node);
       if (source !== undefined) {
         if (source.scope !== undefined) this.referencedScopes.add(source.scope);
@@ -2046,7 +2059,8 @@ class Analyzer {
       return literal === undefined ? undefined : null;
     };
 
-    const lower = (node: Expr): PredicatePlan => {
+    const lower = (original: Expr): PredicatePlan => {
+      const node = initializers.get(original) ?? original;
       const { span } = node;
       if (liveNodes.has(node)) {
         if (node.kind === "not") return { kind: node.kind, value: lower(node.value), span };
@@ -2144,6 +2158,9 @@ class Analyzer {
       this.budget.consume(node.span);
       if (depth > limits.depth) fail("limit", "CUE arithmetic nesting limit exceeded", node.span);
 
+      const initializer = this.liveLetExpression(node, scope);
+      if (initializer && initializer.kind !== "reference") return append(initializer, depth + 1);
+
       const { span } = node;
       if (node.kind === "sign") {
         if (!append(node.value, depth + 1)) return false;
@@ -2188,19 +2205,20 @@ class Analyzer {
   private fieldBound(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
     if (expr.kind !== "bound" || isNumeric(expr.value)) return undefined;
 
-    if (expr.value.kind !== "reference") {
-      return this.fieldArithmetic(expr.value, scope, references, expr);
+    const argument = this.liveLetExpression(expr.value, scope) ?? expr.value;
+    if (argument.kind !== "reference") {
+      return this.fieldArithmetic(argument, scope, references, expr);
     }
 
     const placeholder = choice({ kind: "scalar", type: "any", sources: [expr.span] });
-    const indexed = this.indexedReference(expr.value, scope);
+    const indexed = this.indexedReference(argument, scope);
     if (indexed && !("kind" in indexed)) {
       this.deferred = true;
       references.push({ ...indexed, span: expr.span, operation: expr.op });
       return placeholder;
     }
 
-    const operand = indexed ?? expr.value;
+    const operand = indexed ?? argument;
     const direct = operand.selectors === undefined && scope.names.has(operand.name) && !isScopedName(operand.name);
     const scoped = direct ? undefined : this.scopedReference(operand, scope, false);
     const packagePath =
@@ -2555,6 +2573,81 @@ class Analyzer {
     return initializer.file === span.file && initializer.start <= span.start && span.end <= initializer.end
       ? undefined
       : binding;
+  }
+
+  private liveLetExpression(expr: Expr, scope: Scope): Expr | undefined {
+    if (!this.hasLetDeclarations || scope.parent === undefined || expr.kind !== "reference") return undefined;
+
+    let value: Expr = expr;
+    let lexical = scope;
+    const bindings = new Set<LetBinding>();
+    const selectors: Selector[] = [];
+    while (value.kind === "reference") {
+      const origin = this.findLexicalScope(lexical, value.name, value.span);
+      const binding: LetBinding | undefined = origin === undefined ? undefined : this.visibleLet(origin, value.name, value.span);
+      if (origin === undefined || binding === undefined) break;
+
+      if (bindings.has(binding)) fail("cycle", "Cyclic CUE let reference", value.span);
+
+      if (bindings.size >= limits.depth) fail("limit", "CUE let dependency depth limit exceeded", value.span);
+
+      bindings.add(binding);
+      for (const selector of value.selectors?.slice().reverse() ?? []) {
+        if (!("name" in selector) && (!("index" in selector) || selector.index.kind !== "literal")) return undefined;
+
+        this.budget.consume(selector.span);
+        selectors.push(selector);
+      }
+
+      lexical = origin;
+      value = binding.declaration.value;
+    }
+
+    if (bindings.size === 0) return undefined;
+
+    if (selectors.length > 0) {
+      if (value.kind !== "reference") return undefined;
+
+      value = { ...value, selectors: [...(value.selectors ?? []), ...selectors.reverse()] };
+    }
+
+    const canLower =
+      value.kind === "reference" ||
+      value.kind === "arithmetic" ||
+      value.kind === "integerArithmetic" ||
+      value.kind === "sign" ||
+      value.kind === "comparison" ||
+      value.kind === "not" ||
+      value.kind === "logicalAnd" ||
+      value.kind === "logicalOr" ||
+      value.kind === "interpolation" ||
+      (value.kind === "builtin" && value.name === "len");
+    if (!canLower) return undefined;
+
+    // Lower through the existing field plans only when moving the expression
+    // into the receiver would preserve every lexical lookup.
+    const capture = { usesLiveFields: false, preservesScope: true };
+    checkNames(
+      value,
+      (name, span) => {
+        const origin = this.findLexicalScope(lexical, name, span);
+        if (
+          origin !== undefined &&
+          origin !== this.root &&
+          origin !== this.importScope &&
+          (origin.groups.has(name) || this.visibleLet(origin, name, span) !== undefined)
+        ) {
+          capture.usesLiveFields = true;
+        }
+
+        if (lexical !== scope && this.findLexicalScope(scope, name, span) !== origin) capture.preservesScope = false;
+
+        return true;
+      },
+      this.budget,
+    );
+
+    return capture.usesLiveFields && capture.preservesScope ? value : undefined;
   }
 
   private letValue(binding: LetBinding, scope: Scope, span: Span): Choice {

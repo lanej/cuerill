@@ -241,6 +241,21 @@ service: {
 }
 ```
 
+## Let bindings that read configuration fields
+
+A standalone `let` can name a field, a static selector path, or a supported computation that reads fields supplied during completion. The same binding can be used in several constraints.
+
+```cue
+#Order: {
+    quantity!: int
+    let doubled = quantity * 2
+    total: doubled + 1
+    limit!: >=doubled
+}
+```
+
+Completing `#Order` with `{quantity: 3, limit: 6}` fills `total` with `7`. Compiled validation checks the resulting relationships on concrete input. The bindings stay in CUE’s lexical scope and are omitted from the returned data. Live bindings that require resolving a shadowed capture in a different scope, and computations beyond the existing deferred operators, may report `unsupported`.
+
 ## Recursive struct definitions
 
 A named struct can refer to itself or to other structs in the same lexical scope. For example, `#Node: {name!: string, children: [...#Node], next?: #Node | null}` describes a finite tree. Mutually recursive links can all be optional, or a cycle can pass through a map pattern or open list tail. For example, `#Directory: {entries: [...#Entry]}` can pair with `#Entry: {child!: #Directory}`. An empty directory terminates that cycle.

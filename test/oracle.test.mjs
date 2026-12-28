@@ -3729,6 +3729,53 @@ let validPort = int & >0 & <=ceiling
   assert.equal(program.jsonSchema('#Service').properties.port.maximum, 100);
 });
 
+test('live let bindings reuse lexical fields and computations after unification', () => {
+  const cases = [
+    ['let alias = source, result: alias, let source = amount, amount!: int', {amount: 4}, {amount: 4, result: 5}],
+    ['amount!: int, let scaled = amount * 2, result: scaled + 1', {amount: 4}, {amount: 4, result: 10}],
+    ['amount: *4 | int, let scaled = amount * 2, result: scaled', {}, {amount: 8, result: 8}],
+    ['amount!: int, let minimum = amount + 1, result!: int & >=minimum', {amount: 4, result: 5}, {amount: 4, result: 4}],
+    ['amount!: int, let scaled = amount * 2, result: scaled > 4', {amount: 4}, {amount: 4, result: false}],
+    ['amount!: int, let positive = amount > 0, result: !positive', {amount: -1}, {amount: -1, result: false}],
+    ['items!: [...int], let source = items, result: len(source) + 1', {items: [1, 2]}, {items: [1, 2], result: 4}],
+    ['items!: [...int], let count = len(items), result: count > 0', {items: []}, {items: [], result: true}],
+    ['source!: {port: int}, let selected = source, result: selected.port', {source: {port: 3}}, {source: {port: 3}, result: 4}],
+    ['source!: {ports: [...int]}, let selected = source.ports, result: selected[0]', {source: {ports: [7]}}, {source: {ports: [7]}, result: 8}],
+    ['amount!: int, let source = amount, nested: {result: source}', {amount: 4, nested: {}}, {amount: 4, nested: {result: 5}}],
+    [String.raw`amount!: int, let captured = amount, result: "value=\(captured)"`, {amount: 4}, {amount: 4, result: 'value=5'}],
+    [String.raw`amount!: int, let formatted = "value=\(amount)", result: formatted`, {amount: 4}, {amount: 4, result: 'value=5'}],
+  ];
+  for (const [fields, input, invalid] of cases) {
+    const schema = '#Config: {' + fields + '}';
+    const model = load(schema);
+    const compiled = model.compile('#Config');
+    const wrapped = load('import "encoding/json"\n' + schema + '\n#Wrap: {doc!: json.Validate(#Config)}').compile('#Wrap');
+    for (const [value, expected] of [[input, true], [invalid, false]]) {
+      const data = JSON.stringify(value);
+      const source = schema + '\nx: #Config & ' + data;
+      const official = reference(source, ['export', '-e', 'x', '-']);
+      assert.equal(official.status === 0, expected, source + '\n' + official.stderr);
+      const completed = model.complete('#Config', value);
+      assert.equal(completed.ok, expected, source);
+      assert.equal(load(source).evaluate('x').ok, expected, source);
+      const final = completed.ok ? completed.value : value;
+      assert.equal(compiled.check(final), expected, source);
+      assert.equal(wrapped.check({doc: JSON.stringify(final)}), expected, source);
+      if (completed.ok) {
+        const expectedValue = JSON.parse(official.stdout);
+        assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expectedValue, source);
+        assert.deepEqual(JSON.parse(load(source).exportJson('x')), expectedValue, source);
+      }
+    }
+  }
+
+  const shadow = '#Config: {amount!: int, let captured = amount, nested: {amount: 7, result: captured}}';
+  const official = reference(shadow + '\nx: #Config & {amount: 4}', ['export', '-e', 'x', '-']);
+  assert.equal(official.status, 0, official.stderr);
+  assert.equal(JSON.parse(official.stdout).nested.result, 4);
+  assert.throws(() => load(shadow), (error) => error instanceof CueError && error.diagnostic.code === 'unsupported');
+});
+
 test('standalone let errors agree with CUE even in inactive bodies', () => {
   for (const [source, code] of [
     ['let bad = 2\nx: 1', 'reference'],
@@ -3751,12 +3798,24 @@ test('standalone let errors agree with CUE even in inactive bodies', () => {
 });
 
 test('standalone let capture cannot freeze a float spelling before CUE unification', () => {
-  const options = [
+  for (const fields of [
     String.raw`value: 1.20, let proxy = value, copy: "\(proxy)"`,
+    String.raw`value: 1.20, let proxy = "\(value)", copy: proxy`,
+  ]) {
+    const schema = '#Config: {' + fields + '}';
+    const model = load(schema);
+    for (const copy of ['1.2', '1.20']) {
+      const data = {value: 1.2, copy};
+      const official = reference(schema + '\nx: #Config & ' + JSON.stringify(data), ['export', '-e', 'x', '-']);
+      assert.equal(model.complete('#Config', data).ok, official.status === 0, schema + '\n' + official.stderr);
+    }
+    assert.throws(() => model.compile('#Config'), (error) => error instanceof CueError &&
+      error.diagnostic.code === 'unsupported' && /numeric spelling/.test(error.message), schema);
+  }
+  const options = [
     String.raw`value: 1.20, let proxy = {v: value}, copy: "\(proxy.v)"`,
     String.raw`value: 1.20, let proxy = [value], copy: "\(proxy[0])"`,
     String.raw`value: 1.20, let proxy = [for n in [value] {n}], copy: "\(proxy[0])"`,
-    String.raw`value: 1.20, let proxy = "\(value)", copy: proxy`,
   ];
   for (const fields of options) {
     const schema = '#Config: {' + fields + '}';
