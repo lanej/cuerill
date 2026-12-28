@@ -6,7 +6,7 @@ import { authoredStringOrder } from "./string-list-order.js";
 import { sameStringTests } from "./string-tests.js";
 import { authoredMembership, authoredUniqueness, sameListNeedles } from "./list-equality.js";
 import { matchesList, sameListMatches } from "./list-match.js";
-import { Budget, invalidDefinition, presentOperandBranches, sameDefinitions } from "./value.js";
+import { Budget, invalidDefinition, presentOperandBranches, sameDefinitions, sameFieldReference } from "./value.js";
 import type { Atom, Choice, Limit } from "./value.js";
 
 export type Json = Scalar | Json[] | { [key: string]: Json };
@@ -186,7 +186,7 @@ class Exporter {
             field.references?.every((ref, index) => {
               const counterpart = present(present(other.references)[index]);
 
-              return ref.name === counterpart.name && ref.operation === counterpart.operation;
+              return sameFieldReference(ref, counterpart);
             }) ?? true
           ) ||
           !this.sameChoice(field.value, other.value, [...path, key])

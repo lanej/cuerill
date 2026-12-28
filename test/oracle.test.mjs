@@ -189,7 +189,6 @@ test('local references and static selectors agree with official CUE export', () 
     ['x: {"a": 1, b: a}', 'reference'],
     ['x: {a: 1} & {b: a}', 'reference'],
     ['x: {a: 1}\nx: {b: a}', 'reference'],
-    ['x: {inner: {}, b: inner.unknown}', 'reference'],
     ['x: {a: b, b: a}', 'cycle'],
     ['x: {a: x.a}', 'cycle'],
   ];
@@ -227,14 +226,10 @@ test('deferred sibling references agree with official CUE after authored unifica
   }
 });
 
-test('deferred references outside a single direct sibling remain unsupported', () => {
-  for (const source of [
-    'x: {base: int, nested: {copy: base}} & {base: 7}',
-    'x: {base: int, copy: base & >0} & {base: 7}',
-  ]) {
-    assert.equal(reference(source).status, 0, source);
-    assert.throws(() => load(source), error => error instanceof CueError && error.diagnostic.code === 'unsupported', source);
-  }
+test('compound deferred references remain unsupported', () => {
+  const source = 'x: {base: int, copy: base & >0} & {base: 7}';
+  assert.equal(reference(source).status, 0, source);
+  assert.throws(() => load(source), error => error instanceof CueError && error.diagnostic.code === 'unsupported');
 });
 
 test('definition-qualified references do not read the narrowed instance', () => {
@@ -4381,4 +4376,117 @@ test('nested schema reevaluation and definition equality limits fail explicitly'
   const unequal = reference(cases[6], ['export','-e','x','-']);
   assert.equal(unequal.status, 0, unequal.stderr);
   assert.equal(JSON.parse(unequal.stdout), false);
+});
+
+test('deferred cross-struct references agree with official CUE after authored unification', () => {
+  const cases = [
+    'x: {base: int, nested: {copy: base}} & {base: 7}',
+    'x: {server:{port:int}, listen:server.port} & {server:{port:8080}}',
+    'x: {server:{port:int}, client:{listen:server.port}} & {server:{port:8080}}',
+    'x: {server!:{port!:int}, client:{listen:server.port}} & {server:{port:8080}}',
+    'x: {server:{}, client:{listen:server.port}} & {server:{port:8080}}',
+    'x: {server:_, client:{listen:server.port}} & {server:{port:8080}}',
+    'x: {server:{}, client:{listen:server.port}}',
+    'x: {server:{port:*80|int}, client:{listen:server.port}}',
+    'x: {server:{port:*80|int}, client:{listen:server.port}} & {server:{port:8080}}',
+    'x: {server:{port:int}, client:{listen:x.server.port}} & {server:{port:8080}}',
+    'x: {server:{"port-number":int}, client:{listen:server["port-number"]}} & {server:{"port-number":8080}}',
+    'x: {servers:[...{port:int}], client:{listen:servers[0].port}} & {servers:[{port:8080}]}',
+    'x: {server:{port:int}, client:{listen:server.port}} & {server:{port:8080},client:{listen:3000}}',
+    'x: {server:{port:int}, client:{listen:server.port}} & {client:{listen:3000}}',
+    'x: {server:{port:1, forward:client.listen}, client:{listen:server.port}}',
+    'x: {server:{port:1}, client:{listen:server.port, next:listen+1}}',
+    'x: {server:*{port:1}|{port:2}, client:{listen:server.port}}',
+    'x: ({server:{port:int}, client:{listen:server.port}} | {other:0}) & {server:{port:8},client:{}}',
+    'x: {server:{port:client.listen}, client:{listen:server.port}}',
+    '#Base: {server:{port!:int}, client:{listen:server.port}}\n#Config: {#Base, name!:string}\nx:#Config & {server:{port:8080},name:"demo"}',
+    '#Config: {p!:int,["client"]:{listen:p}}\nx:#Config & {p:8,client:{}}',
+    '#Config: {p!:int,[=~"^client"]:{listen:p}}\nx:#Config & {p:8,clientA:{},clientB:{}}',
+  ];
+  for (const source of cases) {
+    const official = reference(source, ['export','-e','x','-']);
+    const actual = load(source).evaluate('x');
+    assert.equal(actual.ok, official.status === 0, source + '\n' + official.stderr);
+    if (actual.ok) assert.deepEqual(JSON.parse(JSON.stringify(actual.value)), JSON.parse(official.stdout), source);
+  }
+});
+
+test('completion isolates scoped paths across reusable schema occurrences and calls', () => {
+  const source = `
+#Service: {
+  server!: { port!: int }
+  client: { listen: server.port, echo: listen }
+}
+#Config: { services!: [...#Service] }
+`;
+  const schema = load([{file:'scoped.cue',text:source}]);
+  for (const input of [
+    {services:[{server:{port:3000}},{server:{port:8080}}]},
+    {services:[{server:{port:8080}},{server:{port:3000}}]},
+    {services:[{server:{port:3000},client:{listen:3000}}]},
+    {services:[{server:{port:3000},client:{listen:4000}}]},
+    {services:[{client:{listen:4000}}]},
+    {services:[{server:{}}]},
+    {services:[]},
+  ]) {
+    const official = reference(source + '\nx:#Config & ' + JSON.stringify(input), ['export','-e','x','-']);
+    const actual = schema.complete('#Config', input);
+    assert.equal(actual.ok, official.status === 0, JSON.stringify(input) + '\n' + official.stderr);
+    if (actual.ok) assert.deepEqual(JSON.parse(JSON.stringify(actual.value)), JSON.parse(official.stdout));
+  }
+  const failure = schema.complete('#Config', {services:[{server:{port:3000},client:{listen:4000}}]});
+  assert.equal(failure.error.code, 'conflict');
+  assert.deepEqual(failure.error.path, ['services',0,'client','listen']);
+  assert.ok(failure.error.sources.some(({file,line}) => file === 'scoped.cue' && line === 4));
+  assert.throws(() => schema.compile('#Config'), (error) => error.diagnostic.code === 'unsupported');
+});
+
+test('static authored cross-struct aliases project to precise validators, types and JSON Schema', async () => {
+  const source = '#Config: {server!: {port!: int}, client: {listen: server.port}} & {server!: {port!: 443}}';
+  const program = load(source);
+  const compiled = program.compile('#Config');
+  const {default: Ajv2020} = await import('ajv/dist/2020.js');
+  const projected = new Ajv2020({strict:true}).compile(program.jsonSchema('#Config'));
+  assert.match(program.types('#Config').declaration, /"listen": 443/);
+  for (const input of [
+    {server:{port:443},client:{listen:443}},
+    {server:{port:443},client:{listen:444}},
+    {server:{port:444},client:{listen:443}},
+    {server:{port:443},client:{listen:443,extra:true}},
+  ]) {
+    const official = reference(source + '\nx:#Config & ' + JSON.stringify(input), ['export','-e','x','-']);
+    assert.equal(compiled.check(input), official.status === 0, JSON.stringify(input) + '\n' + official.stderr);
+    assert.equal(compiled.validate(input).ok, compiled.check(input));
+    assert.equal(projected(input), compiled.check(input));
+  }
+});
+
+test('scoped aliases preserve their lexical receiver under definition reuse', () => {
+  const source = `
+#Service: {port!: int, client: {listen: port}}
+#Config: {port:99, service:#Service}
+`;
+  const input = {service:{port:8080}};
+  const official = reference(source + '\nx:#Config & ' + JSON.stringify(input), ['export','-e','x','-']);
+  assert.equal(official.status, 0, official.stderr);
+  const result = load(source).complete('#Config', input);
+  assert.equal(result.ok, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.value)), JSON.parse(official.stdout));
+  assert.equal(result.value.service.client.listen, 8080);
+});
+
+test('compiling a scoped alias cannot freeze the default of a live receiver', () => {
+  const source = '#Config: {server: *{port:80}|{port:443}, client:{listen:server.port}}';
+  const program = load(source);
+  for (const input of [{}, {server:{port:443}}]) {
+    const official = reference(source + '\nx:#Config & ' + JSON.stringify(input), ['export','-e','x','-']);
+    assert.equal(official.status, 0, official.stderr);
+    const result = program.complete('#Config', input);
+    assert.equal(result.ok, true);
+    assert.deepEqual(JSON.parse(JSON.stringify(result.value)), JSON.parse(official.stdout));
+  }
+
+  for (const generate of [program.compile, program.types, program.jsonSchema]) {
+    assert.throws(() => generate('#Config'), (error) => error.diagnostic.code === 'unsupported');
+  }
 });
