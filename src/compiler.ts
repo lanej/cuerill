@@ -18,7 +18,7 @@ import type { LabelMatcher } from "./label.js";
 import { satisfiesOrder, stringOrder, stringOrderWork } from "./ordering.js";
 import { listLengthRange, satisfiesListLength } from "./list-length.js";
 import { dataStringOrder } from "./string-list-order.js";
-import { concreteScalarArguments, resolveScalarArguments, visitScalarCallSources } from "./scalar-call.js";
+import { concreteScalarArguments, isNestedScalarCall, resolveScalarArguments, resolveScalarInvocation, visitScalarCallSources } from "./scalar-call.js";
 import { runStringValidator } from "./stdlib-strings.js";
 import { regexConstraintsWork, regexWork, testRegex } from "./regex.js";
 import { stringTestsWork } from "./string-tests.js";
@@ -613,6 +613,10 @@ function fieldOperandReader(
     scalarFieldOperand(fieldOperandValue(input, source, fuel, level, operation, limit), source.span, fuel, operation, limit);
 }
 
+function scalarCallValue(value: Scalar): string | number | bigint | undefined {
+  return typeof value === "string" || typeof value === "number" || typeof value === "bigint" ? value : undefined;
+}
+
 function checkFieldComputation(
   input: Record<string, unknown>,
   actual: unknown,
@@ -723,10 +727,9 @@ function checkFieldComputation(
       const { call, validator, arguments: operands } = reference.plan;
       if (call === undefined) fail("unsupported", "A fixed CUE string constraint must be resolved before compilation", reference.span);
 
-      const args = resolveScalarArguments(operands, call, validator === undefined ? 0 : 1, reference.span, budget, (source) => {
-        const value = read(source);
-        return typeof value === "string" || typeof value === "number" || typeof value === "bigint" ? value : undefined;
-      }, false);
+      const args = resolveScalarArguments(operands, call, validator === undefined ? 0 : 1, reference.span, budget,
+        (source) => scalarCallValue(read(source)), false,
+      );
       if (!concreteScalarArguments(args)) return { code: "conflict", message: "A CUE scalar call argument is invalid" };
 
       if (validator !== undefined) {
@@ -749,6 +752,10 @@ function checkFieldComputation(
           return fail("type", "Invalid source value for CUE arithmetic", source.span);
         },
         budget,
+        (call) => {
+          const value = resolveScalarInvocation(call, budget, (source) => scalarCallValue(read(source)), false);
+          return typeof value === "symbol" || isNestedScalarCall(value) ? undefined : scalarArithmeticOperand(value);
+        },
       );
       if (reference.bound !== undefined) {
         if (matchOperator(reference.bound)) {
@@ -1096,6 +1103,14 @@ class Compiler {
       if (--this.remaining < 0) fail("limit", "CUE compiler work limit exceeded", step.span);
 
       if (step.kind === "read") this.registerReferenceScopes(step.reference);
+
+      if (step.kind === "call") {
+        visitScalarCallSources(step.call.arguments, () => {
+          if (--this.remaining < 0) fail("limit", "CUE compiler work limit exceeded", step.span);
+        }, (source) => {
+          this.registerReferenceScopes(source);
+        });
+      }
     }
   }
 

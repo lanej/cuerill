@@ -12685,3 +12685,109 @@ test('nested scalar calls share the compiled work budget and retain destination 
   assert.equal(validator.validate({raw, out: '0s'}).error.code, 'limit');
   assert.equal(model.complete('#Rule', {raw}).error.code, 'limit');
 });
+
+test('field arithmetic and ordering bounds use live scalar call results', () => {
+  const cases = [
+    ['timeout!:string, twice:2*time.ParseDuration(strings.TrimSpace(timeout))', [
+      {timeout: ' 250ms '}, {timeout: '-1ns'}, {timeout: '0'}, {timeout: 'bad'}, {}, {timeout: '1ns', twice: 3},
+    ]],
+    ['settings!:{timeout!:string},node:{let Nanoseconds=time.ParseDuration(settings.timeout),adj:10-Nanoseconds}', [
+      {settings: {timeout: '4ns'}}, {settings: {timeout: '1s'}, node: {adj: 4}}, {settings: {timeout: 'bad'}},
+    ]],
+    ['timeout: *"400ms"|string, capped!: int & >=time.ParseDuration(timeout) & <=(2*time.ParseDuration(timeout))', [
+      {capped: 400000000}, {capped: 800000000}, {capped: 399999999}, {capped: 800000001},
+      {timeout: '8ns', capped: 9}, {timeout: 'bad', capped: 50},
+    ]],
+    ['prefix!:string, suffix!:string, out:strings.TrimSpace(prefix)+"."+strings.TrimSpace(suffix)', [
+      {prefix: ' x ', suffix: ' ø '}, {prefix: ' a ', suffix: ' b ', out: 'ab'}, {prefix: ' x '},
+    ]],
+    ['text!:string, scale!:int, out:div(time.ParseDuration(text),scale)-strings.Count(text,"n")', [
+      {text: '10ns', scale: 2}, {text: '1ns', scale: 0}, {text: '3ns', scale: 2, out: 3},
+    ]],
+    ['key!:string,values!:{[string]:string},out:strings.TrimSpace(values[key]) + "!", sorted!: >=(strings.TrimSpace(values[key])+"a")', [
+      {key: 'b', values: {b: ' z '}, sorted: 'zb'}, {key: 'b', values: {b: ' z '}, sorted: 'z'},
+      {key: 'missing', values: {b: ' z '}, sorted: 'zb'},
+    ]],
+  ];
+  for (const [fields, inputs] of cases) {
+    const modules = ['time', 'strings'].filter(module => fields.includes(module + '.'));
+    const schema = 'import (' + modules.map(module => JSON.stringify(module)).join('\n') + ')\n#Rule:{' + fields + '}';
+    const model = load(schema);
+    const compiled = model.compile('#Rule');
+    assert.throws(() => model.jsonSchema('#Rule'), error => error.diagnostic?.code === 'unsupported');
+    for (const input of inputs) {
+      const source = schema + '\nx:#Rule & ' + JSON.stringify(input);
+      const oracle = reference(source, ['export', '-e', 'x', '-']);
+      const valid = oracle.status === 0;
+      const evaluated = load(source).evaluate('x');
+      const completed = model.complete('#Rule', input);
+      assert.equal(evaluated.ok, valid, source + '\n' + JSON.stringify(evaluated) + '\n' + oracle.stderr);
+      assert.equal(completed.ok, valid, source + '\n' + JSON.stringify(completed) + '\n' + oracle.stderr);
+      const concrete = valid ? JSON.parse(oracle.stdout) : input;
+      if (valid) {
+        assert.deepEqual(JSON.parse(JSON.stringify(evaluated.value)), concrete, source);
+        assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), concrete, source);
+      }
+      assert.equal(compiled.check(concrete), valid, source + '\n' + JSON.stringify(compiled.validate(concrete)));
+      assert.equal(compiled.validate(concrete).ok, valid, source);
+    }
+  }
+});
+
+test('live scalar calls retain exact arithmetic and distinguish pending operands in JSON Final', () => {
+  const schema = 'import "time"\n#Rule:{raw!:string,out:time.ParseDuration(raw)-9223372036854775800}';
+  const input = {raw: '9223372036854775807ns'};
+  const model = load(schema);
+  const source = schema + '\nx:#Rule & ' + JSON.stringify(input);
+  const oracle = reference(source, ['export', '-e', 'x', '-']);
+  assert.equal(oracle.status, 0, oracle.stderr);
+  const expected = JSON.parse(oracle.stdout);
+  assert.equal(expected.out, 7);
+  assert.equal(model.complete('#Rule', input).value.out, 7);
+  assert.equal(model.compile('#Rule').check(expected), true);
+
+  const cases = [
+    ['raw:string,out:time.ParseDuration(raw)*2',
+      ['{}', '{"out":"bad"}', '{"raw":"bad"}', '{"raw":"3ns","out":6}', '{"raw":"3ns","out":6.0}', '{"raw":"9223372036854775807ns","out":18446744073709551614}']],
+    ['raw:string,out:div(time.ParseDuration(raw),0)', ['{}', '{"out":4}', '{"raw":"1s"}']],
+    ['raw:string,out:int & >=time.ParseDuration(raw)', ['{}', '{"out":4}', '{"out":"bad"}', '{"raw":"5ns","out":4}']],
+    ['raw:int,out:time.ParseDuration(raw)*2', ['{}', '{"out":4}', '{"raw":1}']],
+    ['raw:string,out:strings.TrimSpace(raw)+"!"', ['{}', '{"out":4}', '{"raw":" hi ","out":"hi!"}', '{"raw":"hi","out":"bad"}']],
+  ];
+  for (const [fields, inputs] of cases) {
+    for (const named of [true, false]) {
+      const module = fields.includes('time.') ? 'time' : 'strings';
+      const rule = '{' + fields + '}';
+      const preamble = 'import (' + JSON.stringify(module) + '\n"encoding/json")\n' + (named ? '#Rule:' + rule + '\n' : '');
+      for (const input of inputs) {
+        const source = preamble + 'x:json.Validate(' + JSON.stringify(input) + ',' + (named ? '#Rule' : rule) + ')';
+        const official = reference(source, ['export', '-e', 'x', '-']);
+        const actual = load(source).evaluate('x');
+        assert.equal(actual.ok, official.status === 0, source + '\n' + JSON.stringify(actual) + '\n' + official.stderr);
+      }
+    }
+  }
+});
+
+test('arithmetic call operands share validation work and report a JSON Final validator boundary', () => {
+  const schema = 'import "time"\n#Rule:{raw!:string,out:time.ParseDuration(raw)*2}';
+  const model = load(schema);
+  const compiled = model.compile('#Rule');
+  const invalid = compiled.validate({raw: '250ms', out: 1});
+  assert.equal(invalid.error.code, 'conflict');
+  assert.deepEqual(invalid.error.path, ['out']);
+  assert.ok(invalid.error.sources.some(span => schema.slice(span.start, span.end) === 'time.ParseDuration(raw)*2'));
+
+  const raw = '0.' + '0'.repeat(250000) + '1s';
+  assert.equal(compiled.check({raw, out: 0}), false);
+  assert.equal(compiled.validate({raw, out: 0}).error.code, 'limit');
+  assert.equal(model.complete('#Rule', {raw}).error.code, 'limit');
+
+  for (const named of [true, false]) {
+    const rule = '{n:int,out:(time.FormatDuration(n) + "") & time.Duration}';
+    const source = 'import ("time"\n"encoding/json")\n' + (named ? '#Rule:' + rule + '\n' : '') +
+      'x:json.Validate("{\\"out\\":\\"bad\\"}",' + (named ? '#Rule' : rule) + ')';
+    assert.equal(reference(source, ['export', '-e', 'x', '-']).status, 0, source);
+    assert.throws(() => load(source).evaluate('x'), error => error.diagnostic?.code === 'unsupported', source);
+  }
+});

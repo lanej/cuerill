@@ -57,12 +57,21 @@ function checkFinalValidatorGroups(schema: Choice, budget: Budget, seen = new We
         }
 
         if (
-          field.references.some(
-            (reference) =>
-              reference.operation === "scalarCall" &&
-              (reference.plan.call?.module === "time" || reference.plan.arguments.some(isNestedScalarCall)),
-          ) &&
-          field.value.branches.some((branch) => branch.kind === "scalar" && branch.stringTests !== undefined)
+          field.value.branches.some((branch) => branch.kind === "scalar" && branch.stringTests !== undefined) &&
+          field.references.some((reference) => {
+            if (reference.operation === "scalarCall") {
+              return reference.plan.call?.module === "time" || reference.plan.arguments.some(isNestedScalarCall);
+            }
+
+            return (
+              reference.operation === "arithmetic" &&
+              reference.plan.some((step) => {
+                budget.consume(step.span);
+
+                return step.kind === "call";
+              })
+            );
+          })
         ) {
           fail(
             "unsupported",

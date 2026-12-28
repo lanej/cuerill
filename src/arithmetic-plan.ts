@@ -12,6 +12,7 @@ import type { ExactNumber } from "./arithmetic.js";
 import { isNumeric, sameScalar } from "./numeric.js";
 import { fail, limits } from "./ast.js";
 import type { ArithmeticOperator, IntegerOperator, Scalar, Span } from "./ast.js";
+import type { NestedScalarCall } from "./scalar-call.js";
 import type { Atom, Budget, Constraint, OperandReference } from "./value.js";
 
 export type ArithmeticValue = ExactNumber | string | CueBytes;
@@ -20,6 +21,7 @@ export type ArithmeticInput = ArithmeticValue | { readonly input: "number" | "st
 export type ArithmeticStep =
   | { readonly kind: "literal"; readonly value: ArithmeticValue; readonly span: Span }
   | { readonly kind: "read"; readonly reference: OperandReference; readonly span: Span }
+  | { readonly kind: "call"; readonly call: NestedScalarCall; readonly span: Span }
   | { readonly kind: "sign"; readonly op: "+" | "-"; readonly span: Span }
   | { readonly kind: "binary"; readonly op: ArithmeticOperator | IntegerOperator; readonly span: Span };
 
@@ -228,8 +230,9 @@ export function runArithmetic(
   plan: readonly ArithmeticStep[],
   read: (reference: OperandReference) => ArithmeticInput | undefined,
   budget: Budget,
+  call?: (invocation: NestedScalarCall) => ArithmeticInput | undefined,
 ): ArithmeticInput | undefined {
-  const result = runArithmeticSteps(plan, read, budget, false);
+  const result = runArithmeticSteps(plan, read, budget, false, call);
 
   return typeof result === "symbol" || incomplete(result) ? undefined : result;
 }
@@ -238,8 +241,9 @@ export function runFinalArithmetic(
   plan: readonly ArithmeticStep[],
   read: (reference: OperandReference) => FinalArithmeticInput | undefined,
   budget: Budget,
+  call?: (invocation: NestedScalarCall) => FinalArithmeticInput | undefined,
 ): ArithmeticInput | typeof incompleteArithmetic | undefined {
-  const result = runArithmeticSteps(plan, read, budget, true);
+  const result = runArithmeticSteps(plan, read, budget, true, call);
 
   if (result === invalidArithmeticOperand) return undefined;
 
@@ -251,6 +255,7 @@ function runArithmeticSteps(
   read: (reference: OperandReference) => FinalArithmeticInput | undefined,
   budget: Budget,
   final: boolean,
+  call: ((invocation: NestedScalarCall) => FinalArithmeticInput | undefined) | undefined,
 ): FinalArithmeticInput | undefined {
   const stack: (FinalArithmeticInput | undefined)[] = [];
   for (const step of plan) {
@@ -258,6 +263,11 @@ function runArithmeticSteps(
     switch (step.kind) {
       case "read":
         stack.push(read(step.reference));
+        break;
+      case "call":
+        if (call === undefined) fail("unsupported", "CUE scalar calls are unsupported in this arithmetic context", step.span);
+
+        stack.push(call(step.call));
         break;
       case "literal":
         stack.push(step.value);
