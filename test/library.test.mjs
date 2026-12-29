@@ -101,7 +101,6 @@ test('unsupported syntax and bounded hostile inputs fail explicitly', () => {
     '#Root: #Missing',
     '"a": 0\nb: a',
     'int: 0\nb: int',
-    '#Root: {field?: int, [=~"^x"]: string}',
     '#Root: string & =~"(?=x)"',
     '#Root: =~"^(a+)+$"',
     '#Root: =~"[^]"',
@@ -788,4 +787,35 @@ test('universal constraints compose with named fields across package files', () 
   assert.equal(load([...sources].reverse()).exportJson(), expected);
   const pattern = { file: 'more.cue', text: 'package app\n[string]: <=10' };
   assert.equal(load([...sources, pattern]).evaluate('quota').error.code, 'conflict');
+});
+
+test('selective label patterns retain known TypeScript fields and report dynamic constraints', () => {
+  const model = load('#Item: {[=~"^x"]: int, x?: >=2, name!: string}');
+  const { declaration, runtimeOnly } = model.types('#Item');
+  assert.equal(declaration, 'export type Item = { "name": string; "x"?: number; [key: string]: unknown };\n');
+  assert.ok(runtimeOnly.includes('selective field patterns'));
+  const invalid = model.compile('#Item').validate({ name: 'ok', xy: 'bad' });
+  assert.equal(invalid.ok, false);
+  assert.deepEqual(invalid.error.path, ['xy']);
+  assert.equal(invalid.error.sources[0].column, 19);
+});
+
+test('selective label matching rejects unsupported syntax and charges key work', () => {
+  for (const source of [
+    '#D: {[string & =~"^x"]: int}',
+    '#D: {[!~"^x"]: int}',
+    '#D: {[=~"x+$"]: int}',
+    '#D: {[=~"(x|z)"]: int}',
+  ]) {
+    assert.throws(() => load(source), (error) => error.diagnostic?.code === 'unsupported', source);
+  }
+  const rules = Array.from({ length: 42 }, (_, i) => '[=~"^key' + i + '"]: int');
+  const program = load('data: {' + rules.join(', ') + '}');
+  const validator = program.compile('data');
+  const expensive = { ['x'.repeat(300_000)]: 1 };
+  assert.equal(validator.check(expensive), false);
+  const result = validator.validate(expensive);
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, 'limit');
+  assert.equal(program.complete('data', expensive).error.code, 'limit');
 });

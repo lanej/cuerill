@@ -36,6 +36,9 @@ export type Expr = Located &
     | { readonly kind: "list"; readonly prefix: readonly Expr[]; readonly rest: Expr | undefined }
   );
 
+export type LabelPattern = Located &
+  ({ readonly kind: "all" } | { readonly kind: "literal" | "regex"; readonly text: string });
+
 export type Declaration = Located &
   (
     | {
@@ -47,7 +50,7 @@ export type Declaration = Located &
       }
     | { readonly kind: "definition"; readonly name: string; readonly value: Expr }
     | { readonly kind: "embedding"; readonly name: string; readonly value: Expr }
-    | { readonly kind: "pattern"; readonly value: Expr }
+    | { readonly kind: "pattern"; readonly label: LabelPattern; readonly value: Expr }
   );
 
 export interface CueFile extends Located {

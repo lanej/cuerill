@@ -141,7 +141,12 @@ class Exporter {
     // Optional fields and unresolved nested choices can distinguish otherwise
     // identical JSON projections. Pattern and tail constraints describe additions.
     if (left.kind === "struct" && right.kind === "struct") {
-      if (left.closed !== right.closed || left.fields.size !== right.fields.size) {
+      if (
+        left.closed !== right.closed ||
+        left.fields.size !== right.fields.size ||
+        left.labelRules !== right.labelRules ||
+        left.labelClosures !== right.labelClosures
+      ) {
         return false;
       }
 

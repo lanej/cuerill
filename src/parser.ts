@@ -1,5 +1,5 @@
 import { fail, limits, present } from "./ast.js";
-import type { Bound, CueFile, Declaration, Expr, FieldSelector, Presence, Span } from "./ast.js";
+import type { Bound, CueFile, Declaration, Expr, FieldSelector, LabelPattern, Presence, Span } from "./ast.js";
 import { parseNumeric } from "./numeric.js";
 import { scanString } from "./string.js";
 
@@ -158,12 +158,28 @@ class Parser {
     const token = this.take();
     const { text, span } = token;
     if (text === "[") {
-      this.expect("string");
+      const selector = this.take();
+      let label: LabelPattern;
+      if (selector.text === "string") {
+        label = { kind: "all", span: selector.span };
+      } else if (selector.text === "=~") {
+        const text = this.string(this.take());
+        label = { kind: "regex", text, span: this.span(selector.span) };
+      } else if (selector.value !== undefined) {
+        label = { kind: "literal", text: selector.value, span: selector.span };
+      } else {
+        fail("unsupported", "Expected string, a literal label, or a regex label pattern", selector.span);
+      }
+
+      if (this.peek().text !== "]") {
+        fail("unsupported", "Compound label patterns and bindings are unsupported", this.peek().span);
+      }
+
       this.expect("]");
       this.sameLine(":");
       this.expect(":");
       const value = this.expression();
-      return { kind: "pattern", value, span: this.span(span) };
+      return { kind: "pattern", label, value, span: this.span(span) };
     }
 
     if (definition.test(text)) {

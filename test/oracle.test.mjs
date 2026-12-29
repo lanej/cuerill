@@ -899,3 +899,141 @@ test('exported mixed patterns preserve the exact own __proto__ refinement in Ajv
     assert.equal(json(data), valid, input);
   }
 });
+
+test('selective label patterns constrain written fields and their references', () => {
+  for (const [source, valid] of [
+    ['x: {[=~"^pref"]: int, prefix: 1, plain: "ok"}', true],
+    ['x: {[=~"^pref"]: int, prefix: "bad", plain: "ok"}', false],
+    ['x: {[=~"tail$"]: int, detail: 1, tailwind: "ok"}', true],
+    ['x: {["a.b"]: 1, "a.b": int, axb: 2}', true],
+    ['x: {["λ"]: *1 | int, "λ": int, x: 2}', true],
+    ['x: {[=~"^in"]: {value: 1}, inner: {value: int}, echo: inner.value}', true],
+    ['a: x.inner.value\nx: {[=~"^in"]: {value: 1}, inner: {value: int}}', true],
+    ['x: {[=~"^x"]: *1|int, [=~"z$"]: *2|int, xz: int}', false],
+    ['x: {[=~"^x"]: *1|int} & {[=~"z$"]: >=2, xz: 2}', true],
+    ['x: {[=~"^x"]: *1|int} & {[=~"z$"]: >=2, xz: int}', false],
+    ['x: {[=~"^x"]: {a: 1}, [=~"z$"]: {b: 2}, xz: {}}', true],
+    ['prefix: {[=~"^x"]: int}\nx: close(prefix) & {xa: 2}', true],
+    ['x: close({}) & {[=~"^x"]: int} & {xa: 2}', false],
+    ['x: close({[=~"^x"]: int}) & {[string]: >=0} & {xa: -2}', false],
+    ['[=~"^opt"]: int\n#Option: "ok"\noption: 3\nother: "ok"', true],
+  ]) {
+    const oracle = reference(source);
+    assert.equal(oracle.status === 0, valid, source + '\n' + oracle.stderr);
+    const result = load(source).evaluate();
+    assert.equal(result.ok, valid, source + '\n' + JSON.stringify(result));
+    if (result.ok) assert.deepEqual(JSON.parse(JSON.stringify(result.value)), JSON.parse(oracle.stdout), source);
+  }
+});
+
+test('selective label closures and overlapping rules agree across runtime and JSON Schema', async () => {
+  const { default: Ajv2020 } = await import('ajv/dist/2020.js');
+  const schemas = [
+    [
+      '#D: #A & #B\n#A: {[=~"^x"]: int, ["__proto__"]: 1, id!: string}\n#B: {[=~"z$"]: >=0, "__proto__"?: int, id!: string}',
+      [
+        [{ id: 'ok' }, true], [{ id: 'ok', xz: 0 }, true], [{ id: 'ok', xz: -1 }, false],
+        [{ id: 'ok', xa: 2 }, false], [{ id: 'ok', z: 2 }, false], [{ id: 'ok', xz: 'bad' }, false],
+        [{ id: 'ok', xz: 2.5 }, false], [{}, false],
+        [JSON.parse('{"id":"ok","__proto__":1}'), true],
+        [JSON.parse('{"id":"ok","__proto__":2}'), false],
+      ],
+    ],
+    [
+      '#D: {[=~"^x"]: int} & {[=~"z$"]: >=0}',
+      [[{ xa: -1, z: 1 }, true], [{ xa: -1, z: -1 }, false], [{ xz: -1 }, false], [{ other: 2 }, false]],
+    ],
+    [
+      '#D: close({[=~"^x"]: int, mark: *1|int}) & {[string]: >=0, never?: _|_}',
+      [
+        [{}, true], [{ x: 2 }, true], [{ x: 2.5 }, false], [{ x: -2 }, false],
+        [{ other: 2 }, false], [{ mark: 2 }, true], [{ mark: -1 }, false], [{ never: 0 }, false],
+      ],
+    ],
+    [
+      'config: {[=~"^p"]: {q!: int}, [""]: int}',
+      [[{ pa: { q: 1, extra: 2 }, '': 3 }, true], [{ pa: {} }, false], [{ '': 'bad' }, false], [{ other: 'ok' }, true]],
+    ],
+    [
+      '#D: {[=~"^p"]: {q!: int}}',
+      [[{ pa: { q: 1 } }, true], [{ pa: { q: 1, extra: 2 } }, false], [{ pa: {} }, false]],
+    ],
+    [
+      '#D: {[=~"^x"]: int, [=~"^x"]: >=2, [=~"z$"]: <=3}',
+      [[{ xz: 2 }, true], [{ xc: 3 }, true], [{ z: 3 }, true], [{ xz: 4 }, false], [{ xz: 1 }, false]],
+    ],
+    [
+      '#D: {[=~"^x"]: {a!: int}, x: {b!: int}}',
+      [[{ x: { a: 1, b: 2 } }, true], [{ x: { a: 1, b: 2 }, xy: { a: 1 } }, true], [{ x: { a: 1, b: 2 }, xy: { a: 1, b: 2 } }, false]],
+    ],
+    [
+      '#D: {["x"]: {a!: int}, x: {b!: int}}',
+      [[{ x: { a: 1, b: 2 } }, true], [{ x: { a: 1 } }, false]],
+    ],
+    [
+      '#D: {[string]: {a!: int}, [=~"^z"]: _, x: {b!: int}, "__proto__"?: {b!: int}}',
+      [
+        [{ x: { a: 1, b: 2 }, y: { a: 1 } }, true],
+        [{ x: { a: 1, b: 2 }, y: { a: 1, b: 2 } }, false],
+        [JSON.parse('{"x":{"a":1,"b":2},"__proto__":{"a":1,"b":2}}'), true],
+      ],
+    ],
+    [
+      '#D: {[=~"z$"]: {a!: int}, "x.z": {b!: int}, "": int}',
+      [
+        [{ 'x.z': { a: 1, b: 2 }, yxz: { a: 1 }, '': 1 }, true],
+        [{ 'x.z': { a: 1, b: 2 }, xyxz: { a: 1, b: 1 } }, false],
+      ],
+    ],
+    [
+      '#D: close({x?: int}) & {[=~"^x"]: >=0} & {[string]: <=9}',
+      [[{}, true], [{ x: 4 }, true], [{ x: -1 }, false], [{ x: 10 }, false], [{ xx: 1 }, false]],
+    ],
+  ];
+  for (const [schema, inputs] of schemas) {
+    const name = schema.startsWith('#D') ? '#D' : 'config';
+    const program = load(schema);
+    const compiled = program.compile(name);
+    const projected = new Ajv2020({ strict: true, ownProperties: true }).compile(program.jsonSchema(name));
+    for (const [input, valid] of inputs) {
+      const data = JSON.stringify(input);
+      const context = schema + '\n' + data;
+      const oracle = reference(schema + '\nx: ' + name + ' & ' + data, ['export', '-e', 'x', '-']);
+      assert.equal(oracle.status === 0, valid, context + '\n' + oracle.stderr);
+      const result = program.complete(name, input);
+      assert.equal(result.ok, valid, context);
+      const value = result.ok ? JSON.parse(JSON.stringify(result.value)) : input;
+      if (result.ok) assert.deepEqual(value, JSON.parse(oracle.stdout), context);
+      assert.equal(compiled.check(value), valid, context);
+      assert.equal(compiled.validate(value).ok, valid, context);
+      assert.equal(projected(value), valid, context + '\n' + JSON.stringify(projected.errors));
+    }
+  }
+});
+
+test('recursive closure groups identical selectors and rejects unmodeled structural overlap', () => {
+  const input = { xz: { q: 1, z: 2 } };
+  for (const [schema, valid, supported] of [
+    ['#D: {[=~"^x"]: {q!: int}, [=~"^x"]: {z!: int}}', true, true],
+    ['#D: {["xz"]: {q!: int}, ["xz"]: {z!: int}, ["other"]: {a!: int}}', true, true],
+    ['#D: {["xz"]: {q!: int}, [=~"^p"]: {a!: int}} & {["xz"]: {z!: int}}', true, true],
+    ['#D: #A & #B\n#A: {[=~"^x"]: {q!: int}}\n#B: {[=~"z$"]: {z!: int}}', false, true],
+    ['#D: {[=~"^x"]: {q!: int}, [=~"z$"]: {z!: int}}', true, false],
+    ['#D: {[string]: {q!: int}, [=~"z$"]: {z!: int}}', true, false],
+    ['#D: close({[=~"^x"]: {q!: int}, [=~"z$"]: {z!: int}})', true, true],
+  ]) {
+    const data = JSON.stringify(input);
+    const oracle = reference(schema + '\nx: #D & ' + data, ['export', '-e', 'x', '-']);
+    assert.equal(oracle.status === 0, valid, schema + '\n' + oracle.stderr);
+    if (!supported) {
+      assert.throws(() => load(schema), (error) =>
+        error.diagnostic?.code === 'unsupported' && /structural label patterns/.test(error.message), schema);
+      continue;
+    }
+    const program = load(schema);
+    const result = program.complete('#D', input);
+    assert.equal(result.ok, valid, schema);
+    if (result.ok) assert.deepEqual(JSON.parse(JSON.stringify(result.value)), JSON.parse(oracle.stdout), schema);
+    assert.equal(program.compile('#D').check(input), valid, schema);
+  }
+});

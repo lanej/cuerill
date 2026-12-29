@@ -121,7 +121,7 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
 
     const names = new Set<string>();
     for (const atom of choice.branches) {
-      if (atom.kind !== "struct" || !atom.closed || atom.pattern) {
+      if (atom.kind !== "struct" || !atom.closed || atom.pattern || atom.labelRules) {
         return undefined;
       }
 
@@ -209,12 +209,16 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
             const type = render(field.value, depth + 1);
             parts.push(`${JSON.stringify(key)}${field.presence === "optional" ? "?" : ""}: ${type}`);
           }
+          if (atom.labelRules) {
+            runtimeOnly.add("selective field patterns");
+          }
+
           if (atom.pattern) {
             const index = `{ [key: string]: ${render(atom.pattern, depth + 1)} }`;
             return parts.length > 0 ? `{ ${parts.join("; ")} } & ${index}` : index;
           }
 
-          if (!atom.closed) {
+          if (!atom.closed || atom.labelRules) {
             parts.push("[key: string]: unknown");
           }
 

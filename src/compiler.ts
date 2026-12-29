@@ -1,8 +1,8 @@
 // See NOTICE for attribution.
 import { fail, limits, wellFormed, present } from "./ast.js";
 import type { Diagnostic, Path } from "./ast.js";
-import { acceptsScalar, isNumber } from "./value.js";
-import type { Atom, Choice, Constraint } from "./value.js";
+import { acceptsScalar, isNumber, testLabel } from "./value.js";
+import type { Atom, Choice, Constraint, LabelMatcher, Struct } from "./value.js";
 
 interface Fuel {
   remaining: number;
@@ -43,6 +43,41 @@ function spendText(input: string, fuel: Fuel): boolean {
 
 function string(input: string, fuel: Fuel): boolean {
   return spendText(input, fuel) && wellFormed(input);
+}
+
+// Both validation paths count each label test, including tests of an empty key.
+function labelMatch(matcher: LabelMatcher, key: string, fuel: Fuel, level: number): boolean | undefined {
+  return spend(fuel, level) && spendText(key, fuel) ? testLabel(matcher, key) : undefined;
+}
+
+function admitsLabel(atom: Struct, key: string, fuel: Fuel, level: number): boolean | undefined {
+  for (const closure of atom.labelClosures ?? []) {
+    if (!spend(fuel, level)) {
+      return undefined;
+    }
+
+    if (closure.fields.has(key)) {
+      continue;
+    }
+
+    let found = false;
+    for (const matcher of closure.matchers) {
+      const matched = labelMatch(matcher, key, fuel, level);
+      if (matched === undefined) {
+        return undefined;
+      }
+
+      if (matched) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      return false;
+    }
+  }
+
+  return true;
 }
 
 function matchScalar(atom: Constraint): Check {
@@ -325,6 +360,10 @@ class Compiler {
         );
         const required = [...fields].filter(([, field]) => field.required).map(([key]) => key);
         const pattern = atom.pattern && this.choice(atom.pattern, depth + 1);
+        const rules = atom.labelRules?.map(({ matcher, value }) => ({
+          matcher,
+          shape: this.choice(value, depth + 1),
+        }));
 
         return {
           check: (input, fuel, level) => {
@@ -355,6 +394,28 @@ class Compiler {
               const field = named ?? pattern;
               if (!named && !string(key, fuel)) {
                 return false;
+              }
+
+              if (!named && rules) {
+                if (admitsLabel(atom, key, fuel, level + 1) !== true) {
+                  return false;
+                }
+
+                const value = input[key];
+                let constrained = pattern !== undefined;
+                for (const { matcher, shape } of rules) {
+                  const matched = labelMatch(matcher, key, fuel, level + 1);
+                  if (matched === undefined || (matched && !shape.check(value, fuel, level + 1))) {
+                    return false;
+                  }
+
+                  constrained ||= matched;
+                }
+                if (field ? !field.check(value, fuel, level + 1) : !constrained && !json(value, fuel, level + 1)) {
+                  return false;
+                }
+
+                continue;
               }
 
               if (
@@ -390,6 +451,45 @@ class Compiler {
               const field = named ?? pattern;
               if (!named && !string(key, fuel)) {
                 return failure(at, "field", "Unsupported field name");
+              }
+
+              if (!named && rules) {
+                const permitted = admitsLabel(atom, key, fuel, at.length);
+                if (permitted === undefined) {
+                  return failure(at, "limit", "Validation work limit exceeded");
+                }
+
+                if (!permitted) {
+                  return failure(at, "field", "Field is outside the closed struct");
+                }
+
+                const value = input[key];
+                let constrained = pattern !== undefined;
+                for (const { matcher, shape } of rules) {
+                  const matched = labelMatch(matcher, key, fuel, at.length);
+                  if (matched === undefined) {
+                    return failure(at, "limit", "Validation work limit exceeded");
+                  }
+
+                  if (matched) {
+                    const error = shape.explain(value, fuel, at);
+                    if (error) {
+                      return error;
+                    }
+
+                    constrained = true;
+                  }
+                }
+                if (field) {
+                  const error = field.explain(value, fuel, at);
+                  if (error) {
+                    return error;
+                  }
+                } else if (!constrained && !json(value, fuel, at.length)) {
+                  return failure(at, "type", "Expected a bounded JSON value");
+                }
+
+                continue;
               }
 
               if (field) {

@@ -1,7 +1,7 @@
 import { fail, limits, present } from "./ast.js";
 import type { Json } from "./evaluate.js";
-import { Budget } from "./value.js";
-import type { Atom, Choice } from "./value.js";
+import { Budget, escapePatternLiteral, labelPatternSource, testLabel } from "./value.js";
+import type { Atom, Choice, LabelMatcher } from "./value.js";
 
 type Schema = boolean | { [key: string]: Json };
 const jsonValue = { $ref: "#/$defs/JsonValue" };
@@ -30,6 +30,38 @@ export function generateSchema(value: Choice): { [key: string]: Json } {
     if (branches.length === 1) return present(branches[0]);
 
     return { anyOf: branches };
+  }
+
+  function unnamedPattern(matcher: LabelMatcher, named: ReadonlySet<string>, depth: number): string | undefined {
+    const source = labelPatternSource(matcher);
+    if (matcher.kind === "literal") {
+      return named.has(matcher.text) ? undefined : source;
+    }
+
+    const exclusions: string[] = [];
+    let size = 0;
+    for (const name of named) {
+      budget.consume(present(value.sources[0]), 1 + Math.ceil(name.length / 32));
+      if (testLabel(matcher, name)) {
+        const escaped = escapePatternLiteral(name);
+        size += escaped.length + 1;
+        if (size > 8192) {
+          fail("limit", "JSON Schema label exclusions exceed 8192 code units", present(value.sources[0]));
+        }
+
+        exclusions.push(escaped);
+      }
+    }
+
+    if (exclusions.length === 0) {
+      return source;
+    }
+
+    const search = source.startsWith("^") ? "" : "[\\s\\S]*?";
+    const pattern = "^(?!(?:" + exclusions.join("|") + ")$)" + search + "(?:" + source + ")";
+    spend(pattern.length, depth);
+
+    return pattern;
   }
 
   function atom(input: Atom, depth: number): Schema {
@@ -103,6 +135,53 @@ export function generateSchema(value: Choice): { [key: string]: Json } {
         const properties = Object.fromEntries(
           prototype === undefined ? entries : entries.filter(([key]) => key !== "__proto__"),
         );
+
+        if (input.labelRules) {
+          const labelRestrictions = (input.labelClosures ?? []).map(({ fields, matchers }): Schema => {
+            const names = [...fields.keys()].sort();
+            const alternatives: Schema[] = matchers.map((matcher) => {
+              const source = labelPatternSource(matcher);
+              spend(source.length, depth);
+
+              return { pattern: source };
+            });
+            if (names.length > 0) {
+              for (const name of names) spend(JSON.stringify(name).length, depth);
+              alternatives.push({ enum: names });
+            }
+
+            return alternatives.length > 0 ? { anyOf: alternatives } : false;
+          });
+          const names = new Set(fields.map(([name]) => name));
+          const rules: Schema[] = [];
+          for (const { matcher, value: rule } of input.labelRules) {
+            const source = unnamedPattern(matcher, names, depth);
+            if (source !== undefined) {
+              spend(source.length, depth);
+              rules.push({ patternProperties: { [source]: choice(rule, depth + 1) } });
+            }
+          }
+
+          // Named values already include the applicable pattern constraints.
+          // Restrict the universal fallback to other keys, just as compile() does.
+          if (input.pattern) {
+            rules.push({
+              properties: Object.fromEntries(Object.keys(properties).map((key) => [key, true])),
+              ...(prototype === undefined ? {} : { patternProperties: { "^__proto__$(?![\\s\\S])": true } }),
+              additionalProperties,
+            });
+          }
+
+          return {
+            type: "object",
+            propertyNames: labelRestrictions.length > 0 ? { ...stringSchema, allOf: labelRestrictions } : stringSchema,
+            properties,
+            ...(prototype === undefined ? {} : { patternProperties: { "^__proto__$(?![\\s\\S])": prototype } }),
+            ...(required.length > 0 ? { required } : {}),
+            additionalProperties: jsonValue,
+            ...(rules.length > 0 ? { allOf: rules } : {}),
+          };
+        }
 
         return {
           type: "object",
