@@ -1,3 +1,4 @@
+import type { InterpolationPart } from "./interpolation.js";
 import type { PredicatePlan } from "./predicate.js";
 import type { ArithmeticStep } from "./arithmetic-plan.js";
 import { fail, limits, present } from "./ast.js";
@@ -57,6 +58,7 @@ export interface Constraint extends Located {
   readonly type: Kind;
   readonly literal?: Scalar;
   readonly numberText?: string | null;
+  readonly derivedNumberSpelling?: true;
   readonly labelKeys?: readonly symbol[];
   readonly lower?: Limit;
   readonly upper?: Limit;
@@ -95,11 +97,22 @@ export interface PredicateReference {
   readonly plan: PredicatePlan;
 }
 
-export type ComputationReference = ArithmeticReference | PredicateReference;
+export interface InterpolationReference {
+  readonly operation: "interpolation";
+  readonly span: Span;
+  readonly plan: readonly InterpolationPart[];
+  readonly authored?: { readonly text: string; used: boolean };
+}
+
+export type ComputationReference = ArithmeticReference | InterpolationReference | PredicateReference;
 export type FieldReference = DirectReference | ComputationReference;
 
 export function isComputationReference(reference: FieldReference): reference is ComputationReference {
-  return reference.operation === "arithmetic" || reference.operation === "predicate";
+  return (
+    reference.operation === "arithmetic" ||
+    reference.operation === "interpolation" ||
+    reference.operation === "predicate"
+  );
 }
 
 export type BoundReference = PathReference & {
@@ -443,6 +456,7 @@ function scalarMeet(a: Constraint, b: Constraint, sources: readonly Span[], budg
     type,
     sources,
     ...literalOf(a, b),
+    ...(a.derivedNumberSpelling || b.derivedNumberSpelling ? { derivedNumberSpelling: true } : {}),
     ...(labelKeys ? { labelKeys } : {}),
     ...(lower ? { lower } : {}),
     ...(upper ? { upper } : {}),

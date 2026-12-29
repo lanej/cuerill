@@ -1442,3 +1442,32 @@ test('compiled arithmetic comparisons charge repeated concatenation to the share
   assert.match(result.error.message, /comparison work limit/);
   assert.equal(result.error.path.at(-1), 'matches');
 });
+
+test('live interpolation has required source diagnostics and type projection', () => {
+  const source = String.raw`#D: {name?: string, display?: "hello \(name)"}`;
+  const program = load([{file:'interpolation.cue',text:source}]);
+  const validator = program.compile('#D');
+  for (const [input, code] of [[{display:'hello'}, 'required'], [{name:'world',display:'hello'}, 'conflict']]) {
+    assert.equal(validator.check(input), false);
+    const result = validator.validate(input);
+    assert.equal(result.error.code, code);
+    assert.deepEqual(result.error.path, ['display']);
+    assert.equal(result.error.sources[0].file, 'interpolation.cue');
+  }
+
+  assert.equal(validator.check({name:'world',display:'hello world'}), true);
+  assert.match(program.types('#D').declaration, /"display"\?: string/);
+  assert.ok(program.types('#D').runtimeOnly.includes('computed field equality'));
+  assert.throws(() => program.jsonSchema('#D'), error => error.diagnostic?.code === 'unsupported');
+});
+
+test('compiled interpolation bounds generated text', () => {
+  const program = load(String.raw`#D: {text!: string, value: "\(text)\(text)"}`);
+  const validator = program.compile('#D');
+  assert.equal(validator.check({text:'hello',value:'hellohello'}), true);
+  const data = {text:'x'.repeat(510_000),value:''};
+  assert.equal(validator.check(data), false);
+  const result = validator.validate(data);
+  assert.equal(result.error.code, 'limit');
+  assert.deepEqual(result.error.path, ['value']);
+});

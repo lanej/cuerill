@@ -7,7 +7,7 @@ function issue(code: ErrorCode, message: string, path: Path, sources: readonly S
   return new CueError({ code, message, path, sources });
 }
 
-const inputSpan: Span = Object.freeze({ file: "<data>", start: 0, end: 0, line: 1, column: 1 });
+export const inputSpan: Span = Object.freeze({ file: "<data>", start: 0, end: 0, line: 1, column: 1 });
 
 export class DataReader {
   private readonly sources = [inputSpan];
