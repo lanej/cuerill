@@ -2645,7 +2645,7 @@ class Analyzer {
   private reference(
     expr: Reference,
     scope: Scope,
-    allowStruct = false,
+    allowStruct: boolean | "closeReference" = false,
     late?: FieldValue,
     allowCompositeAlias = false,
   ): Choice {
@@ -2660,7 +2660,7 @@ class Analyzer {
         fail("unsupported", "A local alias of an imported shallow definition requires re-expansion", span);
       }
 
-      return value;
+      return allowStruct ? this.closeReferenceValue(value, allowStruct === "closeReference") : value;
     }
 
     let field: FieldValue;
@@ -2709,6 +2709,11 @@ class Analyzer {
       }
 
       packageField = origin === this.root;
+      const bindingInProgress = packageField && allowStruct ? origin.groups.get(name) : undefined;
+      if (bindingInProgress !== undefined && this.active.has(bindingInProgress)) {
+        fail("unsupported", "close() of a field inside its own package binding requires deferred closure", span);
+      }
+
       field = this.fieldSelection(origin, name, span, selectors ?? [], 0, false, late);
     }
 
@@ -2723,6 +2728,19 @@ class Analyzer {
       return field.value;
     }
 
+    if (
+      allowStruct &&
+      (packageField || name.startsWith("#")) &&
+      field.presence === "regular" &&
+      field.references === undefined &&
+      (expr.selectors?.every((selector) =>
+        "name" in selector || (!("kind" in selector) && selector.index.kind === "literal")
+      ) ?? true)
+    ) {
+      const operand = this.closeReferenceValue(field.value, allowStruct === "closeReference");
+      if (this.context.structOperands.has(operand) || this.context.closeDisjunctions.has(operand)) return operand;
+    }
+
     const finalSelector = selectors?.at(-1);
     if (finalSelector && "name" in finalSelector && finalSelector.definition) {
       if (field.references !== undefined || field.presence !== "regular") {
@@ -2734,8 +2752,6 @@ class Analyzer {
 
     const atom = field.value.branches[0];
     const concreteScalar = atom?.kind === "scalar" && atom.labelKeys === undefined && "literal" in atom;
-    const disjunctionOperand =
-      packageField && allowStruct && selectors === undefined && this.context.closeDisjunctions.has(field.value);
     const singleStruct = allowStruct && selectors === undefined && atom?.kind === "struct";
     const indexed = selectors?.some((selector) => !("name" in selector)) === true;
     const last = selectors?.at(-1);
@@ -2753,8 +2769,8 @@ class Analyzer {
     if (
       field.presence !== "regular" ||
       field.references !== undefined ||
-      (!disjunctionOperand && field.value.branches.length !== 1) ||
-      (!disjunctionOperand && !concreteScalar && !singleStruct && !definitionSlice && !fixedIndex)
+      field.value.branches.length !== 1 ||
+      (!concreteScalar && !singleStruct && !definitionSlice && !fixedIndex)
     ) {
       if (
         late &&
@@ -2776,6 +2792,25 @@ class Analyzer {
     }
 
     return origin === this.root || name.startsWith("#") ? field.value : this.readLocalOperand(field.value);
+  }
+
+  private closeReferenceValue(value: Choice, direct: boolean): Choice {
+    // A direct reference replaces the closure inherited from its definition.
+    // A reference inside a conjunction participates with its current closure.
+    const authored = this.context.beforeInheritedClosure.get(value) ?? value;
+    const operand = direct ? authored : value;
+    const atom = authored.branches[0];
+    if (
+      authored.branches.length === 1 &&
+      atom?.kind === "struct" &&
+      (this.context.structOperands.has(authored) ||
+        this.context.shallowDefinitions.has(authored) ||
+        (!atom.closed && authored.importClosure === undefined))
+    ) {
+      this.context.structOperands.add(operand);
+    }
+
+    return operand;
   }
 
   private authoredInterpolation(value: Choice, references: readonly FieldReference[]): Choice | undefined {
@@ -3536,7 +3571,8 @@ class Analyzer {
       fail("unsupported", "Cannot call a field that shadows the close builtin", expr.span);
     }
 
-    const value = this.expr(expr.value, closed, scope, owner, true);
+    const referenceMode = expr.value.kind === "reference" ? "closeReference" : true;
+    const value = this.expr(expr.value, closed, scope, owner, referenceMode);
     if (value.branches.length === 0) {
       return value;
     }
@@ -3579,7 +3615,7 @@ class Analyzer {
     if (atom.kind !== "struct" || !this.context.structOperands.has(value) || value.branches.length !== 1) {
       fail(
         "unsupported",
-        "close() requires a single struct from literals, conjunctions, or package field references",
+        "close() requires a struct with known closure provenance",
         expr.span,
       );
     }
@@ -4486,7 +4522,13 @@ class Analyzer {
     return this.structOperand({ ...atom, conditionalGuard, ...(deferred ? { deferredConditionalFields: true } : {}) });
   }
 
-  private expr(expr: Expr, closed: boolean, scope: Scope, owner?: Binding, allowStructReference = false): Choice {
+  private expr(
+    expr: Expr,
+    closed: boolean,
+    scope: Scope,
+    owner?: Binding,
+    allowStructReference: boolean | "closeReference" = false,
+  ): Choice {
     this.budget.consume(expr.span);
     const sources = [expr.span];
     switch (expr.kind) {
