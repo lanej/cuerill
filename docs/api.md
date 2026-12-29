@@ -272,6 +272,8 @@ For example, `#Job: {kind: "batch", count!: int, total: count * 2} | {kind: "sin
 
 The same tag proof allows a live `len()` to read a struct whose shape varies by tag. An enclosing disjunction with overlapping, optional, or missing tags still needs branch-local evaluation for live aliases and computations. Existing bounds support for overlapping alternatives is described under [Bounds from related fields](#bounds-from-related-fields).
 
+Static selectors can also read through a tagged receiver, such as `destination: route.options[0].target` when `route` has disjoint tags. Compilation checks the source path on the selected variant at runtime. A length expression such as `len(route.payload)` can read a differently shaped struct in each variant. TypeScript projects the possible leaf types, and arithmetic and ordered bounds still need compatible operand types across those variants. An optional destination can be omitted when its path is absent. A supplied destination needs a present source. An untagged or overlapping receiver still reports `unsupported`.
+
 ## Limits
 
 The default limits are 64 source files, 1,000,000 UTF-16 code units across the load, including imported files, 100,000 tokens per file, 96 levels of syntax and semantic nesting, 128 alternatives per disjunction or conjunction product, and 250,000 work units per semantic operation. Compiled validators bound traversal, including depth, total work and string input. Completion bounds input by depth, work, and an aggregate limit of 1,000,000 UTF-16 code units for keys and strings. The caller controls file discovery, JSON decoding and I/O budgets. Limits can reject configurations within the supported grammar.

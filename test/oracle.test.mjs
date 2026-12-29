@@ -5284,17 +5284,25 @@ test('scoped aliases preserve their lexical receiver under definition reuse', ()
 test('compiling a scoped alias cannot freeze the default of a live receiver', () => {
   const source = '#Config: {server: *{port:80}|{port:443}, client:{listen:server.port}}';
   const program = load(source);
+  const validator = program.compile('#Config');
   for (const input of [{}, {server:{port:443}}]) {
     const official = reference(source + '\nx:#Config & ' + JSON.stringify(input), ['export','-e','x','-']);
     assert.equal(official.status, 0, official.stderr);
     const result = program.complete('#Config', input);
     assert.equal(result.ok, true);
-    assert.deepEqual(JSON.parse(JSON.stringify(result.value)), JSON.parse(official.stdout));
+    const completed = JSON.parse(JSON.stringify(result.value));
+    assert.deepEqual(completed, JSON.parse(official.stdout));
+    assert.equal(validator.check(completed), true);
+    const wrongPort = completed.server.port === 80 ? 443 : 80;
+    const mismatched = { ...completed, client: { listen: wrongPort } };
+    assert.equal(validator.check(mismatched), false);
+    assert.deepEqual(validator.validate(mismatched).error.path, ['client','listen']);
+    const mismatch = reference(source + '\nx:#Config & ' + JSON.stringify(mismatched), ['export','-e','x','-']);
+    assert.notEqual(mismatch.status, 0);
   }
 
-  for (const generate of [program.compile, program.types, program.jsonSchema]) {
-    assert.throws(() => generate('#Config'), (error) => error.diagnostic.code === 'unsupported');
-  }
+  assert.ok(program.types('#Config').runtimeOnly.length > 0);
+  assert.throws(() => program.jsonSchema('#Config'), (error) => error.diagnostic.code === 'unsupported');
 });
 
 
@@ -6355,6 +6363,121 @@ test('overlapping tag sets and lost JavaScript number spelling cannot prove disp
     assert.equal(validator.check(input), valid, source);
     assert.equal(validator.validate(input).ok, valid, source);
   }
+});
+
+test('live selectors traverse tagged receivers without losing the selected branch', () => {
+  const schema = String.raw`
+#Entry: {
+  route!: {
+    kind: 1
+    options!: [{port!: int, name!: string, target!: string}]
+  } | {
+    kind: 2|3
+    options!: [{port!: int, name!: string, target!: int}]
+  }
+  target: route.options[0].target
+  port: route.options[0].port * 2
+  ready: route.options[0].port > 0
+  display: "to \(route.options[0].name)"
+  min!: >=route.options[0].port
+  count: len(route.options)
+}
+#D:{entries!: [...#Entry]}
+`;
+  const program = load(schema);
+  const validator = program.compile('#D');
+  const input = {entries:[
+    {route:{kind:1, options:[{port:80, name:'alpha', target:'job'}]}, min:80},
+    {route:{kind:3, options:[{port:443, name:'beta', target:5}]}, min:444},
+  ]};
+  const compare = (data) => {
+    const source = schema + '\nout: #D & ' + JSON.stringify(data);
+    const official = reference(source, ['export', '-e', 'out', '-']);
+    const completed = program.complete('#D', data);
+    assert.equal(completed.ok, official.status === 0, source + '\n' + official.stderr);
+    assert.equal(validator.check(data), validator.validate(data).ok, source);
+    if (!completed.ok) {
+      assert.equal(validator.check(data), false, source);
+      return;
+    }
+
+    const expected = JSON.parse(official.stdout);
+    assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected, source);
+    assert.deepEqual(JSON.parse(load(source).exportJson('out')), expected, source);
+    assert.equal(validator.check(expected), true, source);
+    return expected;
+  };
+  const full = compare(input);
+  assert.ok(full);
+  assert.deepEqual(compare(full), full);
+  assert.equal(validator.check(input), false);
+  for (const [index, key, value] of [
+    [0, 'target', 5], [1, 'target', 'job'], [0, 'port', 886], [1, 'port', 160],
+    [0, 'ready', false], [1, 'display', 'to alpha'], [1, 'min', 440], [1, 'count', 2],
+  ]) {
+    const mutated = structuredClone(full);
+    mutated.entries[index][key] = value;
+    assert.equal(compare(mutated), undefined);
+    assert.deepEqual(validator.validate(mutated).error.path, ['entries', index, key]);
+  }
+  assert.match(program.types('#Entry').declaration, /"target": (?:number \| string|string \| number)/);
+  assert.throws(() => program.jsonSchema('#D'), (error) => error.diagnostic?.code === 'unsupported');
+});
+
+test('tagged deferred selects preserve optional source presence and reject ambiguous receivers', () => {
+  const schema = '#D:{route!:({mode:true,value!:int}|{mode:false}),copy?:route.value,twice?:route.value*2}';
+  const program = load(schema);
+  const validator = program.compile('#D');
+  for (const [data, valid] of [
+    [{route:{mode:true,value:4}}, true],
+    [{route:{mode:true,value:4},copy:4,twice:8}, true],
+    [{route:{mode:true,value:4},copy:5,twice:8}, false],
+    [{route:{mode:false}}, true],
+    [{route:{mode:false},copy:4}, false],
+    [{route:{mode:false},twice:8}, false],
+  ]) {
+    const source = schema + '\nout:#D & ' + JSON.stringify(data);
+    const official = reference(source, ['export', '-e', 'out', '-']);
+    assert.equal(official.status === 0, valid, source + '\n' + official.stderr);
+    assert.equal(program.complete('#D', data).ok, valid, source);
+    assert.equal(validator.check(data), valid, source);
+    assert.equal(validator.validate(data).ok, valid, source);
+  }
+
+  for (const unsupported of [
+    '#D:{route!:({value!:int}|{value!:string}),copy:route.value}',
+    '#D:{route!:({mode:true,value!:int}|{mode:false,value!:string}),doubled:route.value*2}',
+  ]) {
+    assert.throws(() => load(unsupported).compile('#D'), (error) => error.diagnostic?.code === 'unsupported', unsupported);
+  }
+
+  const arms = Array.from({length:16}, (_, index) => {
+    const values = Array.from({length:9}, (_, offset) => index * 9 + offset);
+    return `{mode:${index}, value:${values.join('|')}}`;
+  });
+  const wide = '#D:{route!:(' + arms.join('|') + '),copy:route.value}';
+  assert.throws(() => load(wide).compile('#D'), (error) => error.diagnostic?.code === 'limit');
+});
+
+test('a tagged receiver can select differently shaped struct length sources', () => {
+  const schema = '#D:{route!:({tag:"a",payload!:{a!:int}}|{tag:"b",payload!:{b!:int,c!:int}}), size:len(route.payload)}';
+  const program = load(schema);
+  const validator = program.compile('#D');
+  for (const [route, size] of [[{tag:'a',payload:{a:1}}, 1], [{tag:'b',payload:{b:1,c:2}}, 2]]) {
+    const source = schema + '\nout:#D & ' + JSON.stringify({route});
+    const official = reference(source, ['export', '-e', 'out', '-']);
+    assert.equal(official.status, 0, source + '\n' + official.stderr);
+    const completed = program.complete('#D', {route});
+    assert.equal(completed.ok, true);
+    assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), JSON.parse(official.stdout));
+    assert.equal(validator.check({route,size}), true);
+    assert.equal(validator.check({route,size:size+1}), false);
+    assert.deepEqual(validator.validate({route,size:size+1}).error.path, ['size']);
+  }
+
+  const overlapping =
+    '#D:{route!:({tag:"a",payload!:({a!:int}|{b!:int,c!:int})}|{tag:"b",payload!:{d!:int}}), size:len(route.payload)}';
+  assert.throws(() => load(overlapping).compile('#D'), (error) => error.diagnostic?.code === 'unsupported');
 });
 
 test('compiled scalar aliases honor presence and lexical paths against CUE', () => {

@@ -24,6 +24,7 @@ import {
   inheritsListClosure,
   isBoundReference,
   isComputationReference,
+  joinSources,
   labelConstraint,
   meet,
   presentOperandBranches,
@@ -146,6 +147,7 @@ interface Source {
   readonly path: Path;
   readonly parent: StructFrame;
   readonly mayBeAbsent: boolean;
+  readonly projected?: true;
 }
 
 interface UntaggedAlternatives {
@@ -1344,26 +1346,30 @@ class DeferredFields {
       this.requireConcrete &&
       binding.branches.length > 0 &&
       (source.mayBeAbsent || binding.branches.length !== 1 || !fixedLength(selected, span, this.budget));
-    if (live && binding.branches.length > 1) {
-      this.budget.consume(span, binding.branches.length);
-      const records = binding.branches.filter(
-        (atom) => atom.kind === "struct" || (atom.kind === "scalar" && atom.type === "any"),
-      );
-      if (
-        records.length > 1 &&
-        records.some((atom) => atom.kind === "struct") &&
-        discriminator(records, () => {
-          this.budget.consume(span);
-        }) === undefined
-      ) {
-        return reject("unsupported", "A live CUE length needs unambiguous struct source alternatives", path, [span]);
-      }
-    }
+    if (live && source.projected !== true) this.checkLengthAlternatives(binding, path, span);
 
     const constraint = live
       ? choice({ kind: "scalar", type: "int", sources: [span] })
       : builtinLength(selected, span, this.budget);
     return { constraint, live };
+  }
+
+  private checkLengthAlternatives(value: Choice, path: Path, span: Span): void {
+    if (value.branches.length < 2) return;
+
+    this.budget.consume(span, value.branches.length);
+    const records = value.branches.filter(
+      (atom) => atom.kind === "struct" || (atom.kind === "scalar" && atom.type === "any"),
+    );
+    if (
+      records.length > 1 &&
+      records.some((atom) => atom.kind === "struct") &&
+      discriminator(records, () => {
+        this.budget.consume(span);
+      }) === undefined
+    ) {
+      reject("unsupported", "A live CUE length needs unambiguous struct source alternatives", path, [span]);
+    }
   }
 
   private source(
@@ -1406,54 +1412,108 @@ class DeferredFields {
     const target = owner.atom.fields.get(name);
     if (!available(target)) return unavailable(`CUE field ${name} has no supplied value`);
 
-    let value = this.referencedValue(owner, name, target, bound);
-    let path: Path = sourcePath;
-    let mayBeAbsent = target.presence === "optional";
-    for (const key of reference.selectors ?? []) {
-      const choices = this.requireConcrete
-        ? value.branches
-        : presentOperandBranches(value, (units) => {
-            this.budget.consume(span, units);
-          });
-      const atom = choices[0];
-      if (choices.length === 0) break;
+    const selectors = reference.selectors ?? [];
+    const project = (source: Source, start: number, projecting = false): Source => {
+      let { value, path, parent, mayBeAbsent } = source;
+      for (let index = start; index < selectors.length; index++) {
+        const key = present(selectors[index]);
+        const choices = this.requireConcrete
+          ? value.branches
+          : presentOperandBranches(value, (units) => {
+              this.budget.consume(span, units);
+            });
+        const atom = choices[0];
+        if (!atom) break;
 
-      if (choices.length !== 1 || !atom) {
-        return reject("unsupported", "A deferred CUE selector needs an unambiguous receiver", destination, [span]);
-      }
-
-      this.budget.consume(span);
-      if (path.length >= limits.depth) {
-        return reject("limit", "A deferred CUE selector exceeds the nesting limit", destination, [span]);
-      }
-
-      if (atom.kind === "struct" && typeof key === "string") {
-        owner = this.frame(atom, path, owner);
-        const field =
-          atom.fields.get(key) ?? (prepareSelector ? this.patternSource(atom, key, path.length, span) : undefined);
-        if (!available(field)) return unavailable(`CUE field ${key} has no supplied value`);
-
-        mayBeAbsent ||= field.presence === "optional";
-        value = this.referencedValue(owner, key, field, bound);
-      } else if (atom.kind === "list" && typeof key === "number") {
-        const [minimum, maximum] = listLengthRange(atom);
-        const item = atom.prefix[key] ?? (acceptShape && key < maximum ? atom.rest : undefined);
-        if (item === undefined && prepareSelector && key >= maximum) {
-          return { value: { branches: [], sources: [span] }, path: [...path, key], parent: owner, mayBeAbsent: true };
+        this.budget.consume(span);
+        if (path.length >= limits.depth) {
+          return reject("limit", "A deferred CUE selector exceeds the nesting limit", destination, [span]);
         }
 
-        if (!item) return unavailable("A deferred CUE index needs a supplied element");
+        if (choices.length > 1) {
+          if (
+            !this.requireConcrete ||
+            discriminator(choices, () => {
+              this.budget.consume(span);
+            }) === undefined
+          ) {
+            return reject("unsupported", "A deferred CUE selector needs an unambiguous receiver", destination, [span]);
+          }
 
-        mayBeAbsent ||= key >= minimum;
-        value = item;
-      } else {
-        return reject("type", "A deferred CUE selector cannot read this receiver", destination, [span]);
+          // Collect the possible leaf constraints for preparation without choosing an arm.
+          // An absent leaf must prevent folding a live read to a constant.
+          const branches = new Set<Atom>();
+          let sources = value.sources;
+          let missing = mayBeAbsent;
+          for (const option of choices) {
+            this.budget.consume(span);
+            const selected = project({ value: choice(option), path, parent, mayBeAbsent }, index, true);
+            this.budget.consume(span, selected.value.branches.length);
+            sources = joinSources(sources, selected.value.sources);
+            missing ||= selected.mayBeAbsent || selected.value.branches.length === 0;
+            for (const leaf of selected.value.branches) branches.add(leaf);
+            if (branches.size > limits.alternatives) {
+              return reject("limit", "Too many deferred CUE selector alternatives", destination, sources);
+            }
+          }
+
+          return {
+            value: { branches: [...branches], sources },
+            path: [...path, ...selectors.slice(index)],
+            parent,
+            mayBeAbsent: missing,
+            projected: true,
+          };
+        }
+
+        if (atom.kind === "struct" && typeof key === "string") {
+          parent = this.frame(atom, path, parent);
+          const field =
+            atom.fields.get(key) ??
+            (prepareSelector || projecting ? this.patternSource(atom, key, path.length, span) : undefined);
+          if (!available(field)) return unavailable(`CUE field ${key} has no supplied value`);
+
+          mayBeAbsent ||= field.presence === "optional";
+          value = this.referencedValue(parent, key, field, bound);
+        } else if (atom.kind === "list" && typeof key === "number") {
+          const [minimum, maximum] = listLengthRange(atom);
+          const item = atom.prefix[key] ?? (acceptShape && key < maximum ? atom.rest : undefined);
+          if (item === undefined && (prepareSelector || projecting) && key >= maximum) {
+            return { value: { branches: [], sources: [span] }, path: [...path, key], parent, mayBeAbsent: true };
+          }
+
+          if (!item) return unavailable("A deferred CUE index needs a supplied element");
+
+          mayBeAbsent ||= key >= minimum;
+          value = item;
+        } else {
+          return reject(
+            projecting ? "unsupported" : "type",
+            "A deferred CUE selector cannot read this receiver",
+            destination,
+            [span],
+          );
+        }
+
+        path = [...path, key];
       }
 
-      path = [...path, key];
-    }
+      // Different tagged receivers may project structurally different length sources.
+      // Within each receiver, the selected leaf must still be independently unambiguous.
+      if (projecting && preparePath === "length") this.checkLengthAlternatives(value, destination, span);
 
-    return { value, path, parent: owner, mayBeAbsent };
+      return { value, path, parent, mayBeAbsent };
+    };
+
+    return project(
+      {
+        value: this.referencedValue(owner, name, target, bound),
+        path: sourcePath,
+        parent: owner,
+        mayBeAbsent: target.presence === "optional",
+      },
+      0,
+    );
   }
 
   private patternSource(atom: Struct, key: string, depth: number, span: Span): FieldValue {
