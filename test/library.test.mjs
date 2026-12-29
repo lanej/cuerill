@@ -1939,6 +1939,62 @@ test('module host loads named entry instances, pins dependencies and inherits on
     error.diagnostic?.code === 'reference');
 });
 
+test('module build attributes select inherited root files before parsing the package', () => {
+  const host = moduleTree({
+    'cue.mod/module.cue': 'module:"example.test/app@v0"\nlanguage: version:"v0.17.0"',
+    'defaults.cue': '@if(prod && (!debug || trace))\npackage app\nselectedPort:443',
+    'env/main.cue': 'package app\nservice: {port:selectedPort}',
+    'env/dev.cue': '@if(!prod || (debug && !trace)),package app\nselectedPort:80',
+    'env/alt.cue': '@if(alt)\npackage alternative\nvalue: unresolvedOther',
+    'env/bom.cue': '\uFEFF@if(!prod)\npackage app\nbom:2',
+    'env/ignored.cue': '@ignore(")")\npackage unrelated\nvalue: unresolvedIgnored',
+  });
+  for (const [buildTags, port] of [[[],80],[['prod'],443],[['prod','debug'],80],[['debug','trace','prod'],443]]) {
+    const options = {directory:'env',buildTags};
+    const actual = loadModule(host, options);
+    assert.equal(actual.exportJson(), JSON.stringify({...(!buildTags.includes('prod') ? {bom:2} : {}),selectedPort:port,service:{port}}));
+    assert.equal(loadModule(host, options).exportJson(), actual.exportJson());
+  }
+  assert.throws(() => loadModule(host,{directory:'env',buildTags:['alt']}), error =>
+    error.diagnostic?.code === 'conflict');
+});
+
+test('module build attributes report source positions and bound nested conditions', () => {
+  const source = (text) => moduleTree({
+    'cue.mod/module.cue': 'module:"example.test/app@v0"\nlanguage: version:"v0.17.0"',
+    'base.cue': 'package app\nbase:1',
+    'tagged.cue': text,
+  });
+  for (const [text, code, line] of [
+    ['// file header\n@if(prod || 5)\npackage app', 'syntax', 2],
+    ['@if(prod && 5)\npackage app', 'syntax', 1],
+    ['@if(prod)\n@if(debug)\npackage app', 'syntax', 2],
+    ['@if(!prod) package app', 'syntax', 1],
+    ['@if((prod\n))\npackage app', 'syntax', 1],
+    ['@if(' + '!'.repeat(100) + 'prod)\npackage app', 'limit', 1],
+    ['@if(!prod)\npackage app\nvalue: @unsupported', 'unsupported', 3],
+    ['@if(prod)\npackage app\nvalue:{', 'syntax', 3],
+    ['@ignore()\npackage app\nimport (', 'syntax', 3],
+    ['@ignore(0x)\npackage app', 'syntax', 1],
+    ['@ignore(2e)\npackage app', 'syntax', 1],
+    ['@if(prod)\npackage\napp', 'syntax', 3],
+    ['@if(!prod)\npackage app\nvalue: \uFEFF1', 'syntax', 3],
+    ['@if(!prod)\n@unknown()\npackage app', 'unsupported', 2],
+    ['@if(!prod)\n@version(v0.17.0)\npackage app', 'conflict', 2],
+  ]) {
+    assert.throws(() => loadModule(source(text)), error =>
+      error.diagnostic?.code === code && error.diagnostic.sources[0].file === 'tagged.cue' &&
+      error.diagnostic.sources[0].line === line, text);
+  }
+  assert.throws(() => loadModule(source('package app'),{buildTags:['prod=true']}), error =>
+    error.diagnostic?.code === 'syntax');
+  const tagged = '@if(!prod),package app\nvalue: @unsupported';
+  const offset = tagged.indexOf('@unsupported');
+  assert.throws(() => loadModule(source(tagged)), error =>
+    error.diagnostic?.code === 'unsupported' && error.diagnostic.sources[0].start === offset &&
+    error.diagnostic.sources[0].column === offset - tagged.indexOf('\n'));
+});
+
 test('module host reports unsupported versions, pin mismatches, missing sources, and import cycles', () => {
   const root = moduleTree({
     'cue.mod/module.cue':'module:"example.test/root@v0"\nlanguage: version:"v0.17.0"\ndeps: "dep.test/lib@v1": v:"v1.2.0"',

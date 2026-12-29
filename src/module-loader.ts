@@ -1,6 +1,8 @@
 import { fail, limits } from "./ast.js";
 import type { Span } from "./ast.js";
 import type { ImportRequest, ModulePackage, ModulePackages, Source } from "./load-package.js";
+import { isBuildTag, packageIdentifier, readModuleHeader } from "./module-header.js";
+import type { PackageFile } from "./module-header.js";
 import { compareModuleVersion, readModuleManifest } from "./module-manifest.js";
 import type { ModuleDependency, ModuleManifest } from "./module-manifest.js";
 import { stringOrder, stringOrderWork } from "./ordering.js";
@@ -31,6 +33,8 @@ export interface ModuleOptions {
   readonly directory?: string;
   /** Package name to select when the entry directory contains several packages. */
   readonly packageName?: string;
+  /** Build tags enabled in the root module. Dependency tags are always unset. */
+  readonly buildTags?: readonly string[];
 }
 
 interface MountedModule {
@@ -41,11 +45,6 @@ interface MountedModule {
   readonly directories: Map<string, PackageDirectory>;
 }
 
-interface PackageFile {
-  readonly name: string;
-  readonly source: Source;
-}
-
 interface PackageDirectory {
   readonly hasCue: boolean;
   readonly files: readonly PackageFile[];
@@ -53,7 +52,6 @@ interface PackageDirectory {
 
 const manifestPath = "cue.mod/module.cue";
 const localManifestPath = "cue.mod/local-module.cue";
-const packageIdentifier = /^[A-Za-z][A-Za-z_0-9]*$/;
 const moduleSpan = (file = manifestPath): Span => ({ file, start: 0, end: 0, line: 1, column: 1 });
 
 function directoryParts(path: string, span: Span): string[] {
@@ -69,46 +67,6 @@ function directoryParts(path: string, span: Span): string[] {
   return parts;
 }
 
-function filePackage(source: Source): string | undefined {
-  const trivia = /[ \t\r\n]+|\/\/[^\r\n]*/y;
-  const skipTrivia = (start: number) => {
-    trivia.lastIndex = start;
-    let next = start;
-    while (trivia.exec(source.text) !== null) next = trivia.lastIndex;
-    return next;
-  };
-  let offset = skipTrivia(0);
-  const version = /@version\([^)]*\)/y;
-  version.lastIndex = offset;
-  if (version.exec(source.text) !== null) {
-    offset = skipTrivia(version.lastIndex);
-    if (source.text[offset] === ",") offset = skipTrivia(offset + 1);
-  }
-
-  if (source.text[offset] === "@") {
-    fail(
-      "unsupported",
-      "CUE module package discovery does not support build or other file attributes",
-      moduleSpan(source.file),
-    );
-  }
-
-  const clause = /package\b/y;
-  clause.lastIndex = offset;
-  if (clause.exec(source.text) === null) return undefined;
-
-  const name = /[A-Za-z_][A-Za-z_0-9]*/y;
-  name.lastIndex = skipTrivia(clause.lastIndex);
-  const value = name.exec(source.text)?.[0];
-  if (value === undefined) fail("syntax", "Expected CUE package name", moduleSpan(source.file));
-
-  if (value === "_") return undefined;
-
-  if (!packageIdentifier.test(value)) fail("unsupported", "Unsupported CUE package name", moduleSpan(source.file));
-
-  return value;
-}
-
 class ModuleReader {
   private readonly budget = new Budget();
   private readonly snapshots = new Map<string, MountedModule>();
@@ -116,6 +74,8 @@ class ModuleReader {
   private readonly instances = new Map<string, ModulePackage | undefined>();
   private readonly owners = new Map<ModulePackage, MountedModule>();
   private readonly root: MountedModule;
+  private readonly tags = new Set<string>();
+  private readonly dependencyTags = new Set<string>();
   private sourceUnits = 0;
   private sourceCount = 0;
 
@@ -130,15 +90,35 @@ class ModuleReader {
     }
   }
 
-  packages({ directory = ".", packageName }: ModuleOptions): ModulePackages {
+  packages({ directory = ".", packageName, buildTags = [] }: ModuleOptions): ModulePackages {
     const span = this.root.manifest.span;
     const parts = directoryParts(directory, span);
+    this.budget.consume(span, buildTags.length);
+    for (const name of buildTags) {
+      this.budget.consume(span, 1 + Math.ceil(name.length / 32));
+      if (!isBuildTag(name)) fail("syntax", "Expected a CUE build tag identifier", span);
+
+      this.tags.add(name);
+    }
+
     if (packageName !== undefined && !packageIdentifier.test(packageName)) {
       fail("unsupported", "Expected a named CUE entry package", span);
     }
 
     const root = this.packageInstance(this.root, parts, packageName, span);
-    if (root === undefined) fail("reference", `No matching CUE package in ${directory}`, span);
+    if (root === undefined) {
+      const path = parts.length === 0 ? "." : parts.join("/");
+      const excluded = this.directoryFiles(this.root, path, span).files.find((file) => file.excludedBy !== undefined);
+      if (excluded?.excludedBy !== undefined) {
+        fail(
+          "reference",
+          `CUE build attributes excluded files in ${directory}. No matching package was loaded`,
+          excluded.excludedBy,
+        );
+      }
+
+      fail("reference", `No matching CUE package in ${directory}`, span);
+    }
 
     return { root, resolve: (request, from, at) => this.resolve(request, from, at) };
   }
@@ -244,8 +224,8 @@ class ModuleReader {
       const source = this.sourceFile(module, path);
       if (source === undefined) fail("reference", `Unable to read listed CUE source ${path}`, span);
 
-      const nameInFile = filePackage(source);
-      if (nameInFile !== undefined) files.push({ name: nameInFile, source });
+      const candidate = readModuleHeader(source, module === this.root ? this.tags : this.dependencyTags, this.budget);
+      if (candidate !== undefined) files.push(candidate);
     }
 
     const result = { hasCue: names.some((name) => name.endsWith(".cue")), files };
@@ -285,10 +265,10 @@ class ModuleReader {
     const directory = parts.length === 0 ? "." : parts.join("/");
     const leaf = this.directoryFiles(module, directory, span).files;
     if (packageName === undefined) {
-      const names = new Set(leaf.map((file) => file.name));
-      if (names.size > 1) fail("conflict", `Several CUE packages in ${directory}. Select a package name`, span);
-
-      packageName = leaf[0]?.name;
+      packageName = this.inferPackage(module, parts, leaf, span);
+    } else {
+      // An excluded named file still allows a qualified instance to inherit from its ancestors.
+      if (!leaf.some((file) => file.name === packageName || file.excludedBy !== undefined)) return undefined;
     }
 
     if (packageName === undefined) return undefined;
@@ -296,23 +276,55 @@ class ModuleReader {
     const identity = `${module.identity}:${directory}:${packageName}`;
     if (this.instances.has(identity)) return this.instances.get(identity);
 
-    const sources = leaf.filter((file) => file.name === packageName).map((file) => file.source);
+    const sources: Source[] = [];
+    for (const file of [...leaf, ...this.ancestorFiles(module, parts, span)]) {
+      this.budget.consume(span);
+      if (file.name === packageName && file.source !== undefined) sources.push(file.source);
+    }
+
     if (sources.length === 0) {
       this.instances.set(identity, undefined);
       return undefined;
-    }
-
-    for (let size = parts.length; size > 0; size--) {
-      const parent = size === 1 ? "." : parts.slice(0, size - 1).join("/");
-      for (const item of this.directoryFiles(module, parent, span).files) {
-        if (item.name === packageName) sources.push(item.source);
-      }
     }
 
     const value = { identity, sources, moduleLanguageVersion: module.manifest.language };
     this.instances.set(identity, value);
     this.owners.set(value, module);
     return value;
+  }
+
+  private inferPackage(
+    module: MountedModule,
+    parts: readonly string[],
+    leaf: readonly PackageFile[],
+    span: Span,
+  ): string | undefined {
+    const active = new Set(leaf.filter((file) => file.source !== undefined).map((file) => file.name));
+    if (active.size === 0) return undefined;
+
+    const names = new Set(active);
+    const leafNames = new Set(leaf.map((file) => file.name));
+    for (const file of this.ancestorFiles(module, parts, span)) {
+      this.budget.consume(span);
+      if (file.source !== undefined && leafNames.has(file.name)) names.add(file.name);
+    }
+
+    // An available path-implied name leaves selection to the leaf directory.
+    const implied = parts.at(-1);
+    const candidates = implied !== undefined && names.has(implied) ? active : names;
+    if (candidates.size > 1) {
+      const path = parts.length === 0 ? "." : parts.join("/");
+      fail("conflict", `Several CUE packages in ${path}. Select a package name`, span);
+    }
+
+    return candidates.values().next().value;
+  }
+
+  private *ancestorFiles(module: MountedModule, parts: readonly string[], span: Span): Generator<PackageFile> {
+    for (let size = parts.length; size > 0; size--) {
+      const parent = size === 1 ? "." : parts.slice(0, size - 1).join("/");
+      yield* this.directoryFiles(module, parent, span).files;
+    }
   }
 
   private resolve(request: ImportRequest, from: ModulePackage, span: Span): ModulePackage | undefined {

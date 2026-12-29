@@ -92,6 +92,8 @@ export function packDecimal(coefficient: bigint, scale: number): CueNumber {
   return new ExactDecimal(coefficient, scale);
 }
 
+export const numericToken = /(?:0(?:[xX][0-9a-fA-F_]*|[bo][\d_]*)|(?:\d[\d_]*(?:\.(?!\.)[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?[\d_]*|[KMGTP]i?)?)/y;
+
 export function parseNumeric(text: string, span: Span): { value: CueNumber; numberText?: string } {
   if (text.length > 512) {
     fail("limit", "CUE numeric literal exceeds 512 source characters", span);
