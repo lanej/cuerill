@@ -152,7 +152,7 @@ Patterns admit matching fields within a closed struct. When several patterns nar
 
 Use `[ID=string]: {name: ID}` to bind the matching key to `ID`. With `#Catalog: {[ID=string]: {name: ID}}`, calling `program.complete("#Catalog", {oak: {}})` fills `{oak: {name: "oak"}}`. The compiled validator requires that completed shape and reports a mismatched name at its input path. Use `name!: ID` to require callers to supply the field during completion as well.
 
-Bindings work with supported label predicates and as direct string constraints in nested structs and lists. TypeScript describes the string-valued shape and lists field label equality in `runtimeOnly`. JSON Schema export reports `unsupported` for a live field label binding. Computations, dynamic field names, and disjunction arms that read the binding require deferred evaluation and report `unsupported`. Binding names that shadow predeclared types also report `unsupported`.
+Bindings work with supported label predicates and as direct string constraints in nested structs and lists. TypeScript describes the string-valued shape and lists field label equality in `runtimeOnly`. JSON Schema export reports `unsupported` for a live field label binding. Concatenation and interpolation can use the bound key with concrete string operands. Dynamic field names and disjunction arms that read the binding require deferred evaluation and report `unsupported`. Binding names that shadow predeclared types also report `unsupported`.
 
 ## Explicit bottom
 
@@ -237,6 +237,8 @@ A concrete result that satisfies a string bound can project to a literal in Type
 ## Labels and selection
 
 A parenthesized field label such as `(key): value` must resolve to a concrete string during loading. It can contribute constraints to an existing field and can be selected through its enclosing struct. It does not introduce a lexical identifier. Labels that depend on data supplied later through `complete()` are unsupported.
+
+Quoted declaration labels, quoted dot selectors, and object keys supplied through JSON text, `complete()`, or `compile()` use Unicode NFC. Keys that normalize to the same name unify recursively, and conflicting values report an error. Computed field labels, bracket selectors, literal label predicates, and string values preserve their spelling. Use bracket selection to read a computed label whose spelling differs from NFC. Generated TypeScript and JSON Schema describe exact property names. To apply a generated contract to external data, use the value returned by completion or supply keys in canonical form. Authored export can also contain computed labels whose spelling differs from NFC. Quoted and external keys use the host's Unicode data and reject long runs of combining characters that may need CUE’s stream-safe normalization.
 
 Bracket selection reads a struct field by concrete string or a present list element by nonnegative CUE integer. It can be chained with dot selection. A list tail constraint does not create elements. An index into a missing field or open tail of a live ordinary field requires data and fails explicitly. An indexed projection from a named value requires a concrete scalar or a fixed composite.
 

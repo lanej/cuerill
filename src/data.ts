@@ -1,7 +1,8 @@
 import { CueError, limits, wellFormed } from "./ast.js";
 import type { ErrorCode, Path, Scalar, Span } from "./ast.js";
-import { choice, isNumber } from "./value.js";
-import type { Budget, Choice, FieldValue, Kind } from "./value.js";
+import { normalizeFieldName, streamSafeLabelLimit } from "./field-name.js";
+import { Budget, choice, isNumber, meet } from "./value.js";
+import type { Choice, FieldValue, Kind } from "./value.js";
 
 function issue(code: ErrorCode, message: string, path: Path, sources: readonly Span[]): CueError {
   return new CueError({ code, message, path, sources });
@@ -14,6 +15,7 @@ export class DataReader {
   private readonly active = new Set<object>();
   private remaining: number = limits.work;
   private text: number = limits.source;
+  private mergeBudget: Budget | undefined;
 
   constructor(
     private readonly budget?: Budget,
@@ -107,9 +109,18 @@ export class DataReader {
         continue;
       }
 
-      const at = [...path, key];
-      this.readText(key, at);
-      fields.set(key, { presence: "regular", value: this.property(input, key, at) });
+      const rawPath = [...path, key];
+      this.readText(key, rawPath);
+      const name = normalizeFieldName(key);
+      if (name === undefined) throw issue("unsupported", streamSafeLabelLimit, rawPath, this.sources);
+
+      const at = name === key ? rawPath : [...path, name];
+      const current = this.property(input, key, at);
+      const previous = fields.get(name);
+      const value = previous
+        ? meet(previous.value, current, this.budget ?? (this.mergeBudget ??= new Budget()), this.baseDepth + at.length)
+        : current;
+      fields.set(name, { presence: "regular", value });
     }
     return choice({ kind: "struct", fields, pattern: undefined, closed: false, sources: this.sources });
   }

@@ -18,6 +18,7 @@ import type {
   Span,
 } from "./ast.js";
 import { isNumeric, negateNumeric, parseNumeric } from "./numeric.js";
+import { normalizeFieldName, streamSafeLabelLimit } from "./field-name.js";
 import { scanString } from "./string.js";
 
 interface Token {
@@ -389,11 +390,16 @@ class Parser {
       fail("unsupported", "Shadowing a predeclared CUE type is unsupported", span);
     }
 
-    const name = quoted ? this.string(token) : text;
+    const name = quoted ? this.fieldName(this.string(token), span) : text;
     const presence = this.fieldPresence();
     const value = this.expression();
 
     return { kind: "field", name, presence, quoted, value, span: this.span(span) };
+  }
+
+  private fieldName(name: string, span: Span): string {
+    const normalized = normalizeFieldName(name);
+    return normalized ?? fail("unsupported", streamSafeLabelLimit, span);
   }
 
   private fieldPresence(): Presence {
@@ -588,7 +594,7 @@ class Parser {
         }
 
         selectors.push({
-          name: label.value ?? label.text,
+          name: label.value === undefined ? label.text : this.fieldName(label.value, label.span),
           span: label.span,
           ...(definition.test(label.text) ? { definition: true } : {}),
         });

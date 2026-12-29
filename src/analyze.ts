@@ -798,12 +798,12 @@ class Analyzer {
         if (matcher.kind === "all" && bindings === undefined) {
           pattern = pattern ? this.meet(pattern, value, true) : value;
         } else {
-          const computed = bindings !== undefined && checkLabelBinding(value, bindings, this.budget);
+          if (bindings !== undefined) checkLabelBinding(value, bindings, this.budget);
+
           labelRules.push({
             matcher,
             value,
             ...(bindings === undefined ? {} : { bindings }),
-            ...(computed ? { computedBinding: true } : {}),
           });
         }
       }
