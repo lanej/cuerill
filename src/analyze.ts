@@ -623,10 +623,6 @@ class Analyzer {
         }
 
         for (const field of atom.fields.values()) {
-          if (field.references !== undefined) {
-            fail("unsupported", "Live field references inside recursive CUE definitions are unsupported", span);
-          }
-
           check(field.value, edge === "mandatory" && field.presence === "optional" ? "optional" : edge);
         }
 
@@ -694,6 +690,8 @@ class Analyzer {
     const check = (child: Choice) => this.containsDeferredValues(child, spelling, seen, depth + 1);
     for (const atom of value.branches) {
       this.budget.consume(span);
+      if (atom.kind === "recursive" && atom.definition.body !== undefined && check(atom.definition.body)) return true;
+
       if (
         spelling !== undefined &&
         atom.kind === "scalar" &&

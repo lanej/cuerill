@@ -22,7 +22,6 @@ interface TypeSelection {
   readonly name: string;
   readonly span: Span;
   readonly value: Choice;
-  readonly prepare: () => Choice;
 }
 
 export interface TypeOutput {
@@ -114,7 +113,11 @@ function compare(a: string, b: string): number {
   return 0;
 }
 
-export function generate(selections: readonly TypeSelection[], options?: TypeOptions): TypeOutput {
+export function generate(
+  selections: readonly TypeSelection[],
+  prepare: (value: Choice) => Choice,
+  options?: TypeOptions,
+): TypeOutput {
   const runtimeOnly = new Set<string>();
   const budget = new Budget();
   const aliasNames = new Set<string>();
@@ -416,11 +419,11 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
 
     declarations.push(`${prefix}${type};\n`);
   };
-  for (const { name, span, prepare } of aliases) {
-    append(`export type ${name} = `, prepare(), span);
+  for (const { name, span, value } of aliases) {
+    append(`export type ${name} = `, prepare(value), span);
   }
   for (const { name, body } of recursiveAliases) {
-    append(`type ${name} = `, body, present(body.sources[0]));
+    append(`type ${name} = `, prepare(body), present(body.sources[0]));
   }
   return { declaration: declarations.join(""), runtimeOnly: [...runtimeOnly].sort() };
 }
