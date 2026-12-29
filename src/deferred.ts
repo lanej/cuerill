@@ -1,6 +1,8 @@
+import { runComparison, scalarSource } from "./comparison.js";
+import type { ComparisonOperand, ComparisonTermPlan } from "./comparison.js";
 import { arithmeticResult, concreteArithmeticOperand, runArithmetic } from "./arithmetic-plan.js";
 import type { ArithmeticInput } from "./arithmetic-plan.js";
-import { CueError, limits, present } from "./ast.js";
+import { CueError, fail, limits, present } from "./ast.js";
 import type { ErrorCode, Path, Span } from "./ast.js";
 import { dispatchKey } from "./discriminator.js";
 import { listLengthRange } from "./list-length.js";
@@ -11,6 +13,7 @@ import {
   Budget,
   choice,
   isBoundReference,
+  isComputationReference,
   labelConstraint,
   meet,
   presentOperandBranches,
@@ -18,7 +21,8 @@ import {
   viable,
 } from "./value.js";
 import type {
-  ArithmeticReference,
+  ComparisonReference,
+  ComputationReference,
   Atom,
   BoundReference,
   Choice,
@@ -322,13 +326,13 @@ class DeferredFields {
     if (reference === undefined) return field;
 
     const bounds = references.some(isBoundReference);
-    const computations = references.some((item) => item.operation === "arithmetic");
+    const computations = references.some(isComputationReference);
     const path = [...frame.path, name];
     const sources = field.value.sources;
     if (computations && this.alternativeDepth > 0) {
       return reject(
         "unsupported",
-        "Deferred arithmetic inside unresolved CUE alternatives is unsupported",
+        "Deferred computations inside unresolved CUE alternatives are unsupported",
         path,
         sources,
       );
@@ -357,11 +361,11 @@ class DeferredFields {
     frame.active.add(name);
     try {
       const span = reference.span;
-      const steps = reference.operation === "arithmetic" ? 1 : 1 + (reference.selectors?.length ?? 0);
+      const steps = isComputationReference(reference) ? 1 : 1 + (reference.selectors?.length ?? 0);
       this.budget.consume(span, references.length * steps);
       let result: FieldValue;
-      if (reference.operation === "arithmetic" || computations) {
-        result = this.arithmetic(frame, field, references, path);
+      if (isComputationReference(reference) || computations) {
+        result = this.computation(frame, field, references, path);
       } else if (bounds) {
         result = this.bounds(frame, field, references, path);
       } else {
@@ -387,28 +391,39 @@ class DeferredFields {
     }
   }
 
-  private arithmetic(
+  private computation(
     frame: StructFrame,
     field: FieldValue,
     references: readonly FieldReference[],
     path: Path,
   ): FieldValue {
     let value = field.value;
-    const live: ArithmeticReference[] = [];
+    const live: ComputationReference[] = [];
     for (const reference of references) {
       const { span } = reference;
-      if (reference.operation !== "arithmetic") {
+      if (!isComputationReference(reference)) {
         return reject(
           "unsupported",
-          "Combining deferred arithmetic with other live CUE field constraints is unsupported",
+          "Combining deferred computations with other live CUE field constraints is unsupported",
           path,
           [span],
         );
       }
 
-      let result: ArithmeticInput | undefined;
       try {
-        result = runArithmetic(reference.plan, (source) => this.arithmeticInput(frame, source, path), this.budget);
+        if (reference.operation === "comparison") {
+          const { constraint, pending } = this.comparison(frame, reference, path);
+          value = meet(value, constraint, this.budget, path.length);
+          if (pending) live.push(pending);
+
+          continue;
+        }
+
+        const result = runArithmetic(
+          reference.plan,
+          (source) => this.arithmeticInput(frame, source, path),
+          this.budget,
+        );
         if (result === undefined) {
           value = { branches: [], sources: [span] };
         } else if (typeof result === "object" && "input" in result) {
@@ -435,6 +450,83 @@ class DeferredFields {
       presence: field.presence,
       value,
       ...(live.length > 0 && value.branches.length > 0 ? { references: live } : {}),
+    };
+  }
+
+  private comparison(
+    frame: StructFrame,
+    reference: ComparisonReference,
+    path: Path,
+  ): { constraint: Choice; pending?: ComparisonReference } {
+    const { span } = reference;
+    const resolve = (operand: ComparisonOperand): ComparisonOperand => {
+      if (!scalarSource(operand)) return operand;
+
+      const located = this.source(frame, operand, path, "comparison");
+      const candidates = this.requireConcrete
+        ? located.value.branches
+        : presentOperandBranches(located.value, (units) => {
+            this.budget.consume(operand.span, units);
+          });
+      this.budget.consume(operand.span, candidates.length);
+      const first = candidates[0];
+      if (first === undefined) return undefined;
+
+      if (candidates.some((item) => item.kind !== "scalar")) {
+        return reject("unsupported", "A deferred CUE comparison requires scalar operands", path, [operand.span]);
+      }
+
+      if (
+        first.kind === "scalar" &&
+        first.literal !== undefined &&
+        !located.mayBeAbsent &&
+        candidates.every((item) => {
+          if (item.kind !== "scalar" || item.labelKeys !== undefined) return false;
+
+          if (typeof item.literal === "string" && typeof first.literal === "string") {
+            this.budget.consume(operand.span, Math.ceil(Math.min(item.literal.length, first.literal.length) / 32));
+          }
+
+          return item.literal === first.literal;
+        })
+      ) {
+        return first.literal;
+      }
+
+      if (this.requireConcrete) return operand;
+
+      return reject("incomplete", "A deferred CUE comparison needs a concrete scalar operand", path, [operand.span]);
+    };
+    const original = reference.plan;
+    this.budget.consume(span, 1 + original.terms.length);
+    const first = resolve(original.first);
+    let terms: ComparisonTermPlan[] | undefined;
+    for (const [index, term] of original.terms.entries()) {
+      if (!("right" in term)) continue;
+
+      const right = resolve(term.right);
+      if (right === term.right) continue;
+
+      terms ??= [...original.terms];
+      terms[index] = { ...term, right };
+    }
+
+    const plan = first === original.first && terms === undefined ? original : { first, terms: terms ?? original.terms };
+    const sources = [span];
+    if (scalarSource(plan.first) || plan.terms.some((term) => "right" in term && scalarSource(term.right))) {
+      return {
+        constraint: choice({ kind: "scalar", type: "bool", sources }),
+        pending: plan === original ? reference : { ...reference, plan },
+      };
+    }
+
+    const result = runComparison(plan, () => fail("reference", "Unexpected CUE comparison source", span), this.budget);
+
+    return {
+      constraint:
+        result === undefined
+          ? { branches: [], sources }
+          : choice({ kind: "scalar", type: "bool", literal: result, sources }),
     };
   }
 
@@ -673,7 +765,7 @@ class DeferredFields {
     frame: StructFrame,
     reference: DirectReference,
     destination: Path,
-    preparePath?: "alias" | "arithmetic" | "length",
+    preparePath?: "alias" | "arithmetic" | "length" | "comparison",
   ): Source {
     const { scope, span, name } = reference;
     let owner = frame;
@@ -692,7 +784,8 @@ class DeferredFields {
       owner = parent;
     }
 
-    const prepareSelector = this.requireConcrete && (preparePath === "alias" || preparePath === "length");
+    const prepareSelector =
+      this.requireConcrete && (preparePath === "alias" || preparePath === "length" || preparePath === "comparison");
     const acceptShape = this.requireConcrete && (preparePath !== undefined || isBoundReference(reference));
     const acceptRequired = this.requireConcrete && (scope !== undefined || reference.operation === "length");
     const available = (field: FieldValue | undefined): field is FieldValue =>

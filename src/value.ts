@@ -1,3 +1,4 @@
+import type { ComparisonPlan } from "./comparison.js";
 import type { ArithmeticStep } from "./arithmetic-plan.js";
 import { fail, limits, present } from "./ast.js";
 import type { Bound, Presence, Scalar, Span } from "./ast.js";
@@ -87,7 +88,18 @@ export interface ArithmeticReference {
   readonly plan: readonly ArithmeticStep[];
 }
 
-export type FieldReference = DirectReference | ArithmeticReference;
+export interface ComparisonReference {
+  readonly operation: "comparison";
+  readonly span: Span;
+  readonly plan: ComparisonPlan;
+}
+
+export type ComputationReference = ArithmeticReference | ComparisonReference;
+export type FieldReference = DirectReference | ComputationReference;
+
+export function isComputationReference(reference: FieldReference): reference is ComputationReference {
+  return reference.operation === "arithmetic" || reference.operation === "comparison";
+}
 
 export type BoundReference = PathReference & {
   readonly operation: Bound;
@@ -96,12 +108,17 @@ export type BoundReference = PathReference & {
 };
 
 export function isBoundReference(reference: FieldReference): reference is BoundReference {
-  return reference.operation !== undefined && reference.operation !== "length" && reference.operation !== "arithmetic";
+  return reference.operation !== undefined && reference.operation !== "length" && !isComputationReference(reference);
 }
 
 export function sameFieldReference(left: FieldReference, right: FieldReference): boolean {
-  if (left.operation === "arithmetic" || right.operation === "arithmetic") {
-    return left.operation === "arithmetic" && right.operation === "arithmetic" && left.plan === right.plan;
+  if (isComputationReference(left) || isComputationReference(right)) {
+    return (
+      isComputationReference(left) &&
+      isComputationReference(right) &&
+      left.operation === right.operation &&
+      left.plan === right.plan
+    );
   }
 
   return (
