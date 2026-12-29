@@ -27,6 +27,7 @@ export interface Constraint extends Located {
   readonly kind: "scalar";
   readonly type: Kind;
   readonly literal?: Scalar;
+  readonly numberText?: string | null;
   readonly lower?: Limit;
   readonly upper?: Limit;
   readonly regex?: readonly RegexConstraint[];
@@ -183,16 +184,19 @@ function moreRestrictive(first: Limit | undefined, second: Limit | undefined, hi
   return first.value > second.value === higher ? first : second;
 }
 
-function literalOf(a: Constraint, b: Constraint): { readonly literal?: Scalar } {
-  if ("literal" in a) {
-    return { literal: a.literal };
+function literalOf(a: Constraint, b: Constraint): Pick<Constraint, "literal" | "numberText"> {
+  if (!("literal" in a)) {
+    return "literal" in b
+      ? { literal: b.literal, ...(b.numberText === undefined ? {} : { numberText: b.numberText }) }
+      : {};
   }
 
-  if ("literal" in b) {
-    return { literal: b.literal };
-  }
+  const numberText = "literal" in b && a.numberText !== b.numberText ? null : a.numberText;
 
-  return {};
+  return {
+    literal: a.literal,
+    ...(typeof a.literal === "number" && numberText !== undefined ? { numberText } : {}),
+  };
 }
 
 function scalarMeet(a: Constraint, b: Constraint, sources: readonly Span[]): Constraint | undefined {

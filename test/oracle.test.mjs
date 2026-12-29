@@ -1510,3 +1510,100 @@ test('arithmetic requiring rounding, excess range, or late data fails explicitly
     assert.throws(() => load(source), (error) => error.diagnostic?.code === 'unsupported', source);
   }
 });
+
+test('string interpolation agrees with official CUE on scalar spelling and literal boundaries', () => {
+  const cases = [
+    String.raw`who: "CUE"
+x: "Hello, \(who)! \(true) \(false) \(0x2a) \(1.0K)"`,
+    String.raw`x: ["\(1.00)", "\(-1.0e3)", "\(.001_0)", "\(0.00)", "\(-0.00)", "\(0e7)", "\(0e-7)", "\(0e-2001)", "\(.00000010)"]`,
+    String.raw`x: ["\(0e100000)", "\(0e100001)", "\(0.0e-100000)", "\(0e-2147483648)", "\(0.0e-100000 / 1)"]`,
+    String.raw`x: #"literal \(2), expanded \#(2)"#
+y: ##"literal \#(3), expanded \##(3)"##
+z: "nested \("a\(3)b")"`,
+    String.raw`x: """
+    before \(
+1 + // an embedded comment
+2) after
+    \("first\nsecond")
+    end
+    """
+y: "newlines \(1 +
+2)"
+z: #"\#("last")"#`,
+    String.raw`n: 1.00
+x: "\(n)"
+y: "\(10 + 2 * 3) \(mod(-5, 3))"
+z: "\((*"selected" | string))"`,
+    String.raw`n: 1.200 + 1.00
+x: ["\(n)", "\(10 / 2)", "\(100 / 1)", "\(1e4 + 1e4)", "\(0.0 * -1)", "\(0.00 / 3)", "\(1.0 - 1.0)"]`,
+    String.raw`x: "\(null)" | "fallback"
+y: "\([1])" | "fallback"
+z: "\(1 & 2)" | "fallback"`,
+    String.raw`n: 7
+x: {"key-\(n)": true}
+y: x["key-\(n)"]
+regex: "ab" & =~"^a\("b")$"`,
+    'x: "a\r\\(1)\rb"\ny: #"a\r\\#(1)\rb"#\nz: "a\r\\(1)\rb\\n"',
+    String.raw`x: "\("\u0000")\(1)"
+y: "\(1)\(2)"
+z: "\\(3)"`,
+  ];
+  for (const source of cases) {
+    const official = reference(source);
+    assert.equal(official.status, 0, source + '\n' + official.stderr);
+    assert.deepEqual(JSON.parse(load(source).exportJson()), JSON.parse(official.stdout), source);
+  }
+});
+
+test('interpolated labels and values flow through completion, validation and generated types', () => {
+  const schema = String.raw`#Config: { "mode-\(1)"!: "enabled-\(true)", name: *"node-\(2)" | string }`;
+  const program = load(schema);
+  const input = { 'mode-1': 'enabled-true' };
+  const expected = reference(schema + '\nx: #Config & {"mode-1": "enabled-true"}', ['export', '-e', 'x', '-']);
+  assert.equal(expected.status, 0, expected.stderr);
+  const completed = program.complete('#Config', input);
+  assert.equal(completed.ok, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), JSON.parse(expected.stdout));
+  assert.equal(program.compile('#Config').check(completed.value), true);
+  assert.equal(program.compile('#Config').check({ ...completed.value, 'mode-1': 'enabled-false' }), false);
+  assert.match(program.types('#Config').declaration, /"mode-1": "enabled-true"/);
+});
+
+test('interpolation rejects invalid syntax, unresolved operands, and unsupported positions explicitly', () => {
+  const cases = [
+    [String.raw`x: "\(1`, 'syntax'],
+    [String.raw`x: "\(1,)"`, 'syntax'],
+    [String.raw`x: "\(null)\(missing)" | "fallback"`, 'reference'],
+    [String.raw`x: "\(1 | 2)"`, 'unsupported'],
+    [String.raw`x: "\(1.00 | 1.0)"`, 'unsupported'],
+    [String.raw`x: "\((1.00 & 1.0) + 1)"`, 'unsupported'],
+    [String.raw`#S: {n: int, id: "node-\(n)"}` + '\nx: #S & {n: 1}', 'unsupported'],
+    [String.raw`x: {["key-\(1)"]: int, "key-1": 1}`, 'unsupported'],
+    [String.raw`x: ({"key-1": true})."key-\(1)"`, 'unsupported'],
+  ];
+  for (const [source, code] of cases) {
+    const result = reference(source);
+    if (code !== 'unsupported') assert.notEqual(result.status, 0, source);
+    assert.throws(() => load(source).exportJson(), (error) => error instanceof CueError && error.diagnostic.code === code, source);
+  }
+});
+
+test('interpolation retains embedded source spans and bounds recursion and output', () => {
+  const embedded = String.raw`x: "🚀 \(1 +
+  missing)"`;
+  assert.throws(() => load(embedded), (error) => {
+    assert.equal(error.diagnostic.code, 'reference');
+    const span = error.diagnostic.sources[0];
+    assert.equal(span.start, embedded.indexOf('missing'));
+    assert.deepEqual([span.line, span.column], [2, 3]);
+    return true;
+  });
+
+  let nested = '1';
+  for (let index = 0; index < 100; index++) nested = '"\\(' + nested + ')"';
+  assert.throws(() => load('x: ' + nested), (error) => error.diagnostic.code === 'limit');
+
+  const long = 'a'.repeat(400_000);
+  assert.throws(() => load('n: "' + long + '"\n' + String.raw`x: "\(n)\(n)\(n)"`),
+    (error) => error.diagnostic.code === 'limit' && /interpolation exceeds the string limit/.test(error.message));
+});
