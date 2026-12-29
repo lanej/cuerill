@@ -8,7 +8,7 @@ import { interpolationScalar, renderInterpolation } from "./interpolation.js";
 import { arithmeticSource, scalarSource } from "./comparison.js";
 import { utf8ByteCount } from "./builtins.js";
 import { mapPredicateOperands, runPredicate } from "./predicate.js";
-import { dispatchKey } from "./discriminator.js";
+import { discriminator } from "./discriminator.js";
 import { labelRegexWork, labelSteps, testLabel } from "./label.js";
 import type { LabelMatcher } from "./label.js";
 import { satisfiesOrder, stringOrder, stringOrderWork } from "./ordering.js";
@@ -732,19 +732,24 @@ class Compiler {
     }
 
     const alternatives = value.branches.map((atom) => this.atom(atom, depth));
-    const key = dispatchKey(value.branches);
-    if (key !== undefined) {
+    const tagged = discriminator(value.branches, () => {
+      if (--this.remaining < 0) fail("limit", "CUE compiler work limit exceeded", present(value.sources[0]));
+    });
+    if (tagged !== undefined) {
+      const { key, tags } = tagged;
       const dispatch = new Map<unknown, Compiled>();
-      for (const [i, atom] of value.branches.entries()) {
-        const tag = atom.kind === "struct" ? atom.fields.get(key)?.value.branches[0] : undefined;
-        if (tag?.kind !== "scalar" || typeof tag.literal !== "string") {
-          throw Error("Invalid CUE disjunction tag");
-        }
+      let maxTagLength = 0;
+      for (const [tag, index] of tags) {
+        if (typeof tag === "string") maxTagLength = Math.max(maxTagLength, tag.length);
 
-        dispatch.set(tag.literal, present(alternatives[i]));
+        dispatch.set(tag, present(alternatives[index]));
       }
-      const select = (input: unknown) =>
-        record(input) && Object.hasOwn(input, key) ? dispatch.get(input[key]) : undefined;
+      const select = (input: unknown) => {
+        if (!record(input) || !Object.hasOwn(input, key)) return undefined;
+
+        const tag = input[key];
+        return typeof tag === "string" && tag.length > maxTagLength ? undefined : dispatch.get(tag);
+      };
 
       return {
         check: (input, fuel, level) => select(input)?.check(input, fuel, level) ?? false,
