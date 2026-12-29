@@ -1547,15 +1547,17 @@ test('live indexed aliases project runtime equality and diagnose missing and inv
 
 test('live indexed aliases share work across repeated key lookups', () => {
   const names = Array.from({length: 150}, (_, index) => 'value' + index);
-  const loads = names.map(name => name + ': options[key]').join(',');
-  const validator = load('#D: {key!: string, options!: {[string]: int}, ' + loads + '}').compile('#D');
   const destinations = Object.fromEntries(names.map(name => [name, 1]));
-  assert.equal(validator.check({key:'a',options:{a:1},...destinations}), true);
+  for (const expression of ['key', 'key + suffix']) {
+    const loads = names.map(name => name + ': options[' + expression + ']').join(',');
+    const validator = load('#D: {key!: string, suffix!:string, options!: {[string]: int}, ' + loads + '}').compile('#D');
+    assert.equal(validator.check({key:'a',suffix:'',options:{a:1},...destinations}), true);
 
-  const key = 'a'.repeat(80_000);
-  const data = {key,options:{[key]:1},...destinations};
-  assert.equal(validator.check(data), false);
-  assert.equal(validator.validate(data).error.code, 'limit');
+    const key = 'a'.repeat(80_000);
+    const data = {key,suffix:'',options:{[key]:1},...destinations};
+    assert.equal(validator.check(data), false);
+    assert.equal(validator.validate(data).error.code, 'limit');
+  }
 });
 
 test('list alias validation bounds nested equality work and projects alias constraints', () => {

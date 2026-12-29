@@ -87,7 +87,7 @@ export interface PathReference {
 }
 
 export interface LiveIndex {
-  readonly key: PathReference;
+  readonly key: PathReference | { readonly plan: readonly ArithmeticStep[]; readonly span: Span };
   readonly suffix: readonly (string | number)[];
 }
 
@@ -152,7 +152,7 @@ export function fieldReferenceSteps(reference: FieldReference): number {
   if (reference.operation !== undefined || reference.index === undefined) return steps;
 
   const { key, suffix } = reference.index;
-  return steps + 1 + suffix.length + (key.selectors?.length ?? 0);
+  return steps + 1 + suffix.length + ("plan" in key ? key.plan.length : (key.selectors?.length ?? 0));
 }
 
 export function sameFieldReference(left: FieldReference, right: FieldReference): boolean {
@@ -187,7 +187,9 @@ function sameLiveIndex(left: LiveIndex | undefined, right: LiveIndex | undefined
   if (left === undefined || right === undefined) return left === right;
 
   return (
-    samePathReference(left.key, right.key) &&
+    ("plan" in left.key
+      ? "plan" in right.key && left.key.plan === right.key.plan
+      : !("plan" in right.key) && samePathReference(left.key, right.key)) &&
     left.suffix.length === right.suffix.length &&
     left.suffix.every((part, index) => part === right.suffix[index])
   );

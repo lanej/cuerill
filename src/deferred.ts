@@ -5,7 +5,7 @@ import type { InterpolationPart } from "./interpolation.js";
 import { arithmeticSource, scalarSource } from "./comparison.js";
 import type { ComparisonOperand } from "./comparison.js";
 import { exactNumber } from "./arithmetic.js";
-import { arithmeticResult, arithmeticScalar, concreteArithmeticOperand, runArithmetic } from "./arithmetic-plan.js";
+import { arithmeticIndexKey, arithmeticResult, arithmeticScalar, concreteArithmeticOperand, runArithmetic } from "./arithmetic-plan.js";
 import type { ArithmeticInput } from "./arithmetic-plan.js";
 import { CueError, fail, limits, present } from "./ast.js";
 import type { Diagnostic, ErrorCode, Path, Span } from "./ast.js";
@@ -36,6 +36,7 @@ import {
 } from "./value.js";
 import type {
   PredicateReference,
+  PathReference,
   ComputationReference,
   AliasReference,
   Atom,
@@ -58,6 +59,8 @@ interface PendingIndex {
   readonly pending: true;
   readonly value?: Choice;
 }
+
+const pendingIndexKey = Symbol("pending CUE index key");
 
 class IndexedProof {
   readonly suffixes = new Map<string | number, IndexedProof>();
@@ -1345,8 +1348,54 @@ class DeferredFields {
     path: Path,
   ): AliasReference | PendingIndex | undefined {
     const index = present(reference.index);
-    const source = this.source(frame, index.key, path, "alias");
     const { span } = index.key;
+    let key: string | number | typeof pendingIndexKey | undefined;
+    if ("plan" in index.key) {
+      try {
+        const result = runArithmetic(index.key.plan, (source) => this.arithmeticInput(frame, source, path), this.budget);
+        key = typeof result === "object" && "input" in result ? pendingIndexKey : arithmeticIndexKey(result);
+      } catch (error) {
+        if (error instanceof CueError && error.diagnostic.path.length === 0) {
+          return reject(error.diagnostic.code, error.diagnostic.message, path, error.diagnostic.sources);
+        }
+
+        throw error;
+      }
+    } else {
+      key = this.directIndexKey(frame, index.key, path);
+    }
+
+    if (key === undefined) return undefined;
+
+    if (key !== pendingIndexKey) {
+      if (typeof key === "string") this.budget.consume(span, Math.ceil(key.length / 32));
+
+      return { ...reference, selectors: [...(reference.selectors ?? []), key, ...index.suffix] };
+    }
+
+    if (!this.requireConcrete) {
+      return reject("incomplete", "A live CUE index needs a concrete key", path, [span]);
+    }
+
+    const receiver = this.source(frame, reference, path, "indexReceiver");
+    if (receiver.projected !== true) this.checkIndexedReceivers(receiver.value, path, reference.span);
+
+    if (receiver.value.branches.length === 0) return undefined;
+
+    const shapes = receiver.value.branches.map((container) =>
+      this.inspectIndexedReceiver(container, index.suffix, path, reference.span),
+    );
+    const value = this.uniformIndexedChoice(shapes, reference.span);
+    return value === undefined ? { pending: true } : { pending: true, value };
+  }
+
+  private directIndexKey(
+    frame: StructFrame,
+    operand: PathReference,
+    path: Path,
+  ): string | number | typeof pendingIndexKey | undefined {
+    const source = this.source(frame, operand, path, "alias");
+    const { span } = operand;
     const candidates = this.requireConcrete
       ? source.value.branches
       : presentOperandBranches(source.value, (units) => {
@@ -1372,33 +1421,13 @@ class DeferredFields {
 
         return candidate.literal === key;
       });
-    if (!fixed || source.mayBeAbsent) {
-      if (!this.requireConcrete) {
-        return reject("incomplete", "A live CUE index needs a concrete key", path, [span]);
-      }
+    if (!fixed || source.mayBeAbsent) return pendingIndexKey;
 
-      const receiver = this.source(frame, reference, path, "indexReceiver");
-      if (receiver.projected !== true) this.checkIndexedReceivers(receiver.value, path, reference.span);
+    if (typeof key === "string") return key;
 
-      if (receiver.value.branches.length === 0) return undefined;
+    if (typeof key === "number" && first.type === "int" && Number.isSafeInteger(key) && key >= 0) return key;
 
-      const shapes = receiver.value.branches.map((container) =>
-        this.inspectIndexedReceiver(container, index.suffix, path, reference.span),
-      );
-      const value = this.uniformIndexedChoice(shapes, reference.span);
-      return value === undefined ? { pending: true } : { pending: true, value };
-    }
-
-    if (
-      typeof key !== "string" &&
-      (typeof key !== "number" || first.type !== "int" || !Number.isSafeInteger(key) || key < 0)
-    ) {
-      return undefined;
-    }
-
-    if (typeof key === "string") this.budget.consume(span, Math.ceil(key.length / 32));
-
-    return { ...reference, selectors: [...(reference.selectors ?? []), key, ...index.suffix] };
+    return undefined;
   }
 
   private checkIndexedReceivers(value: Choice, path: Path, span: Span, suffix = false): void {
