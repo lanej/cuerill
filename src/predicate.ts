@@ -1,6 +1,7 @@
 import { present } from "./ast.js";
 import type { Span } from "./ast.js";
-import { arithmeticSource, resolveComparisonOperand, runComparison, scalarSource } from "./comparison.js";
+import { arithmeticSource } from "./arithmetic-plan.js";
+import { resolveComparisonOperand, runComparison, scalarSource } from "./comparison.js";
 import type {
   ComparisonOperand,
   ComparisonPlan,

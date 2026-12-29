@@ -2,23 +2,24 @@ import { memberName } from "./field-name.js";
 import { CueBytes } from "./bytes.js";
 import { isNumeric, sameScalar } from "./numeric.js";
 import { DataReader, inputSpan } from "./data.js";
-import { interpolationScalar, literalInterpolation, renderInterpolation } from "./interpolation.js";
+import { interpolateArithmetic, interpolationScalar, literalInterpolation, renderInterpolation } from "./interpolation.js";
 import type { InterpolationPart } from "./interpolation.js";
 import { concreteOperand } from "./concrete.js";
-import { arithmeticSource, matchOperator, scalarSource } from "./comparison.js";
+import { matchOperator, scalarSource } from "./comparison.js";
 import type { ComparisonOperand } from "./comparison.js";
 import { authoredNumber, exactNumber } from "./arithmetic.js";
 import {
   arithmeticIndexKey,
   arithmeticResult,
   arithmeticScalar,
+  arithmeticSource,
   concreteArithmeticOperand,
   incompleteArithmetic,
   invalidArithmeticOperand,
   runArithmetic,
   runFinalArithmetic,
 } from "./arithmetic-plan.js";
-import type { ArithmeticInput, ArithmeticStep, ArithmeticValue, FinalArithmeticInput } from "./arithmetic-plan.js";
+import type { ArithmeticExpression, ArithmeticInput, ArithmeticStep, ArithmeticValue, FinalArithmeticInput } from "./arithmetic-plan.js";
 import { CueError, fail, limits, present } from "./ast.js";
 import type { Diagnostic, ErrorCode, Path, RegexOperator, Span } from "./ast.js";
 import { incompletePredicate, mapPredicateOperands, runFinalPredicate, runPredicate } from "./predicate.js";
@@ -59,6 +60,7 @@ import type {
   Atom,
   BoundReference,
   Choice,
+  Constraint,
   DirectReference,
   FieldReference,
   FieldValue,
@@ -198,6 +200,12 @@ interface UntaggedAlternatives {
   readonly path: Path;
   readonly branches: readonly Atom[];
   current: Atom;
+}
+
+function externalArithmeticSpelling(atom: Constraint): string | undefined {
+  return typeof atom.literal === "number" && atom.sources.includes(inputSpan)
+    ? interpolationScalar(atom.literal, inputSpan)
+    : undefined;
 }
 
 class DeferredFields {
@@ -365,7 +373,8 @@ class DeferredFields {
       } else if (ref.operation === "interpolation") {
         for (const part of ref.plan) {
           this.budget.consume(ref.span);
-          if (typeof part === "object") inspectPath(part);
+          if (arithmeticSource(part)) inspectArithmetic(part.steps);
+          else if (typeof part === "object") inspectPath(part);
         }
       } else if (ref.operation === "predicate") {
         mapPredicateOperands(ref.plan, (operand) => {
@@ -1066,7 +1075,9 @@ class DeferredFields {
       if (typeof part !== "object") return part;
 
       try {
-        return this.interpolationOperand(frame, part, path);
+        return arithmeticSource(part)
+          ? this.interpolationArithmetic(frame, part, path)
+          : this.interpolationOperand(frame, part, path);
       } catch (error) {
         if (this.finalValidation && error instanceof CueError && error.diagnostic.code === "incomplete") return part;
 
@@ -1103,6 +1114,15 @@ class DeferredFields {
           ? { branches: [], sources }
           : choice({ kind: "scalar", type: "string", literal, sources }),
     };
+  }
+
+  private interpolationArithmetic(frame: StructFrame, part: ArithmeticExpression, path: Path): InterpolationPart {
+    const result = this.finalValidation
+      ? runFinalArithmetic(part.steps, (source) => this.finalArithmeticInput(frame, source, path, true), this.budget)
+      : runArithmetic(part.steps, (source) => this.arithmeticInput(frame, source, path, false, true), this.budget);
+    if (result === incompleteArithmetic || (typeof result === "object" && "input" in result)) return part;
+
+    return interpolateArithmetic(result, part.span);
   }
 
   private interpolationOperand(frame: StructFrame, part: OperandReference, path: Path): InterpolationPart {
@@ -1312,6 +1332,7 @@ class DeferredFields {
     frame: StructFrame,
     reference: OperandReference,
     path: Path,
+    preserveSpelling = false,
   ): FinalArithmeticInput | undefined {
     try {
       if (reference.operation === "length") {
@@ -1330,7 +1351,12 @@ class DeferredFields {
 
       if (source.mayBeAbsent) return incompleteArithmetic;
 
-      const concrete = concreteArithmeticOperand(operands, this.budget, reference.span);
+      const concrete = concreteArithmeticOperand(
+        operands,
+        this.budget,
+        reference.span,
+        preserveSpelling ? externalArithmeticSpelling : undefined,
+      );
       if (concrete !== undefined) return concrete;
 
       if (operands.length === 1) {
@@ -1353,6 +1379,7 @@ class DeferredFields {
     reference: OperandReference,
     path: Path,
     computedBound = false,
+    preserveSpelling = false,
   ): ArithmeticInput | undefined {
     if (reference.operation === "length") {
       const length = this.lengthOperand(frame, reference, path, computedBound);
@@ -1374,8 +1401,17 @@ class DeferredFields {
     const first = candidates[0];
     if (first === undefined) return undefined;
 
+    if (preserveSpelling && this.requireConcrete && candidates.every((atom) => boundType(atom) === "number")) {
+      return { input: "number" };
+    }
+
     if (!located.mayBeAbsent) {
-      const operand = concreteArithmeticOperand(candidates, this.budget, span);
+      const operand = concreteArithmeticOperand(
+        candidates,
+        this.budget,
+        span,
+        preserveSpelling ? externalArithmeticSpelling : undefined,
+      );
       if (operand !== undefined) return operand;
     }
 

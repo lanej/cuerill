@@ -1739,3 +1739,30 @@ test('fixed non-string unary regex patterns fail explicitly', () => {
     });
   }
 });
+
+test('live arithmetic interpolation shares validation work limits and reports the destination', () => {
+  const denominator = '9'.repeat(480);
+  const source = '#Rule: {n!:int, text:"\\(n/' + denominator + ')"}\n#Batch:[...#Rule]';
+  const program = load([{file: 'arithmetic.cue', text: source}]);
+  const compiled = program.compile('#Batch');
+  const record = {n: 1, text: '1E-480'};
+  assert.equal(compiled.check([record]), true);
+  const records = Array.from({length: 8000}, () => record);
+  assert.equal(compiled.check(records), false);
+  for (const result of [compiled.validate(records), program.complete('#Batch', records)]) {
+    assert.equal(result.ok, false);
+    assert.equal(result.error.code, 'limit');
+    assert.equal(typeof result.error.path[0], 'number');
+    assert.equal(result.error.path[1], 'text');
+    assert.ok(result.error.sources.some(source => source.file === 'arithmetic.cue'));
+  }
+});
+
+test('computed interpolation uses the spelling of supplied JavaScript numbers', () => {
+  const program = load(String.raw`#Rule: {n:*1.20 | number, text:"\(n+0.2)"}`);
+  const compiled = program.compile('#Rule');
+  assert.equal(program.complete('#Rule', {}).value.text, '1.40');
+  assert.equal(program.complete('#Rule', {n: 1.2}).value.text, '1.4');
+  assert.equal(compiled.check({n: 1.2, text: '1.4'}), true);
+  assert.equal(compiled.check({n: 1.2, text: '1.40'}), false);
+});

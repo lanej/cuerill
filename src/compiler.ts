@@ -2,12 +2,12 @@ import { compareByteInput, CueBytes, isByteInput } from "./bytes.js";
 // See NOTICE for attribution.
 import { authoredNumber, chargeArithmetic, exactNumber, roundTrip } from "./arithmetic.js";
 import { compareNumeric, sameScalar } from "./numeric.js";
-import { arithmeticIndexKey, runArithmetic, scalarArithmeticOperand } from "./arithmetic-plan.js";
+import { arithmeticIndexKey, arithmeticSource, runArithmetic, scalarArithmeticOperand } from "./arithmetic-plan.js";
 import type { ArithmeticStep } from "./arithmetic-plan.js";
 import { CueError, fail, limits, wellFormed, present } from "./ast.js";
 import type { Diagnostic, Path, Scalar, Span } from "./ast.js";
-import { interpolationScalar, renderInterpolation } from "./interpolation.js";
-import { arithmeticSource, matchOperator, scalarSource } from "./comparison.js";
+import { interpolateArithmetic, interpolationScalar, renderInterpolation } from "./interpolation.js";
+import { matchOperator, scalarSource } from "./comparison.js";
 import { concreteOperand } from "./concrete.js";
 import { utf8ByteCount } from "./builtins.js";
 import { mapPredicateOperands, runPredicate } from "./predicate.js";
@@ -648,7 +648,21 @@ function checkFieldComputation(
     } else if (reference.operation === "interpolation") {
       const expected = renderInterpolation(
         reference.plan,
-        (part) => (typeof part === "object" ? interpolationScalar(read(part), part.span) : part),
+        (part) => {
+          if (arithmeticSource(part)) {
+            const result = runArithmetic(part.steps, (source) => {
+              const value = read(source);
+              const spelling = typeof value === "number" ? interpolationScalar(value, source.span) : undefined;
+
+              return scalarArithmeticOperand(value, spelling);
+            }, budget);
+            if (typeof result === "object" && "input" in result) return undefined;
+
+            return interpolateArithmetic(result, part.span);
+          }
+
+          return typeof part === "object" ? interpolationScalar(read(part), part.span) : part;
+        },
         reference.span,
         budget,
       );
@@ -1419,7 +1433,8 @@ class Compiler {
               for (const part of reference.plan) {
                 if (--this.remaining < 0) fail("limit", "CUE compiler work limit exceeded", reference.span);
 
-                if (typeof part === "object") this.registerReferenceScopes(part);
+                if (arithmeticSource(part)) this.registerArithmeticScopes(part.steps);
+                else if (typeof part === "object") this.registerReferenceScopes(part);
               }
             } else if (reference.operation === "predicate") {
               mapPredicateOperands(

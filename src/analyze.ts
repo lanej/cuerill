@@ -6,8 +6,8 @@ import type { InterpolationPart } from "./interpolation.js";
 import { checkLabelBinding } from "./label-binding.js";
 import type { LabelPart } from "./label-binding.js";
 import { authoredNumber, negate } from "./arithmetic.js";
-import { applyArithmetic, arithmeticOperand, arithmeticResult, runArithmetic } from "./arithmetic-plan.js";
-import type { ArithmeticStep, ArithmeticValue } from "./arithmetic-plan.js";
+import { applyArithmetic, arithmeticOperand, arithmeticResult, arithmeticSource, runArithmetic } from "./arithmetic-plan.js";
+import type { ArithmeticExpression, ArithmeticStep, ArithmeticValue } from "./arithmetic-plan.js";
 import { CueError, fail, limits, present } from "./ast.js";
 import type {
   Bound,
@@ -1487,11 +1487,29 @@ class Analyzer {
     if (expr.kind !== "interpolation" || scope.parent === undefined) return undefined;
 
     const sources = new Map<Expr, OperandReference>();
+    const arithmeticParts = new Map<Expr, ArithmeticExpression>();
     const authored = new Map<OperandReference, string>();
     const resolved = new Map<Expr, Choice>();
     const derivedSpelling: Span[] = [];
     for (const part of expr.parts) {
-      if (typeof part === "string" || (part.kind !== "reference" && part.kind !== "builtin")) continue;
+      if (typeof part === "string") continue;
+
+      const operand = this.liveLetExpression(part, scope) ?? part;
+      if (operand.kind === "arithmetic" || operand.kind === "integerArithmetic" || operand.kind === "sign") {
+        const arithmetic = this.arithmeticPlan(operand, scope, (node) =>
+          this.deferredOperand(node, scope, {
+            derivedSpelling: () => derivedSpelling.push(node.span),
+          }),
+        );
+        if (arithmetic && arithmetic.reads.length > 0) {
+          this.registerArithmeticScopes(arithmetic.reads);
+          arithmeticParts.set(part, { kind: "arithmetic", steps: arithmetic.plan, span: part.span });
+        }
+
+        continue;
+      }
+
+      if (part.kind !== "reference" && part.kind !== "builtin") continue;
 
       const source = this.deferredOperand(part, scope, {
         resolved: (value) => {
@@ -1505,7 +1523,7 @@ class Analyzer {
       if (source !== undefined) sources.set(part, source);
     }
 
-    if (sources.size === 0) return this.interpolate(expr, scope, resolved);
+    if (sources.size === 0 && arithmeticParts.size === 0) return this.interpolate(expr, scope, resolved);
 
     const unstable = derivedSpelling[0];
     if (unstable) {
@@ -1519,6 +1537,9 @@ class Analyzer {
     this.budget.consume(expr.span, expr.parts.length);
     const plan = expr.parts.map((part): InterpolationPart => {
       if (typeof part === "string") return part;
+
+      const arithmetic = arithmeticParts.get(part);
+      if (arithmetic !== undefined) return arithmetic;
 
       const source = sources.get(part);
       if (source !== undefined) {
@@ -1559,13 +1580,12 @@ class Analyzer {
     });
 
     const authoredText =
-      authored.size === sources.size
-        ? renderInterpolation(
-            plan,
-            (part) => (typeof part === "object" ? authored.get(part) : part),
-            expr.span,
-            this.budget,
-          )
+      arithmeticParts.size === 0 && authored.size === sources.size
+        ? renderInterpolation(plan, (part) => {
+            if (arithmeticSource(part)) return undefined;
+
+            return typeof part === "object" ? authored.get(part) : part;
+          }, expr.span, this.budget)
         : undefined;
     this.deferred = true;
     references.push({
@@ -1913,8 +1933,8 @@ class Analyzer {
     expr: Expr,
     scope: Scope,
     interpolation?: {
-      readonly resolved: (value: Choice) => void;
-      readonly preserveSpelling: (source: OperandReference, text: string) => void;
+      readonly resolved?: (value: Choice) => void;
+      readonly preserveSpelling?: (source: OperandReference, text: string) => void;
       readonly derivedSpelling: () => void;
     },
     structural = false,
@@ -1975,14 +1995,14 @@ class Analyzer {
     if (interpolation && atom?.kind === "scalar" && atom.type === "float" && typeof atom.numberText === "string") {
       const listIndex = source.selectors?.some((key) => typeof key === "number") === true;
       if (atom.derivedNumberSpelling !== true && !listIndex) {
-        interpolation.preserveSpelling(source, atom.numberText);
+        interpolation.preserveSpelling?.(source, atom.numberText);
         return source;
       }
 
       interpolation.derivedSpelling();
     }
 
-    interpolation?.resolved(selected);
+    interpolation?.resolved?.(selected);
     return undefined;
   }
 

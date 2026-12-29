@@ -23,6 +23,16 @@ export type ArithmeticStep =
   | { readonly kind: "sign"; readonly op: "+" | "-"; readonly span: Span }
   | { readonly kind: "binary"; readonly op: ArithmeticOperator | IntegerOperator; readonly span: Span };
 
+export interface ArithmeticExpression {
+  readonly kind: "arithmetic";
+  readonly steps: readonly ArithmeticStep[];
+  readonly span: Span;
+}
+
+export function arithmeticSource(value: unknown): value is ArithmeticExpression {
+  return typeof value === "object" && value !== null && "steps" in value;
+}
+
 export function arithmeticOperand(literal: Constraint | undefined): ArithmeticValue | undefined {
   if (literal?.labelTerms !== undefined) return undefined;
 
@@ -33,8 +43,8 @@ export function arithmeticOperand(literal: Constraint | undefined): ArithmeticVa
   return typeof literal?.literal === "string" || literal?.literal instanceof CueBytes ? literal.literal : undefined;
 }
 
-export function scalarArithmeticOperand(value: Scalar | undefined): ArithmeticValue | undefined {
-  if (isNumeric(value)) return exactNumber(value, typeof value !== "bigint" && !Number.isInteger(value), undefined);
+export function scalarArithmeticOperand(value: Scalar | undefined, numberText?: string): ArithmeticValue | undefined {
+  if (isNumeric(value)) return exactNumber(value, typeof value !== "bigint" && !Number.isInteger(value), numberText);
 
   return typeof value === "string" || value instanceof CueBytes ? value : undefined;
 }
@@ -47,6 +57,7 @@ export function concreteArithmeticOperand(
   candidates: readonly Atom[],
   budget: Budget,
   span: Span,
+  numberText?: (atom: Constraint) => string | null | undefined,
 ): ArithmeticValue | undefined {
   const first = candidates[0];
   if (first?.kind !== "scalar" || first.labelTerms !== undefined) return undefined;
@@ -69,7 +80,10 @@ export function concreteArithmeticOperand(
     sameSpelling &&= atom.numberText === first.numberText;
   }
 
-  return arithmeticOperand(sameSpelling ? first : { ...first, numberText: null });
+  if (!sameSpelling) return arithmeticOperand({ ...first, numberText: null });
+
+  const spelling = numberText?.(first);
+  return arithmeticOperand(spelling === undefined ? first : { ...first, numberText: spelling });
 }
 
 export function arithmeticIndexKey(value: ArithmeticInput | undefined): string | number | undefined {
