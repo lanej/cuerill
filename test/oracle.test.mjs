@@ -4671,21 +4671,196 @@ test('deferred numeric bounds fail explicitly for cyclic, nonnumeric, and incomp
 });
 
 
-test('a structural disjunction needs a selected branch before resolving sibling bounds', () => {
+test('a branch with an incomplete bound leaves its alternative available', () => {
   const schema = '#Window: *{start: int, end: <=start} | {start: 10, end: 0}';
   const model = load(schema);
-  const official = reference(schema + '\nx: #Window', ['export', '-e', 'x', '-']);
-  assert.equal(official.status, 0, official.stderr);
-  const unresolved = model.complete('#Window', {});
+  for (const input of [{}, {start: 4, end: 1}, {start: 10, end: 0}]) {
+    const oracle = reference(schema + '\nx: #Window & ' + JSON.stringify(input), ['export', '-e', 'x', '-']);
+    assert.equal(oracle.status, 0, oracle.stderr);
+    const completed = model.complete('#Window', input);
+    assert.equal(completed.ok, true, JSON.stringify(input));
+    assert.deepEqual({...completed.value}, JSON.parse(oracle.stdout));
+  }
+
+  // A disjunction inside the destination can keep the enclosing branch
+  // incomplete in CUE, even when an alternative could export by itself.
+  const nested = '#Window: {start: 0, end: int, mode: 0} | {start!: int, end: >=start & (*0|1), mode: 1}';
+  const oracle = reference(nested + '\nx: #Window & {end: 1}', ['export', '-e', 'x', '-']);
+  assert.notEqual(oracle.status, 0, oracle.stderr);
+  assert.match(oracle.stderr, /incomplete value/);
+  const unresolved = load(nested).complete('#Window', {end: 1});
   assert.equal(unresolved.ok, false);
   assert.equal(unresolved.error.code, 'unsupported');
 
-  // Supplying values can eliminate the competing structural alternative.
-  const narrowed = reference(schema + '\nx: #Window & {start: 4, end: 1}', ['export', '-e', 'x', '-']);
-  assert.equal(narrowed.status, 0, narrowed.stderr);
-  const completed = model.complete('#Window', {start: 4, end: 1});
-  assert.equal(completed.ok, true);
-  assert.deepEqual({...completed.value}, JSON.parse(narrowed.stdout));
+  for (const [rule, expected] of [
+    ['{a: int, b!: <=a, note: 0} | {note: 1}', {note: 1}],
+    ['{a!: 1, b!: <=a, note: 0} | {note: 1}', {note: 1}],
+    ['*{a?: int, b?: <=a, note: 0} | {note: 1}', {note: 0}],
+  ]) {
+    const source = '#Window: ' + rule;
+    const oracle = reference(source + '\nx: #Window', ['export', '-e', 'x', '-']);
+    assert.equal(oracle.status, 0, oracle.stderr);
+    const result = load(source).complete('#Window', {});
+    assert.equal(result.ok, true, rule);
+    assert.deepEqual({...result.value}, JSON.parse(oracle.stdout));
+    assert.deepEqual({...result.value}, expected);
+  }
+
+  const missing = '#Window: {a: int, b: >=a} | {a: int, b: <=a}';
+  const incomplete = load(missing).complete('#Window', {b: 1});
+  assert.equal(incomplete.ok, false);
+  assert.equal(incomplete.error.code, 'incomplete');
+});
+
+test('compiled sibling bounds check each tagged or overlapping CUE struct alternative', () => {
+  const cases = [
+    ['import "time"\n#Row: {kind!: "window", start!: time.Format(time.RFC3339Date), end!: time.Format(time.RFC3339Date) & >=start} | {kind!: "point", stamp!: time.Time}\n#Window: {rows!: [...#Row]}', [
+      {rows: [{kind: 'window', start: '2024-02-29', end: '2024-03-01'}, {kind: 'point', stamp: '2024-01-01T00:00:00Z'}]},
+      {rows: [{kind: 'window', start: '2024-03-01', end: '2024-02-29'}]},
+      {rows: [{kind: 'window', start: '2023-02-29', end: '2024-03-01'}]},
+      {rows: [{kind: 'point', stamp: '2024-01-01'}]},
+      {rows: [{kind: 'neither', stamp: '2024-01-01T00:00:00Z'}]},
+    ]],
+    ['#Window: {kind!: "domain", a!: string, b!: <a} | {kind!: "domain", a!: string, b!: >a}', [
+      {kind: 'domain', a: '\uE000', b: '𐀀'},
+      {kind: 'domain', a: '𐀀', b: '\uE000'},
+      {kind: 'domain', a: 'same', b: 'same'},
+      {kind: 'domain', b: 'missing'},
+    ]],
+    ['#Window: [...({a!: number, b!: >=a} | {a!: number, b!: <=a})]', [
+      [{a: 1.5, b: 2}, {a: 2, b: 1.5}, {a: 1.5, b: 1.5}],
+      [{a: 2, b: 1.5}, {a: 1.5, b: 2}],
+      [{a: 2, b: 1.5}, {a: 1}],
+    ]],
+  ];
+
+  for (const [schema, inputs] of cases) {
+    const model = load(schema);
+    const validator = model.compile('#Window');
+    for (const input of inputs) {
+      const source = schema + '\nx: #Window & ' + JSON.stringify(input);
+      const oracle = reference(source, ['export', '-e', 'x', '-']);
+      assert.equal(validator.check(input), oracle.status === 0, source);
+      assert.equal(validator.validate(input).ok, oracle.status === 0, source);
+      const completed = model.complete('#Window', input);
+      assert.equal(completed.ok, oracle.status === 0, source);
+      if (completed.ok) assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), JSON.parse(oracle.stdout));
+    }
+  }
+
+  const schema = cases[0][0];
+  const program = load([{file: 'window.cue', text: schema}]);
+  const failure = program.compile('#Window').validate({rows: [{kind: 'window', start: '2024-03-01', end: '2024-02-29'}]});
+  assert.equal(failure.ok, false);
+  assert.equal(failure.error.code, 'conflict');
+  assert.deepEqual(failure.error.path, ['rows', 0, 'end']);
+  assert.ok(failure.error.sources.some(span => span.file === 'window.cue' && schema.slice(span.start, span.end) === '>=start'));
+  const types = program.types('#Window');
+  assert.match(types.declaration, /"kind": "window"/);
+  assert.match(types.declaration, /"kind": "point"/);
+  assert.ok(types.runtimeOnly.includes('cross-field string bounds'));
+  assert.throws(() => program.jsonSchema('#Window'), (error) =>
+    error instanceof CueError && error.diagnostic.code === 'unsupported');
+});
+
+test('bound-driven completion preserves CUE disjunction preferences and surviving ambiguity', () => {
+  const cases = [
+    '#Window: *{a!: int, b!: >=a, note: "high"} | {a!: int, b!: <=a, note: "low"}',
+    '#Window: {a!: int, b!: >=a, note: "high"} | *{a!: int, b!: <=a, note: "low"}',
+    '#Window: {a!: int, b!: >=a, note: "high"} | {a!: int, b!: <=a, note: "low"}',
+    '#Window: *({a!: int, b!: >=a, note: "high"} | {a!: int, b!: <=a, note: "low"}) | {a!: int, b!: int, note: "other"}',
+    '#Window: *{a: *1|3, b: >=a, note: "preferred"} | {a: 3, b: 3, note: "fallback"}',
+    '#Window: *{a: 1, b: >=a, note: string} | {a: 1, b: 3, note: "fallback"}',
+  ];
+
+  for (const schema of cases) {
+    const model = load(schema);
+    for (const input of [{a: 2, b: 3}, {a: 3, b: 2}, {a: 3, b: 3}, {b: 3}]) {
+      const source = schema + '\nx: #Window & ' + JSON.stringify(input);
+      const oracle = reference(source, ['export', '-e', 'x', '-']);
+      const result = model.complete('#Window', input);
+      assert.equal(result.ok, oracle.status === 0, source);
+      if (result.ok) assert.deepEqual({...result.value}, JSON.parse(oracle.stdout));
+    }
+  }
+});
+
+test('a late bound does not guess a default across composed CUE disjunctions', () => {
+  const schema = '#Window: (*{a!:int, b!:>=a, tag:"x"} | {a!:int, b!:<=a, tag:"y"} | {a!:int, b!:<a, tag:"z"})' +
+    ' & (*{a!:int, b!:int, tag:"x"} | *{a!:int, b!:int, tag:"y"} | {a!:int, b!:int, tag:"z"})';
+  const input = {a: 2, b: 1};
+  const oracle = reference(schema + '\nx: #Window & ' + JSON.stringify(input), ['export', '-e', 'x', '-']);
+  assert.equal(oracle.status, 0, oracle.stderr);
+  assert.deepEqual(JSON.parse(oracle.stdout), {...input, tag: 'y'});
+  const model = load(schema);
+  const result = model.complete('#Window', input);
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, 'unsupported');
+  for (const [tag, accepted] of [['x', false], ['y', true], ['z', true]]) {
+    assert.equal(model.compile('#Window').check({...input, tag}), accepted);
+  }
+});
+
+test('nested sibling bounds need an identified arm or a common required source', () => {
+  for (const sourceDeclaration of ['a?: int', 'a!: int', 'a!: 1']) {
+    const schema = '#Window: {e: {b: int}} | {e: {' + sourceDeclaration + ', b: >=a}}';
+    const input = {e: {b: 1}};
+    const oracle = reference(schema + '\nx: #Window & ' + JSON.stringify(input), ['export', '-e', 'x', '-']);
+    assert.notEqual(oracle.status, 0, schema);
+
+    const model = load(schema);
+    const completed = model.complete('#Window', input);
+    assert.equal(completed.ok, false);
+    assert.equal(completed.error.code, 'unsupported');
+    assert.throws(() => model.compile('#Window'), (error) =>
+      error instanceof CueError && error.diagnostic.code === 'unsupported');
+  }
+
+  const preferred = '#Window: *{e: {a?: int, b: >=a}} | {e: {a: 1, b: int}}';
+  const unresolved = load(preferred).complete('#Window', {e: {b: 1}});
+  assert.equal(unresolved.ok, false);
+  assert.equal(unresolved.error.code, 'unsupported');
+
+  const safe = [
+    ['#Window: {kind!: "plain", e!: {b!: int}} | {kind!: "interval", e!: {a!: int, b!: >=a}}', [
+      {kind: 'plain', e: {b: 1}}, {kind: 'interval', e: {a: 1, b: 2}}, {kind: 'interval', e: {a: 2, b: 1}},
+    ]],
+    ['#Window: {e!: {a!: int, b!: >=a}} | {e!: {a!: int, b!: <=a}}', [
+      {e: {a: 1, b: 1}}, {e: {a: 1, b: 2}}, {e: {a: 2, b: 1}}, {e: {b: 1}},
+    ]],
+  ];
+  for (const [schema, inputs] of safe) {
+    const model = load(schema);
+    const validator = model.compile('#Window');
+    for (const input of inputs) {
+      const source = schema + '\nx: #Window & ' + JSON.stringify(input);
+      const oracle = reference(source, ['export', '-e', 'x', '-']);
+      assert.equal(validator.check(input), oracle.status === 0, source);
+      assert.equal(validator.validate(input).ok, oracle.status === 0, source);
+      const completed = model.complete('#Window', input);
+      assert.equal(completed.ok, oracle.status === 0, source);
+      if (completed.ok) assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), JSON.parse(oracle.stdout));
+    }
+  }
+});
+
+test('fixed bounds inside CUE alternatives project precisely to JSON Schema', async () => {
+  const {default: Ajv2020} = await import('ajv/dist/2020.js');
+  const schema = '#Window: ({a!: int, b!: >=a} & {a!: 3}) | ({a!: int, b!: <=a} & {a!: 1})';
+  const model = load(schema);
+  const shape = new Ajv2020().compile(model.jsonSchema('#Window'));
+  for (const input of [{a: 3, b: 3}, {a: 3, b: 2}, {a: 1, b: 1}, {a: 1, b: 2}]) {
+    const source = schema + '\nx: #Window & ' + JSON.stringify(input);
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    assert.equal(shape(input), oracle.status === 0, source);
+    assert.equal(model.compile('#Window').check(input), oracle.status === 0, source);
+  }
+
+  for (const rule of ['{source: number, target: source}', '{source: [...int], target: len(source)}']) {
+    const legacy = load('#Window: ' + rule + ' | {other: true}');
+    assert.throws(() => legacy.compile('#Window'), (error) =>
+      error instanceof CueError && error.diagnostic.code === 'unsupported');
+  }
 });
 
 

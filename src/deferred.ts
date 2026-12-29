@@ -1,5 +1,6 @@
 import { CueError, limits, present } from "./ast.js";
 import type { ErrorCode, Path, Span } from "./ast.js";
+import { dispatchKey } from "./discriminator.js";
 import { stringOrderWork } from "./ordering.js";
 import { builtinLength, builtinOperand, fixedLength } from "./builtins.js";
 import {
@@ -16,6 +17,17 @@ import type { Atom, BoundReference, Choice, FieldReference, FieldValue, Struct }
 
 function reject(code: ErrorCode, message: string, path: Path, sources: readonly Span[]): never {
   throw new CueError({ code, message, path, sources });
+}
+
+class IncompleteBound extends CueError {
+  constructor(
+    readonly receiver: Struct,
+    message: string,
+    path: Path,
+    span: Span,
+  ) {
+    super({ code: "incomplete", message, path, sources: [span] });
+  }
 }
 
 function boundType(atom: Atom): "number" | "string" | undefined {
@@ -47,12 +59,18 @@ interface Source {
   readonly parent: StructFrame;
 }
 
+interface UntaggedAlternatives {
+  readonly path: Path;
+  readonly branches: readonly Atom[];
+}
+
 class DeferredFields {
   private readonly budget = new Budget();
   private readonly viability = new WeakMap<Atom, boolean>();
   private readonly occurrences = new Occurrence();
   private activeFields = 0;
   private alternativeDepth = 0;
+  private readonly untagged: UntaggedAlternatives[] = [];
 
   constructor(private readonly requireConcrete: boolean) {}
 
@@ -71,29 +89,102 @@ class DeferredFields {
       return { branches: [], sources: value.sources };
     }
 
-    const alternatives = value.branches.length > 1;
-    if (alternatives) this.alternativeDepth++;
+    const first = value.branches[0];
+    if (!first) return value;
 
-    const branches = value.branches.map((atom) => this.atom(atom, path, parent, depth));
+    if (value.branches.length === 1) {
+      const branch = this.atom(first, path, parent, depth);
+      return branch === first ? value : this.replaceBranches(value, [branch], new Map([[first, branch]]));
+    }
 
-    if (alternatives) this.alternativeDepth--;
+    return this.alternatives(value, path, parent, depth);
+  }
 
-    if (!branches.some((atom, i) => atom !== value.branches[i])) return value;
+  private alternatives(value: Choice, path: Path, parent: StructFrame | undefined, depth: number): Choice {
+    const span = present(value.sources[0]);
+    const untagged =
+      this.requireConcrete &&
+      dispatchKey(value.branches, () => {
+        this.budget.consume(span);
+      }) === undefined;
+    if (untagged) this.untagged.push({ path, branches: value.branches });
 
-    if (branches.length > 1) {
+    this.alternativeDepth++;
+    const replacements = new Map<Atom, Atom>();
+    const surviving: Atom[] = [];
+    let incomplete: IncompleteBound | undefined;
+    let changed = false;
+    try {
+      for (const atom of value.branches) {
+        let branch: Atom;
+        try {
+          branch = this.atom(atom, path, parent, depth);
+        } catch (error) {
+          if (this.requireConcrete || !(error instanceof IncompleteBound)) throw error;
+
+          const { path: boundPath, sources } = error.diagnostic;
+          if (error.receiver !== atom || boundPath.length !== path.length + 1) {
+            return reject(
+              "unsupported",
+              "An incomplete bound in a nested value needs branch-local evaluation",
+              boundPath,
+              sources,
+            );
+          }
+
+          incomplete ??= error;
+          changed = true;
+          continue;
+        }
+
+        if (branch !== atom && !viable(branch, this.budget, depth, this.viability)) {
+          changed = true;
+          continue;
+        }
+
+        changed ||= branch !== atom;
+        replacements.set(atom, branch);
+        surviving.push(branch);
+      }
+    } finally {
+      this.alternativeDepth--;
+      if (untagged) this.untagged.pop();
+    }
+
+    if (!changed) return value;
+
+    if (!this.requireConcrete && surviving.length > 1 && value.disjunctiveConjuncts?.marked === true) {
       return reject(
         "unsupported",
-        "Deferred references inside unresolved structural alternatives are unsupported",
+        "Recomputing defaults across disjunctive CUE conjuncts needs branch-local evaluation",
         path,
         value.sources,
       );
     }
 
+    // A disjunct that could not evaluate a bound is an error candidate. It
+    // cannot displace a surviving arm, but it still supplies a diagnostic
+    // when every arm fails.
+    if (surviving.length === 0 && incomplete !== undefined) throw incomplete;
+
+    return this.replaceBranches(value, surviving, replacements);
+  }
+
+  private replaceBranches(value: Choice, branches: readonly Atom[], replacements: ReadonlyMap<Atom, Atom>): Choice {
+    const span = present(value.sources[0]);
+    const remap = (members: readonly Atom[]) =>
+      members.flatMap((member) => {
+        this.budget.consume(span);
+        const replacement = replacements.get(member);
+        return replacement === undefined ? [] : [replacement];
+      });
+
     return {
       ...value,
       branches,
-      ...(value.defaults?.length === 1 ? { defaults: branches } : {}),
-      ...(value.pendingListDefaults?.length === 1 ? { pendingListDefaults: branches } : {}),
+      ...(value.defaults ? { defaults: remap(value.defaults) } : {}),
+      ...(value.lastMarked ? { lastMarked: remap(value.lastMarked) } : {}),
+      ...(value.pendingListDefaults ? { pendingListDefaults: remap(value.pendingListDefaults) } : {}),
     };
   }
 
@@ -162,7 +253,9 @@ class DeferredFields {
     let changed = false;
     for (const [name, field] of atom.fields) {
       let result = field;
-      if (this.requireConcrete || field.presence === "regular") {
+      const requiredBound =
+        this.alternativeDepth > 0 && field.presence === "required" && field.references?.some(isBoundReference) === true;
+      if (this.requireConcrete || field.presence === "regular" || requiredBound) {
         result = this.field(frame, name, field);
         const value = this.resolve(result.value, [...path, name], frame, depth + 1);
         if (value !== result.value) result = { ...result, value };
@@ -194,11 +287,21 @@ class DeferredFields {
     const reference = field.references?.[0];
     if (!reference) return field;
 
+    const bounds = field.references.some(isBoundReference);
+    const path = [...frame.path, name];
+    const sources = field.value.sources;
+    if (!bounds && this.alternativeDepth > 0) {
+      return reject(
+        "unsupported",
+        "Deferred aliases and lengths inside unresolved CUE structural alternatives are unsupported",
+        path,
+        sources,
+      );
+    }
+
     const cached = frame.fields.get(name);
     if (cached) return cached;
 
-    const path = [...frame.path, name];
-    const sources = field.value.sources;
     if (frame.active.has(name)) {
       return reject("cycle", "Cyclic CUE field reference", path, sources);
     }
@@ -208,27 +311,32 @@ class DeferredFields {
     }
 
     frame.active.add(name);
-    const span = reference.span;
-    this.budget.consume(span, field.references.length * (1 + (reference.selectors?.length ?? 0)));
-    const result = field.references.some(isBoundReference)
-      ? this.bounds(frame, field, field.references, path)
-      : this.alias(frame, field, reference, path);
-    frame.active.delete(name);
-    this.activeFields--;
-    frame.fields.set(name, result);
-    return result;
+    try {
+      const span = reference.span;
+      this.budget.consume(span, field.references.length * (1 + (reference.selectors?.length ?? 0)));
+      const result = bounds
+        ? this.bounds(frame, field, field.references, path)
+        : this.alias(frame, field, reference, path);
+      frame.fields.set(name, result);
+      return result;
+    } catch (error) {
+      if (bounds && this.alternativeDepth > 0 && field.value.foldMayDefer && error instanceof IncompleteBound) {
+        return reject(
+          "unsupported",
+          "A disjunctive field with an unresolved bound needs branch-local default evaluation",
+          path,
+          error.diagnostic.sources,
+        );
+      }
+
+      throw error;
+    } finally {
+      frame.active.delete(name);
+      this.activeFields--;
+    }
   }
 
   private bounds(frame: StructFrame, field: FieldValue, references: readonly FieldReference[], path: Path): FieldValue {
-    if (this.alternativeDepth > 0) {
-      return reject(
-        "unsupported",
-        "Deferred bounds inside unresolved CUE structural alternatives are unsupported",
-        path,
-        field.value.sources,
-      );
-    }
-
     let value = field.value;
     const live: BoundReference[] = [];
     for (const reference of references) {
@@ -239,6 +347,7 @@ class DeferredFields {
       }
 
       const { span, operation } = reference;
+      this.checkAlternativeSource(reference, path);
       const source = this.source(frame, reference, path).value;
       const candidates = this.requireConcrete
         ? source.branches
@@ -270,14 +379,17 @@ class DeferredFields {
       }
 
       const valueType = boundType(first);
+      if (
+        !this.requireConcrete &&
+        candidates.every((atom) => boundType(atom) !== undefined || (atom.kind === "scalar" && atom.type === "any"))
+      ) {
+        throw new IncompleteBound(frame.atom, "A deferred CUE bound needs a concrete source", path, span);
+      }
+
       if (valueType === undefined || !candidates.every((atom) => boundType(atom) === valueType)) {
         return reject("unsupported", "A deferred CUE bound requires a uniformly numeric or string source", path, [
           span,
         ]);
-      }
-
-      if (!this.requireConcrete) {
-        return reject("incomplete", "A deferred CUE bound needs a concrete source", path, [span]);
       }
 
       const orderable = choice({ kind: "scalar", type: valueType, sources: [span] });
@@ -290,6 +402,38 @@ class DeferredFields {
       value,
       ...(live.length > 0 && value.branches.length > 0 ? { references: live } : {}),
     };
+  }
+
+  private checkAlternativeSource(reference: BoundReference, path: Path): void {
+    for (const alternative of this.untagged) {
+      const prefix = alternative.path.length;
+      if (path.length <= prefix + 1) continue;
+
+      this.budget.consume(reference.span, path.length - prefix);
+      const selectors = [...path.slice(prefix, -1), reference.name];
+      if (alternative.branches.every((branch) => this.requiresPath(branch, selectors, 0, reference.span))) continue;
+
+      reject(
+        "unsupported",
+        "A nested CUE bound in an untagged alternative needs a source required by every arm",
+        path,
+        [reference.span],
+      );
+    }
+  }
+
+  private requiresPath(atom: Atom, selectors: Path, index: number, span: Span): boolean {
+    this.budget.consume(span);
+    const key = selectors[index];
+    if (atom.kind !== "struct" || typeof key !== "string") return false;
+
+    const field = atom.fields.get(key);
+    if (!field || field.presence === "optional" || field.value.branches.length === 0) return false;
+
+    return (
+      index + 1 === selectors.length ||
+      field.value.branches.every((branch) => this.requiresPath(branch, selectors, index + 1, span))
+    );
   }
 
   private alias(frame: StructFrame, field: FieldValue, reference: FieldReference, path: Path): FieldValue {
@@ -369,7 +513,10 @@ class DeferredFields {
     const sourcePath = [...owner.path, name];
     const target = owner.atom.fields.get(name);
     if (!available(target)) {
-      return reject("incomplete", `CUE field ${name} has no supplied value`, destination, [span]);
+      const message = `CUE field ${name} has no supplied value`;
+      if (isBoundReference(reference)) throw new IncompleteBound(frame.atom, message, destination, span);
+
+      return reject("incomplete", message, destination, [span]);
     }
 
     // A bound can read a supplied literal without resolving the

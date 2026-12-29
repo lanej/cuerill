@@ -1,6 +1,7 @@
 // See NOTICE for attribution.
 import { CueError, fail, limits, wellFormed, present } from "./ast.js";
 import type { Diagnostic, Path } from "./ast.js";
+import { dispatchKey } from "./discriminator.js";
 import { labelRegexWork, labelSteps, testLabel } from "./label.js";
 import type { LabelMatcher } from "./label.js";
 import { satisfiesOrder, stringOrder, stringOrderWork } from "./ordering.js";
@@ -185,41 +186,6 @@ function json(input: unknown, fuel: Fuel, depth: number): boolean {
     }
   }
   return true;
-}
-
-function dispatchKey(values: readonly Atom[]): string | undefined {
-  const first = values[0];
-  if (first?.kind !== "struct") {
-    return undefined;
-  }
-
-  for (const [key, field] of first.fields) {
-    if (field.presence === "optional") {
-      continue;
-    }
-
-    const seen = new Set<string>();
-    for (const value of values) {
-      const candidate = value.kind === "struct" ? value.fields.get(key) : undefined;
-      const options = candidate?.value.branches;
-      const atom = options?.[0];
-      if (
-        candidate?.presence === "optional" ||
-        options?.length !== 1 ||
-        atom?.kind !== "scalar" ||
-        typeof atom.literal !== "string" ||
-        seen.has(atom.literal)
-      ) {
-        break;
-      }
-
-      seen.add(atom.literal);
-    }
-    if (seen.size === values.length) {
-      return key;
-    }
-  }
-  return undefined;
 }
 
 function withFieldBounds(shape: Compiled, rules: readonly { key: string; reference: BoundReference }[]): Compiled {
