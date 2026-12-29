@@ -1,7 +1,7 @@
 import { present } from "./ast.js";
 import type { ComparisonOperator, Span } from "./ast.js";
 import type { Concrete } from "./concrete.js";
-import { compileRegex } from "./regex.js";
+import { compileRegex, regexWork } from "./regex.js";
 import type { Budget } from "./value.js";
 
 export function equal(left: Concrete, right: Concrete, budget: Budget, span: Span, strictKind = false): boolean {
@@ -79,8 +79,10 @@ export function compare(
       return undefined;
     }
 
-    const regex = compileRegex(b, span);
-    budget.consume(span, 1 + Math.ceil(a.length / 32) * Math.max(1, b.length));
+    const regex = compileRegex(b, span, (units) => {
+      budget.consume(span, units);
+    });
+    budget.consume(span, 1 + Math.ceil(a.length / 32) * Math.max(1, b.length) + regexWork(regex.expression, a));
 
     return regex.expression.test(a) === (op === "=~");
   }

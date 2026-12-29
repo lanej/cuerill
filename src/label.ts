@@ -1,13 +1,16 @@
 import { fail, limits } from "./ast.js";
 import type { LabelPattern, Span } from "./ast.js";
 import { compileRegex } from "./regex.js";
+import type { RegexExpression } from "./regex.js";
 
 type LiteralMatcher = { readonly kind: "literal"; readonly text: string };
-type RegexMatcher = { readonly kind: "regex"; readonly expression: RegExp };
+type RegexMatcher = { readonly kind: "regex"; readonly expression: RegexExpression };
 type CompoundMatcher = {
   readonly kind: "compound";
   readonly source: string;
   readonly steps: number;
+  readonly regexWork?: number;
+  readonly portable?: false;
   readonly literals?: readonly string[];
   readonly test: (key: string) => boolean;
 };
@@ -18,6 +21,32 @@ type Predicate = LabelMatcher | ConstantMatcher;
 
 export function labelSteps(matcher: LabelMatcher): number {
   return matcher.kind === "compound" ? matcher.steps : 1;
+}
+
+function workPerCharacter(matcher: LabelMatcher): number {
+  switch (matcher.kind) {
+    case "literal":
+      return 0;
+    case "compound":
+      return matcher.regexWork ?? 0;
+    case "regex":
+      return matcher.expression.work ?? 0;
+  }
+}
+
+export function labelRegexWork(matcher: LabelMatcher, key: string): number {
+  return workPerCharacter(matcher) * (key.length + 1);
+}
+
+export function portableLabel(matcher: LabelMatcher): boolean {
+  switch (matcher.kind) {
+    case "literal":
+      return true;
+    case "compound":
+      return matcher.portable !== false;
+    case "regex":
+      return matcher.expression.portable !== false;
+  }
 }
 
 export function testLabel(matcher: LabelMatcher, key: string): boolean {
@@ -109,7 +138,12 @@ export function compileLabelPattern(label: LabelPattern, charge: (span: Span, un
 
         return pattern.kind === "literal"
           ? { kind: "literal", text: pattern.text }
-          : { kind: "regex", expression: compileRegex(pattern.text, pattern.span).expression };
+          : {
+              kind: "regex",
+              expression: compileRegex(pattern.text, pattern.span, (units) => {
+                charge(pattern.span, units);
+              }).expression,
+            };
       case "not": {
         const operand = compile(pattern.value);
         if (operand.kind === "all" || operand.kind === "none") {
@@ -120,6 +154,8 @@ export function compileLabelPattern(label: LabelPattern, charge: (span: Span, un
           kind: "compound",
           source: compoundSource("^(?!" + assertionSource(labelPatternSource(operand)) + ")", pattern.span),
           steps: 1 + labelSteps(operand),
+          regexWork: workPerCharacter(operand),
+          ...(portableLabel(operand) ? {} : { portable: false }),
           test: (key) => !testLabel(operand, key),
         };
       }
@@ -148,7 +184,10 @@ export function compileLabelPattern(label: LabelPattern, charge: (span: Span, un
           if (domain) {
             const matching = domain.filter((label) =>
               operands.every((item) => {
-                charge(pattern.span, labelSteps(item) * (1 + Math.ceil(label.length / 32)));
+                charge(
+                  pattern.span,
+                  labelSteps(item) * (1 + Math.ceil(label.length / 32)) + labelRegexWork(item, label),
+                );
 
                 return testLabel(item, label);
               }),
@@ -173,6 +212,8 @@ export function compileLabelPattern(label: LabelPattern, charge: (span: Span, un
           kind: "compound",
           source,
           steps: 1 + operands.reduce((count, item) => count + labelSteps(item), 0),
+          regexWork: operands.reduce((count, item) => count + workPerCharacter(item), 0),
+          ...(operands.every(portableLabel) ? {} : { portable: false }),
           test: (key) => {
             for (const operand of operands) {
               if (testLabel(operand, key) !== intersection) {

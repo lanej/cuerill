@@ -1,10 +1,11 @@
 import { fail, limits, present } from "./ast.js";
 import type { Bound, Presence, Scalar, Span } from "./ast.js";
-import { labelSteps, testLabel } from "./label.js";
+import { labelRegexWork, labelSteps, testLabel } from "./label.js";
 import type { LabelMatcher } from "./label.js";
 import { conflictsAtPresentListConstraints } from "./list-constraints.js";
 import { intersectListLength, violatesPresentListLength } from "./list-length.js";
 import type { ListLength } from "./list-length.js";
+import { regexConstraintsWork } from "./regex.js";
 import type { RegexConstraint } from "./regex.js";
 import { matchesStringTests, stringTestsWork } from "./string-tests.js";
 import type { StringTest } from "./string-tests.js";
@@ -298,8 +299,9 @@ function scalarMeet(a: Constraint, b: Constraint, sources: readonly Span[], budg
     ...(regex ? { regex } : {}),
     ...(stringTests ? { stringTests } : {}),
   };
-  if (stringTests && typeof result.literal === "string") {
-    budget.consume(present(sources[0]), stringTestsWork(result.literal, stringTests));
+  if (typeof result.literal === "string") {
+    const testsWork = stringTests ? stringTestsWork(result.literal, stringTests) : 0;
+    budget.consume(present(sources[0]), testsWork + regexConstraintsWork(regex, result.literal));
   }
 
   if ("literal" in result && !satisfiesRefinements(result.literal, result)) {
@@ -322,7 +324,7 @@ export function withPresence(a: Presence, b: Presence): Presence {
 }
 
 function matchesLabel(matcher: LabelMatcher, key: string, budget: Budget, span: Span): boolean {
-  budget.consume(span, labelSteps(matcher) * (1 + Math.ceil(key.length / 32)));
+  budget.consume(span, labelSteps(matcher) * (1 + Math.ceil(key.length / 32)) + labelRegexWork(matcher, key));
 
   return testLabel(matcher, key);
 }

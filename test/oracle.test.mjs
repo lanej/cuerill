@@ -1688,7 +1688,7 @@ test('comparisons distinguish definite conflicts from operands that require late
   const late = '#State: {ready: bool, label: ready == true}\nx: #State & {ready: true}';
   assert.equal(reference(late).status, 0);
   assert.throws(() => load(late), (error) => error instanceof CueError && error.diagnostic.code === 'unsupported');
-  assert.throws(() => load('x: "abc" =~ "(a|b)c"'), (error) => error.diagnostic.code === 'unsupported');
+  assert.throws(() => load('x: "abc" =~ "(?i)abc"'), (error) => error.diagnostic.code === 'unsupported');
 });
 
 test('logical operators agree with official CUE on precedence, defaults and type behavior', () => {
@@ -4044,4 +4044,143 @@ test('list.MatchN bounds work and identifies unresolved structural matchers', ()
   const oracle = reference(expression, ['export', '-e', 'x', '-']);
   assert.equal(oracle.status, 0, oracle.stderr);
   assert.throws(() => load(expression), (error) => error.diagnostic.code === 'unsupported');
+});
+
+test('bounded RE2 agrees on grouping, alternation, repetition and Unicode runes', () => {
+  const cases = [
+    ['^([A-Z]+[0-9]+|none)$', ['A1', 'AB123', 'none', '1A', 'a1', 'none\n']],
+    ['^(ab|a)*?b$', ['b', 'ab', 'aabb', 'abab', 'abaa', 'aab\n']],
+    ['(ab|a)+c', ['zzabczz', 'zaabaac', 'abc', 'ab', 'zzz']],
+    ['(a?)*$', ['', 'xx', 'xa', 'aaa']],
+    ['^a|b$', ['ax', 'xb', 'xabx', 'ba']],
+    ['^a(b|c{2,3})?d$', ['ad', 'abd', 'accd', 'acccd', 'acd', 'accccd']],
+    ['^(?:😀a){2,}$', ['😀a😀a', '😀a', '😀a😀a😀a', '😀😀a']],
+    ['^(aa|b){0}$', ['', 'a', 'b']],
+    ['a{01,02}', ['a{01,02}', 'aaa']],
+    ['a{1,02}', ['a{1,02}', 'aaa']],
+    ['^.{2}$', ['a😀', '😀😀', 'a\r', 'a\u2028', 'a\u2029', 'a\n', '😀']],
+    ['^[]-]$', [']', '-', 'a', '[']],
+    ['^[[:alpha:]_][[:word:]]+\\z', ['foo_bar', 'a1', '_0', '1x', '_', 'án', 'xy\n']],
+    [String.raw`\A\w+\s\d+\z`, ['x 7', 'x\t7', 'x\f7', 'x\r7', 'x\n7', 'x\v7', 'x\u00a07', 'β 1', 'x ٧']],
+    [String.raw`^(?:\W|\D){1,2}$`, ['_', 'é', '1', '⛄_', '😀😀']],
+    [String.raw`\b(cat|dog)\b`, ['cat', 'dog!', 'cat42', '_dog', 'écatβ', 'concatenate']],
+    [String.raw`\Bcat\B`, ['cat', 'scats', '_cat_', 'cat!', 'έcatβ']],
+    [String.raw`^\x41\x{00000001F600}\101\0$`, ['A😀A\0', 'A😀A', 'A😀B\0']],
+    ['^[^[:digit:][:space:]]+$', ['😀', '𐐷a', 'a 7', '7', '\v', '\n', '\u00a0']],
+  ];
+
+  for (const [pattern, inputs] of cases) {
+    const schema = '#Text: string & =~' + JSON.stringify(pattern);
+    const program = load(schema);
+    const validator = program.compile('#Text');
+    for (const input of inputs) {
+      const label = pattern + ' with ' + JSON.stringify(input);
+      const expression = JSON.stringify(input) + ' =~ ' + JSON.stringify(pattern);
+      const oracle = reference('x: ' + expression, ['export', '-e', 'x', '-']);
+      assert.equal(oracle.status, 0, label + '\n' + oracle.stderr);
+      const expected = JSON.parse(oracle.stdout);
+      assert.equal(validator.check(input), expected, label);
+      assert.equal(validator.validate(input).ok, expected, label);
+      assert.equal(program.complete('#Text', input).ok, expected, label);
+      assert.equal(load(schema + '\nx: #Text & ' + JSON.stringify(input)).evaluate().ok, expected, label);
+      for (const operator of ['=~', '!~']) {
+        assert.equal(load('x: ' + JSON.stringify(input) + ' ' + operator + ' ' + JSON.stringify(pattern)).evaluate('x').value,
+          operator === '=~' ? expected : !expected, label + ' ' + operator);
+      }
+    }
+  }
+});
+
+test('new regex label patterns share matching through closures, completion and validation', () => {
+  const source = String.raw`
+#Table: {
+  [=~"^(cache|store)-[0-9]+$" & !~"^cache-(0|9)+$"]: int
+  [=~"^(meta|docs)$"]: string
+}
+`;
+  const program = load(source);
+  const validator = program.compile('#Table');
+  for (const data of [
+    { 'cache-01': 7, 'store-9': 0, meta: 'info' },
+    { 'cache-9': 3 }, { 'cache-90': 3 }, { 'cache-1': false },
+    { 'stores-9': 3 }, { 'store-9\n': 3 }, { 'store-٩': 3 },
+    { meta: 3 }, { docs: 'also allowed' },
+  ]) {
+    const oracle = reference(source + '\nx: #Table & ' + JSON.stringify(data), ['export', '-e', 'x', '-']);
+    const expected = oracle.status === 0;
+    const input = JSON.stringify(data) + '\n' + oracle.stderr;
+    assert.equal(program.complete('#Table', data).ok, expected, input);
+    assert.equal(validator.check(data), expected, input);
+    assert.equal(validator.validate(data).ok, expected, input);
+  }
+  assert.throws(() => program.jsonSchema('#Table'), (error) => error.diagnostic.code === 'unsupported');
+});
+
+test('portable regex projection agrees with Ajv and rejects bounded-engine-only patterns', async () => {
+  const { default: Ajv2020 } = await import('ajv/dist/2020.js');
+  const ajv = new Ajv2020({ strict: true, ownProperties: true });
+  const source = String.raw`
+#Name: =~"^(?:cache|store)$"
+#Suffix: =~"^x|y$"
+#Pair: =~"^..$"
+#Space: =~"^[[:space:]]$"
+#Word: =~"^\\b[a-z]{3}\\b$"
+#Labels: {[=~"^a|b$" & !~"^(aa|bb)$"]: int}
+#Linear: =~"^(a+)+$"
+`;
+  const program = load(source);
+  for (const name of ['#Name','#Suffix','#Pair','#Space','#Word','#Labels']) {
+    const check = program.compile(name).check;
+    const projected = ajv.compile(program.jsonSchema(name));
+    const strings = ['cache','store','ax','xb','aa','bb','ab','axy','xyb','cat','x','a😀','😀😀','a\u2028','a\n','\r','\v','\u00a0'];
+    const data = name === '#Labels' ? strings.map(key => ({[key]: 1})) : strings;
+    for (const input of data) {
+      assert.equal(projected(input), check(input), name + ' / ' + JSON.stringify(input));
+    }
+  }
+  assert.throws(() => program.jsonSchema('#Linear'), (error) => error.diagnostic.code === 'unsupported');
+});
+
+test('regex expansion and matching share the semantic and validation budgets', () => {
+  const pattern = '^(a+)+$';
+  const contract = 'word!: =~' + JSON.stringify(pattern);
+  const program = load([{file: 'regex.cue', text: '#Field: {' + contract + '}\n#Batch: [...#Field]'}]);
+  const short = 'a'.repeat(80);
+  const long = {word: 'a'.repeat(100_000) + 'b'};
+  const validator = program.compile('#Field');
+  assert.equal(validator.check({word: short}), true);
+  assert.equal(validator.check({word: short + 'b'}), false);
+  assert.equal(validator.validate({word: short + 'b'}).error.code, 'type');
+  assert.equal(validator.check(long), false);
+  const diagnostic = validator.validate(long).error;
+  assert.equal(diagnostic.code, 'limit');
+  assert.deepEqual(diagnostic.path, ['word']);
+  assert.ok(diagnostic.sources.some(({file}) => file === 'regex.cue'));
+  assert.equal(program.complete('#Field', long).error.code, 'limit');
+
+  const batch = program.compile('#Batch');
+  const repeated = Array.from({length: 2000}, () => ({word: short}));
+  assert.equal(batch.check(repeated), false);
+  assert.equal(batch.validate(repeated).error.code, 'limit');
+
+  const name = 'a'.repeat(70_000) + 'b';
+  const selector = load('#T: {[!~' + JSON.stringify(pattern) + ']: int}');
+  const names = selector.compile('#T');
+  assert.equal(names.check({[name]: 1}), false);
+  assert.equal(names.validate({[name]: 1}).error.code, 'limit');
+  assert.equal(selector.complete('#T', {[name]: 1}).error.code, 'limit');
+
+  assert.throws(() => load('#T: =~"^(?:abcde){1000}$"'), (error) => error.diagnostic.code === 'limit');
+  assert.throws(() => load('#T: =~"^' + '('.repeat(65) + 'a' + ')'.repeat(65) + '$"'),
+    (error) => error.diagnostic.code === 'limit');
+});
+
+test('invalid regexes and unimplemented RE2 syntax fail explicitly', () => {
+  for (const pattern of [
+    '^(a)\\1$', '^a{1001}$', '^(a{100}){11}$', 'a{4,2}', 'a++', '[z-a]', '[^]', String.raw`[\b]`, '(',
+    'a)', '(?<=a)b', String.raw`\q`, '^(?:a|[)$', 'a(?i)b', String.raw`^\p{Greek}+$`,
+  ]) {
+    assert.throws(() => load('#T: =~' + JSON.stringify(pattern)), (error) =>
+      error instanceof CueError && error.diagnostic.code === 'unsupported', pattern);
+  }
 });
