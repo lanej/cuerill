@@ -202,6 +202,8 @@ function sameIndexPath(left: readonly IndexedStep[] | undefined, right: readonly
 }
 
 export interface FieldValue {
+  /** This discriminator was materialized by a default, without a supplied value. */
+  readonly defaultedGuard?: true;
   readonly presence: Presence;
   readonly value: Choice;
   readonly references?: readonly FieldReference[];
@@ -396,7 +398,7 @@ function activateConditionalGuards(atom: Atom, budget: Budget): Atom | undefined
       pending = new Map(conditionalGuards);
     }
 
-    fields.set(name, { ...field, presence: "regular" });
+    fields.set(name, { ...field, presence: "regular", defaultedGuard: true });
     present(pending).delete(name);
   }
 
@@ -994,7 +996,12 @@ function structMeet(
       return undefined;
     }
 
-    fields.set(key, { presence, value, ...(references ? { references } : {}) });
+    fields.set(key, {
+      presence,
+      value,
+      ...(references ? { references } : {}),
+      ...(left?.defaultedGuard || right?.defaultedGuard ? { defaultedGuard: true } : {}),
+    });
   }
   let pattern: Choice | undefined;
   if (a.pattern && b.pattern) {
@@ -1110,10 +1117,6 @@ function meetConditionalGuard(
     domain.unresolvedDefaults === true
   ) {
     fail("unsupported", "Grouped defaults in a CUE conditional guard need branch-local evaluation", span);
-  }
-
-  if (domain.defaults !== undefined && (a.deferredConditionalFields || b.deferredConditionalFields)) {
-    fail("unsupported", "A defaulted CUE conditional guard with live fields needs branch-local evaluation", span);
   }
 
   return { domain, regular };
