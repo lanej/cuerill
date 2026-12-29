@@ -3744,6 +3744,90 @@ test('ordered conditional fields agree with official CUE on narrowing and closur
   }
 });
 
+test('joint ordered conditional fields apply the same branches as official CUE after unification', () => {
+  const cases = [
+    [
+      'low!:int, high!:int, enabled!:bool, if high > low && enabled {mirror:low+1, cfg:{secure:*true|bool}}',
+      [
+        [{low:1,high:2,enabled:true}, true],
+        [{low:1,high:2,enabled:true,mirror:2,cfg:{secure:false}}, true],
+        [{low:1,high:2,enabled:true,mirror:3}, false],
+        [{low:1,high:2,enabled:true,cfg:{extra:true}}, false],
+        [{low:1,high:2,enabled:false}, true],
+        [{low:2,high:2,enabled:true}, true],
+        [{low:2,high:2,enabled:true,mirror:3}, false],
+        [{low:1,enabled:false}, false],
+      ],
+    ],
+    [
+      'low:*1|int, high:*2|int, enabled:*false|bool, if low <= high {ok:true}, if !(low >= high || !enabled) {more:low}',
+      [[{}, true], [{enabled:true}, true], [{high:1,enabled:true}, true], [{low:3,enabled:true}, true],
+       [{low:0,high:3,enabled:true,more:0}, true], [{low:0,high:3,enabled:true,more:1}, false]],
+    ],
+    [
+      'low!:number, high!:number, if low >= -1.25 && high < 2.5 {ok:true}',
+      [[{low:-1.25,high:2.49}, true], [{low:-1,high:2.5}, true], [{low:-1.3,high:2.48}, true],
+       [{low:-1,high:2.5,ok:true}, false], [{low:-1,high:"2.49"}, false]],
+    ],
+    [
+      'a!:string, b!:string, if a < b || b < "m" {ok:true}',
+      [[{a:"é",b:"😀"}, true], [{a:"é",b:"é"}, true], [{a:"😀",b:"é",ok:true}, false],
+       [{a:"z",b:"k",ok:true}, true], [{a:"a"}, false]],
+    ],
+    [
+      'a:1, b!:int, if a < b {sum:a+b}',
+      [[{b:2}, true], [{b:1}, true], [{b:3,sum:4}, true], [{b:3,sum:5}, false]],
+    ],
+    [
+      'low!:int, high!:int, ok:false, if low < high {ok:true}',
+      [[{low:1,high:2}, false], [{low:2,high:2}, true], [{low:3,high:2}, true]],
+    ],
+  ];
+  for (const [body, inputs] of cases) {
+    const schema = '#Rule:{'+body+'}';
+    const program = load(schema);
+    const validator = program.compile('#Rule');
+    for (const [input, valid] of inputs) {
+      const document = JSON.stringify(input);
+      for (const operands of [['#Rule',document],[document,'#Rule']]) {
+        const source = schema+'\nout:'+operands.join(' & ');
+        const official = reference(source,['export','-e','out','-']);
+        assert.equal(official.status === 0,valid,source+'\n'+official.stderr);
+        const authored = load(source).evaluate('out');
+        const completed = program.complete('#Rule',input);
+        assert.equal(authored.ok,valid,source);
+        assert.equal(completed.ok,valid,source);
+        const output = valid ? JSON.parse(official.stdout) : input;
+        if (valid) {
+          assert.deepEqual(JSON.parse(JSON.stringify(authored.value)),output,source);
+          assert.deepEqual(JSON.parse(JSON.stringify(completed.value)),output,source);
+        }
+        assert.equal(validator.check(output),valid,source);
+        assert.equal(validator.validate(output).ok,valid,source);
+        for (const field of Object.keys(output).filter(name => !Object.hasOwn(input,name))) {
+          const incomplete = {...output};
+          delete incomplete[field];
+          assert.equal(validator.check(incomplete),false,source);
+          assert.equal(validator.validate(incomplete).ok,false,source);
+        }
+      }
+    }
+  }
+
+  const projection = load('#Rule:{low!:int,high!:int,if low < high {ok:true}}');
+  const generated = projection.types('#Rule');
+  assert.match(generated.declaration,/"high": number; "low": number/);
+  assert.ok(generated.runtimeOnly.includes('cross-field numeric bounds'));
+  assert.throws(() => projection.jsonSchema('#Rule'),error =>
+    error.diagnostic?.code === 'unsupported' && /live CUE field references/.test(error.message));
+
+  const incomplete = load('out:{low: int, high:int, if low < high {ok:true}} & {low:1}');
+  assert.equal(incomplete.evaluate('out').error.code,'incomplete');
+  const comparisons = Array.from({length:8},(_,i)=>'low < '+i).join(' && ');
+  assert.throws(() => load('#Rule:{low:int, if '+comparisons+' {ok:true}}'),error =>
+    error.diagnostic?.code === 'limit' && /conditional field alternatives/.test(error.message));
+});
+
 test('deferred comprehensions share inherited closure with authored destination fields', () => {
   const cases = [
     [
