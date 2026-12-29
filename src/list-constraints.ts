@@ -2,10 +2,23 @@ import { fail, limits, present } from "./ast.js";
 import { violatesPresentListLength } from "./list-length.js";
 import { authoredStringOrder } from "./string-list-order.js";
 import { authoredMembership, authoredUniqueness, keyStability } from "./list-equality.js";
+import { matchesList } from "./list-match.js";
+import { Budget } from "./value.js";
 import type { Atom, Choice, List } from "./value.js";
 
-export function violatesPresentListConstraints(list: List, spend: (units?: number) => void, direct = true): boolean {
-  if (direct && violatesPresentListLength(list)) return true;
+type ConstraintCheck = "present" | "nested" | "final";
+
+export function violatesPresentListConstraints(
+  list: List,
+  spend: (units?: number) => void,
+  mode: ConstraintCheck = "present",
+  depth = 0,
+): boolean {
+  const direct = mode === "present";
+  if ((direct || (mode === "final" && list.rest === undefined)) && violatesPresentListLength(list)) return true;
+
+  const length = list.lengthBounds;
+  if (mode === "final" && length && length.withoutShape !== true && list.prefix.length > length.maximum) return true;
 
   if (list.contains !== undefined && list.lengthBounds?.withoutShape !== true) {
     const contains = authoredMembership(list, list.contains, (units) => {
@@ -17,6 +30,12 @@ export function violatesPresentListConstraints(list: List, spend: (units?: numbe
     if (contains === "unknown") {
       fail("unsupported", "Cannot resolve membership while selecting a CUE list alternative", present(list.sources[0]));
     }
+  }
+
+  if (list.matches !== undefined && list.lengthBounds?.withoutShape !== true) {
+    const budget = new Budget(spend);
+    const span = present(list.sources[0]);
+    if (list.matches.some((requirement) => !matchesList(list.prefix, requirement, budget, span, depth))) return true;
   }
 
   if (list.sortedStrings === true) {
@@ -38,16 +57,24 @@ export function violatesPresentListConstraints(list: List, spend: (units?: numbe
 }
 
 /** CUE can defer nested composite conflicts even when it prunes duplicate scalar values. */
-export function conflictsAtPresentListConstraints(atom: Atom, spend: (units?: number) => void, depth = 0): boolean {
+export function conflictsAtPresentListConstraints(
+  atom: Atom,
+  spend: (units?: number) => void,
+  depth = 0,
+  final = false,
+): boolean {
   spend();
   if (depth > limits.depth) fail("limit", "CUE list constraint nesting limit exceeded", present(atom.sources[0]));
 
   const conflicts = (child: Choice) =>
     child.branches.length > 0 &&
-    child.branches.every((item) => conflictsAtPresentListConstraints(item, spend, depth + 1));
+    child.branches.every((item) => conflictsAtPresentListConstraints(item, spend, depth + 1, final));
 
   if (atom.kind === "list") {
-    return violatesPresentListConstraints(atom, spend, depth < 2) || atom.prefix.some(conflicts);
+    let mode: ConstraintCheck = depth < 2 ? "present" : "nested";
+    if (final) mode = "final";
+
+    return violatesPresentListConstraints(atom, spend, mode, depth) || atom.prefix.some(conflicts);
   }
 
   if (atom.kind === "struct") {

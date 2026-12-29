@@ -2,6 +2,7 @@ import { fail, limits, present } from "./ast.js";
 import type { Span } from "./ast.js";
 import { builtinOperand } from "./builtins.js";
 import { conflictsAtPresentListConstraints, violatesPresentListConstraints } from "./list-constraints.js";
+import { matchesList } from "./list-match.js";
 import { numericListRange, reduceNumericList } from "./stdlib-list-numeric.js";
 import { authoredStringOrder, compareListStrings } from "./string-list-order.js";
 import { authoredMembership, authoredUniqueness, listNeedle } from "./list-equality.js";
@@ -78,6 +79,60 @@ const arities = new Map<string, number>([
   ["Take", 2],
   ["UniqueItems", 1],
 ]);
+
+export function callMatchN(args: readonly Choice[], span: Span, budget: Budget): Choice {
+  let sources: readonly Span[] = [span];
+  for (const argument of args) sources = joinSources(sources, argument.sources);
+
+  const partial = args.length === 2;
+  const count = args[partial ? 0 : 1];
+  const item = args[partial ? 1 : 2];
+  const bottom: Choice = { branches: [], sources };
+  if (
+    count === undefined ||
+    item === undefined ||
+    count.branches.length === 0 ||
+    item.branches.length === 0 ||
+    (!partial && args.length !== 3)
+  ) {
+    return bottom;
+  }
+
+  const requirement = { count, item };
+  if (partial) {
+    return choice({
+      kind: "list",
+      prefix: [],
+      rest: choice({ kind: "scalar", type: "any", sources }),
+      lengthBounds: { minimum: 0, maximum: Infinity, withoutShape: true },
+      matches: [requirement],
+      sources,
+    });
+  }
+
+  const operand = present(args[0]);
+  const list = builtinOperand(operand, budget, span);
+  if (list?.kind !== "list" || list.lengthBounds?.withoutShape === true || !viable(list, budget, 0, new WeakMap())) {
+    return bottom;
+  }
+
+  const conflict = conflictsAtPresentListConstraints(
+    list,
+    (units) => {
+      budget.consume(span, units);
+    },
+    0,
+    true,
+  );
+  if (conflict) return bottom;
+
+  return choice({
+    kind: "scalar",
+    type: "bool",
+    literal: matchesList(list.prefix, requirement, budget, span),
+    sources,
+  });
+}
 
 export function callList(name: string, args: readonly (Atom | undefined)[], span: Span, budget: Budget): Choice {
   const arity = arities.get(name);

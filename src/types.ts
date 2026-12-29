@@ -258,6 +258,8 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
 
           if (atom.contains !== undefined) runtimeOnly.add("required list members");
 
+          if (atom.matches !== undefined) runtimeOnly.add("list schema match counts");
+
           const elements = atom.sortedStrings === true ? sortedListElements(atom, budget) : atom;
           const prefix = elements.prefix.map((item) => render(item, depth + 1));
           if (elements.rest) {

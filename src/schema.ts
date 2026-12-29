@@ -4,6 +4,7 @@ import type { Concrete } from "./concrete.js";
 import type { Json } from "./evaluate.js";
 import { escapePatternLiteral, labelPatternSource, labelSteps, testLabel } from "./label.js";
 import type { LabelMatcher } from "./label.js";
+import type { ListMatch } from "./list-match.js";
 import { listLengthRange } from "./list-length.js";
 import {
   authoredStringOrder,
@@ -74,6 +75,56 @@ export function generateSchema(value: Choice): { [key: string]: Json } {
     if (branches.length === 1) return present(branches[0]);
 
     return { anyOf: branches };
+  }
+
+  function matchCount(rule: ListMatch, depth: number): Schema {
+    if (rule.item.branches.some((branch) => branch.kind !== "scalar")) {
+      fail(
+        "unsupported",
+        "JSON Schema export does not represent structural list.MatchN matchers",
+        present(rule.item.sources[0]),
+      );
+    }
+
+    const contains = choice(rule.item, depth + 1);
+    const ranges: Schema[] = [];
+    for (const count of rule.count.branches) {
+      spend(32, depth);
+      if (count.kind !== "scalar" || (count.type !== "any" && count.type !== "number" && count.type !== "int")) {
+        continue;
+      }
+
+      const { lower, upper, literal } = count;
+      let minimum = 0;
+      let maximum = Infinity;
+      if (typeof literal === "number") {
+        minimum = literal;
+        maximum = literal;
+      } else {
+        if (lower !== undefined) {
+          minimum = Math.max(0, lower.inclusive ? Math.ceil(lower.value) : Math.floor(lower.value) + 1);
+        }
+
+        if (upper !== undefined) {
+          maximum = upper.inclusive ? Math.floor(upper.value) : Math.ceil(upper.value) - 1;
+        }
+      }
+
+      if (minimum < 0 || maximum < minimum) continue;
+
+      if (minimum === 0 && maximum === Infinity) return true;
+
+      ranges.push({
+        type: "array",
+        contains,
+        minContains: minimum,
+        ...(maximum === Infinity ? {} : { maxContains: maximum }),
+      });
+    }
+
+    if (ranges.length === 0) return false;
+
+    return ranges.length === 1 ? present(ranges[0]) : { anyOf: ranges };
   }
 
   function unnamedPattern(matcher: LabelMatcher, named: ReadonlySet<string>, depth: number): string | undefined {
@@ -301,10 +352,14 @@ export function generateSchema(value: Choice): { [key: string]: Json } {
           }
         }
 
+        const counts = input.matches?.map((rule) => matchCount(rule, depth + 1)) ?? [];
+
         return {
           type: "array",
           ...(members.length === 1 ? present(members[0]) : {}),
-          ...(members.length > 1 ? { allOf: members } : {}),
+          ...(members.length > 1 || counts.length > 0
+            ? { allOf: [...(members.length > 1 ? members : []), ...counts] }
+            : {}),
           minItems: minimum,
           ...(input.uniqueItems === true ? { uniqueItems: true } : {}),
           ...(input.rest !== undefined && Number.isFinite(maximum) ? { maxItems: maximum } : {}),

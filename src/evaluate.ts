@@ -5,7 +5,8 @@ import { sameListLength, violatesPresentListLength } from "./list-length.js";
 import { authoredStringOrder } from "./string-list-order.js";
 import { sameStringTests } from "./string-tests.js";
 import { authoredMembership, authoredUniqueness, sameListNeedles } from "./list-equality.js";
-import { presentOperandBranches } from "./value.js";
+import { matchesList, sameListMatches } from "./list-match.js";
+import { Budget, presentOperandBranches } from "./value.js";
 import type { Atom, Choice, Limit } from "./value.js";
 
 export type Json = Scalar | Json[] | { [key: string]: Json };
@@ -197,6 +198,12 @@ class Exporter {
         sameListLength(left.lengthBounds, right.lengthBounds) &&
         left.uniqueItems === right.uniqueItems &&
         left.sortedStrings === right.sortedStrings &&
+        sameListMatches(left.matches, right.matches, (a, b) => {
+          this.remaining--;
+          if (this.remaining < 0) throw issue("limit", "CUE export work limit exceeded", path, left.sources);
+
+          return this.sameChoice(a, b, path);
+        }) &&
         sameListNeedles(left.contains, right.contains, (units) => {
           this.remaining -= units;
           if (this.remaining < 0) throw issue("limit", "CUE export work limit exceeded", path, left.sources);
@@ -250,6 +257,17 @@ class Exporter {
 
           if (result === "unknown") {
             throw issue("unsupported", "Cannot establish equality for one or more list items", path, atom.sources);
+          }
+        }
+
+        if (atom.matches !== undefined) {
+          const span = present(atom.sources[0]);
+          const budget = new Budget((units) => {
+            this.remaining -= units;
+            if (this.remaining < 0) throw issue("limit", "CUE list matching work limit exceeded", path, atom.sources);
+          });
+          if (atom.matches.some((requirement) => !matchesList(atom.prefix, requirement, budget, span, path.length))) {
+            throw issue("conflict", "List does not have the required number of schema matches", path, atom.sources);
           }
         }
 

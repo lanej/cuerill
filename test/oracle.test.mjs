@@ -3212,7 +3212,7 @@ test('list calls respect file-local aliases and reject unsupported use or excess
   );
 
   for (const expression of [
-    'l.MatchN(1, int)', 'l.UniqueItems([<1, <1])', 'l.Contains([{a:1}],{a:<1})', 'l.Take(and([[1,2]]),1)',
+    'l.Sort([1], int)', 'l.UniqueItems([<1, <1])', 'l.Contains([{a:1}],{a:<1})', 'l.Take(and([[1,2]]),1)',
     'l.SortStrings([and(["a"]), "b"])',
   ]) {
     assert.throws(
@@ -3921,4 +3921,127 @@ test('membership shares validation fuel across checks and diagnostics', () => {
   assert.equal(program.compile('#Either').validate(large).error.code, 'limit');
   assert.equal(program.complete('#T', large).error.code, 'limit');
   assert.equal(validator.check(['needle', 'a'.repeat(250000)]), true);
+});
+
+test('list.MatchN uses final unification and preserves both arguments as schemas', () => {
+  const expressions = [
+    'l.MatchN([1,2,"x"],2,int)',
+    'l.MatchN([1,2,"x"],<2,int)',
+    'l.MatchN([1.0],0,1)',
+    'l.MatchN([1],1.0,int)',
+    'l.MatchN([1],0 | *1,int)',
+    'l.MatchN([1,2],2,1 | *2)',
+    'l.MatchN([*1|2],1,2)',
+    'l.MatchN([int],1,>=0)',
+    'l.MatchN([[1,...int]],1,[int,int])',
+    'l.MatchN([[...int]],1,l.MinItems(1))',
+    'l.MatchN([l.MinItems(1)&[...int]],1,_)',
+    'l.MatchN([l.MinItems(1)&[...int]],1,int)',
+    'l.MatchN([l.MinItems(1)&[]],1,_)',
+    'l.MatchN([l.IsSortedStrings&[string]],1,_)',
+    'l.MatchN([l.IsSortedStrings&[string]],1,int)',
+    'l.MatchN([l.IsSortedStrings&[1]],1,_)',
+    'l.MatchN([[string]],1,l.IsSortedStrings)',
+    'l.MatchN([[1]],1,l.Contains(int))',
+    'l.MatchN([[int,int]],1,l.UniqueItems)',
+    'l.MatchN([[1,*1|2]],1,l.UniqueItems)',
+    'l.MatchN([[*1|2,1]],1,l.UniqueItems)',
+    'l.MatchN([[1,1]],1,l.UniqueItems)',
+    'l.MatchN([l.MatchN(1,int)&["x"]],1,_)',
+    'l.MatchN([l.MinItems(1)],1,_)',
+    'l.MatchN([{}],1,{a:int})',
+    'l.MatchN([{}],0,{a!:int})',
+    'l.MatchN([{a:1,b:2}],0,close({a:int}))',
+    'l.MatchN([{a:1}],1,{a:int,b:int})',
+    'l.MatchN([{a:"x"}],0,{a:int | bool})',
+    'l.MatchN([{}],0,{a: _|_})',
+    'l.MatchN([{}],1,{a?: _|_})',
+    'l.MatchN([],0,_|_)',
+    'l.MatchN([1],1,_)',
+    'l.MatchN([1],string,_)',
+    'l.MatchN(1,int) & [1,"x"]',
+    'l.MatchN(1,int) & ["x"]',
+    'l.MatchN(1,int) & [1,"x"] & l.MatchN(1,string)',
+    'l.MatchN(1,int) & (["x"] | [2])',
+    'l.MatchN(1,int) & (*["x"] | [2])',
+    'l.MatchN(1,int) & l.MatchN(1,int) & [1]',
+    '(l.MatchN(1,int) & ["x",...int] | 9) & ["x",1]',
+    '(l.MatchN(1,int) & [int] | 9) & [1]',
+    'len(l.MatchN(1,int) & ["x"])',
+  ];
+  for (const expression of expressions) {
+    const source = 'import l "list"\nx: ' + expression;
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    const actual = load(source).evaluate('x');
+    assert.equal(actual.ok, oracle.status === 0, source + '\n' + oracle.stderr);
+    if (actual.ok) assert.deepEqual(JSON.parse(JSON.stringify(actual.value)), JSON.parse(oracle.stdout), source);
+  }
+});
+
+test('list.MatchN completion checks structural matchers without modifying members', () => {
+  const source = `
+import "list"
+#Item: {kind!: "primary", score: int & >=1}
+#Record: {entries!: list.MatchN(1, #Item) & [..._]}
+`;
+  const program = load([{file: 'match.cue', text: source}]);
+  const compiled = program.compile('#Record');
+  for (const entries of [
+    [{kind:'primary'}], [{kind:'primary',score:1}], [{kind:'secondary'},{kind:'primary'}],
+    [{kind:'primary',score:0},{kind:'primary',score:2}], [{kind:'primary',unlisted:true}],
+    [{kind:'primary',score:0}], [{score:1}], [{}], [null], [], [{kind:'primary'},{kind:'primary'}],
+  ]) {
+    const input = {entries};
+    const oracle = reference(source + '\nx: #Record & ' + JSON.stringify(input), ['export', '-e', 'x', '-']);
+    const actual = program.complete('#Record', input);
+    const label = JSON.stringify(input) + '\n' + oracle.stderr;
+    assert.equal(actual.ok, oracle.status === 0, label);
+    assert.equal(compiled.check(input), actual.ok, label);
+    assert.equal(compiled.validate(input).ok, actual.ok, label);
+    if (actual.ok) assert.deepEqual(JSON.parse(JSON.stringify(actual.value)), JSON.parse(oracle.stdout), label);
+  }
+  const {error} = compiled.validate({entries: []});
+  assert.equal(error.code, 'conflict');
+  assert.deepEqual(error.path, ['entries']);
+  assert.ok(error.sources.some(({file,line}) => file === 'match.cue' && line === 4));
+  assert.ok(program.types('#Record').runtimeOnly.includes('list schema match counts'));
+  assert.throws(() => program.jsonSchema('#Record'), (error) => error.diagnostic.code === 'unsupported');
+});
+
+test('JSON Schema projects scalar list.MatchN matchers and integer count constraints', async () => {
+  const source = `
+import "list"
+#Record: list.MatchN(0 | (>=2 & <4), int) & list.MatchN(<=1, "x") & list.Contains(null)
+#Floats: list.MatchN(1, float)
+#Impossible: list.MatchN(1.0, int)
+#Unbounded: list.MatchN(int, _)
+`;
+  const program = load(source);
+  const { default: Ajv2020 } = await import('ajv/dist/2020.js');
+  const ajv = new Ajv2020({ strict: true, ownProperties: true });
+  for (const name of ['#Record','#Floats','#Impossible','#Unbounded']) {
+    const compiled = program.compile(name);
+    const projected = ajv.compile(program.jsonSchema(name));
+    for (const input of [[],[null],[0],[1.5],[null,1],[null,1,2],[null,1,2,3],[null,1,2,3,4],['x','x',null],[null,'x',1,2]]) {
+      const oracle = reference(source + '\nx: ' + name + ' & ' + JSON.stringify(input), ['export', '-e', 'x', '-']);
+      const label = name + ' ' + JSON.stringify(input) + '\n' + oracle.stderr;
+      assert.equal(compiled.check(input), oracle.status === 0, label);
+      assert.equal(compiled.validate(input).ok, oracle.status === 0, label);
+      assert.equal(projected(input), oracle.status === 0, label);
+    }
+  }
+});
+
+test('list.MatchN bounds work and identifies unresolved structural matchers', () => {
+  const source = 'import "list"\n#Count: list.MatchN(int, {value:int})';
+  const program = load(source);
+  const validator = program.compile('#Count');
+  const input = Array.from({length: 90_000}, () => ({value:1}));
+  assert.equal(validator.check(input), false);
+  assert.equal(validator.validate(input).error.code, 'limit');
+  assert.equal(program.complete('#Count', input).error.code, 'limit');
+  const expression = 'import "list"\nx: list.MatchN([{}],1, {a!:int} | {b!:int})';
+  const oracle = reference(expression, ['export', '-e', 'x', '-']);
+  assert.equal(oracle.status, 0, oracle.stderr);
+  assert.throws(() => load(expression), (error) => error.diagnostic.code === 'unsupported');
 });
