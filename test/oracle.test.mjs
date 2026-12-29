@@ -6187,7 +6187,7 @@ test('data-dependent indexes agree with CUE during completion and compiled valid
   }
 });
 
-test('live indexed aliases reject unresolved receiver alternatives and compiled struct results', () => {
+test('live indexed aliases reject unresolved receiver alternatives and unknown struct shapes', () => {
   const union = '#D: {key!: int, values!: [1] | [...int], selected: values[key]}';
   assert.throws(() => load(union).compile('#D'), error =>
     error.diagnostic?.code === 'unsupported' && /unambiguous receiver/.test(error.message));
@@ -6206,7 +6206,7 @@ test('live indexed aliases reject unresolved receiver alternatives and compiled 
       error.diagnostic?.code === 'unsupported' && /unambiguous receiver along its suffix/.test(error.message), schema);
   }
 
-  const shape = '#D: {key!: int, values!: [...{id!: int}], selected: values[key]}';
+  const shape = '#D: {key!: int, values!: [..._], selected: values[key]}';
   const input = {key:0, values:[{id:1}], selected:{id:1}};
   const expected = reference(shape + '\nout: #D & ' + JSON.stringify(input), ['export', '-e', 'out', '-']);
   assert.equal(expected.status, 0, expected.stderr);
@@ -6467,4 +6467,91 @@ test('recursive closure cannot erase structural choices inside a copied map', ()
   const completed = load(narrowed).complete('#D', concrete);
   assert.equal(completed.ok, true);
   assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), JSON.parse(narrowedOracle.stdout));
+});
+
+test('compiled live indexes transfer uniform composite constraints and preserve source fields', () => {
+  const profile = '#Profile: {host!: string, tls?: bool}\n';
+  const cases = [
+    ['{env!: string, profiles!: {[string]: #Profile}, effective: profiles[env]}', [
+      {env:'prod',profiles:{prod:{host:'web'}}},
+      {env:'prod',profiles:{prod:{host:'web'}},effective:{host:'web',tls:true}},
+      {env:'prod',profiles:{prod:{host:'web',tls:true}},effective:{host:'web'}},
+      {env:'prod',profiles:{prod:{host:'web'}},effective:{host:'other'}},
+      {env:'prod',profiles:{prod:{host:'web'}},effective:{host:'web',extra:true}},
+      {env:'staging',profiles:{prod:{host:'web'}},effective:{host:'web'}},
+    ]],
+    ['{pick!: int, options!: [...#Profile], effective: options[pick]}', [
+      {pick:0,options:[{host:'a'},{host:'b'}],effective:{host:'a',tls:true}},
+      {pick:0,options:[{host:'a'},{host:'b'}],effective:{host:'b'}},
+    ]],
+    ['{env: *"prod" | string, config!: {profiles!: {[string]: {mode: *"auto" | string}}}, effective: config.profiles[env]}', [
+      {config:{profiles:{prod:{}}},effective:{mode:'manual'}},
+      {env:'prod',config:{profiles:{prod:{mode:'manual'}}},effective:{mode:'manual'}},
+      {env:'prod',config:{profiles:{prod:{mode:'manual'}}},effective:{mode:'auto'}},
+    ]],
+    ['{pick!: int, options!: [#Profile, #Profile], effective: options[pick]}', [
+      {pick:1,options:[{host:'a'},{host:'b'}],effective:{host:'b',tls:true}},
+      {pick:1,options:[{host:'a'},{host:'b'}],effective:{host:'a'}},
+      {pick:2,options:[{host:'a'},{host:'b'}],effective:{host:'b'}},
+    ]],
+    ['{env!: string, profiles!: {primary?: #Profile, fallback?: #Profile}, effective?: profiles[env]}', [
+      {env:'primary',profiles:{primary:{host:'a'}},effective:{host:'a',tls:true}},
+      {env:'fallback',profiles:{primary:{host:'a'}}},
+      {env:'fallback',profiles:{primary:{host:'a'}},effective:{host:'a'}},
+    ]],
+    ['{env!: string, routes!: {[string]: {profile!: #Profile}}, effective: routes[env].profile}', [
+      {env:'prod',routes:{prod:{profile:{host:'web'}}}},
+      {env:'prod',routes:{prod:{profile:{host:'web'}}},effective:{host:'web',tls:true}},
+      {env:'prod',routes:{prod:{profile:{host:'web',tls:false}}},effective:{host:'web',tls:true}},
+    ]],
+    ['{env!: string, profiles!: {[string]: [...#Profile]}, effective: profiles[env]}', [
+      {env:'prod',profiles:{prod:[{host:'web'}]},effective:[{host:'web',tls:true}]},
+      {env:'prod',profiles:{prod:[{host:'web'}]},effective:[{host:'web'},{host:'extra'}]},
+    ]],
+    ['{env!: string, profiles!: {[string]: #Profile, primary?: #Profile}, effective: profiles[env]}', [
+      {env:'primary',profiles:{primary:{host:'web'}},effective:{host:'web',tls:true}},
+      {env:'other',profiles:{other:{host:'web'}},effective:{host:'web',tls:true}},
+    ]],
+  ];
+  for (const [shape, inputs] of cases) {
+    const source = profile + '#D: ' + shape;
+    const program = load(source);
+    const validator = program.compile('#D');
+    for (const data of inputs) {
+      const authored = source + '\nout: #D & ' + JSON.stringify(data);
+      const oracle = reference(authored, ['export', '-e', 'out', '-']);
+      const completed = program.complete('#D', data);
+      const checked = validator.validate(data);
+      assert.equal(completed.ok, oracle.status === 0, authored + '\n' + oracle.stderr);
+      assert.equal(validator.check(data), checked.ok, authored);
+      if (!completed.ok) {
+        assert.equal(checked.ok, false, authored);
+        continue;
+      }
+
+      const expected = JSON.parse(oracle.stdout);
+      assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected, authored);
+      const replay = source + '\nout: #D & ' + JSON.stringify(completed.value);
+      const replayOracle = reference(replay, ['export', '-e', 'out', '-']);
+      assert.equal(validator.check(completed.value), replayOracle.status === 0, replay);
+      if (checked.ok) assert.deepEqual(data, expected, authored);
+      else assert.notDeepEqual(data, expected, authored);
+    }
+  }
+});
+
+test('compiled live indexes do not infer one struct schema for heterogeneous candidates', () => {
+  const source = '#D: {pick!: int, options!: [{id!: int, tag?: string}, {id!: int}], selected: options[pick]}';
+  const program = load(source);
+  const validator = program.compile('#D');
+  for (const [pick, success] of [[0,true],[1,false]]) {
+    const data = {pick,options:[{id:1},{id:1}],selected:{id:1,tag:'one'}};
+    const authored = source + '\nout: #D & ' + JSON.stringify(data);
+    const oracle = reference(authored, ['export', '-e', 'out', '-']);
+    assert.equal(oracle.status === 0, success, authored);
+    assert.equal(program.complete('#D', data).ok, success, authored);
+    assert.equal(validator.check(data), false);
+    assert.equal(validator.validate(data).error.code, 'unsupported');
+  }
+  assert.match(program.types('#D').declaration, /"selected": unknown/);
 });

@@ -1539,3 +1539,32 @@ test('compiled struct aliases report missing source fields at the copied destina
   assert.equal(validator.check({source:{id:'fixed'},copy:{id:'fixed',flag:true}}), true);
   assert.throws(() => program.jsonSchema('#D'), error => error.diagnostic?.code === 'unsupported');
 });
+
+test('live struct indexes project uniform shapes and keep equality checks at runtime', () => {
+  const source = '#D: {key!: string, map!: {[string]: {name!: string, note?: string}}, result: map[key]}';
+  const program = load([{file:'profiles.cue',text:source}]);
+  assert.match(program.types('#D').declaration, /"result": \{ "name": string; "note"\?: string \}/);
+  assert.ok(program.types('#D').runtimeOnly.includes('composite field unification'));
+  assert.throws(() => program.jsonSchema('#D'), error => error.diagnostic?.code === 'unsupported');
+
+  const validator = program.compile('#D');
+  const data = {key:'one',map:{one:{name:'origin'}},result:{name:'origin',note:'copy'}};
+  assert.equal(validator.check(data), true);
+  const diagnostic = validator.validate({...data,result:{name:'other'}}).error;
+  assert.equal(diagnostic.code, 'conflict');
+  assert.deepEqual(diagnostic.path, ['result']);
+  assert.equal(diagnostic.sources[0].file, 'profiles.cue');
+});
+
+test('repeated heterogeneous live indexes reuse the bounded shape inspection', () => {
+  const profiles = Array(250).fill('#Profile').join(',');
+  const names = Array.from({length:600}, (_, index) => 'r' + index);
+  const fields = names.map(name => name + ': items[key]').join(',');
+  const source = '#Profile:{name!:string}\n#D:{key!:int,items!:[' + profiles + ',int],' + fields + '}';
+  const validator = load(source).compile('#D');
+  const items = [...Array(250).fill({name:'profile'}),7];
+  const values = Object.fromEntries(names.map(name => [name, 7]));
+  const data = {key:250,items,...values};
+  assert.equal(validator.check(data), true);
+  assert.equal(validator.validate(data).ok, true);
+});
