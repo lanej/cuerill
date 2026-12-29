@@ -15,7 +15,7 @@ import {
   sameDefinitions,
   sameFieldReference,
 } from "./value.js";
-import type { Atom, Choice, Limit } from "./value.js";
+import type { Atom, Choice, Constraint, Limit, Struct } from "./value.js";
 
 export type Json = Scalar | Json[] | { [key: string]: Json };
 
@@ -23,9 +23,9 @@ export function issue(code: ErrorCode, message: string, path: Path, sources: rea
   return new CueError({ code, message, path, sources });
 }
 
-function encode(value: Json): string {
+export function encodeJson(value: Json): string {
   if (Array.isArray(value)) {
-    return "[" + value.map(encode).join(",") + "]";
+    return "[" + value.map(encodeJson).join(",") + "]";
   }
 
   if (value !== null && typeof value === "object") {
@@ -33,7 +33,7 @@ function encode(value: Json): string {
       "{" +
       Object.keys(value)
         .sort()
-        .map((key) => JSON.stringify(key) + ":" + encode(present(value[key])))
+        .map((key) => JSON.stringify(key) + ":" + encodeJson(present(value[key])))
         .join(",") +
       "}"
     );
@@ -46,11 +46,32 @@ function sameLimit(left: Limit | undefined, right: Limit | undefined): boolean {
   return left === right || (left !== undefined && right?.value === left.value && right.inclusive === left.inclusive);
 }
 
-class Exporter {
+export interface ExportProjection<T> {
+  readonly listRoot?: true;
+  scalar(value: Scalar, constraint: Constraint, path: Path): T;
+  list(items: T[], path: Path, sources: readonly Span[]): T;
+  struct(entries: readonly (readonly [string, T])[], atom: Struct, path: Path): T;
+  signature(value: T): string;
+}
+
+const jsonProjection: ExportProjection<Json> = {
+  scalar: (value) => value,
+  list: (items) => items,
+  struct: (entries) => {
+    const object = Object.fromEntries(entries);
+    Object.setPrototypeOf(object, null);
+    return object;
+  },
+  signature: encodeJson,
+};
+
+class Exporter<T> {
   private remaining: number = limits.work;
   private characters = 0;
 
-  fromChoice(value: Choice, path: Path): Json {
+  constructor(private readonly projection: ExportProjection<T>) {}
+
+  fromChoice(value: Choice, path: Path): T {
     if (--this.remaining < 0 || path.length > limits.depth) {
       throw issue("limit", "CUE export work limit exceeded", path, value.sources);
     }
@@ -100,8 +121,8 @@ class Exporter {
 
     const exported = candidates.map((candidate) => this.fromAtom(candidate, path));
     const first = present(exported[0]);
-    const canonical = encode(first);
-    if (exported.every((candidate) => encode(candidate) === canonical)) {
+    const canonical = this.projection.signature(first);
+    if (exported.every((candidate) => this.projection.signature(candidate) === canonical)) {
       const firstAtom = present(candidates[0]);
       if (candidates.every((candidate) => this.sameAtom(firstAtom, candidate, path))) {
         return first;
@@ -233,7 +254,11 @@ class Exporter {
     return false;
   }
 
-  private fromAtom(atom: Atom, path: Path): Json {
+  private fromAtom(atom: Atom, path: Path): T {
+    if (this.projection.listRoot && path.length === 0 && atom.kind !== "list" && atom.kind !== "recursive") {
+      throw issue("type", "Expected a CUE list to export", path, atom.sources);
+    }
+
     switch (atom.kind) {
       case "recursive":
         return this.fromChoice(recursiveBody(atom), path);
@@ -247,7 +272,7 @@ class Exporter {
             throw issue("limit", "CUE export text limit exceeded", path, atom.sources);
           }
 
-          return atom.literal;
+          return this.projection.scalar(atom.literal, atom, path);
         }
 
         throw issue("incomplete", "Cannot export an unconstrained value", path, atom.sources);
@@ -335,7 +360,11 @@ class Exporter {
           }
         }
 
-        return atom.prefix.map((item, index) => this.fromChoice(item, [...path, index]));
+        return this.projection.list(
+          atom.prefix.map((item, index) => this.fromChoice(item, [...path, index])),
+          path,
+          atom.sources,
+        );
       }
       case "struct": {
         if (atom.definitions !== undefined) {
@@ -349,7 +378,7 @@ class Exporter {
           }
         }
 
-        const entries: [string, Json][] = [];
+        const entries: [string, T][] = [];
         for (const [key, field] of atom.fields) {
           if (field.presence === "optional") {
             continue;
@@ -366,12 +395,14 @@ class Exporter {
 
           entries.push([key, this.fromChoice(field.value, [...path, key])]);
         }
-        const object: { [key: string]: Json } = Object.fromEntries(entries);
-        Object.setPrototypeOf(object, null);
-        return object;
+        return this.projection.struct(entries, atom, path);
       }
     }
   }
+}
+
+export function projectExport<T>(value: Choice, projection: ExportProjection<T>): T {
+  return new Exporter(projection).fromChoice(value, []);
 }
 
 export type Evaluation =
@@ -380,7 +411,7 @@ export type Evaluation =
 
 export function evaluate(value: Choice, deferred = false): Evaluation {
   try {
-    return { ok: true, value: new Exporter().fromChoice(deferred ? resolveDeferred(value) : value, []) };
+    return { ok: true, value: projectExport(deferred ? resolveDeferred(value) : value, jsonProjection) };
   } catch (error) {
     if (error instanceof CueError) {
       return { ok: false, error: error.diagnostic };
@@ -391,5 +422,5 @@ export function evaluate(value: Choice, deferred = false): Evaluation {
 }
 
 export function exportJson(value: Choice, deferred = false): string {
-  return encode(new Exporter().fromChoice(deferred ? resolveDeferred(value) : value, []));
+  return encodeJson(projectExport(deferred ? resolveDeferred(value) : value, jsonProjection));
 }

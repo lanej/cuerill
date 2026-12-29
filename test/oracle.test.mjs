@@ -4136,6 +4136,67 @@ test('encoding/json text functions and decoders agree with official CUE', () => 
   }
 });
 
+test('encoding/json marshaling matches official CUE bytes with authored field order and numeric spelling', () => {
+  const expressions = [
+    'json.Marshal({z:1, a:2, "10":1, "2":2, "0":0})',
+    'json.Marshal({z:1, z:1, note?:string, a:2})',
+    'json.Marshal({z:1, lazy:*{b:2,a:3}|{x:2}, a:0})',
+    'json.Marshal({z:1,a:2} & {m:3,b:4})',
+    'json.Marshal({m:3,b:4} & {z:1,a:2})',
+    'json.Marshal({z:1,k?:2,y:3} & {m:1,k?:2,b:3})',
+    'json.Marshal({z:1,k!:2,y:3} & {k:2,b:3})',
+    'json.Marshal({z:1,y:3} & {y:3,a:4,z:1})',
+    'json.Marshal({z:1,"\\U00010000":3} & {"\\uffff":2})',
+    'json.Marshal({z:1,a:2}|{a:2,z:1})',
+    'json.Marshal({z:1,a:b,b:2})',
+    'json.Marshal(close({z:1,a:2}))',
+    'json.Marshal({[string]:int})',
+    'json.Marshal(["<>&\\u2028\\u2029","\\b\\f\\t\\n\\r\\u0000"])',
+    'json.Marshal([1.0,1e2,1e-7,1.0000,0.0,-0.0,1.2e+1,1/2,0e+12,0x10,1.2K])',
+    'json.Marshal([-0.0*3,0.0*-1,0.0/-2,-0.0+-0.0])',
+    'json.Marshal([1,...int])',
+    'json.MarshalStream([1,{z:1,a:2},...int])',
+    'json.MarshalStream(*[]|[1])',
+    'json.MarshalStream([{}]|[{}])',
+    'json.Marshal({x!:1}) | "fallback"',
+    'json.Marshal({x:int}) | "fallback"',
+    'json.MarshalStream([int]) | "fallback"',
+    'json.MarshalStream({x:1}) | "fallback"',
+    'json.Marshal({z:1,a:2}|{z:3,a:4}) | "fallback"',
+    'json.Marshal(json.Unmarshal("{\\"z\\":1,\\"a\\":2}"))',
+  ];
+  for (const expression of expressions) {
+    const source = 'import "encoding/json"\nx: ' + expression;
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    assert.equal(oracle.status, 0, source + '\n' + oracle.stderr);
+    const evaluated = load(source).evaluate('x');
+    assert.equal(evaluated.ok, true, source);
+    assert.equal(evaluated.value, JSON.parse(oracle.stdout), source);
+  }
+
+  for (const expression of ['json.Marshal(a & b)', 'json.MarshalStream([a,b])', 'json.Marshal([a,[b]])']) {
+    const source = 'import "encoding/json"\na: {z:1,a:2}\nb: {m:3,b:4}\nx: ' + expression;
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    assert.equal(oracle.status, 0, oracle.stderr);
+    assert.equal(load(source).evaluate('x').value, JSON.parse(oracle.stdout), expression);
+  }
+});
+
+test('marshaling keeps canonical export independent and rejects unproven spellings or field order', () => {
+  const program = load('import "encoding/json"\na: {"10":1,"2":2,z:3,b:4}\nx: json.Marshal(a)');
+  assert.equal(program.exportJson('a'), '{"10":1,"2":2,"b":4,"z":3}');
+  assert.equal(program.evaluate('x').value, '{"10":1,"2":2,"z":3,"b":4}');
+
+  for (const expression of ['json.Marshal(1.0 & 1.00)', 'json.Marshal({n:{z:1,a:2}} & {n:{m:3,b:4}})']) {
+    const source = 'import "encoding/json"\nx: ' + expression;
+    assert.equal(reference(source, ['export', '-e', 'x', '-']).status, 0, expression);
+    assert.throws(() => load(source), (error) => error.diagnostic.code === 'unsupported', expression);
+  }
+
+  const oversized = 'import "encoding/json"\nimport "strings"\nx: json.Marshal(strings.Repeat("\\u0000", 200000))';
+  assert.throws(() => load(oversized), (error) => error.diagnostic.code === 'limit');
+});
+
 test('encoding/json.Valid is a bounded reusable validator', () => {
   const schema = 'import "encoding/json"\n#Request: {body!: json.Valid, copy?: json.Valid()}\n#Batch: [...#Request]';
   const program = load(schema);

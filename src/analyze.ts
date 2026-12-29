@@ -41,6 +41,8 @@ import { authoredLiteralChoice } from "./literal-defaults.js";
 import { conflictsAtPresentListConstraints, definitionNeedsBranchEvaluation } from "./list-constraints.js";
 import { violatesPresentListLength } from "./list-length.js";
 import { compileRegex } from "./regex.js";
+import { marshalJson } from "./json-marshal.js";
+import type { FieldOrders } from "./json-marshal.js";
 import { callJson, jsonMember } from "./stdlib-json.js";
 import { callList, callMatchN } from "./stdlib-list.js";
 import { callStrings } from "./stdlib-strings.js";
@@ -280,6 +282,7 @@ export class AnalysisContext {
   readonly beforeInheritedClosure = new WeakMap<Choice, Choice>();
   // Struct closure and pattern provenance must travel with imported choices.
   readonly structOperands = new WeakSet<Choice>();
+  readonly marshalFieldOrders = new WeakMap<Struct, FieldOrders>();
   /** Disjunctions whose struct operands have known closure provenance. */
   readonly closeDisjunctions = new WeakSet<Choice>();
   /** A directly nested close() reads the same materialized value. */
@@ -4169,13 +4172,38 @@ class Analyzer {
 
   private conjunction(expressions: readonly Expr[], evaluateOperand: (operand: Expr) => Choice): Choice {
     const conjuncts = this.conjuncts(expressions);
+    let orders: Struct["fields"][] | undefined;
+    const shallowClosed = this.context.shallowClosed;
+    let knownOrder = true;
     function* values() {
       for (const operand of conjuncts) {
-        yield evaluateOperand(operand);
+        const value = evaluateOperand(operand);
+        if (knownOrder) {
+          const atom = value.branches[0];
+          if (
+            (operand.kind === "struct" ||
+              (operand.kind === "reference" && operand.selectors === undefined && !shallowClosed.has(value))) &&
+            value.branches.length === 1 &&
+            atom?.kind === "struct" &&
+            atom.authoredFieldOrder === true &&
+            atom.definitions === undefined
+          ) {
+            (orders ??= []).push(atom.fields);
+          } else {
+            knownOrder = false;
+          }
+        }
+        yield value;
       }
     }
 
-    return this.foldConjunction(values());
+    const result = this.foldConjunction(values());
+    const atom = result.branches[0];
+    if (knownOrder && orders !== undefined && result.branches.length === 1 && atom?.kind === "struct") {
+      this.context.marshalFieldOrders.set(atom, orders);
+    }
+
+    return result;
   }
 
   private foldConjunction(values: Iterable<Choice>): Choice {
@@ -4242,6 +4270,34 @@ class Analyzer {
     return value;
   }
 
+  private marshalOperand(expr: Expr, scope: Scope): Choice {
+    if (expr.kind === "and") {
+      this.budget.consume(expr.span);
+      return this.conjunction(expr.values, (operand) => this.marshalOperand(operand, scope));
+    }
+
+    if (expr.kind === "list") {
+      this.budget.consume(expr.span);
+      return this.listValue(expr, scope.closed, scope, (item) => this.marshalOperand(item, scope));
+    }
+
+    return this.operandValue(expr, scope, true);
+  }
+
+  private listValue(
+    expr: Extract<Expr, { kind: "list" }>,
+    closed: boolean,
+    scope: Scope,
+    readItem: (item: Expr) => Choice,
+  ): Choice {
+    return choice({
+      kind: "list",
+      sources: [expr.span],
+      prefix: expr.prefix.map(readItem),
+      rest: expr.rest ? this.expr(expr.rest, closed, scope) : undefined,
+    });
+  }
+
   private standardCall(expr: Extract<Expr, { kind: "call" }>, scope: Scope): Choice {
     const { callee, span } = expr;
     if (
@@ -4289,6 +4345,21 @@ class Analyzer {
     }
 
     if (binding.standard === "encoding/json") {
+      if (member.name === "Marshal" || member.name === "MarshalStream") {
+        if (expr.arguments.length !== 1) return { branches: [], sources: [span] };
+
+        const argument = present(expr.arguments[0]);
+        const value = this.marshalOperand(argument, scope);
+        return marshalJson(
+          value,
+          member.name === "MarshalStream",
+          this.containsDeferredValues(value),
+          this.budget,
+          span,
+          this.context.marshalFieldOrders,
+        );
+      }
+
       const values = expr.arguments.map((argument) =>
         builtinOperand(this.operandValue(argument, scope, true), this.budget, argument.span),
       );
@@ -4702,12 +4773,7 @@ class Analyzer {
         });
       }
       case "list":
-        return choice({
-          kind: "list",
-          sources,
-          prefix: expr.prefix.map((item) => this.listItem(item, closed, scope)),
-          rest: expr.rest ? this.expr(expr.rest, closed, scope) : undefined,
-        });
+        return this.listValue(expr, closed, scope, (item) => this.listItem(item, closed, scope));
       case "default":
         return fail("unsupported", "Default markers must be immediate disjunction alternatives", expr.span);
       case "embeddingGroup": {
