@@ -16536,3 +16536,180 @@ test('manifest data form unifies fields and agrees with CUE on its syntax bounda
     rmSync(directory,{recursive:true,force:true});
   }
 });
+
+
+test('legacy vendor packages agree with official CUE on composition, identities, and overlap', () => {
+  const directory = mkdtempSync(join(tmpdir(),'cuerill-legacy-vendor-'));
+  const base = 'module:"example.test/app@v0"\nlanguage:version:"v0.17.0"';
+  const tree = files => ({
+    readFile: name => files.get(name),
+    listFiles: dir => [...files.keys()].flatMap(name => {
+      const i = name.lastIndexOf('/');
+      return (i < 0 ? '.' : name.slice(0,i)) === dir ? [name.slice(i+1)] : [];
+    }),
+  });
+  const vendorPackage = 'cue.mod/pkg/dep.test/lib';
+  const generatedPackage = 'cue.mod/gen/dep.test/lib';
+  const nestedCase = (marker, genLeaf = 'package sub', parentImport = 'none') => ({
+    import: parentImport === 'discovered' ? '("dep.test/lib/sub"\n"dep.test/helper")' : '"dep.test/lib/sub"',
+    expr: parentImport === 'discovered' ? 'sub & {other:helper.value}' : 'sub',
+    paths: [
+      [vendorPackage+'/sub/sub.cue','@version(v0.17.0)\npackage sub\npkgLeaf:true'],
+      [vendorPackage+'/parent.cue',parentImport === 'none'
+        ? 'package sub\npkgParent:true'
+        : 'package sub\nimport "dep.test/helper"\npkgParent:helper.value'],
+      [generatedPackage+'/parent.cue','package sub\ngenParent:true'],
+      [generatedPackage+'/sub/sub.cue',genLeaf+'\ngenLeaf:true'],
+      ['cue.mod/gen/dep.test/scope.cue','package sub\ngenScope:true'],
+      ['cue.mod/pkg/dep.test/helper/helper.cue','package helper\nvalue:42'],
+      ...(marker === 'manifest' ? [[vendorPackage+'/cue.mod/module.cue','{}']] : []),
+      ...(marker === 'file' ? [[vendorPackage+'/cue.mod','']] : []),
+    ],
+    emptyMarker: marker === 'empty' ? vendorPackage+'/cue.mod' : undefined,
+    error: parentImport === 'undiscovered' ? 'reference' : undefined,
+  });
+  const cases = [
+    nestedCase('manifest'),
+    nestedCase('file','@ignore()\npackage other'),
+    nestedCase('empty','package other'),
+    nestedCase('manifest','package sub','undiscovered'),
+    nestedCase('manifest','package sub','discovered'),
+    {
+      ...nestedCase('manifest'),
+      import: '("dep.test/lib/sub"\n"encoding/json")',
+      expr: 'json.Marshal(sub)',
+    },
+    {
+      ...nestedCase('manifest'),
+      paths: nestedCase('manifest').paths.map(([name,text]) =>
+        name === vendorPackage+'/sub/sub.cue' ? [vendorPackage+'/sub/sub_tool.cue',text] : [name,text]),
+    },
+    {
+      import: '"dep.test/lib"',
+      expr: 'lib.value',
+      paths: [
+        [vendorPackage+'/lib.cue','package lib\nvalue:42'],
+        [vendorPackage+'/bad.cue','package other\nx:)'],
+      ],
+      error: 'unsupported',
+      errorFile: vendorPackage+'/bad.cue',
+    },
+    {
+      import: '"dep.test/lib"',
+      expr: 'lib.value',
+      pins: 'deps:{"dep.test/lib@v1":v:"v1.2.0","dep.test/lib@v2":v:"v2.1.0"}',
+      local: 'deps:{"dep.test/lib@v1":replaceWith:"./replacement","dep.test/lib@v2":replaceWith:"./replacement2"}',
+      paths: [[vendorPackage+'/vendor.cue','package lib\nvalue:42']],
+      replacement: [
+        ['cue.mod/module.cue','module:"dep.test/lib@v1"\nlanguage:version:"v0.17.0"'],
+        ['lib.cue','package lib\nvalue:1'],
+      ],
+      secondMajor: true,
+    },
+    {
+      import: '"dep.test/lib@v1:rules"',
+      expr: 'rules.value',
+      paths: [
+        ['cue.mod/gen/dep.test/lib/a.cue','package rules\nvalue:gen:1'],
+        ['cue.mod/pkg/dep.test/lib/a.cue','package rules\nimport "dep.test/helper"\nvalue:pkg:helper.value'],
+        ['cue.mod/usr/dep.test/lib/a.cue','@if(!prod)\npackage rules\nvalue:usr:3'],
+        ['cue.mod/pkg/dep.test/helper/helper.cue','package helper\nvalue:2'],
+        ['cue.mod/gen/dep.test/lib/other.cue','package other\nvalue:4'],
+      ],
+      tags: ['prod'],
+    },
+    {
+      import: 'rules "dep.test/lib/sub:rules"',
+      expr: 'rules.value',
+      paths: [
+        ['cue.mod/pkg/dep.test/lib/base.cue','package rules\nvalue:0'],
+        ['cue.mod/pkg/dep.test/lib/sub/sub.cue','package rules\nvalue:42'],
+      ],
+    },
+    ...['', '@v1'].map(major => ({
+      import: '(a "dep.test/lib:rules"\nb "dep.test/lib'+major+':rules")',
+      expr: 'a.#Read & b.#Input',
+      paths: [
+        ['cue.mod/pkg/dep.test/lib/lib.cue','package rules\n#Read:{_n:int,value:_n}\n#Input:{_n:42,...}'],
+      ],
+      error: major ? 'incomplete' : undefined,
+    })),
+    {
+      import: '"example.test/app/conflict"',
+      expr: 'conflict.value',
+      paths: [
+        ['conflict/real.cue','package conflict\nvalue:1'],
+        ['cue.mod/gen/example.test/app/conflict/vendor.cue','package conflict\nvalue:2'],
+      ],
+      error: 'conflict',
+    },
+    {
+      import: '"dep.test/lib"',
+      expr: 'lib.value',
+      pins: 'deps:"dep.test/lib@v1":v:"v1.2.0"',
+      local: 'deps:"dep.test/lib@v1":replaceWith:"./replacement"',
+      paths: [['cue.mod/pkg/dep.test/lib/vendor.cue','package lib\nvalue:2']],
+      replacement: [
+        ['cue.mod/module.cue','module:"dep.test/lib@v1"\nlanguage:version:"v0.17.0"'],
+        ['lib.cue','package lib\nvalue:1'],
+      ],
+      error: 'conflict',
+    },
+  ];
+  try {
+    for (const [index,item] of cases.entries()) {
+      const root = join(directory,String(index));
+      const files = new Map([
+        ['cue.mod/module.cue',base+'\n'+(item.pins??'')],
+        ['app.cue','package app\nimport '+item.import+'\nout:'+item.expr],
+        ['tags.cue','@if(prod || !prod)\npackage app'],
+        ...item.paths,
+      ]);
+      if (item.local) files.set('cue.mod/local-module.cue',item.local);
+      const write = (dir, sources) => {
+        for (const [name,text] of sources) {
+          mkdirSync(join(dir,name,'..'),{recursive:true});
+          writeFileSync(join(dir,name),text);
+        }
+      };
+      write(root,files);
+      const host = tree(files);
+      if (item.emptyMarker) {
+        mkdirSync(join(root,item.emptyMarker),{recursive:true});
+        host.hasPath = path => path === item.emptyMarker;
+      }
+      if (item.replacement) {
+        const replacement = new Map(item.replacement);
+        write(join(root,'replacement'),replacement);
+        const second = new Map(replacement);
+        if (item.secondMajor) {
+          second.set('cue.mod/module.cue',replacement.get('cue.mod/module.cue').replace('@v1','@v2'));
+          write(join(root,'replacement2'),second);
+        }
+        host.resolveLocalModule = ({module,directory}) => {
+          if (item.secondMajor && module === 'dep.test/lib@v2' && directory === './replacement2') return tree(second);
+          assert.equal(module,'dep.test/lib@v1');
+          assert.equal(directory,'./replacement');
+          return tree(replacement);
+        };
+      }
+      const buildTags = item.tags ?? [];
+      const result = spawnSync(cue,['export',...buildTags.flatMap(tag=>['-t',tag]),'.'],{
+        cwd:root,encoding:'utf8',timeout:10_000,
+        env:{...process.env,CUE_REGISTRY:'none',CUE_CACHE_DIR:join(root,'cache')},
+      });
+      assert.equal(result.status === 0,item.error === undefined,item.import+'\n'+result.stderr);
+      if (item.error === undefined) {
+        const program = loadModule(host,{buildTags});
+        assert.deepEqual(JSON.parse(program.exportJson()),JSON.parse(result.stdout),item.import);
+        assert.equal(loadModule(host,{buildTags}).exportJson(),program.exportJson());
+      } else {
+        assert.throws(() => loadModule(host,{buildTags}).exportJson(),error =>
+          error.diagnostic?.code === item.error &&
+          (item.errorFile === undefined || error.diagnostic.sources[0].file === item.errorFile),item.import);
+      }
+    }
+  } finally {
+    rmSync(directory,{recursive:true,force:true});
+  }
+});

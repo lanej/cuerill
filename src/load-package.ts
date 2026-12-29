@@ -45,6 +45,8 @@ export interface LoadedProgram extends ProgramModel {
 
 export interface ModulePackage extends ResolvedPackage {
   readonly identity: string;
+  /** Only these files can introduce dependencies when legacy vendor build inherits source files. */
+  readonly leafFiles?: ReadonlySet<string>;
 }
 
 export interface ModuleResolution {
@@ -201,6 +203,8 @@ function loadPackages(sources: readonly Source[], options: LoadOptions, modules?
     reverseRoutes.set(instance.identity, reverse);
     contextualRoutes.set(instance.identity, contextual);
     for (const file of work.files) {
+      if (instance.leafFiles !== undefined && !instance.leafFiles.has(file.span.file)) continue;
+
       for (const spec of file.imports) {
         if (standardPackage(spec.path) !== undefined) continue;
 
@@ -244,7 +248,7 @@ function loadPackages(sources: readonly Source[], options: LoadOptions, modules?
 
     if (matches !== undefined) fail("unsupported", `Ambiguous CUE replacement import ${linked.location}`, spec.span);
 
-    fail("reference", `No CUE dependency found for replacement import ${routed.location}`, spec.span);
+    fail("reference", `No CUE dependency found for import ${routed.location}`, spec.span);
   };
 
   const loadSources = (

@@ -2161,6 +2161,33 @@ test('module manifests reject expressions even in ignored metadata and keep decl
   });
 });
 
+test('module hosts compose legacy vendor directories and preserve exact import identity', () => {
+  const manifest = 'module:"example.test/app@v0"\nlanguage:version:"v0.17.0"\ndeps:"unused.test/lib@v1":v:"v1.0.0"';
+  const files = {
+    'cue.mod/module.cue': manifest,
+    'app.cue': 'package app\nimport "dep.test/lib@v1:rules"\nconfig:rules.#Config',
+    'cue.mod/gen/dep.test/lib/rules.cue': 'package rules\n#Config:{name:*"vendor"|string,...}',
+    'cue.mod/pkg/dep.test/lib/rules.cue': 'package rules\nimport "dep.test/helper"\n#Config:{port:helper.port,...}',
+    'cue.mod/usr/dep.test/lib/rules.cue': '@if(!prod)\npackage rules\n#Config:{enabled:true,...}',
+    'cue.mod/pkg/dep.test/helper/dep.cue': 'package helper\nport:443',
+    'cue.mod/pkg/dep.test/lib/_ignored.cue': 'package rules\n@bad',
+    'cue.mod/pkg/dep.test/lib/ignored_test.cue': 'package rules\n#Config:{testOnly:true,...}',
+    'cue.mod/pkg/dep.test/lib/ignored_tool.cue': 'package rules\n#Config:{toolOnly:true,...}',
+  };
+  const resolveModule = () => assert.fail('an unrelated snapshot was opened');
+  const host = {...moduleTree(files),resolveModule};
+  const program = loadModule(host,{buildTags:['prod']});
+  assert.equal(program.exportJson(),'{"config":{"enabled":true,"name":"vendor","port":443}}');
+  assert.equal(program.exportJson(),loadModule(host).exportJson());
+  const invalid = {...files,'cue.mod/usr/dep.test/lib/rules.cue':'package rules\n#Config:{port:80,...}'};
+  assert.throws(() => loadModule({...moduleTree(invalid),resolveModule}).exportJson(),error => {
+    assert.equal(error.diagnostic.code,'conflict');
+    assert.ok(error.diagnostic.sources.some(({file}) => file === 'cue.mod/pkg/dep.test/lib/rules.cue'));
+    assert.ok(error.diagnostic.sources.some(({file}) => file === 'cue.mod/usr/dep.test/lib/rules.cue'));
+    return true;
+  });
+});
+
 test('module lookup tries root pins before the transitive minimum version graph', () => {
   const common = value => moduleTree({
     'cue.mod/module.cue':'module:"dep.test/common@v1"\nlanguage: version:"v0.17.0"',
