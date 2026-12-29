@@ -69,7 +69,7 @@ export function sameAlternative(
   right: Atom,
   budget: Budget,
   span: Span,
-  mode: "constraints" | "declaredFields" | "final",
+  mode: "constraints" | "declaredFields" | "final" | "orderedProducts",
   depth = 0,
 ): boolean {
   budget.consume(span);
@@ -100,6 +100,12 @@ export function sameAlternative(
     }
 
     if ("literal" in left || "literal" in right) {
+      if (mode === "orderedProducts" && (
+        left.numberText !== right.numberText || left.derivedNumberSpelling !== right.derivedNumberSpelling
+      )) {
+        return false;
+      }
+
       const units =
         typeof left.literal === "string" && typeof right.literal === "string"
           ? Math.min(left.literal.length, right.literal.length)
@@ -138,6 +144,14 @@ export function sameAlternative(
 
     if (!a || !b) {
       return false;
+    }
+
+    if (mode === "orderedProducts") {
+      const first = orderedLiteralProducts(a, budget, span, depth + 1);
+      const second = orderedLiteralProducts(b, budget, span, depth + 1);
+
+      return first !== undefined && second !== undefined && first.length === second.length &&
+        first.every((item, index) => sameAlternative(item, present(second[index]), budget, span, mode, depth + 1));
     }
 
     if (mode === "declaredFields") {
@@ -224,6 +238,16 @@ export function sameAlternative(
   };
 
   if (left.kind === "list" && right.kind === "list") {
+    if (mode === "orderedProducts" && (
+      left.lengthBounds !== undefined || right.lengthBounds !== undefined ||
+      left.uniqueItems === true || right.uniqueItems === true ||
+      left.sortedStrings === true || right.sortedStrings === true ||
+      left.contains !== undefined || right.contains !== undefined ||
+      left.matches !== undefined || right.matches !== undefined
+    )) {
+      return false;
+    }
+
     const matchingTail =
       mode !== "declaredFields"
         ? sameChild(left.rest, right.rest)
@@ -257,6 +281,11 @@ export function sameAlternative(
     return false;
   }
 
+  if (mode === "orderedProducts" && (!ordinaryProduct(left) || !ordinaryProduct(right) ||
+    left.recursivelyClosed !== right.recursivelyClosed)) {
+    return false;
+  }
+
   for (const [name, guard] of left.conditionalGuards ?? []) {
     const other = right.conditionalGuards?.get(name);
     if (other?.regular !== guard.regular || other.ordered !== guard.ordered || !sameChild(guard.domain, other.domain)) return false;
@@ -285,4 +314,47 @@ export function sameAlternative(
   }
 
   return true;
+}
+
+function ordinaryProduct(atom: Struct): boolean {
+  return atom.definitions === undefined && atom.hiddenConstraints === undefined &&
+    atom.conditionalGuards === undefined && atom.deferredConditionalFields !== true &&
+    atom.lexicalScopes === undefined && atom.pattern === undefined &&
+    atom.labelRules === undefined && atom.labelClosures === undefined;
+}
+
+function orderedLiteralProducts(value: Choice, budget: Budget, span: Span, depth: number): readonly Atom[] | undefined {
+  if (value.branches.length <= 1) return value.branches;
+
+  if (
+    value.unresolvedDefaults === true || value.unresolvedListDefaults === true ||
+    value.patternDefaults !== undefined || value.pendingListDefaults !== undefined
+  ) {
+    return undefined;
+  }
+
+  const marked = new Set(value.defaults);
+  const alternatives: { atom: Atom; marked: boolean }[] = [];
+  for (const atom of value.branches) {
+    budget.consume(span);
+    if (atom.kind !== "scalar" || !("literal" in atom) || atom.labelTerms !== undefined) return undefined;
+
+    const duplicate = alternatives.find((other) =>
+      sameAlternative(atom, other.atom, budget, span, "orderedProducts", depth),
+    );
+    if (duplicate !== undefined) duplicate.marked ||= marked.has(atom);
+    else alternatives.push({ atom, marked: marked.has(atom) });
+  }
+
+  // Finalizing a disjunction moves default members to the front in order.
+  let preferred = 0;
+  for (const [index, alternative] of alternatives.entries()) {
+    budget.consume(span);
+    if (!alternative.marked) continue;
+
+    alternatives[index] = present(alternatives[preferred]);
+    alternatives[preferred++] = alternative;
+  }
+
+  return alternatives.map(({ atom }) => atom);
 }
