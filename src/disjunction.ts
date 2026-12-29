@@ -5,6 +5,12 @@ import { conflictsAtPresentListConstraints } from "./list-constraints.js";
 import { viable } from "./value.js";
 import type { Atom, Budget, Choice } from "./value.js";
 
+export interface ScalarAlternativePlan {
+  readonly alternatives: readonly Alternative[];
+  readonly hasMarks: boolean;
+  readonly filter?: Choice;
+}
+
 export interface Alternative {
   readonly value: Choice;
   readonly marked: boolean;
@@ -56,6 +62,7 @@ export function combineAlternatives(
   const branches: Atom[] = [];
   const defaults: Atom[] = [];
   const pendingListDefaults: Atom[] = [];
+  let scalarAlternatives: Alternative[] | undefined = [];
   let unresolvedListDefaults = false;
   let nested = false;
   let groupedDefaultMarks = false;
@@ -65,9 +72,26 @@ export function combineAlternatives(
   let conjunctCount = 0;
   let markedConjunct = false;
   let importClosure: Choice["importClosure"];
-  for (const { value, marked, span } of alternatives) {
+  for (const alternative of alternatives) {
+    const { value, marked, span } = alternative;
     budget.consume(span);
     groupedDefaultMarks ||= value.defaults !== undefined || value.groupedDefaultMarks === true;
+    if (scalarAlternatives !== undefined) {
+      budget.consume(span, value.branches.length);
+      if (
+        value.scalarAlternativePlan !== undefined ||
+        (value.groupedDefaultMarks !== true &&
+          value.unresolvedDefaults !== true &&
+          value.conjoinedDefaults === undefined &&
+          value.patternDefaults === undefined &&
+          value.branches.every((branch) => branch.kind === "scalar" && branch.labelTerms === undefined))
+      ) {
+        scalarAlternatives.push(alternative);
+      } else {
+        scalarAlternatives = undefined;
+      }
+    }
+
     const surviving = value.branches.filter((atom) => viable(atom, budget));
     visit?.(value, surviving, span);
     if (surviving.length > 0 && value.importClosure !== undefined) {
@@ -118,6 +142,11 @@ export function combineAlternatives(
     ...(defaults.length > 0 ? { defaults } : {}),
     ...(nested ? { nestedDefaults: true } : {}),
     ...(groupedDefaultMarks ? { groupedDefaultMarks: true } : {}),
+    ...(groupedDefaultMarks && scalarAlternatives !== undefined
+      ? {
+          scalarAlternativePlan: { alternatives: scalarAlternatives, hasMarks },
+        }
+      : {}),
     ...(unresolved ? { unresolvedDefaults: true } : {}),
     ...(conjoinedDefaults === undefined ? {} : { conjoinedDefaults }),
     ...(pendingListDefaults.length > 0 ? { pendingListDefaults } : {}),
@@ -125,7 +154,12 @@ export function combineAlternatives(
     ...(patternDefaults !== undefined ? { patternDefaults } : {}),
     ...(importClosure !== undefined ? { importClosure } : {}),
     ...(conjunctCount > 1
-      ? { disjunctiveConjuncts: { count: conjunctCount, marked: markedConjunct || defaults.length > 0 } }
+      ? {
+          disjunctiveConjuncts: {
+            count: conjunctCount,
+            marked: markedConjunct || defaults.length > 0,
+          },
+        }
       : {}),
   };
   return result;

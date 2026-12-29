@@ -1,3 +1,6 @@
+import { combineAlternatives } from "./disjunction.js";
+import { sameAlternative } from "./equivalence.js";
+import type { Alternative, ScalarAlternativePlan } from "./disjunction.js";
 import type { ListTransform } from "./stdlib-list.js";
 import type { NumericReducer } from "./stdlib-list-numeric.js";
 import { isHiddenFieldKey, memberName } from "./field-name.js";
@@ -46,7 +49,11 @@ export interface Choice extends Located {
   readonly nestedDefaults?: true;
   /** A disjunction alternative introduced its own default marks. */
   readonly groupedDefaultMarks?: true;
+  /** Original scalar branches, kept for replay after a later hard constraint. */
+  readonly scalarAlternativePlan?: ScalarAlternativePlan;
   readonly unresolvedDefaults?: true;
+  /** A narrowing exposed distinct scalar preferences in equivalent structural arms. */
+  readonly separatedScalarDefaults?: true;
   /** A default has already interacted with constraints or other preferences. */
   readonly conjoinedDefaults?: "filtered" | "competing";
   /** Reviving these branches can change default inheritance in an enclosing disjunction. */
@@ -471,6 +478,7 @@ export class Budget {
   remaining: number = limits.work;
   mergeAuthoredDefinitions?: (left: Choice, right: Choice, depth: number) => Choice | undefined;
   retainScalarDefaultGroups = false;
+  scalarDefaultReplays = 0;
 
   constructor(private readonly charge?: (units: number) => void) {}
 
@@ -509,7 +517,7 @@ export function replaceBranches(
     return mapped;
   };
 
-  return {
+  const result = {
     ...value,
     branches,
     ...(value.defaults ? { defaults: remap(value.defaults) } : {}),
@@ -519,6 +527,14 @@ export function replaceBranches(
       ? { conjunctDefaultGroups: value.conjunctDefaultGroups.map((group) => new Set(remap(group))) }
       : {}),
   };
+  if (result.scalarAlternativePlan !== undefined) {
+    budget.consume(span, branches.length);
+    if (branches.length !== value.branches.length || branches.some((branch, index) => branch !== value.branches[index])) {
+      delete result.scalarAlternativePlan;
+    }
+  }
+
+  return result;
 }
 
 export function operandBranches(value: Choice): readonly Atom[] {
@@ -1673,6 +1689,87 @@ function flatDefaultGroups(
   return value.defaults === undefined ? [] : [new Set(value.defaults)];
 }
 
+function hardScalarFilter(value: Choice): boolean {
+  const atom = value.branches[0];
+
+  return value.branches.length === 1 && atom?.kind === "scalar" && atom.labelTerms === undefined &&
+    value.defaults === undefined && value.conjoinedDefaults === undefined && value.groupedDefaultMarks !== true &&
+    value.scalarAlternativePlan === undefined && value.unresolvedDefaults !== true;
+}
+
+function replayScalarAlternatives(
+  plan: ScalarAlternativePlan,
+  extra: Choice,
+  sources: readonly Span[],
+  budget: Budget,
+  depth: number,
+): Choice {
+  budget.scalarDefaultReplays++;
+  const filter = plan.filter === undefined ? extra : meet(plan.filter, extra, budget, depth + 1);
+  if (filter.branches.length === 0) return { branches: [], sources };
+
+  function* alternatives(): Generator<Alternative> {
+    for (const alternative of plan.alternatives) {
+      budget.consume(alternative.span);
+      yield { ...alternative, value: meet(alternative.value, filter, budget, depth + 1) };
+    }
+  }
+
+  const narrowed = combineAlternatives(alternatives(), plan.hasMarks, sources, budget);
+  const scalarAlternativePlan = { ...plan, filter };
+  const first = narrowed.branches[0];
+  if (narrowed.branches.length > 1 && first?.kind === "scalar" && "literal" in first) {
+    const span = present(sources[0]);
+    const sameValue = narrowed.branches.every((branch) =>
+      branch.kind === "scalar" &&
+      branch.numberText === first.numberText && branch.derivedNumberSpelling === first.derivedNumberSpelling &&
+      sameAlternative(first, branch, budget, span, "constraints", depth),
+    );
+    if (sameValue) {
+      // Distinct products can converge to the same concrete value. Operand
+      // readers must see it as concrete, including during JSON Final.
+      const provenance = narrowed.branches.reduce((all, branch) => joinSources(all, branch.sources), sources);
+      return { ...choice({ ...first, sources: provenance }), scalarAlternativePlan };
+    }
+  }
+
+  return { ...narrowed, scalarAlternativePlan };
+}
+
+interface AlternativeProduct {
+  readonly left: Atom;
+  readonly right: Atom;
+  readonly result: Atom;
+}
+
+function separatesEquivalentAlternatives(
+  products: readonly AlternativeProduct[],
+  budget: Budget,
+  span: Span,
+  depth: number,
+): boolean {
+  for (const [index, first] of products.entries()) {
+    for (let next = index + 1; next < products.length; next++) {
+      const other = present(products[next]);
+      budget.consume(span);
+      const sameLeft = first.left === other.left;
+      const sameRight = first.right === other.right;
+      if (!sameLeft && !sameRight) continue;
+
+      if (
+        !sameAlternative(first.result, other.result, budget, span, "constraints", depth) &&
+        ((sameLeft && sameAlternative(first.right, other.right, budget, span, "declaredFields", depth)) ||
+          (sameRight && sameAlternative(first.left, other.left, budget, span, "declaredFields", depth)) ||
+          sameAlternative(first.result, other.result, budget, span, "declaredFields", depth))
+      ) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
 export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPattern = false): Choice {
   if (a === b) {
     return a;
@@ -1691,6 +1788,17 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPatter
 
   const hasAlternatives = a.branches.length > 1 || b.branches.length > 1;
   const patternContext = fromPattern || a.patternDefaults !== undefined || b.patternDefaults !== undefined;
+  const hasScalarPlan = a.scalarAlternativePlan !== undefined || b.scalarAlternativePlan !== undefined;
+  if (hasScalarPlan && !patternContext) {
+    if (a.scalarAlternativePlan !== undefined && hardScalarFilter(b)) {
+      return replayScalarAlternatives(a.scalarAlternativePlan, b, sources, budget, depth);
+    }
+
+    if (b.scalarAlternativePlan !== undefined && hardScalarFilter(a)) {
+      return replayScalarAlternatives(b.scalarAlternativePlan, a, sources, budget, depth);
+    }
+  }
+
   const trackGroups = !patternContext &&
     (a.conjunctDefaultGroups !== undefined || b.conjunctDefaultGroups !== undefined ||
       (hasAlternatives && (a.defaults !== undefined || b.defaults !== undefined)));
@@ -1708,6 +1816,11 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPatter
   let rightSurvives = false;
   let unresolvedListDefaults = a.unresolvedListDefaults === true || b.unresolvedListDefaults === true;
   let pendingListDefaults: Atom[] | undefined;
+  const replaysBefore = budget.scalarDefaultReplays;
+  const products: AlternativeProduct[] | undefined = hasAlternatives && !patternContext &&
+    (a.branches.some((atom) => atom.kind !== "scalar") || b.branches.some((atom) => atom.kind !== "scalar"))
+    ? []
+    : undefined;
   for (const left of a.branches) {
     for (const right of b.branches) {
       budget.consume(span);
@@ -1740,6 +1853,7 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPatter
       }
 
       branches.push(branch);
+      products?.push({ left, right, result: branch });
       if (groups !== undefined && leftGroups !== undefined && rightGroups !== undefined) {
         budget.consume(span, groups.length);
         for (const [index, group] of leftGroups.entries()) {
@@ -1762,9 +1876,19 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPatter
   }
 
   const nestedPattern = patternContext && (a.nestedDefaults === true || b.nestedDefaults === true);
+  const needsScalarReplay = hasScalarPlan && !patternContext && hasAlternatives &&
+    (budget.retainScalarDefaultGroups || a.scalarAlternativePlan?.filter !== undefined || b.scalarAlternativePlan?.filter !== undefined) &&
+    branches.every((atom) => atom.kind === "scalar");
+  const first = branches[0];
+  const stillSeparated = (a.separatedScalarDefaults === true || b.separatedScalarDefaults === true) &&
+    first !== undefined && branches.some((branch) => !sameAlternative(first, branch, budget, span, "constraints", depth));
+  const separatesStructuralAlternatives = stillSeparated ||
+    (products !== undefined && replaysBefore !== budget.scalarDefaultReplays &&
+      separatesEquivalentAlternatives(products, budget, span, depth));
   const unresolved =
-    a.unresolvedDefaults === true ||
-    b.unresolvedDefaults === true ||
+    needsScalarReplay ||
+    (a.unresolvedDefaults === true && a.separatedScalarDefaults !== true) ||
+    (b.unresolvedDefaults === true && b.separatedScalarDefaults !== true) ||
     (a.branches.length > 1 && b.nestedDefaults === true) ||
     (nestedPattern && a.branches.length > 1 && b.branches.length > 1);
   const conjunctCount = Math.min(
@@ -1842,7 +1966,8 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPatter
     branches,
     ...(a.foldMayDefer || b.foldMayDefer ? { foldMayDefer: true } : {}),
     ...(importClosure !== undefined && branches.some((atom) => atom.kind !== "scalar") ? { importClosure } : {}),
-    ...(unresolved ? { unresolvedDefaults: true } : {}),
+    ...(unresolved || separatesStructuralAlternatives ? { unresolvedDefaults: true } : {}),
+    ...(separatesStructuralAlternatives && !unresolved ? { separatedScalarDefaults: true } : {}),
     ...(conjoinedDefaults === undefined ? {} : { conjoinedDefaults }),
     ...(pendingListDefaults ? { pendingListDefaults } : {}),
     ...(unresolvedListDefaults && branches.length > 1 ? { unresolvedListDefaults: true } : {}),
