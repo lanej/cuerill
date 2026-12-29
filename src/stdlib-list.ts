@@ -5,6 +5,7 @@ import { equal, stringOrder } from "./comparison.js";
 import { concreteOperand } from "./concrete.js";
 import type { Concrete } from "./concrete.js";
 import { conflictsAtPresentLength, violatesPresentListLength } from "./list-length.js";
+import { numericListRange, reduceNumericList } from "./stdlib-list-numeric.js";
 import { choice, joinSources, viable } from "./value.js";
 import type { Atom, Budget, Choice, Constraint, List } from "./value.js";
 
@@ -75,17 +76,23 @@ function stringItems(list: List, budget: Budget, span: Span): StringLiteral[] | 
 }
 
 const arities = new Map<string, number>([
+  ["Avg", 1],
   ["Concat", 1],
   ["Contains", 2],
   ["Drop", 2],
   ["FlattenN", 2],
   ["IsSortedStrings", 1],
+  ["Max", 1],
   ["MaxItems", 2],
+  ["Min", 1],
   ["MinItems", 2],
+  ["Product", 1],
+  ["Range", 3],
   ["Repeat", 2],
   ["Reverse", 1],
   ["Slice", 3],
   ["SortStrings", 1],
+  ["Sum", 1],
   ["Take", 2],
   ["UniqueItems", 1],
 ]);
@@ -110,6 +117,10 @@ export function callList(name: string, args: readonly (Atom | undefined)[], span
   const boolean = (literal: boolean) => choice({ kind: "scalar", type: "bool", literal, sources });
   const list = (prefix: readonly Choice[]) => choice({ kind: "list", prefix, rest: undefined, sources });
   const first = args[0];
+  if (name === "Range") {
+    return args.length === arity ? (numericListRange(args, sources, span, budget) ?? bottom) : bottom;
+  }
+
   if ((name === "MinItems" || name === "MaxItems") && args.length === 1) {
     const bound = integer(first);
     if (bound === undefined) return bottom;
@@ -150,6 +161,12 @@ export function callList(name: string, args: readonly (Atom | undefined)[], span
   const count = integer(args[1]);
   const end = integer(args[2]);
   switch (name) {
+    case "Avg":
+    case "Max":
+    case "Min":
+    case "Product":
+    case "Sum":
+      return reduceNumericList(name, prefix, sources, span, budget) ?? bottom;
     case "MinItems":
       return count === undefined ? bottom : boolean(prefix.length >= count);
     case "MaxItems":
