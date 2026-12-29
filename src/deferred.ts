@@ -2908,8 +2908,10 @@ class DeferredFields {
   private alias(frame: StructFrame, field: FieldValue, reference: DirectReference, path: Path): FieldValue {
     const span = reference.span;
     const references = present(field.references);
-    if (references.every((item): item is AliasReference => item.operation === undefined && item.hidden !== undefined)) {
-      return references.reduce((result, item) => this.hiddenAlias(frame, result, item, path), field);
+    if (references.every((item): item is AliasReference =>
+      item.operation === undefined && (item.hidden !== undefined || item.definitionSteps !== undefined),
+    )) {
+      return references.reduce((result, item) => this.namespaceAlias(frame, result, item, path), field);
     }
 
     if (!references.every((other) => sameFieldReference(reference, other)) || field.value.branches.length > 1) {
@@ -2986,12 +2988,13 @@ class DeferredFields {
     };
   }
 
-  private hiddenAlias(frame: StructFrame, field: FieldValue, reference: AliasReference, path: Path): FieldValue {
+  private namespaceAlias(frame: StructFrame, field: FieldValue, reference: AliasReference, path: Path): FieldValue {
     const span = reference.span;
     const source = this.source(frame, reference, path, "alias");
     const value = source.value;
     if (this.requireConcrete && (source.mayBeAbsent || source.projected)) {
-      return reject("unsupported", "A deferred hidden CUE alias needs a present and unambiguous receiver", path, [span]);
+      const member = reference.definitionSteps === undefined ? "hidden CUE alias" : "CUE definition alias";
+      return reject("unsupported", `A deferred ${member} needs a present and unambiguous receiver`, path, [span]);
     }
 
     let constraint = value;
@@ -3714,21 +3717,34 @@ class DeferredFields {
 
     const sourcePath = [...owner.path, name];
     const hidden = reference.operation === undefined ? reference.hidden : undefined;
-    const readHidden = (atom: Struct, key: string): FieldValue => {
+    const definitionSteps = reference.operation === undefined ? reference.definitionSteps : undefined;
+    const readMember = (atom: Struct, key: string, privateMember: boolean): FieldValue => {
       const value = atom.definitions?.get(key);
+      const member = privateMember ? "hidden member" : "definition";
       if (value === undefined || atom.hiddenConstraints?.has(key) === true) {
+        if (!privateMember) {
+          return reject("reference", `Unknown CUE definition ${key}`, destination, [span]);
+        }
+
         if (!this.requireConcrete) return unavailable(`CUE hidden member ${memberName(key)} has no regular declaration`);
 
         return { presence: "regular", value: { branches: [], sources: [span] } };
       }
 
       if (liveNestedDefinitions.has(value)) {
-        return reject("unsupported", "A deferred hidden CUE alias needs a source without live computations", destination, [span]);
+        return reject("unsupported", `A deferred CUE ${member} alias needs a source without live computations`, destination, [span]);
       }
 
       return { presence: "regular", value };
     };
-    const target = hidden?.index === 0 ? readHidden(owner.atom, hidden.key) : owner.atom.fields.get(name);
+    const member = (atom: Struct, key: string, index: number) => {
+      if (hidden?.index === index) return readMember(atom, hidden.key, true);
+
+      if (definitionSteps?.includes(index) === true) return readMember(atom, key, false);
+
+      return atom.fields.get(key);
+    };
+    const target = member(owner.atom, name, 0);
     const deferredProjection = preparePath === "reduction" || preparePath === "listTransform" || preparePath === "marshal";
     const pendingProjection = this.finalValidation && deferredProjection;
     const pendingProjectionSource = (path: Path, parent: StructFrame, computed = false): Source => ({
@@ -3856,7 +3872,7 @@ class DeferredFields {
 
         if (atom.kind === "struct" && typeof key === "string") {
           parent = this.frame(atom, path, parent);
-          let field = hidden?.index === index + 1 ? readHidden(atom, hidden.key) : atom.fields.get(key);
+          let field = member(atom, key, index + 1);
           if (field === undefined) {
             if ((preparePath === "bound" || preparePath === "membership") && this.finalValidation) {
               const pattern = labelConstraint(key, atom.pattern, atom.labelRules, this.budget, path.length);

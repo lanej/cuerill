@@ -1810,8 +1810,8 @@ class Compiler {
           if (field.references === undefined) continue;
 
           for (const reference of field.references) {
-            if (reference.operation === undefined && reference.hidden !== undefined) {
-              fail("unsupported", "A compiled CUE hidden alias requires an authored source", reference.span);
+            if (reference.operation === undefined && (reference.hidden !== undefined || reference.definitionSteps !== undefined)) {
+              fail("unsupported", "A compiled CUE namespace alias requires an authored source", reference.span);
             }
 
             if (

@@ -7574,13 +7574,12 @@ x: ${expression}
   }
 });
 
-test('nested definition cycles, missing names and refinements needing reevaluation are explicit', () => {
+test('nested definition cycles and lexically missing names are explicit', () => {
   for (const [expression, code] of [
     ['r: {#A: #B, #B: #A, value: 1}', 'cycle'],
     ['r: {#A:2, "#A": 4}\nx: r.#B', 'reference'],
     ['r: {#A:2}\nx: r."#A"', 'reference'],
     ['r: {value:#A} & {#A: 2}', 'reference'],
-    ['r: {#A: *1|int, value: #A} & {#A:2}', 'unsupported'],
   ]) {
     assert.throws(() => load(expression), (error) => error.diagnostic?.code === code, expression);
   }
@@ -7589,10 +7588,111 @@ test('nested definition cycles, missing names and refinements needing reevaluati
   assert.throws(() => load('r: {' + chain + ', #Alias100: 1}'), (error) => error.diagnostic?.code === 'limit');
 });
 
+test('scalar definition reads follow the unified receiver in either conjunct order', () => {
+  const cases = [
+    ['{a:{#A:*1|int},b:a.#A}', '{a:{#A:2}}', {a:{},b:2}],
+    ['{#A:*1|int,b:#A}', '{#A:2}', {b:2}],
+    ['{a:[{#A:*1|int}],b:a[0].#A}', '{a:[{#A:2}]}', {a:[{}],b:2}],
+    [
+      '{a:{#A:*1|int},nested:{a:{#A:*3|int},b:a.#A},b:a.#A}',
+      '{a:{#A:2},nested:{a:{#A:4}}}',
+      {a:{},nested:{a:{},b:4},b:2},
+    ],
+  ];
+  for (const [base, refinement, expected] of cases) {
+    for (const layers of [[base, refinement], [refinement, base]]) {
+      const schema = '#Rule: ' + layers.join(' & ');
+      const program = load(schema);
+      const validator = program.compile('#Rule');
+      for (const [input, valid] of [
+        [{}, true],
+        [expected, true],
+        [{...expected,b:3}, false],
+        [{...expected,extra:true}, false],
+      ]) {
+        const source = schema + '\nx:#Rule & ' + JSON.stringify(input);
+        const official = reference(source, ['export','-e','x','-']);
+        assert.equal(official.status === 0, valid, source + '\n' + official.stderr);
+        const authored = load(source).evaluate('x');
+        const completed = program.complete('#Rule', input);
+        assert.equal(authored.ok, valid, source);
+        assert.equal(completed.ok, valid, source);
+        if (valid) {
+          assert.deepEqual(JSON.parse(official.stdout), expected);
+          assert.deepEqual(JSON.parse(JSON.stringify(authored.value)), expected);
+          assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected);
+        }
+        const concrete = valid ? expected : input;
+        assert.equal(validator.check(concrete), valid, source);
+        assert.equal(validator.validate(concrete).ok, valid, source);
+      }
+    }
+  }
+});
+
+test('package composition preserves scalar definition refinements and error provenance', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'cuerill-layered-'));
+  try {
+    const files = [
+      {file:join(directory, 'base.cue'),text:'package app\n#Rule: {a:{#A:*1|int}, b:a.#A}'},
+      {file:join(directory, 'refinement.cue'),text:'package app\n#Rule: {a:{#A:2}}\nx:#Rule'},
+    ];
+    for (const {file, text} of files) writeFileSync(file, text);
+    for (const order of [files, files.toReversed()]) {
+      const official = reference('', ['export','-e','x',...order.map(({file}) => file)]);
+      assert.equal(official.status, 0, official.stderr);
+      const program = load(order);
+      assert.deepEqual(JSON.parse(program.exportJson('x')), JSON.parse(official.stdout));
+      const rejected = program.complete('#Rule', {a:{},b:3});
+      assert.equal(rejected.ok, false);
+      assert.deepEqual(rejected.error.path, ['b']);
+      assert.ok(rejected.error.sources.some(({file}) => file === files[0].file));
+      assert.ok(rejected.error.sources.some(({file}) => file === files[1].file));
+    }
+  } finally {
+    rmSync(directory, {recursive:true, force:true});
+  }
+});
+
+test('refined scalar definition reads preserve surviving structural defaults', () => {
+  const primary = '{cap:{#V:*2|4},count:cap.#V,tier:"primary"}';
+  const fallback = '{cap:{#V:*3|5},count:cap.#V,tier:"fallback"}';
+  for (const [preference, bound, input, tier] of [
+    ['*', '>=3', {name:'app'}, 'primary'],
+    ['*', '3', {name:'app'}, 'fallback'],
+    ['*', '>=3', {name:'app',count:3}, 'fallback'],
+    ['*', '6', {name:'app'}, undefined],
+    ['', '>=3', {name:'app'}, undefined],
+    ['*', '3', {}, undefined],
+  ]) {
+    const base = '(' + preference + primary + ' | ' + fallback + ')';
+    const refinement = '{cap:{#V:' + bound + '},name!:string}';
+    for (const layers of [[base, refinement], [refinement, base]]) {
+      const schema = '#Rule:' + layers.join(' & ');
+      const source = schema + '\nx:#Rule & ' + JSON.stringify(input);
+      const official = reference(source, ['export','-e','x','-']);
+      const valid = tier !== undefined;
+      assert.equal(official.status === 0, valid, source + '\n' + official.stderr);
+      const program = load(schema);
+      const completed = program.complete('#Rule', input);
+      const authored = load(source).evaluate('x');
+      assert.equal(completed.ok, valid, source);
+      assert.equal(authored.ok, valid, source);
+      if (valid) {
+        const expected = JSON.parse(official.stdout);
+        assert.equal(expected.tier, tier);
+        assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected);
+        assert.deepEqual(JSON.parse(JSON.stringify(authored.value)), expected);
+        const validator = program.compile('#Rule');
+        assert.equal(validator.check(expected), true);
+        assert.equal(validator.validate(expected).ok, true);
+      }
+    }
+  }
+});
+
 test('nested schema reevaluation and definition equality limits fail explicitly', () => {
   const cases = [
-    'r: {a:{#A:*1|int}, b:a.#A} & {a:{#A:2}}',
-    'r: {a:[{#A:*1|int}], b:a[0].#A} & {a:[{#A:2}]}',
     'r: {a:{#A:{#B:*1|int}}, b:a.#A.#B} & {a:{#A:{#B:2}}}',
     'r: {a:{#A:*"one"|string}, (a.#A):3} & {a:{#A:"two"}}',
     'import "list"\nx: *{#A:list.MinItems(1)&[...int]} | 9',
@@ -7615,7 +7715,7 @@ test('nested schema reevaluation and definition equality limits fail explicitly'
   assert.equal(oracle.status, 0, oracle.stderr);
   assert.equal(load(min).exportJson('x'), '{}');
 
-  const unequal = reference(cases[6], ['export','-e','x','-']);
+  const unequal = reference(cases[4], ['export','-e','x','-']);
   assert.equal(unequal.status, 0, unequal.stderr);
   assert.equal(JSON.parse(unequal.stdout), false);
 });
