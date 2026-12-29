@@ -4,6 +4,7 @@ import { builtinOperand } from "./builtins.js";
 import { equal, stringOrder } from "./comparison.js";
 import { concreteOperand } from "./concrete.js";
 import type { Concrete } from "./concrete.js";
+import { conflictsAtPresentLength, violatesPresentListLength } from "./list-length.js";
 import { choice, joinSources, viable } from "./value.js";
 import type { Atom, Budget, Choice, Constraint, List } from "./value.js";
 
@@ -18,18 +19,25 @@ function flatten(
   budget: Budget,
   span: Span,
   depth = 0,
-): void {
+): boolean {
   if (depth > limits.depth) fail("limit", "CUE list.FlattenN nesting limit exceeded", span);
 
   for (const item of prefix) {
     budget.consume(span);
     const selected = builtinOperand(item, budget, span);
-    if (remaining !== 0 && selected?.kind === "list") {
-      flatten(selected.prefix, remaining < 0 ? remaining : remaining - 1, output, budget, span, depth + 1);
+    if (remaining !== 0 && selected?.kind === "list" && selected.lengthBounds?.withoutShape !== true) {
+      if (
+        violatesPresentListLength(selected) ||
+        !flatten(selected.prefix, remaining < 0 ? remaining : remaining - 1, output, budget, span, depth + 1)
+      ) {
+        return false;
+      }
     } else {
       output.push(selected ? choice(selected) : item);
     }
   }
+
+  return true;
 }
 
 function concreteItems(list: List, budget: Budget, span: Span): Concrete[] {
@@ -82,13 +90,13 @@ const arities = new Map<string, number>([
   ["UniqueItems", 1],
 ]);
 
-const validators = new Set(["Contains", "IsSortedStrings", "MaxItems", "MinItems", "UniqueItems"]);
+const unsupportedValidators = new Set(["Contains", "IsSortedStrings", "UniqueItems"]);
 
 export function callList(name: string, args: readonly (Atom | undefined)[], span: Span, budget: Budget): Choice {
   const arity = arities.get(name);
   if (arity === undefined) fail("unsupported", `Unsupported CUE list function ${name}`, span);
 
-  if (validators.has(name) && args.length === arity - 1) {
+  if (unsupportedValidators.has(name) && args.length === arity - 1) {
     fail("unsupported", `CUE list.${name} as a list constraint is unsupported`, span);
   }
 
@@ -102,7 +110,40 @@ export function callList(name: string, args: readonly (Atom | undefined)[], span
   const boolean = (literal: boolean) => choice({ kind: "scalar", type: "bool", literal, sources });
   const list = (prefix: readonly Choice[]) => choice({ kind: "list", prefix, rest: undefined, sources });
   const first = args[0];
-  if (args.length !== arity || first?.kind !== "list" || !viable(first, budget, 0, new WeakMap())) return bottom;
+  if ((name === "MinItems" || name === "MaxItems") && args.length === 1) {
+    const bound = integer(first);
+    if (bound === undefined) return bottom;
+
+    return choice({
+      kind: "list",
+      prefix: [],
+      rest: choice({ kind: "scalar", type: "any", sources }),
+      lengthBounds: {
+        minimum: name === "MinItems" ? Math.max(0, bound) : 0,
+        maximum: name === "MaxItems" ? bound : Infinity,
+        withoutShape: true,
+      },
+      sources,
+    });
+  }
+
+  if (
+    args.length !== arity ||
+    first?.kind !== "list" ||
+    first.lengthBounds?.withoutShape === true ||
+    violatesPresentListLength(first) ||
+    !viable(first, budget, 0, new WeakMap())
+  ) {
+    return bottom;
+  }
+
+  if (
+    conflictsAtPresentLength(first, () => {
+      budget.consume(span);
+    })
+  ) {
+    fail("unsupported", "A CUE list call with an invalid nested list bound requires deferred evaluation", span);
+  }
 
   // These builtins enumerate the list's present entries and discard its open tail.
   const { prefix } = first;
@@ -150,7 +191,7 @@ export function callList(name: string, args: readonly (Atom | undefined)[], span
       for (const item of prefix) {
         budget.consume(span);
         const nested = builtinOperand(item, budget, span);
-        if (nested?.kind !== "list") return bottom;
+        if (nested?.kind !== "list" || nested.lengthBounds?.withoutShape === true) return bottom;
 
         budget.consume(span, nested.prefix.length);
         for (const element of nested.prefix) output.push(element);
@@ -161,8 +202,8 @@ export function callList(name: string, args: readonly (Atom | undefined)[], span
       if (count === undefined) return bottom;
 
       const output: Choice[] = [];
-      flatten(prefix, count, output, budget, span);
-      return list(output);
+
+      return flatten(prefix, count, output, budget, span) ? list(output) : bottom;
     }
     case "IsSortedStrings":
     case "SortStrings": {

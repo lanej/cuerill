@@ -1,11 +1,13 @@
 import { present } from "./ast.js";
 import type { Span } from "./ast.js";
 import { sameAlternative } from "./equivalence.js";
-import { choice, joinSources, operandBranches } from "./value.js";
+import { choice, joinSources, presentOperandBranches } from "./value.js";
 import type { Atom, Budget, Choice } from "./value.js";
 
 export function builtinOperand(value: Choice, budget: Budget, span: Span): Atom | undefined {
-  const candidates = operandBranches(value);
+  const candidates = presentOperandBranches(value, () => {
+    budget.consume(span);
+  });
   const first = candidates[0];
 
   return first && candidates.every((candidate) => sameAlternative(first, candidate, budget, span, "constraints"))
@@ -35,7 +37,7 @@ export function builtinLength(atom: Atom | undefined, span: Span, budget: Budget
   budget.consume(span);
   const sources = joinSources([span], atom?.sources ?? []);
   let literal: number;
-  if (atom?.kind === "list") {
+  if (atom?.kind === "list" && atom.lengthBounds?.withoutShape !== true) {
     literal = atom.prefix.length;
   } else if (atom?.kind === "struct") {
     literal = 0;

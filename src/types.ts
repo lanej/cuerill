@@ -1,3 +1,4 @@
+import { listLengthRange } from "./list-length.js";
 import { fail, limits, present } from "./ast.js";
 import type { Span } from "./ast.js";
 import { Budget, viable } from "./value.js";
@@ -229,6 +230,13 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
           return parts.length > 0 ? `{ ${parts.join("; ")} }` : "{ [key: string]: never }";
         }
         case "list": {
+          const [minimum, maximum] = listLengthRange(atom);
+          if (minimum > maximum) return "never";
+
+          if (minimum > atom.prefix.length || (atom.rest !== undefined && Number.isFinite(maximum))) {
+            runtimeOnly.add("list length bounds");
+          }
+
           const prefix = atom.prefix.map((item) => render(item, depth + 1));
           if (atom.rest) {
             prefix.push(`...(${render(atom.rest, depth + 1)})[]`);

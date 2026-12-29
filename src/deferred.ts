@@ -49,7 +49,12 @@ class DeferredFields {
         );
       }
 
-      result = { ...value, branches, ...(value.defaults?.length === 1 ? { defaults: branches } : {}) };
+      result = {
+        ...value,
+        branches,
+        ...(value.defaults?.length === 1 ? { defaults: branches } : {}),
+        ...(value.pendingListDefaults?.length === 1 ? { pendingListDefaults: branches } : {}),
+      };
     }
 
     this.cache.set(value, result);

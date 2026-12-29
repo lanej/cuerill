@@ -20,6 +20,7 @@ import { concreteOperand } from "./concrete.js";
 import { sameAlternative } from "./equivalence.js";
 import { evaluate } from "./evaluate.js";
 import { compileLabelPattern, labelPatternSource, labelSteps, literalLabels, testLabel } from "./label.js";
+import { conflictsAtPresentLength, violatesPresentListLength } from "./list-length.js";
 import { compileRegex } from "./regex.js";
 import { callList } from "./stdlib-list.js";
 import { callStrings } from "./stdlib-strings.js";
@@ -31,7 +32,7 @@ import {
   joinSources,
   labelConstraint,
   meet,
-  operandBranches,
+  presentOperandBranches,
   viable,
   withPresence,
 } from "./value.js";
@@ -783,7 +784,7 @@ class Analyzer {
     role: "index" | "arithmetic operand" | "bound" | "interpolation operand" | "regex operand" | "comprehension guard",
   ): Constraint | undefined {
     const value = this.operandValue(expr, scope);
-    const candidates = operandBranches(value);
+    const candidates = this.presentOperands(value, expr.span);
     for (const candidate of candidates) {
       const size = candidate.kind === "scalar" && typeof candidate.literal === "string" ? candidate.literal.length : 0;
       this.budget.consume(expr.span, 1 + Math.ceil(size / 32));
@@ -1066,7 +1067,7 @@ class Analyzer {
 
       const bracket = "key" in selector;
       const label = this.selectorField(selector);
-      const candidates = context === "live" ? field.value.branches : operandBranches(field.value);
+      const candidates = context === "live" ? field.value.branches : this.presentOperands(field.value, span);
       const atom = candidates[0];
       if (fromImport && field.presence !== "regular") {
         return { presence: "regular", value: { branches: [], sources: joinSources([span], field.value.sources) } };
@@ -1140,7 +1141,7 @@ class Analyzer {
   private slice(atom: Atom, selector: ResolvedSlice, context: SelectionContext, writtenList: boolean): Choice {
     const { range, span } = selector;
     const sources = joinSources([span], atom.sources);
-    if (atom.kind !== "list" || range === undefined) {
+    if (atom.kind !== "list" || atom.lengthBounds?.withoutShape === true || range === undefined) {
       return { branches: [], sources };
     }
 
@@ -2019,6 +2020,9 @@ class Analyzer {
       branches: [...mapped.values()],
       ...(value.defaults ? { defaults: value.defaults.map((atom) => present(mapped.get(atom))) } : {}),
       ...(value.lastMarked ? { lastMarked: value.lastMarked.map((atom) => present(mapped.get(atom))) } : {}),
+      ...(value.pendingListDefaults
+        ? { pendingListDefaults: value.pendingListDefaults.map((atom) => present(mapped.get(atom))) }
+        : {}),
     };
     if (this.context.closedConjunctions.has(value)) {
       this.context.closedConjunctions.add(result);
@@ -2155,18 +2159,33 @@ class Analyzer {
       : choice({ kind: "scalar", type: "string", literal: parts.join(""), sources });
   }
 
-  private inheritedDefaults(value: Choice, span: Span): readonly Atom[] | undefined {
+  private presentOperands(value: Choice, span: Span): readonly Atom[] {
+    return presentOperandBranches(value, () => {
+      this.budget.consume(span);
+    });
+  }
+
+  private inheritedDefaults(value: Choice, span: Span): { selected?: readonly Atom[]; pending?: readonly Atom[] } {
     if (!value.defaults || value.branches.length <= 1) {
-      return undefined;
+      return {};
     }
 
-    const first = present(value.branches[0]);
-    if (value.branches.every((branch) => sameAlternative(first, branch, this.budget, span, "constraints"))) {
-      // When all alternatives collapse to one value, the choice has no preference to pass outward.
-      return undefined;
+    const presentBranches: Atom[] = [];
+    const pending: Atom[] = [];
+    for (const branch of value.branches) {
+      const conflicts = conflictsAtPresentLength(branch, () => {
+        this.budget.consume(span);
+      });
+      (conflicts ? pending : presentBranches).push(branch);
     }
 
-    if (value.branches.every((branch) => sameAlternative(first, branch, this.budget, span, "declaredFields"))) {
+    const first = presentBranches[0];
+    if (!first || presentBranches.every((branch) => sameAlternative(first, branch, this.budget, span, "constraints"))) {
+      // A group that collapses to one present alternative has no preference to pass outward.
+      return pending.length > 0 ? { pending } : {};
+    }
+
+    if (presentBranches.every((branch) => sameAlternative(first, branch, this.budget, span, "declaredFields"))) {
       fail(
         "unsupported",
         "Inheriting a CUE default from equivalent shapes with distinct constraints or provenance is unsupported",
@@ -2174,11 +2193,11 @@ class Analyzer {
       );
     }
 
-    return value.defaults;
+    return { selected: value.defaults };
   }
 
   private negation(expr: Expr, scope: Scope): boolean | undefined {
-    const branches = operandBranches(this.operandValue(expr, scope));
+    const branches = this.presentOperands(this.operandValue(expr, scope), expr.span);
     let boolean: boolean | undefined;
     let nonBoolean = false;
     for (const branch of branches) {
@@ -2270,7 +2289,7 @@ class Analyzer {
       }
 
       const sourceValue = this.iterationSource(clause.source, scope);
-      const candidates = operandBranches(sourceValue);
+      const candidates = this.presentOperands(sourceValue, clause.source.span);
       const source = candidates[0];
       if (candidates.length > 1 || (source?.kind === "scalar" && !("literal" in source))) {
         fail("unsupported", "A CUE comprehension source requires one resolved list or struct", clause.source.span);
@@ -2301,6 +2320,12 @@ class Analyzer {
         return this.comprehension(node, { ...fieldScope([], closed, scope), locals }, closed, yieldValue, index + 1);
       };
       if (source.kind === "list") {
+        if (source.lengthBounds?.withoutShape === true) return false;
+
+        if (violatesPresentListLength(source)) {
+          fail("unsupported", "Iterating an invalid CUE list length requires deferred evaluation", clause.source.span);
+        }
+
         return source.prefix.every((value, position) => emit(position, value));
       }
 
@@ -2496,7 +2521,7 @@ class Analyzer {
       return builtinLength(source, span, this.budget);
     }
 
-    if (source?.kind !== "list") {
+    if (source?.kind !== "list" || source.lengthBounds?.withoutShape === true) {
       return bottom;
     }
 
@@ -2773,6 +2798,8 @@ class Analyzer {
   ): Choice {
     const branches: Atom[] = [];
     const defaults: Atom[] = [];
+    const pendingListDefaults: Atom[] = [];
+    let unresolvedListDefaults = false;
     let nested = false;
     let unresolved = false;
     let patternDefaults: Choice["patternDefaults"];
@@ -2792,7 +2819,12 @@ class Analyzer {
       }
 
       branches.push(...surviving);
-      const inherited = marked || !hasMarks ? this.inheritedDefaults(value, span) : undefined;
+      const inheritance = marked || !hasMarks ? this.inheritedDefaults(value, span) : {};
+      const inherited = inheritance.selected;
+      for (const pending of [...(value.pendingListDefaults ?? []), ...(inheritance.pending ?? [])]) {
+        if (surviving.includes(pending) && !pendingListDefaults.includes(pending)) pendingListDefaults.push(pending);
+      }
+      unresolvedListDefaults ||= surviving.length > 0 && value.unresolvedListDefaults === true;
       unresolved ||= surviving.length > 0 && value.unresolvedDefaults === true;
       if (surviving.length > 0 && value.disjunctiveConjuncts) {
         conjunctCount = Math.max(conjunctCount, value.disjunctiveConjuncts.count);
@@ -2827,6 +2859,8 @@ class Analyzer {
       ...(defaults.length > 0 ? { defaults } : {}),
       ...(nested ? { nestedDefaults: true } : {}),
       ...(unresolved ? { unresolvedDefaults: true } : {}),
+      ...(pendingListDefaults.length > 0 ? { pendingListDefaults } : {}),
+      ...(unresolvedListDefaults ? { unresolvedListDefaults: true } : {}),
       ...(patternDefaults !== undefined ? { patternDefaults } : {}),
       ...(importClosure !== undefined ? { importClosure } : {}),
       ...(conjunctCount > 1

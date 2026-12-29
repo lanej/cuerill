@@ -1,7 +1,9 @@
 import { CueError, limits, present } from "./ast.js";
 import type { Diagnostic, ErrorCode, Path, Scalar, Span } from "./ast.js";
 import { resolveDeferred } from "./deferred.js";
+import { sameListLength, violatesPresentListLength } from "./list-length.js";
 import { sameStringTests } from "./string-tests.js";
+import { presentOperandBranches } from "./value.js";
 import type { Atom, Choice, Limit } from "./value.js";
 
 export type Json = Scalar | Json[] | { [key: string]: Json };
@@ -46,7 +48,12 @@ class Exporter {
       throw issue("conflict", "Incompatible CUE constraints", path, value.sources);
     }
 
-    if (value.branches.length > 1 && (value.unresolvedDefaults === true || value.patternDefaults === "ambiguous")) {
+    if (
+      value.branches.length > 1 &&
+      (value.unresolvedDefaults === true ||
+        value.unresolvedListDefaults === true ||
+        value.patternDefaults === "ambiguous")
+    ) {
       const first = present(value.branches[0]);
       if (
         first.kind === "scalar" &&
@@ -56,17 +63,23 @@ class Exporter {
         return this.fromAtom(first, path);
       }
 
-      throw issue(
-        "unsupported",
-        value.unresolvedDefaults === true
-          ? "Nested defaults on the right of an unresolved conjunction require branch-local evaluation"
-          : "Pattern defaults across unresolved alternatives require branch-local evaluation",
-        path,
-        value.sources,
-      );
+      let message = "Pattern defaults across unresolved alternatives require branch-local evaluation";
+      if (value.unresolvedListDefaults === true) {
+        message = "A list restored by a later conjunct requires reevaluating inherited defaults";
+      } else if (value.unresolvedDefaults === true) {
+        message = "Nested defaults on the right of an unresolved conjunction require branch-local evaluation";
+      }
+
+      throw issue("unsupported", message, path, value.sources);
     }
 
-    const candidates = value.defaults && value.defaults.length > 0 ? value.defaults : value.branches;
+    const candidates = presentOperandBranches(value, () => {
+      if (--this.remaining < 0) throw issue("limit", "CUE export work limit exceeded", path, value.sources);
+    });
+    if (candidates.length === 0) {
+      throw issue("conflict", "No CUE alternative satisfies its list length bounds", path, value.sources);
+    }
+
     if (candidates.length === 1) {
       return this.fromAtom(present(candidates[0]), path);
     }
@@ -98,12 +111,15 @@ class Exporter {
       left === right ||
       (left.branches.length === right.branches.length &&
         left.unresolvedDefaults === right.unresolvedDefaults &&
+        left.unresolvedListDefaults === right.unresolvedListDefaults &&
         left.patternDefaults === right.patternDefaults &&
         left.branches.every((atom, index) => {
           const other = present(right.branches[index]);
 
           return (
             (left.defaults?.includes(atom) ?? false) === (right.defaults?.includes(other) ?? false) &&
+            (left.pendingListDefaults?.includes(atom) ?? false) ===
+              (right.pendingListDefaults?.includes(other) ?? false) &&
             this.sameAtom(atom, other, path)
           );
         }))
@@ -175,6 +191,7 @@ class Exporter {
     if (left.kind === "list" && right.kind === "list") {
       return (
         (left.rest === undefined) === (right.rest === undefined) &&
+        sameListLength(left.lengthBounds, right.lengthBounds) &&
         left.prefix.length === right.prefix.length &&
         left.prefix.every((item, index) => this.sameChoice(item, present(right.prefix[index]), [...path, index]))
       );
@@ -200,6 +217,14 @@ class Exporter {
 
         throw issue("incomplete", "Cannot export an unconstrained value", path, atom.sources);
       case "list":
+        if (atom.lengthBounds?.withoutShape === true) {
+          throw issue("incomplete", "A list length constraint needs a list value", path, atom.sources);
+        }
+
+        if (violatesPresentListLength(atom)) {
+          throw issue("conflict", "List length does not satisfy its CUE bounds", path, atom.sources);
+        }
+
         return atom.prefix.map((item, index) => this.fromChoice(item, [...path, index]));
       case "struct": {
         const entries: [string, Json][] = [];

@@ -2,6 +2,7 @@ import { fail, limits, present } from "./ast.js";
 import type { Json } from "./evaluate.js";
 import { escapePatternLiteral, labelPatternSource, labelSteps, testLabel } from "./label.js";
 import type { LabelMatcher } from "./label.js";
+import { listLengthRange } from "./list-length.js";
 import { Budget } from "./value.js";
 import type { Atom, Choice } from "./value.js";
 
@@ -225,13 +226,18 @@ export function generateSchema(value: Choice): { [key: string]: Json } {
           additionalProperties,
         };
       }
-      case "list":
+      case "list": {
+        const [minimum, maximum] = listLengthRange(input);
+        if (minimum > maximum) return false;
+
         return {
           type: "array",
-          minItems: input.prefix.length,
+          minItems: minimum,
+          ...(input.rest !== undefined && Number.isFinite(maximum) ? { maxItems: maximum } : {}),
           ...(input.prefix.length > 0 ? { prefixItems: input.prefix.map((item) => choice(item, depth + 1)) } : {}),
           items: input.rest ? choice(input.rest, depth + 1) : false,
         };
+      }
     }
   }
 
