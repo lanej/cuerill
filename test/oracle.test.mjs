@@ -11281,3 +11281,143 @@ test('JSON final validation distinguishes incomplete computed bounds from invali
     }
   }
 });
+
+test('JSON final validation retains explicit constraints while computations wait for operands', () => {
+  const cases = [
+    ['{a: int, b: a+1}', [
+      [{}, true], [{b: 'pending'}, true], [{a: 3, b: 4}, true], [{a: 3, b: 'pending'}, false],
+    ]],
+    ['{a?:int, b!: int & (a+1)}', [
+      [{}, false], [{b: 'invalid'}, false], [{b: 3}, true], [{a: 3, b: 4}, true], [{a: 3, b: 3}, false],
+    ]],
+    ['{a!: int, b: a+1}', [
+      [{b: 3}, false], [{a: 2, b: 3}, true],
+    ]],
+    ['{a: int, b: a/0, c: a/2}', [
+      [{}, true], [{b: 4, c: false}, true], [{a: 2, b: 4, c: 1}, false],
+    ]],
+    ['{a: int, b: a+(1/0)}', [
+      [{}, false], [{a: 2}, false],
+    ]],
+    ['{a: int, b: !a}', [
+      [{}, false], [{a: 1, b: true}, false],
+    ]],
+    ['{a?:int, b: !a}', [
+      [{b: true}, true], [{a: 1, b: true}, false],
+    ]],
+    ['{a: *int|bool, b: !a}', [
+      [{}, false], [{a: true, b: false}, false],
+    ]],
+    ['{a: string, b: -a}', [
+      [{}, false], [{b: 2}, false],
+    ]],
+    ['{a: float, b: div(a, 2)}', [
+      [{}, false], [{a: 2.5}, false],
+    ]],
+    ['{a?:int, z:_, b:mod(a,z)}', [
+      [{z: false}, true], [{a: 2, z: false}, false], [{a: 2, z: 2, b: 0}, true],
+    ]],
+    ['{a: int|string, z:_, b:mod(a,z)}', [
+      [{z: false, b: false}, true], [{a: 2, z: false}, false],
+    ]],
+    ['{a: int, b: div(a, 2.0)}', [
+      [{}, false], [{a: 2}, false],
+    ]],
+    ['{a: int, b: >=a, c: !b}', [
+      [{}, true], [{b: 2}, true], [{a: 2}, false],
+    ]],
+    ['{a: int, b: a>1 && false}', [
+      [{}, true], [{b: 'pending'}, true], [{a: 3, b: false}, true], [{a: 3, b: true}, false],
+    ]],
+    ['{a: int, b: a>1 && ("bad" > 4)}', [
+      [{}, false], [{a: 0}, false], [{a: 3}, false],
+    ]],
+    ['{a: int, let predicate = a>1, b: !predicate}', [
+      [{}, true], [{b: 4}, true], [{a: 1, b: true}, true], [{a: 1, b: false}, false],
+    ]],
+    [String.raw`{a?: int, b: "item-\(a)"}`, [
+      [{}, true], [{b: 5}, true], [{a: 2, b: 'item-2'}, true], [{a: 2, b: 'item-3'}, false],
+    ]],
+    ['{a?:string, b: len(a), c: len(a)+1}', [
+      [{}, true], [{b: 'pending', c: false}, true], [{a: 'é', b: 2, c: 3}, true], [{a: 'é', b: 1}, false],
+    ]],
+    ['{a: string|int, b: len(a)}', [
+      [{b: 'pending'}, true], [{a: 'abc', b: 3}, true], [{a: 3, b: 3}, false],
+    ]],
+    ['{a: [...int], b: len(a)}', [
+      [{b: 0}, true], [{b: 'invalid'}, false], [{a: [1, 2], b: 2}, true], [{a: [1, 2], b: 0}, false],
+    ]],
+    ['{a:int, b:a+1, nested:{c:b*2}, cap:>=b}', [
+      [{b: 5, nested: {c: 4}, cap: 0}, true], [{a: 4, nested: {c: 4}}, false],
+      [{a: 4, b: 5, nested: {c: 10}, cap: 4}, false],
+    ]],
+    ['{a:int, b:>=a, c:b*2}', [
+      [{b: 3, c: 999}, true], [{a: 2, b: 3, c: 6}, true], [{a: 2, b: 3, c: 999}, false],
+    ]],
+    ['{a:int, b:>=a, c:>=b, d:c*2}', [
+      [{b: 3, c: 1, d: 99}, true], [{a: 2, b: 3, c: 1, d: 2}, false],
+    ]],
+    ['{a?:int, b:>=a, c:len(b)}', [
+      [{b: 3}, true], [{a: 2, b: 3}, false],
+    ]],
+    ['{a:>=b, b:>=a}', [
+      [{a: 2}, true], [{b: 2}, true], [{a: 2, b: 2}, true], [{a: 2, b: 3}, false],
+    ]],
+    ['{a:int, b:a+1, c:b, d:c*2}', [
+      [{b: 5, c: 5, d: 1}, true], [{b: 5, c: 4}, false], [{a: 4, b: 5, c: 5, d: 1}, false],
+    ]],
+  ];
+  for (const [shape, inputs] of cases) {
+    const schema = 'import "encoding/json"\n#D: ' + shape + '\n#Wrap: {doc!: json.Validate(#D)}';
+    const model = load(schema);
+    const validator = model.compile('#Wrap');
+    for (const [data, expected] of inputs) {
+      const input = {doc: JSON.stringify(data)};
+      const source = schema + '\nx: #Wrap & ' + JSON.stringify(input);
+      const official = reference(source, ['export', '-e', 'x', '-']);
+      assert.equal(official.status === 0, expected, source + '\n' + official.stderr);
+      assert.equal(load(source).evaluate('x').ok, expected, source);
+      assert.equal(model.complete('#Wrap', input).ok, expected, source);
+      assert.equal(validator.check(input), expected, source);
+      assert.equal(validator.validate(input).ok, expected, source);
+    }
+  }
+
+  const model = load('#D: {a: int, b: a+1}');
+  assert.equal(model.complete('#D', {}).error.code, 'incomplete');
+  assert.equal(model.compile('#D').check({b: 2}), false);
+});
+
+test('JSON validation checks bare schema references before refining them with JSON data', () => {
+  for (const [shape, data] of [
+    ['{a: *0|int, b: 1/a}', {a: 2}],
+    ['{a: *int|bool, b: !a}', {a: true}],
+    ['{a: *"s"|int, b: -a}', {a: 2}],
+    ['{a: *"s"|int, b: div(a, 2)}', {a: 2}],
+  ]) {
+    const text = JSON.stringify(JSON.stringify(data));
+    for (const [argument, expected] of [['#D', false], ['#D & {}', true], [shape, true]]) {
+      const source = 'import "encoding/json"\n#D: ' + shape + '\nx: json.Validate(' + text + ', ' + argument + ')';
+      const official = reference(source, ['export', '-e', 'x', '-']);
+      assert.equal(official.status === 0, expected, source + '\n' + official.stderr);
+      assert.equal(load(source).evaluate('x').ok, expected, source);
+    }
+  }
+});
+
+test('JSON final validation rejects provisional structural alternatives that need branch-local checks', () => {
+  const cases = [
+    ['*{kind:"left", a: *0|int, b: 1/a} | {kind:"right", a: int, b: 1/a}', {kind: 'right', a: 2}],
+    ['{kind:"left", a: int, b: a+1} | {kind:"right", a: int, b: a+1}', {kind: 'right', a: 2}],
+    ['{a:int, b:a+1} | {a:string, b:len(a)}', {a: 2}],
+  ];
+  for (const [shape, data] of cases) {
+    const text = JSON.stringify(JSON.stringify(data));
+    for (const argument of ['#D', '#D & {}', '(' + shape + ')']) {
+      const source = 'import "encoding/json"\n#D: ' + shape + '\nx: json.Validate(' + text + ', ' + argument + ')';
+      const official = reference(source, ['export', '-e', 'x', '-']);
+      assert.notEqual(official.status, 0, source);
+      assert.throws(() => load(source), error => error.diagnostic?.code === 'unsupported', source);
+    }
+  }
+});

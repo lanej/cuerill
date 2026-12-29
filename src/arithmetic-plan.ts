@@ -175,7 +175,31 @@ function inputType(input: ArithmeticInput): "number" | "string" | "bytes" {
 export const incompleteArithmetic = Symbol("incomplete CUE arithmetic");
 export const invalidArithmeticOperand = Symbol("invalid CUE arithmetic operand");
 
-type FinalArithmeticInput = ArithmeticInput | typeof incompleteArithmetic | typeof invalidArithmeticOperand;
+interface IncompleteArithmeticValue {
+  readonly pendingKind: Constraint["type"];
+}
+
+export type FinalArithmeticInput =
+  | ArithmeticInput
+  | IncompleteArithmeticValue
+  | typeof incompleteArithmetic
+  | typeof invalidArithmeticOperand;
+
+function incomplete(input: FinalArithmeticInput | undefined): input is typeof incompleteArithmetic | IncompleteArithmeticValue {
+  return input === incompleteArithmetic || (typeof input === "object" && "pendingKind" in input);
+}
+
+function rejectsInteger(input: FinalArithmeticInput): boolean {
+  if (input === incompleteArithmetic) return false;
+
+  if (typeof input === "object" && "pendingKind" in input) {
+    return input.pendingKind !== "int" && input.pendingKind !== "number" && input.pendingKind !== "any";
+  }
+
+  if (input === invalidArithmeticOperand || typeof input === "string" || input instanceof CueBytes) return true;
+
+  return dynamic(input) ? input.input !== "number" : input.float;
+}
 
 export function runArithmetic(
   plan: readonly ArithmeticStep[],
@@ -184,7 +208,7 @@ export function runArithmetic(
 ): ArithmeticInput | undefined {
   const result = runArithmeticSteps(plan, read, budget, false);
 
-  return typeof result === "symbol" ? undefined : result;
+  return typeof result === "symbol" || incomplete(result) ? undefined : result;
 }
 
 export function runFinalArithmetic(
@@ -194,7 +218,9 @@ export function runFinalArithmetic(
 ): ArithmeticInput | typeof incompleteArithmetic | undefined {
   const result = runArithmeticSteps(plan, read, budget, true);
 
-  return result === invalidArithmeticOperand ? undefined : result;
+  if (result === invalidArithmeticOperand) return undefined;
+
+  return incomplete(result) ? incompleteArithmetic : result;
 }
 
 function runArithmeticSteps(
@@ -216,8 +242,12 @@ function runArithmeticSteps(
       case "sign": {
         const operand = stack.pop();
         let result: FinalArithmeticInput | undefined;
-        if (operand === incompleteArithmetic) {
-          result = operand;
+        if (incomplete(operand)) {
+          if (operand === incompleteArithmetic ||
+            operand.pendingKind === "int" || operand.pendingKind === "float" ||
+            operand.pendingKind === "number" || operand.pendingKind === "any") {
+            result = operand;
+          }
         } else if (operand === undefined || operand === invalidArithmeticOperand || inputType(operand) !== "number") {
           if (!final) return undefined;
         } else {
@@ -238,8 +268,11 @@ function runArithmeticSteps(
           if (!final) return undefined;
 
           stack.push(undefined);
-        } else if (left === incompleteArithmetic || right === incompleteArithmetic) {
-          stack.push(incompleteArithmetic);
+        } else if (incomplete(left) || incomplete(right)) {
+          const integer = step.op === "div" || step.op === "mod" || step.op === "quo" || step.op === "rem";
+          const kindsKnown = left !== incompleteArithmetic && right !== incompleteArithmetic;
+          const invalid = integer && kindsKnown && (rejectsInteger(left) || rejectsInteger(right));
+          stack.push(invalid ? undefined : incompleteArithmetic);
         } else if (left === invalidArithmeticOperand || right === invalidArithmeticOperand) {
           stack.push(undefined);
         } else if (dynamic(left) || dynamic(right)) {

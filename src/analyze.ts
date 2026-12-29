@@ -37,6 +37,7 @@ import { predeclaredType } from "./predeclared.js";
 import type { PredicatePlan } from "./predicate.js";
 import { sameAlternative } from "./equivalence.js";
 import { hasCapturedDefinitions, inspectNestedDefinition, resolveCloseFields } from "./deferred.js";
+import { checkJsonSchemaBeforeData } from "./json-validation.js";
 import { evaluate } from "./evaluate.js";
 import {
   compileLabelPattern,
@@ -1572,7 +1573,7 @@ class Analyzer {
       plan,
       ...(authoredText === undefined ? {} : { authored: { text: authoredText, used: false } }),
     });
-    return choice({ kind: "scalar", type: "string", sources: [expr.span] });
+    return choice({ kind: "scalar", type: "any", sources: [expr.span] });
   }
 
   private lengthSource(expr: Expr, scope: Scope): LengthReference | undefined {
@@ -1623,7 +1624,7 @@ class Analyzer {
 
     this.deferred = true;
     references.push(source);
-    return choice({ kind: "scalar", type: "int", sources: [expr.span] });
+    return choice({ kind: "scalar", type: "any", sources: [expr.span] });
   }
 
   private fieldAlias(
@@ -2094,7 +2095,7 @@ class Analyzer {
     this.deferred = true;
     references.push({ operation: "predicate", span: expr.span, plan: lower(expr) });
 
-    return choice({ kind: "scalar", type: "bool", sources: [expr.span] });
+    return choice({ kind: "scalar", type: "any", sources: [expr.span] });
   }
 
   private fieldArithmetic(
@@ -5124,12 +5125,18 @@ class Analyzer {
       if (member.name === "Validate") {
         if (expr.arguments.length !== 1 && expr.arguments.length !== 2) return { branches: [], sources: [span] };
 
-        const schema = this.operandValue(present(expr.arguments.at(-1)), scope, true);
+        const argument = present(expr.arguments.at(-1));
+        const schema = this.operandValue(argument, scope, true);
+        const deferred = this.containsDeferredValues(schema) || this.context.hasConditionalFields;
+        const beforeData = deferred ? checkJsonSchemaBeforeData(schema, span, this.budget, argument.kind === "reference") : undefined;
+        if (beforeData === "conflict") return { branches: [], sources: [span] };
+
         const test = {
           kind: "jsonSchema" as const,
           schema,
           span,
-          deferred: this.containsDeferredValues(schema) || this.context.hasConditionalFields,
+          deferred,
+          ...(beforeData === "unsupported" ? { needsBranchCheck: true as const } : {}),
         };
         if (expr.arguments.length === 1) {
           return choice({ kind: "scalar", type: "string", stringTests: [test], sources: [span] });

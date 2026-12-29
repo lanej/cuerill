@@ -1,6 +1,6 @@
 import { present } from "./ast.js";
 import type { Scalar, Span } from "./ast.js";
-import { resolveComparisonOperand, runComparison } from "./comparison.js";
+import { arithmeticSource, resolveComparisonOperand, runComparison, scalarSource } from "./comparison.js";
 import type { ComparisonOperand, ComparisonPlan, ComparisonTermPlan } from "./comparison.js";
 import type { Budget, OperandReference } from "./value.js";
 
@@ -23,28 +23,79 @@ export function combineLogical(op: LogicalOperator, left: boolean | undefined, r
   return usesRight ? booleanValue(right) : left;
 }
 
+export const incompletePredicate = Symbol("incomplete CUE predicate");
+
 export function runPredicate(
   plan: PredicatePlan,
   read: (reference: OperandReference) => Scalar | undefined,
   budget: Budget,
 ): boolean | undefined {
-  function evaluate(node: PredicatePlan): Scalar | undefined {
+  return booleanValue(evaluatePredicate(plan, read, budget));
+}
+
+/** Remaining references in a predicate lowered during Final have incomplete operands. */
+export function runFinalPredicate(
+  plan: PredicatePlan,
+  budget: Budget,
+  nonBoolean: (operand: ComparisonOperand) => boolean,
+): boolean | typeof incompletePredicate | undefined {
+  const result = evaluatePredicate(plan, () => undefined, budget, nonBoolean);
+  return result === incompletePredicate ? result : booleanValue(result);
+}
+
+function evaluatePredicate(
+  plan: PredicatePlan,
+  read: (reference: OperandReference) => Scalar | undefined,
+  budget: Budget,
+  nonBoolean?: (operand: ComparisonOperand) => boolean,
+): Scalar | typeof incompletePredicate | undefined {
+  const final = nonBoolean !== undefined;
+  const pending = (operand: ComparisonOperand) => scalarSource(operand) || arithmeticSource(operand);
+  function evaluate(node: PredicatePlan): Scalar | typeof incompletePredicate | undefined {
     budget.consume(node.span);
     switch (node.kind) {
       case "operand":
-        return resolveComparisonOperand(node.value, read, budget);
-      case "comparison":
-        return runComparison(node.comparison, read, budget);
-      case "not": {
-        const value = booleanValue(evaluate(node.value));
+        return final && pending(node.value) ? incompletePredicate : resolveComparisonOperand(node.value, read, budget);
+      case "comparison": {
+        if (final) {
+          const { first, terms } = node.comparison;
+          let incomplete = pending(first);
+          if (first === undefined) return undefined;
 
+          for (const term of terms) {
+            budget.consume(term.span);
+            if (!("right" in term)) continue;
+
+            if (term.right === undefined) return undefined;
+
+            incomplete ||= pending(term.right);
+          }
+
+          if (incomplete) return incompletePredicate;
+        }
+
+        return runComparison(node.comparison, read, budget);
+      }
+      case "not": {
+        if (node.value.kind === "operand" && nonBoolean?.(node.value.value) === true) return undefined;
+
+        const operand = evaluate(node.value);
+        if (operand === incompletePredicate) return operand;
+
+        const value = booleanValue(operand);
         return value === undefined ? undefined : !value;
       }
       case "logicalAnd":
       case "logicalOr": {
-        let result = booleanValue(evaluate(present(node.values[0])));
+        let result = evaluate(present(node.values[0]));
         for (let index = 1; index < node.values.length; index++) {
-          result = combineLogical(node.kind, result, evaluate(present(node.values[index])));
+          const right = evaluate(present(node.values[index]));
+          if (final && (result === undefined || right === undefined)) return undefined;
+
+          result =
+            result === incompletePredicate || right === incompletePredicate
+              ? incompletePredicate
+              : combineLogical(node.kind, booleanValue(result), right);
         }
 
         return result;
@@ -52,7 +103,7 @@ export function runPredicate(
     }
   }
 
-  return booleanValue(evaluate(plan));
+  return evaluate(plan);
 }
 
 export function mapPredicateOperands(
