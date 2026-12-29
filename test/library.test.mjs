@@ -2020,6 +2020,16 @@ test('module header version diagnostics run before build and package selection',
   }
 });
 
+test('module version placement inspection bounds nested lexical input', () => {
+  const host = moduleTree({
+    'cue.mod/module.cue': 'module:"example.test/app@v0"\nlanguage:version:"v0.17.0"',
+    'main.cue': 'package app\nx:1',
+    'peer_tool.cue': 'package other\nx:' + '['.repeat(100) + '"@version(v0.17.0)"' + ']'.repeat(100),
+  });
+  assert.throws(() => loadModule(host,{packageName:'app'}), error =>
+    error.diagnostic?.code === 'limit' && error.diagnostic.sources[0].file === 'peer_tool.cue');
+});
+
 test('module host reports unsupported versions, pin mismatches, missing sources, and import cycles', () => {
   const root = moduleTree({
     'cue.mod/module.cue':'module:"example.test/root@v0"\nlanguage: version:"v0.17.0"\ndeps: "dep.test/lib@v1": v:"v1.2.0"',

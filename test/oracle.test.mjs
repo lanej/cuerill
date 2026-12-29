@@ -16465,7 +16465,7 @@ test('version conflicts in module peers agree with official CUE before file sele
     writeFileSync(join(directory,'cue.mod/module.cue'),manifest);
     writeFileSync(join(directory,'main.cue'),main);
     const misplaced = /@version must be the first file attribute/;
-    for (const [file, preamble, line, code, diagnostic] of [
+    for (const [file, preamble, line, code, diagnostic, column = 1] of [
       ['peer.cue','@version(v0.17.0)\n@if(prod)\npackage other',1,'conflict',/@version.*module/],
       ['peer.cue','@version(v0.18.0)\n@ignore()\npackage other',1,'conflict',/@version.*module/],
       ['peer.cue','@version(v0.17.0)\npackage other',1,'conflict',/@version.*module/],
@@ -16477,6 +16477,13 @@ test('version conflicts in module peers agree with official CUE before file sele
       ['peer.cue','@version(foo)\n@version(v0.17.0)\npackage other',1,'syntax',/invalid @version attribute/],
       ['peer_test.cue','package other\n@version(v0.17.0)',2,'syntax',misplaced],
       ['peer_tool.cue','@version(v0.17.0)\npackage other',1,'conflict',/@version.*module/],
+      ['peer.cue','package other\nimport "list"\n@version(v0.17.0)\nlocal:list.Sum([])',3,'syntax',misplaced],
+      ['peer.cue','package other\nimport (\n"list"\n)\n@version(v0.17.0)\nlocal:list.Sum([])',5,'syntax',misplaced],
+      ['peer.cue','package other\nlocal:{value:1}\n@version(v0.17.0)',3,'syntax',misplaced],
+      ['peer.cue','package other\nlocal: 1, @version(v0.17.0)',2,'syntax',misplaced,11],
+      ['peer.cue','package other\nimport "list" @version(v0.17.0)\nlocal:list.Sum([])',2,'syntax',/expected ','/,15],
+      ['peer_test.cue','package other\nlocal:1,\n@version(v0.17.0)',3,'syntax',misplaced],
+      ['peer_tool.cue','@if(other)\npackage other\nlocal:[1] @tag(value) // comment\n@version(v0.17.0)',4,'syntax',misplaced],
     ]) {
       const peer = preamble + '\ny:2';
       writeFileSync(join(directory,file),peer);
@@ -16487,7 +16494,7 @@ test('version conflicts in module peers agree with official CUE before file sele
       if (result.error) throw result.error;
       assert.notEqual(result.status,0,preamble);
       assert.match(result.stderr,diagnostic);
-      assert.ok(result.stderr.includes(file + ':' + line + ':1'),result.stderr);
+      assert.ok(result.stderr.includes(file + ':' + line + ':' + column),result.stderr);
       const files = {'cue.mod/module.cue':manifest,'main.cue':main,[file]:peer};
       assert.throws(() => loadModule({
         readFile: path => files[path],
@@ -16495,9 +16502,35 @@ test('version conflicts in module peers agree with official CUE before file sele
       },{packageName:'app'}), error => {
         assert.equal(error.diagnostic?.code,code);
         const [source] = error.diagnostic.sources;
-        assert.deepEqual([source.file,source.line,source.column],[file,line,1]);
+        assert.deepEqual([source.file,source.line,source.column],[file,line,column]);
         return true;
       },preamble);
+    }
+
+    for (const declarations of [
+      'local: 1 @version(v0.17.0)',
+      'local: 1. @version(v0.17.0)',
+      'local: {\n@version(v0.17.0)\nvalue: 1\n}',
+      'local: [{value: 1 @version(v0.17.0)}]',
+      'local: "@version(v0.17.0)" // @version(v0.17.0)',
+      'local: """\n@version(v0.17.0)\n"""',
+      'local: """\nfirst\\\nsecond @version(v0.17.0)\n"""',
+      'local: #"@version(v0.17.0)"#',
+      String.raw`local: "\("@version(v0.17.0)")"`,
+    ]) {
+      const peer = 'package other\n' + declarations;
+      writeFileSync(join(directory,'peer.cue'),peer);
+      const result = spawnSync(versionOracle,['export','.:app'],{
+        cwd:directory,encoding:'utf8',timeout:10000,
+      });
+      if (result.error) throw result.error;
+      assert.equal(result.status,0,result.stderr);
+      const files = {'cue.mod/module.cue':manifest,'main.cue':main,'peer.cue':peer};
+      const program = loadModule({
+        readFile: path => files[path],
+        listFiles: path => path === '.' ? ['main.cue','peer.cue'] : undefined,
+      },{packageName:'app'});
+      assert.deepEqual(JSON.parse(program.exportJson()),JSON.parse(result.stdout),declarations);
     }
   } finally {
     rmSync(directory,{recursive:true,force:true});
