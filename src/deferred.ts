@@ -1,5 +1,6 @@
 import { scalarSource } from "./comparison.js";
 import type { ComparisonOperand } from "./comparison.js";
+import { exactNumber } from "./arithmetic.js";
 import { arithmeticResult, concreteArithmeticOperand, runArithmetic } from "./arithmetic-plan.js";
 import type { ArithmeticInput } from "./arithmetic-plan.js";
 import { CueError, fail, limits, present } from "./ast.js";
@@ -31,7 +32,7 @@ import type {
   FieldReference,
   FieldValue,
   LengthReference,
-  PathReference,
+  OperandReference,
   Struct,
 } from "./value.js";
 
@@ -460,9 +461,21 @@ class DeferredFields {
     path: Path,
   ): { constraint: Choice; pending?: PredicateReference } {
     const { span } = reference;
-    const reads = new Set<PathReference>();
+    const reads = new Set<OperandReference>();
+    const lengthState = { impossible: false };
     const resolve = (operand: ComparisonOperand): ComparisonOperand => {
       if (!scalarSource(operand)) return operand;
+
+      if (operand.operation === "length") {
+        const length = this.lengthOperand(frame, operand, path);
+        if (length === "live") {
+          reads.add(operand);
+          return operand;
+        }
+
+        lengthState.impossible ||= length === undefined;
+        return length;
+      }
 
       const located = this.source(frame, operand, path, "predicate");
       const candidates = this.requireConcrete
@@ -507,6 +520,8 @@ class DeferredFields {
       this.budget.consume(source, units);
     });
     const sources = [span];
+    if (lengthState.impossible) return { constraint: { branches: [], sources } };
+
     if (reads.size > 0) {
       return {
         constraint: choice({ kind: "scalar", type: "bool", sources }),
@@ -524,7 +539,15 @@ class DeferredFields {
     };
   }
 
-  private arithmeticInput(frame: StructFrame, reference: PathReference, path: Path): ArithmeticInput | undefined {
+  private arithmeticInput(frame: StructFrame, reference: OperandReference, path: Path): ArithmeticInput | undefined {
+    if (reference.operation === "length") {
+      const length = this.lengthOperand(frame, reference, path);
+
+      if (length === "live") return { input: "number" };
+
+      return length === undefined ? undefined : exactNumber(length, false, undefined);
+    }
+
     const { span } = reference;
     const located = this.source(frame, reference, path, "arithmetic");
     const candidates = this.requireConcrete
@@ -715,6 +738,30 @@ class DeferredFields {
   }
 
   private length(frame: StructFrame, field: FieldValue, reference: LengthReference, path: Path): FieldValue {
+    const length = this.prepareLength(frame, reference, path);
+    const value = meet(length.constraint, field.value, this.budget, path.length);
+
+    return {
+      presence: field.presence,
+      value,
+      ...(length.live && value.branches.length > 0 ? { references: [reference] } : {}),
+    };
+  }
+
+  private lengthOperand(frame: StructFrame, reference: LengthReference, path: Path): number | "live" | undefined {
+    const { constraint, live } = this.prepareLength(frame, reference, path);
+    if (live) return "live";
+
+    const atom = constraint.branches[0];
+
+    return atom?.kind === "scalar" && typeof atom.literal === "number" ? atom.literal : undefined;
+  }
+
+  private prepareLength(
+    frame: StructFrame,
+    reference: LengthReference,
+    path: Path,
+  ): { constraint: Choice; live: boolean } {
     const { span } = reference;
     const source = this.source(frame, reference, path, "length");
     // Counting a concrete container's fields or items doesn't read their values.
@@ -746,13 +793,7 @@ class DeferredFields {
     const constraint = live
       ? choice({ kind: "scalar", type: "int", sources: [span] })
       : builtinLength(selected, span, this.budget);
-    const value = meet(constraint, field.value, this.budget, path.length);
-
-    return {
-      presence: field.presence,
-      value,
-      ...(live && value.branches.length > 0 ? { references: [reference] } : {}),
-    };
+    return { constraint, live };
   }
 
   private source(
