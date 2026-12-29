@@ -9,14 +9,21 @@ import {
   recursiveBody,
   requireResolvedConditionalFields,
 } from "./value.js";
-import type { Budget, Choice, Constraint } from "./value.js";
+import type { Budget, Choice, Constraint, FieldValue } from "./value.js";
 
 export type Concrete =
   | (Constraint & { readonly literal: Scalar })
   | { readonly kind: "list"; readonly items: readonly Concrete[] }
   | { readonly kind: "struct"; readonly fields: ReadonlyMap<string, Concrete> };
 
-export function concreteOperand(value: Choice, budget: Budget, span: Span, depth = 0): Concrete | undefined {
+/** A pending-field lookup opts into incomplete diagnostics for deferred operands. */
+export function concreteOperand(
+  value: Choice,
+  budget: Budget,
+  span: Span,
+  depth = 0,
+  pendingField?: (field: FieldValue) => boolean,
+): Concrete | undefined {
   budget.consume(span);
   if (depth > limits.depth) {
     fail("limit", "CUE operand nesting limit exceeded", span);
@@ -43,7 +50,8 @@ export function concreteOperand(value: Choice, budget: Budget, span: Span, depth
   }
 
   if (branches.length > 1 || atom.kind === "scalar") {
-    fail("unsupported", "A CUE operand must resolve to a single concrete value", span);
+    const code = pendingField !== undefined && branches.length === 1 ? "incomplete" : "unsupported";
+    fail(code, "A CUE operand must resolve to a single concrete value", span);
   }
 
   if (atom.kind === "list") {
@@ -63,7 +71,7 @@ export function concreteOperand(value: Choice, budget: Budget, span: Span, depth
 
     const items: Concrete[] = [];
     for (const item of atom.prefix) {
-      const entry = concreteOperand(item, budget, present(item.sources[0]), depth + 1);
+      const entry = concreteOperand(item, budget, present(item.sources[0]), depth + 1, pendingField);
       if (!entry) {
         return undefined;
       }
@@ -74,7 +82,7 @@ export function concreteOperand(value: Choice, budget: Budget, span: Span, depth
     return { kind: "list", items };
   }
 
-  if (atom.kind === "recursive") return concreteOperand(recursiveBody(atom), budget, span, depth + 1);
+  if (atom.kind === "recursive") return concreteOperand(recursiveBody(atom), budget, span, depth + 1, pendingField);
 
   requireResolvedConditionalFields(atom, span);
   if (missingHiddenRequirement(atom, budget) || invalidDefinition(atom, budget, depth)) return undefined;
@@ -87,11 +95,15 @@ export function concreteOperand(value: Choice, budget: Budget, span: Span, depth
     }
 
     const fieldSpan = present(field.value.sources[0]);
+    if (pendingField?.(field) === true || (pendingField !== undefined && field.presence === "required")) {
+      fail("incomplete", "A CUE operand requires all regular field values", fieldSpan);
+    }
+
     if (field.presence === "required" || field.references !== undefined) {
       fail("unsupported", "A CUE operand requires all regular field values", fieldSpan);
     }
 
-    const entry = concreteOperand(field.value, budget, fieldSpan, depth + 1);
+    const entry = concreteOperand(field.value, budget, fieldSpan, depth + 1, pendingField);
     if (!entry) {
       return undefined;
     }

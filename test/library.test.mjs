@@ -1508,6 +1508,24 @@ test('compiled arithmetic comparisons charge repeated concatenation to the share
   assert.equal(result.error.path.at(-1), 'matches');
 });
 
+test('compiled structural comparisons share the validation budget across fields', () => {
+  const fields = ['left!: {message!:string}', 'right!: {message!:string}'];
+  const equalities = Object.fromEntries(Array.from({length: 56}, (_, index) => ['equal' + index, true]));
+  for (const key of Object.keys(equalities)) fields.push(key + ': left == right');
+
+  const schema = '#D: {' + fields.join(', ') + '}';
+  const validator = load(schema).compile('#D');
+  const small = {message: 'sample'};
+  assert.equal(validator.check({left: small, right: small, ...equalities}), true);
+
+  const text = {message: 'x'.repeat(80_000)};
+  const input = {left: text, right: text, ...equalities};
+  assert.equal(validator.check(input), false);
+  const validation = validator.validate(input);
+  assert.equal(validation.error.code, 'limit');
+  assert.match(validation.error.path.at(-1), /^equal\d+$/);
+});
+
 test('untagged deferred branches spend one shared validation budget', () => {
   const expression = Array(12).fill('text').join(' + ');
   const schema = '#D: [...({text!: string, matches: ' + expression + ' < "a"} | {text!: string, matches: true})]';

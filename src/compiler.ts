@@ -5,9 +5,10 @@ import { compareNumeric, sameScalar } from "./numeric.js";
 import { arithmeticIndexKey, runArithmetic, scalarArithmeticOperand } from "./arithmetic-plan.js";
 import type { ArithmeticStep } from "./arithmetic-plan.js";
 import { CueError, fail, limits, wellFormed, present } from "./ast.js";
-import type { Diagnostic, Path, Scalar } from "./ast.js";
+import type { Diagnostic, Path, Scalar, Span } from "./ast.js";
 import { interpolationScalar, renderInterpolation } from "./interpolation.js";
 import { arithmeticSource, scalarSource } from "./comparison.js";
+import { concreteOperand } from "./concrete.js";
 import { utf8ByteCount } from "./builtins.js";
 import { mapPredicateOperands, runPredicate } from "./predicate.js";
 import type { GuardDiscriminator } from "./discriminator.js";
@@ -547,6 +548,57 @@ function withCapturedDefinitions(shape: Compiled, atom: Struct): Compiled {
   };
 }
 
+function fieldOperandValue(
+  input: Record<string, unknown>,
+  source: OperandReference,
+  fuel: Fuel,
+  level: number,
+  operation: string,
+  limit: string,
+): unknown {
+  const value = source.indexPath === undefined
+    ? readFieldSource(input, source, fuel, level + 1)
+    : readIndexedAlias(input, source, fuel, level, limit);
+  if (value === invalidFieldIndex) fail("type", "A CUE index needs a string or a nonnegative integer", source.span);
+
+  if (value === fieldWorkLimit) fail("limit", limit, source.span);
+
+  if (value === missingFieldSource) {
+    fail("required", `Missing source field for CUE ${operation}`, source.span);
+  }
+
+  if (source.operation === "length") {
+    const size = fieldLength(value, fuel, level + 1);
+    if (size === fieldWorkLimit) fail("limit", limit, source.span);
+
+    if (size === undefined) fail("type", "A CUE length source must be a string, bytes, list, or struct", source.span);
+
+    return size;
+  }
+
+  return value;
+}
+
+function scalarFieldOperand(value: unknown, span: Span, fuel: Fuel, operation: string, limit: string): Scalar {
+  if (value === null || typeof value === "boolean" || isNumber(value)) return value;
+
+  if (isByteInput(value)) {
+    if (!spendBytes(value, fuel)) fail("limit", limit, span);
+
+    return CueBytes.from(value);
+  }
+
+  if (typeof value === "string" && string(value, fuel)) return value;
+
+  if (fuel.text < 0) fail("limit", limit, span);
+
+  if (operation === "arithmetic" || operation === "index") {
+    fail("type", `Invalid source value for CUE ${operation}`, span);
+  }
+
+  return fail("unsupported", `A deferred CUE ${operation} needs a scalar source`, span);
+}
+
 function fieldOperandReader(
   input: Record<string, unknown>,
   fuel: Fuel,
@@ -554,45 +606,8 @@ function fieldOperandReader(
   operation: string,
   limit: string,
 ): (source: OperandReference) => Scalar {
-  return (source: OperandReference): Scalar => {
-    const value = source.indexPath === undefined
-      ? readFieldSource(input, source, fuel, level + 1)
-      : readIndexedAlias(input, source, fuel, level, limit);
-    if (value === invalidFieldIndex) fail("type", "A CUE index needs a string or a nonnegative integer", source.span);
-
-    if (value === fieldWorkLimit) fail("limit", limit, source.span);
-
-    if (value === missingFieldSource) {
-      fail("required", `Missing source field for CUE ${operation}`, source.span);
-    }
-
-    if (source.operation === "length") {
-      const size = fieldLength(value, fuel, level + 1);
-      if (size === fieldWorkLimit) fail("limit", limit, source.span);
-
-      if (size === undefined) fail("type", "A CUE length source must be a string, bytes, list, or struct", source.span);
-
-      return size;
-    }
-
-    if (value === null || typeof value === "boolean" || isNumber(value)) return value;
-
-    if (isByteInput(value)) {
-      if (!spendBytes(value, fuel)) fail("limit", limit, source.span);
-
-      return CueBytes.from(value);
-    }
-
-    if (typeof value === "string" && string(value, fuel)) return value;
-
-    if (fuel.text < 0) fail("limit", limit, source.span);
-
-    if (operation === "arithmetic" || operation === "index") {
-      fail("type", `Invalid source value for CUE ${operation}`, source.span);
-    }
-
-    return fail("unsupported", `A deferred CUE ${operation} needs a scalar source`, source.span);
-  };
+  return (source) =>
+    scalarFieldOperand(fieldOperandValue(input, source, fuel, level, operation, limit), source.span, fuel, operation, limit);
 }
 
 function checkFieldComputation(
@@ -612,7 +627,22 @@ function checkFieldComputation(
   try {
     const read = fieldOperandReader(input, fuel, level, operation, limit);
     if (reference.operation === "predicate") {
-      const expected = runPredicate(reference.plan, read, budget);
+      let reader: DataReader | undefined;
+      const expected = runPredicate(reference.plan, (source, structural) => {
+        if (structural !== true) return read(source);
+
+        const value = fieldOperandValue(input, source, fuel, level, operation, limit);
+        if (value === null || typeof value !== "object" || isByteInput(value)) {
+          return scalarFieldOperand(value, source.span, fuel, operation, limit);
+        }
+
+        reader ??= new DataReader(budget, level + 1, (size) => {
+          fuel.text -= size;
+          return fuel.text >= 0;
+        });
+        const concrete = concreteOperand(reader.read(value, []), budget, source.span, level + 1);
+        return concrete?.kind === "scalar" ? concrete.literal : concrete;
+      }, budget);
       if (expected !== undefined && expected === actual) return undefined;
     } else if (reference.operation === "interpolation") {
       const expected = renderInterpolation(

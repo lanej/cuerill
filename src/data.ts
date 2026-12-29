@@ -21,6 +21,7 @@ export class DataReader {
   constructor(
     private readonly budget?: Budget,
     private readonly baseDepth = 0,
+    private readonly shareText?: (units: number) => boolean,
   ) {}
 
   read(input: unknown, path: Path): Choice {
@@ -51,8 +52,7 @@ export class DataReader {
     }
 
     if (isByteInput(input)) {
-      this.text -= input.length;
-      if (input.length > limits.string || this.text < 0) {
+      if (input.length > limits.string || !this.spendText(input.length)) {
         throw issue("limit", "External byte data exceeds the text limit", path, this.sources);
       }
 
@@ -73,9 +73,15 @@ export class DataReader {
     return choice({ kind: "scalar", type, literal, sources: this.sources });
   }
 
+  private spendText(units: number): boolean {
+    if (this.shareText !== undefined) return this.shareText(units);
+
+    this.text -= units;
+    return this.text >= 0;
+  }
+
   private readText(text: string, path: Path): void {
-    this.text -= text.length;
-    if (text.length > limits.string || this.text < 0) {
+    if (text.length > limits.string || !this.spendText(text.length)) {
       throw issue("limit", "External data text limit exceeded", path, this.sources);
     }
 

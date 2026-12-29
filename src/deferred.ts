@@ -4,6 +4,7 @@ import { isNumeric, sameScalar } from "./numeric.js";
 import { DataReader, inputSpan } from "./data.js";
 import { interpolationScalar, literalInterpolation, renderInterpolation } from "./interpolation.js";
 import type { InterpolationPart } from "./interpolation.js";
+import { concreteOperand } from "./concrete.js";
 import { arithmeticSource, scalarSource } from "./comparison.js";
 import type { ComparisonOperand } from "./comparison.js";
 import { authoredNumber, exactNumber } from "./arithmetic.js";
@@ -1144,7 +1145,7 @@ class DeferredFields {
     const { span } = reference;
     const state = { pending: false, impossible: false };
     const nonBoolean = new Set<ComparisonOperand>();
-    const resolve = (operand: ComparisonOperand): ComparisonOperand => {
+    const resolve = (operand: ComparisonOperand, structural = false): ComparisonOperand => {
       if (arithmeticSource(operand)) {
         const result = this.finalValidation
           ? runFinalArithmetic(operand.steps, (source) => this.finalArithmeticInput(frame, source, path), this.budget)
@@ -1182,7 +1183,27 @@ class DeferredFields {
       if (first === undefined) return undefined;
 
       if (candidates.some((item) => item.kind !== "scalar")) {
-        return reject("unsupported", "A deferred CUE predicate requires scalar operands", path, [operand.span]);
+        if (!structural) {
+          return reject("unsupported", "A deferred CUE predicate requires scalar operands", path, [operand.span]);
+        }
+
+        // A compiled operand must read the supplied value, including any extra fields.
+        if (this.requireConcrete) {
+          state.pending = true;
+          return operand;
+        }
+
+        if (located.mayBeAbsent) {
+          return reject("incomplete", "A CUE equality operand needs a supplied value", path, [operand.span]);
+        }
+
+        const at = located.path.length;
+        const materialized = this.resolve(located.value, located.path, located.parent, at);
+        const concrete = concreteOperand(materialized, this.budget, operand.span, at, (field) =>
+          this.pendingFinalFields?.has(field) === true,
+        );
+        state.impossible ||= concrete === undefined;
+        return concrete?.kind === "scalar" ? concrete.literal : concrete;
       }
 
       if (
@@ -1215,9 +1236,9 @@ class DeferredFields {
       return reject("incomplete", "A deferred CUE predicate needs a concrete scalar operand", path, [operand.span]);
     };
     const original = reference.plan;
-    const plan = mapPredicateOperands(original, (operand) => {
+    const plan = mapPredicateOperands(original, (operand, structural) => {
       try {
-        return resolve(operand);
+        return resolve(operand, structural);
       } catch (error) {
         if (!this.finalValidation || !(error instanceof CueError) || error.diagnostic.code !== "incomplete") throw error;
 
