@@ -37,7 +37,12 @@ export type Expr = Located &
   );
 
 export type LabelPattern = Located &
-  ({ readonly kind: "all" } | { readonly kind: "literal" | "regex"; readonly text: string });
+  (
+    | { readonly kind: "all" | "none" }
+    | { readonly kind: "literal" | "regex"; readonly text: string }
+    | { readonly kind: "not"; readonly value: LabelPattern }
+    | { readonly kind: "and" | "or"; readonly values: readonly LabelPattern[] }
+  );
 
 export type Declaration = Located &
   (

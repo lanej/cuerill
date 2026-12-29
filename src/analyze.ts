@@ -1,5 +1,6 @@
 import { fail, limits, present } from "./ast.js";
 import type { CueFile, Declaration, Expr, FieldSelector, Span } from "./ast.js";
+import { compileLabelPattern, labelPatternSource, labelSteps, literalLabels, testLabel } from "./label.js";
 import { compileRegex } from "./regex.js";
 import {
   bound,
@@ -8,13 +9,11 @@ import {
   closeLabels,
   joinSources,
   labelConstraint,
-  labelPatternSource,
   meet,
-  testLabel,
   viable,
   withPresence,
 } from "./value.js";
-import type { Atom, Choice, FieldValue, LabelMatcher, LabelRule, SiblingReference, Struct } from "./value.js";
+import type { Atom, Choice, FieldValue, LabelRule, SiblingReference, Struct } from "./value.js";
 
 type FieldDecl = Extract<Declaration, { kind: "field" }>;
 type PatternDecl = Extract<Declaration, { kind: "pattern" }>;
@@ -189,17 +188,16 @@ class Analyzer {
       for (const declaration of scope.patterns) {
         const { label } = declaration;
         const value = this.expr(declaration.value, scope.closed, scope);
-        if (label.kind === "all") {
+        const matcher = compileLabelPattern(label, (span, units) => {
+          this.budget.consume(span, units);
+        });
+        if (matcher.kind === "none") {
+          fail("unsupported", "A label pattern that evaluates to bottom is unsupported", label.span);
+        }
+
+        if (matcher.kind === "all") {
           pattern = pattern ? this.meet(pattern, value, true) : value;
         } else {
-          if (label.text.length > 512) {
-            fail("limit", "CUE label pattern exceeds 512 code units", label.span);
-          }
-
-          const matcher: LabelMatcher =
-            label.kind === "regex"
-              ? { kind: "regex", expression: compileRegex(label.text, label.span).expression }
-              : { kind: "literal", text: label.text };
           labelRules.push({ matcher, value });
         }
       }
@@ -632,11 +630,16 @@ class Analyzer {
 
       let overlaps = atom.pattern !== undefined && structural(atom.pattern);
       for (const previous of composite) {
-        const left = rule.matcher.kind === "literal" ? rule.matcher.text : undefined;
-        const right = previous.matcher.kind === "literal" ? previous.matcher.text : undefined;
-        const exact = left ?? right;
-        this.budget.consume(span, 1 + Math.ceil((exact?.length ?? 0) / 32));
-        overlaps ||= exact === undefined || (testLabel(rule.matcher, exact) && testLabel(previous.matcher, exact));
+        this.budget.consume(span);
+        const domain = literalLabels(rule.matcher) ?? literalLabels(previous.matcher);
+        overlaps ||=
+          domain === undefined ||
+          domain.some((label) => {
+            const steps = labelSteps(rule.matcher) + labelSteps(previous.matcher);
+            this.budget.consume(span, steps * (1 + Math.ceil(label.length / 32)));
+
+            return testLabel(rule.matcher, label) && testLabel(previous.matcher, label);
+          });
         if (overlaps) {
           break;
         }

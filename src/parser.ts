@@ -158,21 +158,9 @@ class Parser {
     const token = this.take();
     const { text, span } = token;
     if (text === "[") {
-      const selector = this.take();
-      let label: LabelPattern;
-      if (selector.text === "string") {
-        label = { kind: "all", span: selector.span };
-      } else if (selector.text === "=~") {
-        const text = this.string(this.take());
-        label = { kind: "regex", text, span: this.span(selector.span) };
-      } else if (selector.value !== undefined) {
-        label = { kind: "literal", text: selector.value, span: selector.span };
-      } else {
-        fail("unsupported", "Expected string, a literal label, or a regex label pattern", selector.span);
-      }
-
+      const label = this.labelExpression();
       if (this.peek().text !== "]") {
-        fail("unsupported", "Compound label patterns and bindings are unsupported", this.peek().span);
+        fail("unsupported", "Unsupported CUE label pattern or binding", this.peek().span);
       }
 
       this.expect("]");
@@ -229,13 +217,61 @@ class Parser {
     return expression;
   }
 
-  private sequence(kind: "or" | "and", operator: string, read: () => Expr): Expr {
+  private sequence<T extends Expr | LabelPattern>(
+    kind: "or" | "and",
+    operator: string,
+    read: () => T,
+  ): T | { readonly kind: "and" | "or"; readonly values: readonly T[]; readonly span: Span } {
     const first = read();
     const values = [first];
     while (this.peek().span.line === this.tokens[this.index - 1]?.endLine && this.accept(operator)) {
       values.push(read());
     }
     return values.length === 1 ? first : { kind, values, span: this.span(first.span) };
+  }
+
+  private labelExpression(): LabelPattern {
+    if (++this.depth > limits.depth) {
+      fail("limit", "CUE syntax nesting limit exceeded", this.peek().span);
+    }
+
+    const expression = this.sequence("or", "|", () => this.sequence("and", "&", () => this.labelPrimary()));
+    this.depth--;
+
+    return expression;
+  }
+
+  private labelPrimary(): LabelPattern {
+    const { text, value, span } = this.take();
+    switch (text) {
+      case "string":
+      case "_":
+        return { kind: "all", span };
+      case "_|_":
+        return { kind: "none", span };
+      case "(": {
+        const pattern = this.labelExpression();
+        this.sameLine(")");
+        this.expect(")");
+
+        return { ...pattern, span: this.span(span) };
+      }
+      case "=~":
+      case "!~":
+      case "!=": {
+        const operand = this.string(this.take());
+        const range = this.span(span);
+        const pattern: LabelPattern = { kind: text === "!=" ? "literal" : "regex", text: operand, span: range };
+
+        return text === "=~" ? pattern : { kind: "not", value: pattern, span: range };
+      }
+      default:
+        if (value !== undefined) {
+          return { kind: "literal", text: value, span };
+        }
+
+        fail("unsupported", "Unsupported CUE label pattern", span);
+    }
   }
 
   private reference(name: string, span: Span): Expr {

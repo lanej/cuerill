@@ -1037,3 +1037,91 @@ test('recursive closure groups identical selectors and rejects unmodeled structu
     assert.equal(program.compile('#D').check(input), valid, schema);
   }
 });
+
+test('compound label predicates agree with CUE, including grouping, defaults, and empty selectors', async () => {
+  const { default: Ajv2020 } = await import('ajv/dist/2020.js');
+  const cases = [
+    [
+      '#D: {[(=~"^x" & !~"z$") | ("λ" | "x.z")]: int}',
+      [[{}, true], [{ x: 1, xa: 2, 'λ': 3, 'x.z': 4 }, true], [{ xz: 1 }, false], [{ 'x.z': 'bad' }, false], [{ z: 1 }, false]],
+    ],
+    [
+      '#D: #A & #B\n#A: {[!= "reserved"]: int}\n#B: {[(=~"z$" | "__proto__") & !~"^private"]: >=0}',
+      [
+        [{ z: 0 }, true], [JSON.parse('{"__proto__":1}'), true], [{ q: 2 }, false],
+        [{ z: -1 }, false], [{ privatez: 1 }, false], [{ reserved: 1 }, false],
+      ],
+    ],
+    [
+      '#D: {["x" | "a$b"]: *3 | int, x: int, "a$b"!: int}',
+      [[{ 'a$b': 1 }, true], [{ 'a$b': 3, x: 2 }, true], [{ 'axb': 1 }, false], [{ x: 1 }, false]],
+    ],
+    [
+      '#D: {[(string | "unused") & _]: int, x!: >=0}',
+      [[{ x: 0, y: 1 }, true], [{ x: -1 }, false], [{ x: 1, y: 'bad' }, false]],
+    ],
+    [
+      '#D: close({[!~"z$"]: {a!: int}, "x.y": {b!: int}})',
+      [
+        [{ 'x.y': { a: 1, b: 2 }, xzy: { a: 1, extra: 2 } }, true],
+        [{ 'x.y': { a: 1, b: 2 }, '': { a: 1 } }, true],
+        [{ 'x.y': { a: 1, b: 2 }, yz: { a: 1 } }, false],
+        [{ 'x.y': { a: 1, b: 2 }, 'z\n': { a: 1 } }, true],
+        [{ 'x.y': { a: 1 } }, false],
+      ],
+    ],
+    [
+      '#D: {[("x" & "y") | "z" | _|_]: int}',
+      [[{}, true], [{ z: 1 }, true], [{ z: "bad" }, false], [{ x: 1 }, false], [{ '': 1 }, false]],
+    ],
+    [
+      '#D: {[("x" | "z" | "axb") & !~"xb$" & !="x"]: int}',
+      [[{}, true], [{ z: 1 }, true], [{ z: "bad" }, false], [{ x: 1 }, false], [{ axb: 1 }, false]],
+    ],
+    [
+      '#D: {["x" | "z"]: {a!: int}, ["b" | "c"]: {b!: int}}',
+      [[{ x: { a: 1 }, c: { b: 2 } }, true], [{ z: { a: 1, b: 1 } }, false], [{ b: { b: 1, a: 1 } }, false]],
+    ],
+    [
+      '#D: {[!~"x" & =~"x"]: int}',
+      [[{}, true], [{ x: 1 }, false], [{ z: 1 }, false]],
+    ],
+    [
+      '#D: {[(=~"^[a-z]+" & !~"z$") | "🚀"]: int}',
+      [[{ a2: 1, '🚀': 2 }, true], [{ abcxyz: 2 }, false], [{ 'δ': 2 }, false]],
+    ],
+  ];
+  for (const [source, inputs] of cases) {
+    const program = load(source);
+    const validator = program.compile('#D');
+    const schema = new Ajv2020({ strict: true, ownProperties: true }).compile(program.jsonSchema('#D'));
+    for (const [input, valid] of inputs) {
+      const data = JSON.stringify(input);
+      const context = source + '\n' + data;
+      const oracle = reference(source + '\nx: #D & ' + data, ['export', '-e', 'x', '-']);
+      assert.equal(oracle.status === 0, valid, context + '\n' + oracle.stderr);
+      const completion = program.complete('#D', input);
+      assert.equal(completion.ok, valid, context);
+      const value = completion.ok ? JSON.parse(JSON.stringify(completion.value)) : input;
+      if (completion.ok) assert.deepEqual(value, JSON.parse(oracle.stdout), context);
+      assert.equal(validator.check(value), valid, context);
+      assert.equal(validator.validate(value).ok, valid, context);
+      assert.equal(schema(value), valid, context + '\n' + JSON.stringify(schema.errors));
+    }
+  }
+});
+
+
+test('bottom and contradictory finite selectors fail explicitly when their CUE outcomes diverge', () => {
+  for (const [label, oracleAccepts] of [
+    ['_|_', false],
+    ['"x" & "z"', false],
+    ['"x" & !="x"', true],
+    ['("x" | "z") & !="x" & !="z"', false],
+  ]) {
+    const source = '#D: {[' + label + ']: int}';
+    const result = reference(source + '\nx: #D & {x: 1}', ['export', '-e', 'x', '-']);
+    assert.equal(result.status === 0, oracleAccepts, source + '\n' + result.stderr);
+    assert.throws(() => load(source), (error) => error.diagnostic?.code === 'unsupported', source);
+  }
+});

@@ -1,7 +1,9 @@
 import { fail, limits, present } from "./ast.js";
 import type { Json } from "./evaluate.js";
-import { Budget, escapePatternLiteral, labelPatternSource, testLabel } from "./value.js";
-import type { Atom, Choice, LabelMatcher } from "./value.js";
+import { escapePatternLiteral, labelPatternSource, labelSteps, testLabel } from "./label.js";
+import type { LabelMatcher } from "./label.js";
+import { Budget } from "./value.js";
+import type { Atom, Choice } from "./value.js";
 
 type Schema = boolean | { [key: string]: Json };
 const jsonValue = { $ref: "#/$defs/JsonValue" };
@@ -41,7 +43,7 @@ export function generateSchema(value: Choice): { [key: string]: Json } {
     const exclusions: string[] = [];
     let size = 0;
     for (const name of named) {
-      budget.consume(present(value.sources[0]), 1 + Math.ceil(name.length / 32));
+      budget.consume(present(value.sources[0]), labelSteps(matcher) * (1 + Math.ceil(name.length / 32)));
       if (testLabel(matcher, name)) {
         const escaped = escapePatternLiteral(name);
         size += escaped.length + 1;
