@@ -437,6 +437,89 @@ test('file struct embeddings preserve lexical visibility, closure, patterns and 
   assert.throws(() => load('({a: 1} | {a: 2})\na: *2 | int\nb: a'), error => error.diagnostic?.code === 'unsupported');
 });
 
+test('struct embeddings unify values and preserve CUE closure and lexical scope', () => {
+  const cases = [
+    'x: {2}',
+    'x: {[...int], [1, 2]}',
+    'x: {(*1 | int)}',
+    '#List: [1, ...int]\nx: {#List, [1, 2]}',
+    '#Number: int\nx: {#Number, 2}',
+    '#List: {[...{value: int}]}\nx: #List & [{value: 1, extra: true}]',
+    '#List: {[...{value: int}]}\nx: #List & [{value: 1}]',
+    'x: {[1, 2], optional?: 3, [string]: int}',
+    'x: {[1, 2], required!: int}',
+    'x: {[1, 2], _private!: int}',
+    'x: {[1, 2], _private: 3}',
+    'x: {[1, 2], if true {}}',
+    'x: {[1, 2], for k in [] {(k): 1}}',
+    'x: {{a: 1}, for k in ["b"] {(k): 2}}',
+    'x: {let v = 2, v}',
+    'x: {{a: 1}, [string]: int, b: 2} & {c: 3}',
+    'x: {{a: 1}, a: *2 | int, b: a}',
+    'x: {a: 1, {b: a + 1}}',
+    'x: {({a: 1} | 2), a: 1}',
+    'x: {({a: 1} | *2), a?: 2}',
+    'x: {close({a: 1}), b: 2}',
+    'x: {close({a: 1}), b: 2} & {c: 3}',
+    'x: {close({r: {a: 1}}), r: {b: 2}, q: {k: 1}} & {r: {c: 3}, q: {j: 2}}',
+    '#Base: {r: {a: 1}}\nx: {#Base, r: {b: 2}}',
+    '#Base: {r: {a: 1}, ...}\nx: {#Base, q: {k: 1}} & {q: {j: 2}}',
+    '#Base: {r: {a: 1}, ...}\nx: {#Base, r: {b: 2}} & {r: {c: 3}}',
+    '#Pattern: {[=~"^x"]: int}\nx: {#Pattern, fixed: 1} & {x1: 3}',
+    '#Pattern: {[=~"^x"]: int}\nx: {#Pattern, fixed: 1} & {y1: 3}',
+    '#Base: {a: 1}\nx: {#Base & {a: 1}}',
+    'x: close({{[=~"^x"]: int}, fixed: 1}) & {x1: 2}',
+    'x: close({{[=~"^x"]: int}, fixed: 1}) & {y1: 2}',
+  ];
+  for (const source of cases) {
+    const official = reference(source, ['export', '-e', 'x', '-']);
+    const model = load(source);
+    assert.equal(model.evaluate('x').ok, official.status === 0, source + '\n' + official.stderr);
+    if (official.status === 0) assert.deepEqual(JSON.parse(model.exportJson('x')), JSON.parse(official.stdout), source);
+  }
+
+  const invisible = 'x: {{a: 1}, b: a}';
+  assert.notEqual(reference(invisible).status, 0);
+  assert.throws(() => load(invisible), error => error.diagnostic?.code === 'reference');
+
+  for (const source of [
+    'x: {({a: 1} | {a: 2}), a: int, b: a} & {a: 1}',
+    'x: {(close({a: 1}) | 2), a: 1}',
+    '#Pattern: {r: {id: 1}, [=~"^x"]: int}\nx: {#Pattern, {r: {extra: true}}}',
+  ]) {
+    assert.equal(reference(source).status, 0, source);
+    assert.throws(() => load(source), error => error.diagnostic?.code === 'unsupported', source);
+  }
+});
+
+test('embedded constraints share defaults and closure across completion, validation and generated types', () => {
+  const source = '#Service: {{port: *8080 | uint16}, labels: {[...string]}, region!: string}';
+  const model = load(source);
+  const validator = model.compile('#Service');
+  assert.match(model.types('#Service').declaration, /"region": string/);
+  assert.match(model.types('#Service').declaration, /"port": 8080 \| number/);
+  assert.match(model.types('#Service').declaration, /"labels": \[\.\.\.\(string\)\[\]\]/);
+  for (const input of [
+    { region: 'west', labels: [] },
+    { region: 'west', labels: ['backend'], port: 9000 },
+    { region: 'west', labels: ['backend'], port: 70000 },
+    { region: 'west', labels: [1] },
+    { labels: [] },
+    { region: 'west', labels: [], extra: true },
+  ]) {
+    const official = reference(source + '\nx: #Service & ' + JSON.stringify(input), ['export', '-e', 'x', '-']);
+    const completed = model.complete('#Service', input);
+    assert.equal(completed.ok, official.status === 0, JSON.stringify(input) + '\n' + official.stderr);
+    if (completed.ok) {
+      const expected = JSON.parse(official.stdout);
+      assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected);
+      assert.equal(validator.check(expected), true);
+    } else {
+      assert.equal(validator.check(input), false);
+    }
+  }
+});
+
 test('file embeddings compose across package files and imports can select the root value', () => {
   const directory = mkdtempSync(join(tmpdir(), 'cuerill-file-embedding-oracle-'));
   const packages = {

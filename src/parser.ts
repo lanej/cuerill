@@ -304,10 +304,15 @@ class Parser {
   private declarations(end: string): Declaration[] {
     const declarations: Declaration[] = [];
     while (this.peek().text !== end) {
-      if (end === "" && !this.startsDeclaration()) {
+      if (!this.startsDeclaration()) {
         const start = this.peek().span;
         const value = this.expression();
-        declarations.push({ kind: "fileEmbedding", value, span: this.span(start) });
+        const span = this.span(start);
+        if (end !== "" && value.kind === "reference" && value.selectors === undefined && definition.test(value.name)) {
+          declarations.push({ kind: "embedding", name: value.name, value, span });
+        } else {
+          declarations.push({ kind: end === "" ? "fileEmbedding" : "structEmbedding", value, span });
+        }
       } else {
         declarations.push(this.declaration());
       }
@@ -388,26 +393,21 @@ class Parser {
 
     if (isScopedMember(text)) {
       const hidden = hiddenField.test(text);
-      const marker = this.peek().text;
-      if (marker === ":" || (isHiddenName(text) && (marker === "?" || marker === "!"))) {
-        const presence = this.fieldPresence();
-        const value = this.expression();
-
-        return {
-          kind: "definition",
-          name: text,
-          value,
-          ...(hidden ? { hiddenField: true } : {}),
-          ...(presence === "regular" ? {} : { hiddenPresence: presence }),
-          span: this.span(span),
-        };
+      if (!isHiddenName(text) && this.peek().text !== ":") {
+        fail("syntax", "A CUE definition declaration needs a colon", this.peek().span);
       }
 
-      if (hidden) {
-        fail("unsupported", "A CUE hidden field must have a declaration value", span);
-      }
+      const presence = this.fieldPresence();
+      const value = this.expression();
 
-      return { kind: "embedding", name: text, value: { kind: "reference", name: text, span }, span };
+      return {
+        kind: "definition",
+        name: text,
+        value,
+        ...(hidden ? { hiddenField: true } : {}),
+        ...(presence === "regular" ? {} : { hiddenPresence: presence }),
+        span: this.span(span),
+      };
     }
 
     const quoted = token.value !== undefined;
