@@ -1,7 +1,9 @@
 import { fail, present } from "./ast.js";
 import type { Span } from "./ast.js";
 
-type Range = readonly [low: number, high: number];
+import { addCaseFold, unicodeProperty } from "./re2-unicode.js";
+import type { Range } from "./re2-unicode.js";
+
 export type Anchor = "start" | "end" | "lineStart" | "lineEnd" | "word" | "notWord";
 
 export type RegexNode =
@@ -112,10 +114,6 @@ function complement(ranges: readonly Range[]): Range[] {
   return result;
 }
 
-function single(rune: number): RegexNode {
-  return { kind: "rune", ranges: [[rune, rune]] };
-}
-
 function repeatSize(node: RegexNode): number {
   if (node.kind === "repeat") {
     const copies = Number.isFinite(node.maximum) ? node.maximum : node.minimum;
@@ -133,10 +131,12 @@ class Parser {
   private offset = 0;
   private multiline = false;
   private dotAll = false;
+  private folded = false;
 
   constructor(
     private readonly pattern: string,
     private readonly span: Span,
+    private readonly charge: (units: number) => void,
   ) {}
 
   parse(): RegexNode {
@@ -231,7 +231,7 @@ class Parser {
   }
 
   private group(depth: number): RegexNode | undefined {
-    const { multiline, dotAll } = this;
+    const { multiline, dotAll, folded } = this;
     if (this.take("?") && !this.take(":")) {
       let enabled = true;
       let cleared = false;
@@ -240,6 +240,8 @@ class Parser {
           this.multiline = enabled;
         } else if (this.take("s")) {
           this.dotAll = enabled;
+        } else if (this.take("i")) {
+          this.folded = enabled;
         } else if (this.take("U")) {
           // Greediness changes capture selection, never boolean matching.
         } else if (enabled && this.take("-")) {
@@ -261,6 +263,7 @@ class Parser {
 
     this.multiline = multiline;
     this.dotAll = dotAll;
+    this.folded = folded;
     return node;
   }
 
@@ -287,11 +290,49 @@ class Parser {
         return { kind: "anchor", anchor };
       }
 
-      const ranges = this.perlClass();
-      return ranges ? { kind: "rune", ranges } : single(this.escape());
+      const ranges = this.escapedClass();
+      return ranges === undefined ? this.literalRune(this.escape()) : { kind: "rune", ranges };
     }
 
-    return single(this.rune());
+    return this.literalRune(this.rune());
+  }
+
+  private literalRune(rune: number): RegexNode {
+    return { kind: "rune", ranges: this.withCaseFold([[rune, rune]]) };
+  }
+
+  private withCaseFold(ranges: readonly Range[]): readonly Range[] {
+    if (!this.folded) return ranges;
+
+    const expanded = [...ranges];
+    for (const [low, high] of ranges) addCaseFold(expanded, low, high, this.charge);
+
+    return merge(expanded);
+  }
+
+  private escapedClass(): readonly Range[] | undefined {
+    const property = this.current();
+    if (property === "p" || property === "P") {
+      this.offset++;
+      let name: string;
+      if (this.take("{")) {
+        const end = this.pattern.indexOf("}", this.offset);
+        if (end === -1) this.invalid();
+
+        name = this.pattern.slice(this.offset, end);
+        this.offset = end + 1;
+      } else {
+        name = String.fromCodePoint(this.rune());
+      }
+
+      const inverted = name.startsWith("^");
+      const ranges = unicodeProperty(inverted ? name.slice(1) : name, this.folded, this.charge);
+      if (ranges === undefined) this.invalid();
+
+      return (property === "P") !== inverted ? complement(ranges) : ranges;
+    }
+
+    return this.perlClass();
   }
 
   private perlClass(): readonly Range[] | undefined {
@@ -300,7 +341,8 @@ class Parser {
     if (!ranges || token.length !== 1) return undefined;
 
     this.offset++;
-    return token === token.toLowerCase() ? ranges : complement(ranges);
+    const folded = this.withCaseFold(ranges);
+    return token === token.toLowerCase() ? folded : complement(folded);
   }
 
   private classRune(): number {
@@ -319,7 +361,8 @@ class Parser {
           const named = posix.get(this.pattern.slice(this.offset, end));
           if (!named) this.invalid();
 
-          ranges.push(...(inverse ? complement(named) : named));
+          const folded = this.withCaseFold(named);
+          ranges.push(...(inverse ? complement(folded) : folded));
           this.offset = end + 2;
           continue;
         }
@@ -327,7 +370,7 @@ class Parser {
 
       if (this.current() === "\\") {
         this.offset++;
-        const named = this.perlClass();
+        const named = this.escapedClass();
         if (named) {
           ranges.push(...named);
           continue;
@@ -344,9 +387,10 @@ class Parser {
         if (high < low) this.invalid();
       }
 
-      ranges.push([low, high]);
+      ranges.push(...this.withCaseFold([[low, high]]));
     } while (!this.take("]"));
 
+    this.charge(ranges.length * (1 + Math.ceil(Math.log2(1 + ranges.length))));
     const merged = merge(ranges);
     return negated ? complement(merged) : merged;
   }
@@ -387,8 +431,8 @@ class Parser {
   }
 }
 
-export function parseRegex(pattern: string, span: Span): RegexNode {
-  return new Parser(pattern, span).parse();
+export function parseRegex(pattern: string, span: Span, charge: (units: number) => void): RegexNode {
+  return new Parser(pattern, span, charge).parse();
 }
 
 const anchorSource: Record<Anchor, string> = {

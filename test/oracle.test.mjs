@@ -1934,7 +1934,7 @@ test('comparisons distinguish definite conflicts from operands that require late
   const late = '#State: {ready: bool, label: ready == true}\nx: #State & {ready: true}';
   assert.equal(reference(late).status, 0);
   assert.deepEqual(JSON.parse(load(late).exportJson()), JSON.parse(reference(late).stdout));
-  assert.throws(() => load('x: "abc" =~ "(?i)abc"'), (error) => error.diagnostic.code === 'unsupported');
+  assert.throws(() => load('x: "abc" =~ "(?P<word>abc)"'), (error) => error.diagnostic.code === 'unsupported');
 });
 
 test('logical operators agree with official CUE on precedence, defaults and type behavior', () => {
@@ -5129,12 +5129,84 @@ test('inline RE2 flags agree on LF boundaries, scope, and dot matching', () => {
     }
   }
 
-  for (const pattern of ['(?m-:x)', '(?m--s:x)', '(?m)*', '(?x)x', '(?s-i:x)']) {
+  for (const pattern of ['(?m-:x)', '(?m--s:x)', '(?m)*', '(?x)x']) {
     const expression = '"x" =~ ' + JSON.stringify(pattern);
     const oracle = reference('x: ' + expression, ['export', '-e', 'x', '-']);
-    assert.equal(oracle.status === 0, pattern === '(?s-i:x)', pattern);
+    assert.notEqual(oracle.status, 0, pattern);
     assert.throws(() => load('x: ' + expression), (error) => error.diagnostic.code === 'unsupported', pattern);
   }
+});
+
+test('Unicode RE2 classes and case folding use the official CUE Unicode edition', () => {
+  const cases = [
+    ['(?i)^(k|s|σ|𐐀)$', ['K', 'K', 'ſ', 'ς', 'Σ', '𐐨', 'ß', 'İ']],
+    ['^(?i:k)(?-i:s)$', ['Ks', 'KS', 'ks', 'kſ']],
+    ['^(?i:k(?-i:s)k)k$', ['KsKk', 'kskK', 'KSKk', 'kskk']],
+    ['(?i)^([A-Z]+|\\d+)$', ['Kſ', 'aa', 'é', 'İ', '42', '٧']],
+    ['(?i)^[^a-z]+$', ['K', 'ſ', 'Ä', '😀', '123', 'ı']],
+    ['(?i)^[[:upper:]]$', ['K', 'K', 'ſ', 'Ä', 'δ', 'ß']],
+    ['(?i)^[[:^upper:]\\W]$', ['K', 'ſ', '!', 'é', 'a', '0']],
+    ['(?i)^\\bK\\b$', ['K', 'K', ' K ', ' K ', 'xK']],
+    ['(?i)^ss$', ['SS', 'ſS', 'ß', 'ẞ']],
+    ['^\\pL\\p{decimal-number}+$', ['𐐀७42', 'a٤', '字４', '😀4', 'AⅥ']],
+    ['^\\p{gReeK}+$', ['Ωα', 'µ', 'λσ1', 'AA']],
+    ['(?i)^\\p{Greek}+$', ['Ωα', 'µ', 'Μ', 'A']],
+    ['^\\P{^Han}+$', ['字漢', '😀', 'あ', 'a漢']],
+    ['^[a\\p{^Han}]+$', ['a😀', '漢', 'a漢', 'あ']],
+    ['(?i)^\\P{Lu}$', ['K', 'µ', 'ǅ', 'a', '0', '😀']],
+    ['^\\p{Cased_Letter}\\p{ASCII}\\p{Any}$', ['ǅx😀', 'Aa\n', 'Ωéx', '漢x😀']],
+    ['^\\p{Assigned}$', ['🫨', '🫩', 'A', '😀', '𑼀', '\u0378']],
+    ['^\\p{Kawi}$', ['𑼀', 'A', '🫩']],
+    ['^\\p{^Any}$', ['a', '', '😀']],
+  ];
+
+  for (const [pattern, inputs] of cases) {
+    const schema = '#Text: =~' + JSON.stringify(pattern);
+    const program = load(schema);
+    const validator = program.compile('#Text');
+    for (const input of inputs) {
+      const comparison = JSON.stringify(input) + ' =~ ' + JSON.stringify(pattern);
+      const oracle = reference('x: ' + comparison, ['export', '-e', 'x', '-']);
+      assert.equal(oracle.status, 0, comparison + '\n' + oracle.stderr);
+      const expected = JSON.parse(oracle.stdout);
+      assert.equal(validator.check(input), expected, comparison);
+      assert.equal(validator.validate(input).ok, expected, comparison);
+      assert.equal(program.complete('#Text', input).ok, expected, comparison);
+      assert.equal(load(schema + '\nx: #Text & ' + JSON.stringify(input)).evaluate().ok, expected, comparison);
+      assert.equal(load('x: ' + comparison).evaluate('x').value, expected, comparison);
+    }
+  }
+
+  for (const pattern of ['\\p{Old_Italic}', '\\p{IsGreek}', '[a-\\p{Greek}]', '\\p{}', '\\p{L']) {
+    const comparison = '"a" =~ ' + JSON.stringify(pattern);
+    assert.notEqual(reference('x: ' + comparison).status, 0, pattern);
+    assert.throws(() => load('x: ' + comparison), (error) => error.diagnostic.code === 'unsupported', pattern);
+  }
+});
+
+test('Unicode regex constraints retain work limits and apply to closed label patterns', () => {
+  const source = '#Table: {[=~"(?i)^\\\\p{Greek}+$"]: int}';
+  const program = load(source);
+  const validator = program.compile('#Table');
+  for (const data of [{ µ: 2 }, { Ω: 1 }, { K: 1 }, { Ω: false }]) {
+    const oracle = reference(source + '\nx: #Table & ' + JSON.stringify(data), ['export', '-e', 'x', '-']);
+    const expected = oracle.status === 0;
+    assert.equal(validator.check(data), expected);
+    assert.equal(validator.validate(data).ok, expected);
+    assert.equal(program.complete('#Table', data).ok, expected);
+  }
+
+  const wide = '\\pL'.repeat(130);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    assert.throws(() => load('#Text: =~' + JSON.stringify(wide)), (error) => error.diagnostic.code === 'limit');
+  }
+
+  const match = load('#Text: =~' + JSON.stringify('(?i)^(\\p{Greek}+)+$'));
+  const long = 'Ω'.repeat(100_000) + 'b';
+  const compiled = match.compile('#Text');
+  assert.equal(compiled.check(long), false);
+  assert.equal(compiled.validate(long).error.code, 'limit');
+  assert.equal(match.complete('#Text', long).error.code, 'limit');
 });
 
 test('new regex label patterns share matching through closures, completion and validation', () => {
@@ -5170,6 +5242,7 @@ test('portable regex projection agrees with Ajv and rejects bounded-engine-only 
 #Suffix: =~"^x|y$"
 #Line: =~"(?m)^cat$"
 #DotAll: =~"(?s)^a.b$"
+#Unicode: =~"(?i)^\\p{Greek}$"
 #Pair: =~"^..$"
 #Space: =~"^[[:space:]]$"
 #Word: =~"^\\b[a-z]{3}\\b$"
@@ -5177,10 +5250,10 @@ test('portable regex projection agrees with Ajv and rejects bounded-engine-only 
 #Linear: =~"^(a+)+$"
 `;
   const program = load(source);
-  for (const name of ['#Name','#Suffix','#Line','#DotAll','#Pair','#Space','#Word','#Labels']) {
+  for (const name of ['#Name','#Suffix','#Line','#DotAll','#Unicode','#Pair','#Space','#Word','#Labels']) {
     const check = program.compile(name).check;
     const projected = ajv.compile(program.jsonSchema(name));
-    const strings = ['x\ncat\ny','x\r cat','a\nb','cache','store','ax','xb','aa','bb','ab','axy','xyb','cat','x','a😀','😀😀','a\u2028','a\n','\r','\v','\u00a0'];
+    const strings = ['µ','Ω','a','x\ncat\ny','x\r cat','a\nb','cache','store','ax','xb','aa','bb','ab','axy','xyb','cat','x','a😀','😀😀','a\u2028','a\n','\r','\v','\u00a0'];
     const data = name === '#Labels' ? strings.map(key => ({[key]: 1})) : strings;
     for (const input of data) {
       assert.equal(projected(input), check(input), name + ' / ' + JSON.stringify(input));
@@ -5226,7 +5299,7 @@ test('regex expansion and matching share the semantic and validation budgets', (
 test('invalid regexes and unimplemented RE2 syntax fail explicitly', () => {
   for (const pattern of [
     '^(a)\\1$', '^a{1001}$', '^(a{100}){11}$', 'a{4,2}', 'a++', '[z-a]', '[^]', String.raw`[\b]`, '(',
-    'a)', '(?<=a)b', String.raw`\q`, '^(?:a|[)$', 'a(?i)b', String.raw`^\p{Greek}+$`,
+    'a)', '(?<=a)b', String.raw`\q`, '^(?:a|[)$', 'a(?i-x)b', String.raw`^\p{Nonexistent}+$`,
   ]) {
     assert.throws(() => load('#T: =~' + JSON.stringify(pattern)), (error) =>
       error instanceof CueError && error.diagnostic.code === 'unsupported', pattern);
