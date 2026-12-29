@@ -179,7 +179,7 @@ The string selection APIs accept dot-separated identifiers ending in a definitio
 
 Bare references look for an unquoted field in the nearest enclosing struct, then continue toward the package scope. Forward references are allowed. Static selectors such as `local.options.port`, `local."http-port"`, and `#Defaults.port` can traverse unambiguous regular structs. Ordinary lookups require a concrete scalar in the analyzed schema. A direct scalar assignment can defer lookup until conjunctions and external data have been combined. This includes a sibling, a field in an enclosing struct, and a static path such as `settings.port` or `settings["port-number"]`. An integer literal index can select a supplied list element. A selector such as `copyOf: settings.port` can also defer a lookup from inside `settings`.
 
-For example, `load('#Config: {settings!: {port!: int}, client: {listen: settings.port}}').complete('#Config', { settings: { port: 8080 } })` completes `client.listen` to `8080`. The source remains in its original lexical scope, and setting the destination alone does not supply it. Evaluation and completion report missing and conflicting values at the affected field. For a direct scalar assignment, compilation and schema generation require a single statically determined source. Definition-qualified references, deferred compound expressions, unresolved structural alternatives, and reference cycles that need fixpoint evaluation remain outside this subset.
+For example, `load('#Config: {settings!: {port!: int}, client: {listen: settings.port}}').complete('#Config', { settings: { port: 8080 } })` completes `client.listen` to `8080`. The source remains in its original lexical scope, and setting the destination alone does not supply it. Evaluation and completion report missing and conflicting values at the affected field. For a direct scalar assignment, compilation and schema generation require a single statically determined source. Definition-qualified references, most deferred compound expressions, unresolved structural alternatives, and reference cycles that need fixpoint evaluation remain outside this subset.
 
 ```cue
 service: {
@@ -222,7 +222,11 @@ Use `and([a, b])` to unify the present elements of a list, and `or([a, b])` to c
 
 ## Arithmetic
 
-Concrete operands can use unary signs, numeric `+`, `-`, `*`, and `/`, integer `div`, `mod`, `quo`, and `rem`, and string concatenation with `+`. Use parentheses for calculated numeric bounds such as `>= (base * 2)`. Arithmetic keeps CUE's integer and float kinds and rejects numbers that would require rounding. Ordinary fields that need later input to resolve an operand are unsupported.
+Concrete operands can use unary signs, numeric `+`, `-`, `*`, and `/`, integer `div`, `mod`, `quo`, and `rem`, and string concatenation with `+`. Use parentheses for calculated numeric bounds such as `>= (base * 2)`. Arithmetic keeps CUE's integer and float kinds and rejects numbers that would require rounding.
+
+A computed field in a struct can read typed siblings, enclosing fields, and static field or list paths once another conjunct or `complete()` supplies the data. For example, `load('#Invoice: {cents!: int, dollars: cents / 100}').complete('#Invoice', { cents: 125 })` fills `dollars: 1.25`. A regular computed field can be filled. A required computed field such as `dollars!: cents / 100` must be supplied and must agree with the expression. Compiled validators check the result on concrete inputs and report disagreements at the computed field.
+
+TypeScript lists live computed field equality in `runtimeOnly`, and JSON Schema export reports `unsupported` for it. Both project the literal when the operands are statically fixed. External JavaScript inputs represent integral numbers as CUE integers, so an integer input does not satisfy an integral-valued CUE float result. Live package-qualified paths, data-dependent selectors, operands without a uniform numeric or string source type in compiled validation, and deferred arithmetic in unresolved structural alternatives remain unsupported.
 
 ## Limits
 

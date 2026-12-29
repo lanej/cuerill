@@ -1,3 +1,5 @@
+import { arithmeticResult, concreteArithmeticOperand, runArithmetic } from "./arithmetic-plan.js";
+import type { ArithmeticInput } from "./arithmetic-plan.js";
 import { CueError, limits, present } from "./ast.js";
 import type { ErrorCode, Path, Span } from "./ast.js";
 import { dispatchKey } from "./discriminator.js";
@@ -14,7 +16,17 @@ import {
   sameFieldReference,
   viable,
 } from "./value.js";
-import type { Atom, BoundReference, Choice, FieldReference, FieldValue, Struct } from "./value.js";
+import type {
+  ArithmeticReference,
+  Atom,
+  BoundReference,
+  Choice,
+  DirectReference,
+  FieldReference,
+  FieldValue,
+  PathReference,
+  Struct,
+} from "./value.js";
 
 // Preparation visits arbitrary pattern fields and open-list elements before
 // their concrete labels or indexes exist. Neither can prove a required path.
@@ -301,13 +313,26 @@ class DeferredFields {
   // Resolve the selected field itself before traversing children. A source struct
   // can contain an unrelated descendant that reads another field in that struct.
   private field(frame: StructFrame, name: string, field: FieldValue): FieldValue {
-    const reference = field.references?.[0];
-    if (!reference) return field;
+    const references = field.references;
+    if (references === undefined) return field;
 
-    const bounds = field.references.some(isBoundReference);
+    const reference = references[0];
+    if (reference === undefined) return field;
+
+    const bounds = references.some(isBoundReference);
+    const computations = references.some((item) => item.operation === "arithmetic");
     const path = [...frame.path, name];
     const sources = field.value.sources;
-    if (!bounds && this.alternativeDepth > 0) {
+    if (computations && this.alternativeDepth > 0) {
+      return reject(
+        "unsupported",
+        "Deferred arithmetic inside unresolved CUE alternatives is unsupported",
+        path,
+        sources,
+      );
+    }
+
+    if (!bounds && !computations && this.alternativeDepth > 0) {
       return reject(
         "unsupported",
         "Deferred aliases and lengths inside unresolved CUE structural alternatives are unsupported",
@@ -330,10 +355,17 @@ class DeferredFields {
     frame.active.add(name);
     try {
       const span = reference.span;
-      this.budget.consume(span, field.references.length * (1 + (reference.selectors?.length ?? 0)));
-      const result = bounds
-        ? this.bounds(frame, field, field.references, path)
-        : this.alias(frame, field, reference, path);
+      const steps = reference.operation === "arithmetic" ? 1 : 1 + (reference.selectors?.length ?? 0);
+      this.budget.consume(span, references.length * steps);
+      let result: FieldValue;
+      if (reference.operation === "arithmetic" || computations) {
+        result = this.arithmetic(frame, field, references, path);
+      } else if (bounds) {
+        result = this.bounds(frame, field, references, path);
+      } else {
+        result = this.alias(frame, field, reference, path);
+      }
+
       frame.fields.set(name, result);
       return result;
     } catch (error) {
@@ -351,6 +383,90 @@ class DeferredFields {
       frame.active.delete(name);
       this.activeFields--;
     }
+  }
+
+  private arithmetic(
+    frame: StructFrame,
+    field: FieldValue,
+    references: readonly FieldReference[],
+    path: Path,
+  ): FieldValue {
+    let value = field.value;
+    const live: ArithmeticReference[] = [];
+    for (const reference of references) {
+      const { span } = reference;
+      if (reference.operation !== "arithmetic") {
+        return reject(
+          "unsupported",
+          "Combining deferred arithmetic with other live CUE field constraints is unsupported",
+          path,
+          [span],
+        );
+      }
+
+      let result: ArithmeticInput | undefined;
+      try {
+        result = runArithmetic(reference.plan, (source) => this.arithmeticInput(frame, source, path), this.budget);
+        if (result === undefined) {
+          value = { branches: [], sources: [span] };
+        } else if (typeof result === "object" && "input" in result) {
+          value = meet(
+            value,
+            choice({ kind: "scalar", type: result.input, sources: [span] }),
+            this.budget,
+            path.length,
+          );
+          live.push(reference);
+        } else {
+          value = meet(value, choice(arithmeticResult(result, span)), this.budget, path.length);
+        }
+      } catch (error) {
+        if (error instanceof CueError && error.diagnostic.path.length === 0) {
+          return reject(error.diagnostic.code, error.diagnostic.message, path, error.diagnostic.sources);
+        }
+
+        throw error;
+      }
+    }
+
+    return {
+      presence: field.presence,
+      value,
+      ...(live.length > 0 && value.branches.length > 0 ? { references: live } : {}),
+    };
+  }
+
+  private arithmeticInput(frame: StructFrame, reference: PathReference, path: Path): ArithmeticInput | undefined {
+    const { span } = reference;
+    const located = this.source(frame, reference, path, true);
+    const candidates = this.requireConcrete
+      ? located.value.branches
+      : presentOperandBranches(located.value, (units) => {
+          this.budget.consume(span, units);
+        });
+
+    this.budget.consume(span, candidates.length);
+    const first = candidates[0];
+    if (first === undefined) return undefined;
+
+    if (!located.mayBeAbsent) {
+      const operand = concreteArithmeticOperand(candidates, this.budget, span);
+      if (operand !== undefined) return operand;
+    }
+
+    const type = boundType(first);
+    if (this.requireConcrete && type !== undefined && candidates.every((atom) => boundType(atom) === type)) {
+      return { input: type };
+    }
+
+    return reject(
+      this.requireConcrete ? "unsupported" : "incomplete",
+      this.requireConcrete
+        ? "A deferred CUE arithmetic operand needs a uniformly numeric or string source"
+        : "A deferred CUE arithmetic operand needs a concrete numeric or string source",
+      path,
+      [span],
+    );
   }
 
   private bounds(frame: StructFrame, field: FieldValue, references: readonly FieldReference[], path: Path): FieldValue {
@@ -465,7 +581,7 @@ class DeferredFields {
     );
   }
 
-  private alias(frame: StructFrame, field: FieldValue, reference: FieldReference, path: Path): FieldValue {
+  private alias(frame: StructFrame, field: FieldValue, reference: DirectReference, path: Path): FieldValue {
     const span = reference.span;
     const sameSource = field.references?.every((other) => sameFieldReference(reference, other));
     if (sameSource !== true || field.value.branches.length > 1) {
@@ -516,7 +632,7 @@ class DeferredFields {
     return { presence: field.presence, value };
   }
 
-  private source(frame: StructFrame, reference: FieldReference, destination: Path): Source {
+  private source(frame: StructFrame, reference: DirectReference, destination: Path, arithmetic = false): Source {
     const { scope, span, name } = reference;
     let owner = frame;
     while (scope !== undefined && owner.atom.lexicalScopes?.has(scope) !== true) {
@@ -534,11 +650,11 @@ class DeferredFields {
       owner = parent;
     }
 
-    const acceptBoundSource = this.requireConcrete && isBoundReference(reference);
+    const acceptShape = this.requireConcrete && (arithmetic || isBoundReference(reference));
     const acceptRequired = this.requireConcrete && (scope !== undefined || reference.operation === "length");
     const available = (field: FieldValue | undefined): field is FieldValue =>
       field !== undefined &&
-      (field.presence === "regular" || acceptBoundSource || (acceptRequired && field.presence === "required"));
+      (field.presence === "regular" || acceptShape || (acceptRequired && field.presence === "required"));
     const bound = isBoundReference(reference) ? reference : undefined;
     const unavailable = (message: string): never => {
       if (bound) throw new IncompleteBound(frame.atom, message, destination, span);
@@ -580,7 +696,7 @@ class DeferredFields {
         value = this.referencedValue(owner, key, field, bound);
       } else if (atom.kind === "list" && typeof key === "number") {
         const [minimum, maximum] = listLengthRange(atom);
-        const item = atom.prefix[key] ?? (acceptBoundSource && key < maximum ? atom.rest : undefined);
+        const item = atom.prefix[key] ?? (acceptShape && key < maximum ? atom.rest : undefined);
         if (!item) return unavailable("A deferred CUE index needs a supplied element");
 
         mayBeAbsent ||= key >= minimum;

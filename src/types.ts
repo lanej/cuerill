@@ -126,6 +126,8 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
   function noteFieldBounds(field: FieldValue, depth: number): void {
     for (const reference of field.references ?? []) {
       consume(field.value, depth);
+      if (reference.operation === "arithmetic") runtimeOnly.add("computed field equality");
+
       if (!isBoundReference(reference) || reference.valueType === undefined) continue;
 
       runtimeOnly.add(reference.valueType === "number" ? "cross-field numeric bounds" : "cross-field string bounds");

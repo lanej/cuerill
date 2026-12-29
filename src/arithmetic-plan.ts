@@ -1,0 +1,157 @@
+import {
+  arithmeticText,
+  calculate,
+  calculateInteger,
+  chargeArithmetic,
+  exactNumber,
+  negate,
+  roundTrip,
+} from "./arithmetic.js";
+import type { ExactNumber } from "./arithmetic.js";
+import { fail, limits } from "./ast.js";
+import type { ArithmeticOperator, IntegerOperator, Span } from "./ast.js";
+import type { Atom, Budget, Constraint, PathReference } from "./value.js";
+
+export type ArithmeticValue = ExactNumber | string;
+export type ArithmeticInput = ArithmeticValue | { readonly input: "number" | "string" };
+
+export type ArithmeticStep =
+  | { readonly kind: "literal"; readonly value: ArithmeticValue; readonly span: Span }
+  | { readonly kind: "read"; readonly reference: PathReference; readonly span: Span }
+  | { readonly kind: "sign"; readonly op: "+" | "-"; readonly span: Span }
+  | { readonly kind: "binary"; readonly op: ArithmeticOperator | IntegerOperator; readonly span: Span };
+
+export function arithmeticOperand(literal: Constraint | undefined): ArithmeticValue | undefined {
+  if (literal?.labelKeys !== undefined) return undefined;
+
+  if (typeof literal?.literal === "number") {
+    return exactNumber(literal.literal, literal.type === "float", literal.numberText);
+  }
+
+  return typeof literal?.literal === "string" ? literal.literal : undefined;
+}
+
+export function concreteArithmeticOperand(
+  candidates: readonly Atom[],
+  budget: Budget,
+  span: Span,
+): ArithmeticValue | undefined {
+  const first = candidates[0];
+  if (first?.kind !== "scalar" || first.labelKeys !== undefined) return undefined;
+
+  const literal = first.literal;
+  if (typeof literal !== "string" && typeof literal !== "number") return undefined;
+
+  let sameSpelling = true;
+  for (const atom of candidates) {
+    budget.consume(span, typeof literal === "string" ? 1 + Math.ceil(literal.length / 32) : 1);
+    if (
+      atom.kind !== "scalar" ||
+      atom.labelKeys !== undefined ||
+      atom.type !== first.type ||
+      atom.literal !== literal
+    ) {
+      return undefined;
+    }
+
+    sameSpelling &&= atom.numberText === first.numberText;
+  }
+
+  return arithmeticOperand(sameSpelling ? first : { ...first, numberText: null });
+}
+
+export function arithmeticResult(result: ArithmeticValue, span: Span): Constraint {
+  const sources = [span];
+  if (typeof result === "string") return { kind: "scalar", type: "string", literal: result, sources };
+
+  const literal = roundTrip(result, span);
+  const numberText = arithmeticText(result);
+
+  return {
+    kind: "scalar",
+    type: result.float ? "float" : "int",
+    literal,
+    sources,
+    ...(result.float || numberText !== String(literal) ? { numberText } : {}),
+  };
+}
+
+export function applyArithmetic(
+  op: ArithmeticOperator | IntegerOperator,
+  left: ArithmeticValue | undefined,
+  right: ArithmeticValue | undefined,
+  span: Span,
+  budget: Budget,
+): ArithmeticValue | undefined {
+  if (op === "+" && typeof left === "string" && typeof right === "string") {
+    const length = left.length + right.length;
+    budget.consume(span, Math.ceil(length / 32));
+    if (length > limits.string) fail("limit", "CUE concatenation exceeds the string limit", span);
+
+    return left + right;
+  }
+
+  if (typeof left !== "object" || typeof right !== "object") return undefined;
+
+  const integer = op === "div" || op === "mod" || op === "quo" || op === "rem";
+  chargeArithmetic(left, right, integer || op === "/", span, budget);
+
+  return integer ? calculateInteger(op, left, right, span) : calculate(op, left, right, span);
+}
+
+function dynamic(input: ArithmeticInput): input is { readonly input: "number" | "string" } {
+  return typeof input === "object" && "input" in input;
+}
+
+function inputType(input: ArithmeticInput): "number" | "string" {
+  if (dynamic(input)) return input.input;
+
+  return typeof input === "string" ? "string" : "number";
+}
+
+export function runArithmetic(
+  plan: readonly ArithmeticStep[],
+  read: (reference: PathReference) => ArithmeticInput | undefined,
+  budget: Budget,
+): ArithmeticInput | undefined {
+  const stack: (ArithmeticInput | undefined)[] = [];
+  for (const step of plan) {
+    budget.consume(step.span);
+    switch (step.kind) {
+      case "read":
+        stack.push(read(step.reference));
+        break;
+      case "literal":
+        stack.push(step.value);
+        break;
+      case "sign": {
+        const operand = stack.pop();
+        if (operand === undefined || inputType(operand) !== "number") return undefined;
+
+        stack.push(typeof operand === "object" && !dynamic(operand) && step.op === "-" ? negate(operand) : operand);
+        break;
+      }
+      case "binary": {
+        const right = stack.pop();
+        const left = stack.pop();
+        if (left === undefined || right === undefined) return undefined;
+
+        if (dynamic(left) || dynamic(right)) {
+          const type = inputType(left);
+          if (type !== inputType(right) || (type === "string" && step.op !== "+")) return undefined;
+
+          stack.push({ input: type });
+        } else {
+          const result = applyArithmetic(step.op, left, right, step.span, budget);
+          if (result === undefined) return undefined;
+
+          stack.push(result);
+        }
+
+        break;
+      }
+    }
+  }
+
+  return stack.pop();
+}
