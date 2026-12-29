@@ -21,6 +21,7 @@ import { sameAlternative } from "./equivalence.js";
 import { evaluate } from "./evaluate.js";
 import { compileLabelPattern, labelPatternSource, labelSteps, literalLabels, testLabel } from "./label.js";
 import { compileRegex } from "./regex.js";
+import { callStrings } from "./stdlib-strings.js";
 import {
   bound,
   Budget,
@@ -169,10 +170,10 @@ function fieldScope(declarations: readonly Declaration[], closed: boolean, paren
   };
 }
 
-export interface ImportBinding {
-  readonly spec: ImportDeclaration;
-  readonly model: ProgramModel;
-}
+export type ImportBinding = { readonly spec: ImportDeclaration } & (
+  | { readonly model: ProgramModel }
+  | { readonly standard: "strings" }
+);
 
 export type FileImports = ReadonlyMap<string, ImportBinding>;
 
@@ -828,7 +829,7 @@ class Analyzer {
     return first;
   }
 
-  private operandValue(expr: Expr, scope: Scope): Choice {
+  private operandValue(expr: Expr, scope: Scope, materializeAnd = false): Choice {
     // A package scalar has no enclosing value that complete() could narrow.
     if (
       expr.kind === "reference" &&
@@ -845,7 +846,7 @@ class Analyzer {
     const value = this.expr(expr, scope.closed, scope);
     // CUE v0.17 materializes and() in a value position or conjunction,
     // while an immediate concrete-operand lookup sees an incomplete result.
-    return directAnd(expr) ? { branches: [], sources: value.sources } : value;
+    return !materializeAnd && directAnd(expr) ? { branches: [], sources: value.sources } : value;
   }
 
   private selectorField(selector: ResolvedSelector): FieldSelector | undefined {
@@ -1356,6 +1357,10 @@ class Analyzer {
       const origin = this.lexicalScope(scope, name, span);
       if (origin === this.importScope) {
         const binding = present(this.imports.get(span.file)?.get(name));
+        if ("standard" in binding) {
+          fail("unsupported", "CUE standard-library members are supported only as calls", span);
+        }
+
         return this.importedValue(expr, selectors ?? [], binding.model);
       }
 
@@ -2387,6 +2392,36 @@ class Analyzer {
       : value;
   }
 
+  private standardCall(expr: Extract<Expr, { kind: "call" }>, scope: Scope): Choice {
+    const { callee, span } = expr;
+    if (
+      callee.kind !== "reference" ||
+      callee.selectors?.length !== 1 ||
+      this.lexicalScope(scope, callee.name, callee.span) !== this.importScope
+    ) {
+      fail("unsupported", "Expected a qualified CUE standard-library call", span);
+    }
+
+    const binding = present(this.imports.get(callee.span.file)?.get(callee.name));
+    if (!("standard" in binding)) {
+      fail("unsupported", "Only CUE standard-library functions are callable", callee.span);
+    }
+
+    const selector = this.resolveSelector(present(callee.selectors[0]), scope);
+    const member = this.selectorField(selector);
+    if (!member) {
+      fail("unsupported", "A CUE standard-library call needs a named function", selector.span);
+    }
+
+    const values = expr.arguments.map((argument, index) => {
+      // Join needs a materialized list. Direct and() produces an incomplete list operand in v0.17.
+      const materializeAnd = member.name !== "Join" || index !== 0;
+      const value = this.operandValue(argument, scope, materializeAnd);
+      return builtinOperand(value, this.budget, argument.span);
+    });
+    return callStrings(member.name, values, span, this.budget);
+  }
+
   private builtinShadowed(expr: BuiltinCall, scope: Scope): boolean {
     return expr.predeclared !== true && this.findLexicalScope(scope, expr.name, expr.span) !== undefined;
   }
@@ -2618,6 +2653,8 @@ class Analyzer {
         return this.closeStruct(expr, closed, scope, owner);
       case "builtin":
         return this.builtin(expr, scope);
+      case "call":
+        return this.standardCall(expr, scope);
       case "comprehensionList": {
         if (!this.checkedComprehensions.has(expr)) {
           checkNames(

@@ -3,6 +3,8 @@ import type { Bound, Presence, Scalar, Span } from "./ast.js";
 import { labelSteps, testLabel } from "./label.js";
 import type { LabelMatcher } from "./label.js";
 import type { RegexConstraint } from "./regex.js";
+import { matchesStringTests, stringTestsWork } from "./string-tests.js";
+import type { StringTest } from "./string-tests.js";
 
 interface Located {
   readonly sources: readonly Span[];
@@ -34,6 +36,7 @@ export interface Constraint extends Located {
   readonly lower?: Limit;
   readonly upper?: Limit;
   readonly regex?: readonly RegexConstraint[];
+  readonly stringTests?: readonly StringTest[];
 }
 
 export interface Limit {
@@ -172,7 +175,10 @@ function satisfiesRefinements(value: unknown, scalar: Constraint): boolean {
     }
   }
 
-  return !scalar.regex || (typeof value === "string" && scalar.regex.every((regex) => regex.expression.test(value)));
+  return (
+    (!scalar.stringTests || (typeof value === "string" && matchesStringTests(value, scalar.stringTests))) &&
+    (!scalar.regex || (typeof value === "string" && scalar.regex.every((regex) => regex.expression.test(value))))
+  );
 }
 
 export function bound(op: Bound, value: number, span: Span): Constraint {
@@ -213,7 +219,7 @@ function literalOf(a: Constraint, b: Constraint): Pick<Constraint, "literal" | "
   };
 }
 
-function scalarMeet(a: Constraint, b: Constraint, sources: readonly Span[]): Constraint | undefined {
+function scalarMeet(a: Constraint, b: Constraint, sources: readonly Span[], budget: Budget): Constraint | undefined {
   let type: Kind;
   if (a.type === b.type || b.type === "any") {
     type = a.type;
@@ -246,6 +252,12 @@ function scalarMeet(a: Constraint, b: Constraint, sources: readonly Span[]): Con
   }
 
   const regex = a.regex && b.regex ? [...new Set([...a.regex, ...b.regex])] : (a.regex ?? b.regex);
+  let stringTests = a.stringTests ?? b.stringTests;
+  if (a.stringTests && b.stringTests) {
+    budget.consume(present(sources[0]), a.stringTests.length + b.stringTests.length);
+    stringTests = [...new Set([...a.stringTests, ...b.stringTests])];
+  }
+
   const result: Constraint = {
     kind: "scalar",
     type,
@@ -254,7 +266,12 @@ function scalarMeet(a: Constraint, b: Constraint, sources: readonly Span[]): Con
     ...(lower ? { lower } : {}),
     ...(upper ? { upper } : {}),
     ...(regex ? { regex } : {}),
+    ...(stringTests ? { stringTests } : {}),
   };
+  if (stringTests && typeof result.literal === "string") {
+    budget.consume(present(sources[0]), stringTestsWork(result.literal, stringTests));
+  }
+
   if ("literal" in result && !satisfiesRefinements(result.literal, result)) {
     return undefined;
   }
@@ -456,7 +473,7 @@ function meetAtom(a: Atom, b: Atom, budget: Budget, depth: number, patternContex
 
   const sources = joinSources(a.sources, b.sources);
   if (a.kind === "scalar" && b.kind === "scalar") {
-    return scalarMeet(a, b, sources);
+    return scalarMeet(a, b, sources, budget);
   }
 
   if (a.kind === "struct" && b.kind === "struct") {

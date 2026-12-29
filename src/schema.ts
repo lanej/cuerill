@@ -104,12 +104,43 @@ export function generateSchema(value: Choice): { [key: string]: Json } {
           result["const"] = input.literal;
         }
 
-        if (input.regex !== undefined && input.regex.length > 0) {
-          result["allOf"] = input.regex.map((regex) => {
-            spend(regex.expression.source.length, depth);
-            return { pattern: regex.expression.source };
-          });
+        const patterns: { pattern: string }[] = [];
+        for (const regex of input.regex ?? []) {
+          spend(regex.expression.source.length, depth);
+          patterns.push({ pattern: regex.expression.source });
         }
+
+        let minimum = 0;
+        let maximum: number | undefined;
+        for (const test of input.stringTests ?? []) {
+          if ("count" in test) {
+            spend(1, depth);
+            if (test.kind === "minRunes") {
+              minimum = Math.max(minimum, test.count);
+            } else {
+              maximum = maximum === undefined ? test.count : Math.min(maximum, test.count);
+            }
+          } else {
+            spend(test.text.length * 2 + 10, depth);
+            let pattern = escapePatternLiteral(test.text);
+
+            if (test.kind === "prefix") {
+              pattern = "^" + pattern;
+            } else if (test.kind === "suffix") {
+              pattern += "(?![\\s\\S])";
+            }
+
+            patterns.push({ pattern });
+          }
+        }
+
+        if (maximum !== undefined && maximum < minimum) return false;
+
+        if (minimum > 0) result["minLength"] = minimum;
+
+        if (maximum !== undefined) result["maxLength"] = maximum;
+
+        if (patterns.length > 0) result["allOf"] = patterns;
 
         return result;
       }

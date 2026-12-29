@@ -508,11 +508,10 @@ class Parser {
   }
 
   private primary(): Expr {
-    const operand = this.operand();
-    if (!this.hasSelector()) {
-      return operand;
-    }
+    return this.postfix(this.operand());
+  }
 
+  private postfix(operand: Expr): Expr {
     const selectors: Selector[] =
       operand.kind === "reference" || operand.kind === "selection" ? [...(operand.selectors ?? [])] : [];
     while (this.hasSelector()) {
@@ -542,10 +541,35 @@ class Parser {
     }
 
     const span = this.span(operand.span);
+    let value = operand;
+    if (selectors.length > 0) {
+      value =
+        operand.kind === "reference" || operand.kind === "selection"
+          ? { ...operand, selectors, span }
+          : { kind: "selection", value: operand, selectors, span };
+    }
 
-    return operand.kind === "reference" || operand.kind === "selection"
-      ? { ...operand, selectors, span }
-      : { kind: "selection", value: operand, selectors, span };
+    if (this.peek().span.line !== this.tokens[this.index - 1]?.endLine || !this.accept("(")) {
+      return value;
+    }
+
+    if (value.kind !== "reference" || value.selectors?.length !== 1) {
+      fail("unsupported", "Only qualified CUE standard-library calls are supported", span);
+    }
+
+    const args = this.callArguments();
+    return this.postfix({ kind: "call", callee: value, arguments: args, span: this.span(span) });
+  }
+
+  private callArguments(): readonly Expr[] {
+    const args: Expr[] = [];
+    while (this.peek().text !== ")") {
+      args.push(this.expression());
+      this.separator(")");
+    }
+
+    this.expect(")");
+    return args;
   }
 
   private bracketSelector(span: Span): Selector {
@@ -613,13 +637,7 @@ class Parser {
           return { kind: "reference", name: text, span };
         }
 
-        const args: Expr[] = [];
-        while (this.peek().text !== ")") {
-          args.push(this.expression());
-          this.separator(")");
-        }
-
-        this.expect(")");
+        const args = this.callArguments();
         const name = text === "len" || text === "and" || text === "or" ? text : builtinAliases[text];
 
         return {

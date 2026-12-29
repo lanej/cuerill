@@ -155,6 +155,10 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
             runtimeOnly.add("regular expressions");
           }
 
+          for (const test of atom.stringTests ?? []) {
+            runtimeOnly.add("count" in test ? "string rune bounds" : "string content constraints");
+          }
+
           if (atom.lower || atom.upper) {
             runtimeOnly.add("numeric bounds");
           }

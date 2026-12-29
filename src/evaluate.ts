@@ -1,6 +1,7 @@
 import { CueError, limits, present } from "./ast.js";
 import type { Diagnostic, ErrorCode, Path, Scalar, Span } from "./ast.js";
 import { resolveDeferred } from "./deferred.js";
+import { sameStringTests } from "./string-tests.js";
 import type { Atom, Choice, Limit } from "./value.js";
 
 export type Json = Scalar | Json[] | { [key: string]: Json };
@@ -127,6 +128,12 @@ class Exporter {
         left.type === right.type &&
         sameLimit(left.lower, right.lower) &&
         sameLimit(left.upper, right.upper) &&
+        sameStringTests(left.stringTests, right.stringTests, (units) => {
+          this.remaining -= units;
+          if (this.remaining < 0) {
+            throw issue("limit", "CUE export work limit exceeded", path, left.sources);
+          }
+        }) &&
         left.regex?.length === right.regex?.length &&
         (left.regex?.every((regex, index) => regex.expression.source === right.regex?.[index]?.expression.source) ??
           true)

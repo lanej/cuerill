@@ -95,7 +95,7 @@ test('numeric boundaries never truncate a CUE integer literal', () => {
 
 test('unsupported syntax and bounded hostile inputs fail explicitly', () => {
   for (const source of [
-    'import "strings"\nx: strings.MinRunes(1)',
+    'import "strings"\nx: strings.ToUpper("abc")',
     '#Node: {child?: #Node}',
     'x: y\ny: x',
     '#Root: #Missing',
@@ -1080,4 +1080,38 @@ test('builtin calls retain argument spans and bound string work', () => {
   const text = 'é'.repeat(126_000);
   assert.throws(() => load(`a: "${text}"\nx: len(a)+len(a)`), (error) =>
     error instanceof CueError && error.diagnostic.code === 'limit' && /semantic work/.test(error.message));
+});
+
+test('standard string calls keep qualified AST spans and do not use the host resolver', () => {
+  const source = 'import s "strings"\nx: s.Split("é🙂", "")[1]';
+  const ast = parse(source, 'library.cue');
+  const expression = ast.declarations[0].value;
+  assert.equal(expression.kind, 'selection');
+  assert.equal(expression.value.kind, 'call');
+  assert.equal(expression.value.callee.name, 's');
+  assert.equal(expression.value.callee.selectors[0].name, 'Split');
+  assert.equal(expression.value.arguments[0].span.file, 'library.cue');
+  const program = load(source, { resolveImport: () => assert.fail('standard package reached the host resolver') });
+  assert.equal(program.exportJson('x'), '"🙂"');
+  assert.throws(() => load('import "strings"\nx: strings.ToUpper("abc")'), (error) =>
+    error instanceof CueError && error.diagnostic.code === 'unsupported' && /ToUpper/.test(error.message));
+});
+
+test('string computations and compiled content predicates bound their work', () => {
+  for (const source of [
+    'import "strings"\nx: strings.Repeat("xxx", 400000)',
+    'import "strings"\nx: strings.Replace(strings.Repeat("x", 20000), "", strings.Repeat("y", 100), -1)',
+    'import "strings"\nx: strings.Join([strings.Repeat("x", 600000), strings.Repeat("y", 600000)], "")',
+  ]) {
+    assert.throws(() => load(source), (error) => error instanceof CueError && error.diagnostic.code === 'limit', source);
+  }
+
+  const needle = 'x'.repeat(1500);
+  const validator = load(`import "strings"\n#Schema: {word!: strings.Contains("${needle}")}`).compile('#Schema');
+  const input = { word: 'z'.repeat(10000) + needle };
+  assert.equal(validator.check(input), false);
+  const diagnostic = validator.validate(input);
+  assert.equal(diagnostic.ok, false);
+  assert.equal(diagnostic.error.code, 'limit');
+  assert.deepEqual(diagnostic.error.path, ['word']);
 });
