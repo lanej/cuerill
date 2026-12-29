@@ -39,7 +39,14 @@ export type { Evaluation, Json } from "./evaluate.js";
 export { parse } from "./parser.js";
 export type { TypeOptions, TypeOutput } from "./types.js";
 
-export type { ImportRequest, LoadOptions, Source } from "./load-package.js";
+export type {
+  CueLanguageVersion,
+  ImportRequest,
+  LoadOptions,
+  ModuleLanguageVersion,
+  ResolvedPackage,
+  Source,
+} from "./load-package.js";
 
 const qualifiedDefinition = /^(?:#?[A-Za-z_][A-Za-z0-9_]*\.)+#[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -107,6 +114,8 @@ export function load(source: string | readonly Source[], options: LoadOptions = 
   const prepare = () => (resolve ? prepareDeferred() : (value: Choice) => value);
 
   return {
+    /** Effective CUE language version for the root package. */
+    languageVersion: program.languageVersion,
     /** Project concrete fields and resolve defaults. Omit optional fields. */
     evaluate: (name?: string) => evaluate(select(name), resolve),
     /** Export compact JSON with UTF-16-sorted object keys. Throws CueError on failure. */

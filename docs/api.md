@@ -14,9 +14,20 @@
 
 Pass `{ normalizeUnions: true }` to make properties accessible across unions of closed structs without pattern fields. A variant that forbids a property found on another variant receives an optional `never` property. Enable TypeScript's `exactOptionalPropertyTypes` to reject a forbidden property explicitly set to `undefined`. Open structs and pattern maps keep their existing projection. Inherited TypeScript `Object` members such as `constructor` retain their usual projection on other variants. This option affects declaration generation only.
 
+## Language version
+
+Cuerill currently implements a subset of CUE **v0.17.0**. An unversioned source uses v0.17.0 by default. Read `program.languageVersion` for the effective version of the loaded root package.
+
+- An ordinary standalone file can put `@version(v0.17.0)` ahead of its package clause or first declaration. The parsed AST retains the declaration and source span.
+- Supply `load(source, { languageVersion: "v0.17.0" })` to set the fallback for files without version declarations or module metadata.
+- A host that has read a package’s module manifest can pass `moduleLanguageVersion: { version: "v0.17.0", span }`. The optional span points to the declaration in the manifest. A file in a module that declares a language version cannot also declare `@version`, even when the versions match.
+- Return `{ sources, moduleLanguageVersion }` from `resolveImport` to convey an imported package’s own module language version. Existing resolvers can still return the source array directly. The same fallback applies to imported files without either declaration.
+
+Effective versions other than v0.17.0 produce an `unsupported` diagnostic during loading, before any configuration or validator is returned. File and module declarations take precedence over the fallback. Package version selection applies to evaluation, completion, compiled validation, and projections.
+
 ## Loading imported packages
 
-Use `resolveImport({ location, packageName })` to supply the selected package’s source files. The callback is synchronous and should return `undefined` for a missing package. Every returned file must declare `packageName`. The caller owns I/O, module and version selection, and trust decisions. Cuerill passes through the authored location, including any major-version suffix, and resolves a location and package-name pair at most once per load.
+Use `resolveImport({ location, packageName })` to supply the selected package’s source files. The callback is synchronous and should return `undefined` for a missing package. Every returned file must declare `packageName`. The caller owns I/O, module dependency selection, and trust decisions. Cuerill passes through the authored location, including any major-version suffix, and resolves a location and package-name pair at most once per load.
 
 ```ts
 import { load } from "cuerill";
