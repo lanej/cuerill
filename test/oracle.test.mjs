@@ -16250,6 +16250,14 @@ test('local module manifests retain selected pins and replace module instances a
     writeFixture(fixture);
     for (const [base, local, location, accepted, selfMajor = "@v1"] of [
       [basePin,replacement,'dep.test/lib',true],
+      [basePin,'language?:version:"v0.17.0"\n'+replacement,'dep.test/lib',true],
+      [basePin,'language?:version:"v0.16.0"\n'+replacement,'dep.test/lib',false],
+      [basePin,'language:version?:_|_\n'+replacement,'dep.test/lib',false],
+      [basePin,'language?:42\n'+replacement,'dep.test/lib',false],
+      [basePin,'language:version:"v0.16.0"\n'+replacement,'dep.test/lib',false],
+      [basePin+'\n'+basePin+'\n'+basePin.replace('v:"v1.2.0"','default:true'),replacement+'\ndeps:"dep.test/lib@v1":{}','dep.test/lib',true],
+      [basePin+'\n'+basePin.replace('v1.2.0','v1.3.0'),replacement,'dep.test/lib',false],
+      [basePin,replacement+'\ndeps:"dep.test/lib@v1":v:"v1.3.0"\ndeps:"dep.test/lib@v1":v:"v1.4.0"','dep.test/lib',false],
       [basePin,'deps:"dep.test/lib@v1":{v:null,replaceWith:"./replacement"}','dep.test/lib',false],
       [basePin,'deps:"dep.test/lib@v1":{v:"",replaceWith:"./replacement"}','dep.test/lib',false],
       ['', 'deps:{"dep.test/lib@v1":{v:"v1.0.0",default:true,replaceWith:"./replacement"}, "dep.test/lib@v2":{default:true,replaceWith:"./other"}}','dep.test/lib@v1',false],
@@ -16300,7 +16308,7 @@ test('local module manifests retain selected pins and replace module instances a
         assert.deepEqual(JSON.parse(loaded.exportJson()),JSON.parse(expected.stdout));
         assert.equal(loaded.exportJson(),loadModule(host).exportJson());
       } else {
-        assert.throws(() => loadModule(host),error => ['reference','conflict','type'].includes(error.diagnostic?.code));
+        assert.throws(() => loadModule(host),error => ['reference','conflict','type','unsupported'].includes(error.diagnostic?.code));
       }
     }
   } finally {
@@ -16480,5 +16488,51 @@ test('versioned module replacements agree with official CUE on pins and package 
     };
     restoreDirectoryWrites(temp);
     rmSync(temp,{recursive:true,force:true});
+  }
+});
+
+
+test('manifest data form unifies fields and agrees with CUE on its syntax boundary', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'cuerill-manifest-data-'));
+  const base = 'module:"example.test/app@v0"\nlanguage:version:"v0.17.0"';
+  const app = 'package app\nvalue:42';
+  try {
+    mkdirSync(join(directory,'cue.mod'));
+    writeFileSync(join(directory,'app.cue'),app);
+    for (const [manifest, accepted] of [
+      [base+'\n'+base,true],
+      ['\uFEFF'+base,true],
+      ['{'+base.replace('\n',',')+'}',true],
+      [base+'\ncustom:"example.test/tool":{n:[{a:1}], _ok:true}\ncustom:"example.test/tool":{n:[{b:2}],ignored?:_|_}',true],
+      [base+'\ncustom:"example.test/tool":{n!:- 1,n:-1}',true],
+      [base+'\ncustom:"example.test/tool":{{a:1}, bytes:\'x\'}',true],
+      [base+'\nmodule:"example.test/other@v0"',false],
+      [base+'\ncustom:"example.test/tool":{n:1,n:1.0}',false],
+      [base+'\ncustom:"example.test/tool":{n:[1,2],n:[1]}',false],
+      [base+'\ncustom:"example.test/tool":{n:\'x\',n:"x"}',false],
+      [base+'\ncustom:"example.test/tool":{n!:1}',false],
+      [base+'\ncustom:"example.test/tool":{n:[1,...]}',false],
+      [base+'\ncustom:"example.test/tool":{n:(1)}',false],
+      [base+'\ncustom:"example.test/tool":{n?:--1}',false],
+      [base+'\ncustom:"example.test/tool":{["x"]:1}',false],
+      [base+'\ncustom:"example.test/tool":{n:1} & {q:2}',false],
+      ['package _\n'+base,false],
+    ]) {
+      writeFileSync(join(directory,'cue.mod/module.cue'),manifest);
+      const official = spawnSync(cue,['export','.'],{
+        cwd:directory,encoding:'utf8',timeout:10_000,env:{...process.env,CUE_REGISTRY:'none'},
+      });
+      assert.equal(official.status === 0,accepted,manifest+'\n'+official.stderr);
+      const files = new Map([['cue.mod/module.cue',manifest],['app.cue',app]]);
+      const host = {readFile: name => files.get(name),listFiles: path => path === '.' ? ['app.cue'] : []};
+      if (accepted) {
+        assert.equal(loadModule(host).exportJson(),JSON.stringify(JSON.parse(official.stdout)));
+      } else {
+        assert.throws(() => loadModule(host),error =>
+          error instanceof CueError && error.diagnostic.sources[0].file === 'cue.mod/module.cue',manifest);
+      }
+    }
+  } finally {
+    rmSync(directory,{recursive:true,force:true});
   }
 });

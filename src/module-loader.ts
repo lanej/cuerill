@@ -101,7 +101,8 @@ class ModuleReader {
   constructor(private readonly host: ModuleHost) {
     const root = this.mount(host);
     const local = this.read(host, localManifestPath);
-    this.root = local === undefined ? root : { ...root, manifest: readLocalManifest(local, root.manifest) };
+    this.root =
+      local === undefined ? root : { ...root, manifest: readLocalManifest(local, root.manifest, this.budget) };
     for (const [module, replacement] of this.root.manifest.replacements) {
       if (replacement.kind === "directory") {
         const mounted = this.localSnapshot(module, replacement);
@@ -188,7 +189,7 @@ class ModuleReader {
       fail("reference", "Missing cue.mod/module.cue for CUE module", dependency?.span ?? moduleSpan());
     }
 
-    const manifest = readModuleManifest(source);
+    const manifest = readModuleManifest(source, this.budget);
     this.checkModuleIdentity(manifest, dependency?.path);
     return this.mounted(files, manifest, qualified ?? manifest.path, qualified);
   }
@@ -226,7 +227,7 @@ class ModuleReader {
 
     let manifest: ModuleManifest;
     try {
-      manifest = readModuleManifest(source);
+      manifest = readModuleManifest(source, this.budget);
     } catch (error) {
       // An unused replacement's invalid manifest does not affect the root.
       if (error instanceof CueError && error.diagnostic.code !== "limit") return error;
@@ -256,7 +257,7 @@ class ModuleReader {
     const source = this.read(files, manifestPath, prefix);
     if (source === undefined) fail("reference", "Missing cue.mod/module.cue for CUE replacement", replacement.span);
 
-    const manifest = readModuleManifest(source);
+    const manifest = readModuleManifest(source, this.budget);
     this.checkModuleIdentity(manifest, target.path);
     const mounted = { ...this.mounted(files, manifest, `${original}:replacement`, prefix), replacementFor: original };
     this.aliasSnapshots.set(original, mounted);
