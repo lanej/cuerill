@@ -4346,22 +4346,22 @@ class Analyzer {
 
     if (binding.standard === "encoding/json") {
       if (member.name === "Validate") {
-        if (expr.arguments.length === 1) {
-          fail("unsupported", "Partial CUE encoding/json.Validate needs deferred JSON decoding", span);
-        }
-        if (expr.arguments.length !== 2) return { branches: [], sources: [span] };
+        if (expr.arguments.length !== 1 && expr.arguments.length !== 2) return { branches: [], sources: [span] };
 
-        const [input, schema] = expr.arguments;
-        const text = present(input);
-        const data = builtinOperand(this.operandValue(text, scope, true), this.budget, text.span);
-        return validateJson(
-          data,
-          this.operandValue(present(schema), scope, true),
+        const schema = this.operandValue(present(expr.arguments.at(-1)), scope, true);
+        const test = {
+          kind: "jsonSchema" as const,
+          schema,
           span,
-          this.budget,
-          (document) => this.expr(document, false, scope),
-          (value) => this.containsDeferredValues(value) || this.context.hasConditionalFields,
-        );
+          deferred: this.containsDeferredValues(schema) || this.context.hasConditionalFields,
+        };
+        if (expr.arguments.length === 1) {
+          return choice({ kind: "scalar", type: "string", stringTests: [test], sources: [span] });
+        }
+
+        const text = present(expr.arguments[0]);
+        const data = builtinOperand(this.operandValue(text, scope, true), this.budget, text.span);
+        return validateJson(data, test, this.budget);
       }
 
       if (member.name === "Marshal" || member.name === "MarshalStream") {

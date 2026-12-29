@@ -172,7 +172,9 @@ function matchLabelKeys(keys: readonly symbol[], input: unknown, fuel: Fuel, dep
   return true;
 }
 
-function matchScalar(atom: Constraint): Check {
+type ScalarCheck = (input: unknown, fuel: Fuel, level: number, report?: (error: Diagnostic) => void) => boolean;
+
+function matchScalar(atom: Constraint): ScalarCheck {
   if (atom.type === "any") {
     return json;
   }
@@ -185,7 +187,8 @@ function matchScalar(atom: Constraint): Check {
     }
 
     if (stringTests || atom.stringLower || atom.stringUpper) {
-      return (input, fuel) => {
+      const jsonSchema = stringTests?.some((test) => test.kind === "jsonSchema") ?? false;
+      return (input, fuel, _level, report) => {
         if (typeof input !== "string" || !string(input, fuel)) {
           return false;
         }
@@ -194,7 +197,23 @@ function matchScalar(atom: Constraint): Check {
           (stringTests ? stringTestsWork(input, stringTests) : 0) +
           regexConstraintsWork(regex, input) +
           stringBoundsWork(input, atom);
-        return fuel.remaining >= 0 && acceptsScalar(input, atom);
+        if (fuel.remaining < 0) return false;
+        if (!jsonSchema) return acceptsScalar(input, atom);
+
+        const span = present(atom.sources[0]);
+        const budget = new Budget((units) => {
+          fuel.remaining -= units;
+          if (fuel.remaining < 0) fail("limit", "Validation JSON schema work limit exceeded", span);
+        });
+        try {
+          return acceptsScalar(input, atom, budget);
+        } catch (error) {
+          if (!(error instanceof CueError)) throw error;
+          if (error.diagnostic.code === "limit") fuel.remaining = -1;
+
+          report?.(error.diagnostic);
+          return false;
+        }
       };
     }
 
@@ -840,10 +859,10 @@ class Compiler {
       case "scalar": {
         const scalar = matchScalar(atom);
         const keys = atom.labelKeys;
-        const matches: Check =
+        const matches: ScalarCheck =
           keys === undefined
             ? scalar
-            : (input, fuel, level) => scalar(input, fuel, level) && matchLabelKeys(keys, input, fuel, level);
+            : (input, fuel, level, report) => scalar(input, fuel, level, report) && matchLabelKeys(keys, input, fuel, level);
 
         return {
           check: (input, fuel, level) => spend(fuel, level) && matches(input, fuel, level),
@@ -852,9 +871,12 @@ class Compiler {
               return failure(path, "limit", "Validation work limit exceeded");
             }
 
-            if (matches(input, fuel, path.length)) {
-              return undefined;
-            }
+            let diagnostic: Diagnostic | undefined;
+            const ok = matches(input, fuel, path.length, (error) => {
+              diagnostic = error;
+            });
+            if (ok) return undefined;
+            if (diagnostic !== undefined) return { ...diagnostic, path: [...path, ...diagnostic.path] };
 
             return fuel.remaining < 0 ? failure(path, "limit", "Validation work limit exceeded") : failure(path);
           },

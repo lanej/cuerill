@@ -4262,10 +4262,65 @@ test('encoding/json.Validate shares final CUE validation for typed JSON and auth
   }
 });
 
+test('partial json.Validate shares typed decoding and final validation with compiled checks and completion', () => {
+  const cases = [
+    ['{qty!:int}', ['{}', '{"qty":1}', '{"qty":1.0}', '{"qty":"2"}', '{"qty":1,"qty":2}', '{"qty":2,"qty":2}', 'bad']],
+    ['close({n:{x!:int}})', ['{}', '{"extra":1}', '{"n":{"x":1}}', '{"n":{}}', '{"n":{"x":1,"extra":2}}']],
+    ['{qty:int}', ['{}', 'null', '{"qty":1}']],
+    ['float', ['1', '1.0', '1e0']],
+    ['{tag:"a",x!:int}|{tag:"b",y!:int}', ['{}', '{"tag":"a"}', '{"tag":"a","x":1}', '{"tag":"b","y":2}']],
+    ['[{x!:int},...int]', ['[{}]', '[{"x":1}]', '[{"x":1},3]', '[{"x":1},{}]']],
+    ['{lower:int,val:>lower}', ['{}', '{"lower":4,"val":5}', '{"lower":4,"val":2}', '{"val":"works until bound exists"}']],
+    ['{a:int,b:a}', ['{}', '{"a":1,"b":2}', '{"a":1,"b":1}']],
+    ['#Node', ['{"id":"a","next":{"id":"b"}}', '{"id":"a","next":{}}']],
+    ['{x!:json.Validate({y!:int})}', ['{"x":"{\\"y\\":1}"}', '{"x":"{}"}', '{"x":"{\\"y\\":\\"bad\\"}"}', '{"x":"no"}']],
+    ['string', ['"\\ud800"', '"\\uD83D\\uDE04"', '"\\/"']],
+  ];
+  for (const [schema, documents] of cases) {
+    const recursive = schema === '#Node' ? '\n#Node: {id!:string, next?:#Node}' : '';
+    const source = 'import "encoding/json"' + recursive + '\n#Envelope: {doc!: json.Valid & json.Validate(' + schema + ')}';
+    const program = load(source);
+    const compiled = program.compile('#Envelope');
+    for (const doc of documents) {
+      const data = {doc};
+      const config = source + '\nx: #Envelope & ' + JSON.stringify(data);
+      const oracle = reference(config, ['export', '-e', 'x', '-']);
+      const expected = oracle.status === 0;
+      assert.equal(compiled.check(data), expected, config + '\n' + oracle.stderr);
+      assert.equal(compiled.validate(data).ok, expected, config);
+      assert.equal(program.complete('#Envelope', data).ok, expected, config);
+      assert.equal(load(config).evaluate('x').ok, expected, config);
+    }
+  }
+
+  const listSource = 'import ("encoding/json"\n"list")\nx: list.MatchN(["{}", "{\\"y\\":\\"bad\\"}"], 1, json.Validate({y!:int}))';
+  const oracle = reference(listSource, ['export', '-e', 'x', '-']);
+  assert.equal(oracle.status, 0, oracle.stderr);
+  assert.equal(load(listSource).evaluate('x').value, JSON.parse(oracle.stdout));
+});
+
+test('partial json.Validate shares work budgets and preserves structured errors', () => {
+  const program = load([{file:'record.cue', text:'import "encoding/json"\n#Envelope: {doc!: json.Validate([...int])}\n#Batch: [...#Envelope]'}]);
+  const validator = program.compile('#Envelope');
+  const unrepresentable = {doc:'[9007199254740993]'};
+  assert.equal(validator.check(unrepresentable), false);
+  const result = validator.validate(unrepresentable);
+  assert.equal(result.error.code, 'unsupported');
+  assert.deepEqual(result.error.path, ['doc']);
+  assert.ok(result.error.sources.some(({file,line}) => file === 'record.cue' && line === 2));
+  assert.equal(program.complete('#Envelope', unrepresentable).error.code, 'unsupported');
+
+  const documents = Array.from({length:150}, () => ({doc:JSON.stringify(Array.from({length:1000}, () => 0))}));
+  const batch = program.compile('#Batch');
+  assert.equal(batch.check(documents), false);
+  assert.equal(batch.validate(documents).error.code, 'limit');
+  assert.equal(program.complete('#Batch', documents).error.code, 'limit');
+  assert.throws(() => program.jsonSchema('#Envelope'), (error) => error.diagnostic.code === 'unsupported');
+  assert.ok(program.types('#Envelope').runtimeOnly.includes('JSON text schema validation'));
+});
+
 test('encoding/json.Validate reports unsupported and bounded cases explicitly', () => {
   const importJson = 'import "encoding/json"\nx: ';
-  assert.throws(() => load(importJson + 'json.Validate({x!:int})'),
-    (error) => error.diagnostic.code === 'unsupported');
   const wide = JSON.stringify(Array.from({ length: 35_000 }, () => 0));
   assert.throws(() => load(importJson + 'json.Validate(' + JSON.stringify(wide) + ', [...int])'),
     (error) => error.diagnostic.code === 'limit' && error.diagnostic.sources[0].line >= 1);

@@ -1,12 +1,27 @@
 import { fail, limits, present } from "./ast.js";
+import type { Span } from "./ast.js";
 import { sameAlternative } from "./equivalence.js";
 import { violatesPresentListConstraints } from "./list-constraints.js";
-import { invalidDefinition, recursiveBody, requireResolvedConditionalFields } from "./value.js";
-import type { Atom, Budget, Choice } from "./value.js";
+import { Budget, invalidDefinition, recursiveBody, requireResolvedConditionalFields } from "./value.js";
+import type { Atom, Choice } from "./value.js";
+
+const finalBudgets = new WeakSet<Budget>();
+
+export function isFinalValidationBudget(budget: Budget): boolean {
+  return finalBudgets.has(budget);
+}
+
+export function finalValidationBudget(budget: Budget, span: Span): Budget {
+  if (isFinalValidationBudget(budget)) return budget;
+
+  const nested = new Budget((units) => budget.consume(span, units));
+  finalBudgets.add(nested);
+  return nested;
+}
 
 /** Check an evaluated intersection with CUE's Final option. */
-export function validFinal(value: Choice, budget: Budget, depth = 0): boolean {
-  return validate(value, budget, depth, true);
+export function validFinal(value: Choice, budget: Budget, depth = 0, required = true): boolean {
+  return validate(value, budget, depth, required);
 }
 
 function validate(value: Choice, budget: Budget, depth: number, required: boolean): boolean {

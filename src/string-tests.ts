@@ -1,12 +1,16 @@
 import { isCalendarDate, isTimestamp } from "./calendar.js";
 import { validJson } from "./json-text.js";
+import { validJsonAgainstSchema } from "./json-validation.js";
+import type { JsonSchemaTest } from "./json-validation.js";
+import { present } from "./ast.js";
+import type { Budget } from "./value.js";
 
 export type ContentTest =
   | { readonly kind: "minRunes" | "maxRunes"; readonly count: number }
   | { readonly kind: "prefix" | "suffix" | "contains"; readonly text: string };
 
 export type TimeTest = { readonly kind: "calendarDate" | "timestamp" };
-export type StringTest = ContentTest | TimeTest | { readonly kind: "validJson" };
+export type StringTest = ContentTest | TimeTest | { readonly kind: "validJson" } | JsonSchemaTest;
 
 export function isTimeTest(test: StringTest): test is TimeTest {
   return test.kind === "calendarDate" || test.kind === "timestamp";
@@ -24,6 +28,8 @@ export function runeCount(value: string): number {
 export function stringTestsWork(value: string, tests: readonly StringTest[]): number {
   let units = 0;
   for (const test of tests) {
+    if (test.kind === "jsonSchema") continue;
+
     if (test.kind === "calendarDate") {
       units++;
     } else if (test.kind === "validJson") {
@@ -38,7 +44,7 @@ export function stringTestsWork(value: string, tests: readonly StringTest[]): nu
   return units;
 }
 
-export function matchesStringTests(value: string, tests: readonly StringTest[]): boolean {
+export function matchesStringTests(value: string, tests: readonly StringTest[], budget?: Budget): boolean {
   let runes: number | undefined;
   for (const test of tests) {
     if ("count" in test) {
@@ -50,6 +56,8 @@ export function matchesStringTests(value: string, tests: readonly StringTest[]):
       if (!(test.kind === "calendarDate" ? isCalendarDate(value) : isTimestamp(value))) return false;
     } else if (test.kind === "validJson") {
       if (!validJson(value)) return false;
+    } else if (test.kind === "jsonSchema") {
+      if (!validJsonAgainstSchema(value, test, present(budget))) return false;
     } else if (test.kind === "contains") {
       if (!value.includes(test.text)) return false;
     } else if (test.kind === "prefix") {
@@ -75,6 +83,10 @@ export function sameStringTests(
         spend(1 + ("text" in test ? Math.ceil(test.text.length / 32) : 0));
 
         if (other?.kind !== test.kind) return false;
+
+        if (test.kind === "jsonSchema") {
+          return other.kind === "jsonSchema" && test.schema === other.schema && test.deferred === other.deferred;
+        }
 
         if ("count" in test) return "count" in other && test.count === other.count;
 
