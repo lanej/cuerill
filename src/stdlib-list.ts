@@ -1,0 +1,202 @@
+import { fail, limits, present } from "./ast.js";
+import type { Span } from "./ast.js";
+import { builtinOperand } from "./builtins.js";
+import { equal, stringOrder } from "./comparison.js";
+import { concreteOperand } from "./concrete.js";
+import type { Concrete } from "./concrete.js";
+import { choice, joinSources, viable } from "./value.js";
+import type { Atom, Budget, Choice, Constraint, List } from "./value.js";
+
+function integer(atom: Atom | undefined): number | undefined {
+  return atom?.kind === "scalar" && atom.type === "int" && typeof atom.literal === "number" ? atom.literal : undefined;
+}
+
+function flatten(
+  prefix: readonly Choice[],
+  remaining: number,
+  output: Choice[],
+  budget: Budget,
+  span: Span,
+  depth = 0,
+): void {
+  if (depth > limits.depth) fail("limit", "CUE list.FlattenN nesting limit exceeded", span);
+
+  for (const item of prefix) {
+    budget.consume(span);
+    const selected = builtinOperand(item, budget, span);
+    if (remaining !== 0 && selected?.kind === "list") {
+      flatten(selected.prefix, remaining < 0 ? remaining : remaining - 1, output, budget, span, depth + 1);
+    } else {
+      output.push(selected ? choice(selected) : item);
+    }
+  }
+}
+
+function concreteItems(list: List, budget: Budget, span: Span): Concrete[] {
+  return list.prefix.map((item) => {
+    const value = concreteOperand(item, budget, span);
+    if (!value) fail("unsupported", "CUE list comparison requires concrete elements", span);
+
+    return value;
+  });
+}
+
+function allDistinct(items: readonly Concrete[], budget: Budget, span: Span): boolean {
+  for (const [index, item] of items.entries()) {
+    for (let earlier = 0; earlier < index; earlier++) {
+      if (equal(present(items[earlier]), item, budget, span, true)) return false;
+    }
+  }
+
+  return true;
+}
+
+type StringLiteral = Constraint & { readonly literal: string };
+
+function stringItems(list: List, budget: Budget, span: Span): StringLiteral[] | undefined {
+  const items: StringLiteral[] = [];
+  for (const item of list.prefix) {
+    budget.consume(span);
+    const selected = builtinOperand(item, budget, span);
+    if (selected?.kind !== "scalar" || typeof selected.literal !== "string") return undefined;
+
+    items.push({ ...selected, literal: selected.literal });
+  }
+
+  return items;
+}
+
+const arities = new Map<string, number>([
+  ["Concat", 1],
+  ["Contains", 2],
+  ["Drop", 2],
+  ["FlattenN", 2],
+  ["IsSortedStrings", 1],
+  ["MaxItems", 2],
+  ["MinItems", 2],
+  ["Repeat", 2],
+  ["Reverse", 1],
+  ["Slice", 3],
+  ["SortStrings", 1],
+  ["Take", 2],
+  ["UniqueItems", 1],
+]);
+
+const validators = new Set(["Contains", "IsSortedStrings", "MaxItems", "MinItems", "UniqueItems"]);
+
+export function callList(name: string, args: readonly (Atom | undefined)[], span: Span, budget: Budget): Choice {
+  const arity = arities.get(name);
+  if (arity === undefined) fail("unsupported", `Unsupported CUE list function ${name}`, span);
+
+  if (validators.has(name) && args.length === arity - 1) {
+    fail("unsupported", `CUE list.${name} as a list constraint is unsupported`, span);
+  }
+
+  let sources: readonly Span[] = [span];
+  for (const argument of args) {
+    budget.consume(span);
+    if (argument) sources = joinSources(sources, argument.sources);
+  }
+
+  const bottom: Choice = { branches: [], sources };
+  const boolean = (literal: boolean) => choice({ kind: "scalar", type: "bool", literal, sources });
+  const list = (prefix: readonly Choice[]) => choice({ kind: "list", prefix, rest: undefined, sources });
+  const first = args[0];
+  if (args.length !== arity || first?.kind !== "list" || !viable(first, budget, 0, new WeakMap())) return bottom;
+
+  // These builtins enumerate the list's present entries and discard its open tail.
+  const { prefix } = first;
+  const count = integer(args[1]);
+  const end = integer(args[2]);
+  switch (name) {
+    case "MinItems":
+      return count === undefined ? bottom : boolean(prefix.length >= count);
+    case "MaxItems":
+      return count === undefined ? bottom : boolean(prefix.length <= count);
+    case "Take":
+    case "Drop": {
+      if (count === undefined || count < 0) return bottom;
+
+      const split = Math.min(prefix.length, count);
+      budget.consume(span, name === "Take" ? split : prefix.length - split);
+      return list(name === "Take" ? prefix.slice(0, split) : prefix.slice(split));
+    }
+    case "Slice":
+      if (count === undefined || end === undefined || count < 0 || end < count || end > prefix.length) return bottom;
+
+      budget.consume(span, end - count);
+      return list(prefix.slice(count, end));
+    case "Reverse":
+      budget.consume(span, prefix.length);
+      return list([...prefix].reverse());
+    case "Repeat": {
+      if (count === undefined || count < 0) return bottom;
+
+      if (prefix.length === 0) return list([]);
+
+      if (count > Math.floor(budget.remaining / prefix.length)) {
+        fail("limit", "CUE list.Repeat output exceeds the semantic work limit", span);
+      }
+
+      budget.consume(span, count * prefix.length);
+      const output: Choice[] = [];
+      for (let i = 0; i < count; i++) {
+        for (const item of prefix) output.push(item);
+      }
+      return list(output);
+    }
+    case "Concat": {
+      const output: Choice[] = [];
+      for (const item of prefix) {
+        budget.consume(span);
+        const nested = builtinOperand(item, budget, span);
+        if (nested?.kind !== "list") return bottom;
+
+        budget.consume(span, nested.prefix.length);
+        for (const element of nested.prefix) output.push(element);
+      }
+      return list(output);
+    }
+    case "FlattenN": {
+      if (count === undefined) return bottom;
+
+      const output: Choice[] = [];
+      flatten(prefix, count, output, budget, span);
+      return list(output);
+    }
+    case "IsSortedStrings":
+    case "SortStrings": {
+      const items = stringItems(first, budget, span);
+      if (!items) return bottom;
+
+      const order = (a: StringLiteral, b: StringLiteral) => {
+        budget.consume(span, 1 + Math.ceil(Math.min(a.literal.length, b.literal.length) / 32));
+        return stringOrder(a.literal, b.literal);
+      };
+
+      if (name === "SortStrings") return list(items.sort(order).map(choice));
+
+      return boolean(
+        items.every((item, index) => {
+          const previous = items[index - 1];
+          return previous === undefined || order(previous, item) <= 0;
+        }),
+      );
+    }
+    case "Contains": {
+      const target = args[1];
+      if (!target || (target.kind === "scalar" && !("literal" in target))) return bottom;
+
+      const needle = concreteOperand(choice(target), budget, span);
+
+      return needle
+        ? boolean(concreteItems(first, budget, span).some((item) => equal(item, needle, budget, span, true)))
+        : bottom;
+    }
+
+    case "UniqueItems":
+      return boolean(prefix.length < 2 || allDistinct(concreteItems(first, budget, span), budget, span));
+    default:
+      return bottom;
+  }
+}

@@ -21,6 +21,7 @@ import { sameAlternative } from "./equivalence.js";
 import { evaluate } from "./evaluate.js";
 import { compileLabelPattern, labelPatternSource, labelSteps, literalLabels, testLabel } from "./label.js";
 import { compileRegex } from "./regex.js";
+import { callList } from "./stdlib-list.js";
 import { callStrings } from "./stdlib-strings.js";
 import {
   bound,
@@ -172,7 +173,7 @@ function fieldScope(declarations: readonly Declaration[], closed: boolean, paren
 
 export type ImportBinding = { readonly spec: ImportDeclaration } & (
   | { readonly model: ProgramModel }
-  | { readonly standard: "strings" }
+  | { readonly standard: "strings" | "list" }
 );
 
 export type FileImports = ReadonlyMap<string, ImportBinding>;
@@ -1044,12 +1045,12 @@ class Analyzer {
   ): FieldValue {
     let field = initial;
     let impossibleParent: Span | undefined;
-    let fromAlternative = false;
+    let foldMayDefer = false;
     const fromImport = context === "importedField" || context === "importedDefinition";
     for (let index = start; index < selectors.length; index++) {
       const selector = present(selectors[index]);
       const { span } = selector;
-      fromAlternative ||= field.value.fromAlternative === true;
+      foldMayDefer ||= field.value.foldMayDefer === true;
       this.budget.consume(span);
       if ("name" in selector && selector.definition) {
         fail("unsupported", "Nested CUE definition selectors are unsupported", span);
@@ -1133,7 +1134,7 @@ class Analyzer {
       fail("unsupported", "Selecting through an impossible CUE struct is unsupported", impossibleParent);
     }
 
-    return fromAlternative ? { ...field, value: this.fromAlternative(field.value) } : field;
+    return foldMayDefer ? { ...field, value: this.markFoldMaterialization(field.value) } : field;
   }
 
   private slice(atom: Atom, selector: ResolvedSlice, context: SelectionContext, writtenList: boolean): Choice {
@@ -2293,7 +2294,7 @@ class Analyzer {
         }
 
         if (clause.name !== "_") {
-          const binding = sourceValue.fromAlternative ? this.fromAlternative(value) : value;
+          const binding = sourceValue.foldMayDefer ? this.markFoldMaterialization(value) : value;
           locals.set(clause.name, () => binding);
         }
 
@@ -2413,6 +2414,15 @@ class Analyzer {
       fail("unsupported", "A CUE standard-library call needs a named function", selector.span);
     }
 
+    if (binding.standard === "list") {
+      const values = expr.arguments.map((argument) => {
+        this.checkListCallOperand(argument);
+        return builtinOperand(this.operandValue(argument, scope), this.budget, argument.span);
+      });
+      const result = callList(member.name, values, span, this.budget);
+      return result.branches[0]?.kind === "list" ? this.markFoldMaterialization(result) : result;
+    }
+
     const values = expr.arguments.map((argument, index) => {
       // Join needs a materialized list. Direct and() produces an incomplete list operand in v0.17.
       const materializeAnd = member.name !== "Join" || index !== 0;
@@ -2420,6 +2430,19 @@ class Analyzer {
       return builtinOperand(value, this.budget, argument.span);
     });
     return callStrings(member.name, values, span, this.budget);
+  }
+
+  private checkListCallOperand(argument: Expr): void {
+    this.budget.consume(argument.span);
+    if (directAnd(argument)) {
+      fail("unsupported", "A CUE list call with a direct and() operand requires deferred evaluation", argument.span);
+    }
+
+    if (argument.kind === "list" || argument.kind === "comprehensionList") {
+      for (const item of argument.prefix) {
+        if (item.kind !== "comprehension") this.checkListCallOperand(item);
+      }
+    }
   }
 
   private builtinShadowed(expr: BuiltinCall, scope: Scope): boolean {
@@ -2485,13 +2508,13 @@ class Analyzer {
 
       const result = source.prefix.length === 1 ? first : this.foldConjunction(source.prefix);
       if (
-        binding.fromAlternative &&
+        binding.foldMayDefer &&
         result.branches.length === 0 &&
         incompatibleElementKinds(source.prefix, span, this.budget)
       ) {
         fail(
           "unsupported",
-          "A CUE and() fold with conflicting element kinds from or() requires deferred evaluation",
+          "A CUE and() fold with conflicting kinds in a computed list requires deferred evaluation",
           span,
         );
       }
@@ -2723,12 +2746,12 @@ class Analyzer {
     }
   }
 
-  private fromAlternative(value: Choice): Choice {
-    if (value.fromAlternative || value.branches.length === 0) {
+  private markFoldMaterialization(value: Choice): Choice {
+    if (value.foldMayDefer || value.branches.length === 0) {
       return value;
     }
 
-    const projected: Choice = { ...value, fromAlternative: true };
+    const projected: Choice = { ...value, foldMayDefer: true };
     for (const metadata of [
       this.context.structOperands,
       this.context.shallowClosed,
@@ -2800,7 +2823,7 @@ class Analyzer {
     const result: Choice = {
       branches,
       sources,
-      fromAlternative: true,
+      foldMayDefer: true,
       ...(defaults.length > 0 ? { defaults } : {}),
       ...(nested ? { nestedDefaults: true } : {}),
       ...(unresolved ? { unresolvedDefaults: true } : {}),

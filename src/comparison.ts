@@ -4,11 +4,15 @@ import type { Concrete } from "./concrete.js";
 import { compileRegex } from "./regex.js";
 import type { Budget } from "./value.js";
 
-function equal(left: Concrete, right: Concrete, budget: Budget, span: Span, nested = false): boolean {
+export function equal(left: Concrete, right: Concrete, budget: Budget, span: Span, strictKind = false): boolean {
   budget.consume(span);
   if (left.kind === "scalar" && right.kind === "scalar") {
     // CUE v0.17 compares numeric kinds at corresponding list elements and struct fields.
-    return left.literal === right.literal && (!nested || left.type === right.type);
+    if (typeof left.literal === "string" && typeof right.literal === "string") {
+      budget.consume(span, Math.ceil(Math.min(left.literal.length, right.literal.length) / 32));
+    }
+
+    return left.literal === right.literal && (!strictKind || left.type === right.type);
   }
 
   if (left.kind === "list" && right.kind === "list") {
@@ -32,7 +36,7 @@ function equal(left: Concrete, right: Concrete, budget: Budget, span: Span, nest
   return true;
 }
 
-function stringOrder(left: string, right: string): number {
+export function stringOrder(left: string, right: string): number {
   // Well-formed strings have the same ordering in UTF-8 and by Unicode code point.
   for (let index = 0; index < Math.min(left.length, right.length); ) {
     const a = present(left.codePointAt(index));

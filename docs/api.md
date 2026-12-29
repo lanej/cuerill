@@ -37,7 +37,7 @@ const service = load(
 service.complete("#Service", {}); // { ok: true, value: { port: 8080 } }
 ```
 
-Each alias belongs to its source file, so files in one package can use different aliases for the same imported package. The default alias is its package name. Use dot selectors for definitions such as `limits.#Port`, and dot or string-index selection for regular fields. Missing packages, cycles, duplicate aliases and unused imports raise diagnostics. Give each file a distinct source name within any package that declares imports. A missing or nonregular selector is bottom and can be eliminated by a disjunction. The built-in `strings` import is resolved internally. Other standard-library packages, package namespace values, and projections that require re-expanding copied closed definitions remain outside the current subset.
+Each alias belongs to its source file, so files in one package can use different aliases for the same imported package. The default alias is its package name. Use dot selectors for definitions such as `limits.#Port`, and dot or string-index selection for regular fields. Missing packages, cycles, duplicate aliases and unused imports raise diagnostics. Give each file a distinct source name within any package that declares imports. A missing or nonregular selector is bottom and can be eliminated by a disjunction. The built-in `strings` and `list` imports are resolved internally. Other standard-library packages, package namespace values, and projections that require re-expanding copied closed definitions remain outside the current subset.
 
 ## String constraints and functions
 
@@ -51,6 +51,20 @@ parts: strings.Split("one,two", ",")
 ```
 
 The supported concrete calls also include trimming, conversion to code points, joining, repeating, replacing, counting, and indexing. `Index` and `LastIndex` return UTF-8 byte offsets. Output size and analysis work are bounded. See the [compatibility matrix](compatibility.md) for supported names.
+
+## List functions
+
+Import `"list"` to transform a list or check its present elements. The list-producing calls return fixed-length lists, even with an open list literal as input. `Slice` uses a half-open range, and a negative `FlattenN` depth flattens all nested lists. `SortStrings` and `IsSortedStrings` use UTF-8 ordering.
+
+```cue
+import "list"
+
+parts: list.Concat([["base"], ["extra"]])
+selected: list.Take(parts, 1)
+valid: list.UniqueItems(parts)
+```
+
+Use the full argument lists for boolean predicates such as `list.MinItems(parts, 2)`. Partial validator calls, comparisons requiring incomplete elements, and mixed-kind folds of computed lists that require deferred materialization are outside the supported subset. `Contains` and `UniqueItems` compare numeric kinds as well as values, so the authored integer `1` and float `1.0` are distinct.
 
 ## Data and trust boundaries
 
