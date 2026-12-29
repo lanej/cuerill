@@ -202,7 +202,9 @@ Authored evaluation and completion resolve the selection after unification. Comp
 
 Authored evaluation and completion can copy a struct or list constraint into another field. For example, `effective: profiles[environment]` selects a profile after another conjunct or external data supplies the key. The copied constraints still apply at the destination, including field constraints, defaults, and closure. An additional field can be supplied when the copied constraints admit it.
 
-Compiled validation can compare lists containing scalars or nested lists. It checks length, order, and element values on supplied data. Struct copies, including structs inside lists, require completion and report `unsupported` in compiled validation. TypeScript can project a fixed source shape and records the live relationship. JSON Schema reports `unsupported` for live copies. Composite sources that need lexical rebinding, nested definitions or label bindings, unresolved structural alternatives, and combinations requiring shared struct closure remain outside this subset.
+Compiled validation checks list length, order, and corresponding element values. For a struct copy with a known source shape, every supplied source field must appear in the destination with a matching value. Extra destination fields must satisfy the copied schema. For example, the copy may set an optional field that its source omits. This check also applies to structured items inside lists.
+
+The compiled struct path needs a fully described source shape such as a closed struct or a map with a typed universal pattern. A shape with unknown fields, unresolved structural alternatives, or a live index whose struct result cannot be established during compilation remains outside this subset. TypeScript can project a fixed source shape and records the live relationship. JSON Schema reports `unsupported` for live copies. Composite sources that need lexical rebinding, nested definitions or label bindings, and combinations requiring shared struct closure remain outside this subset.
 
 ## Bounds from related fields
 

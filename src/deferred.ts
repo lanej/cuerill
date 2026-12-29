@@ -18,6 +18,8 @@ import {
   Budget,
   fieldReferenceSteps,
   choice,
+  closeLabels,
+  inheritsListClosure,
   isBoundReference,
   isComputationReference,
   labelConstraint,
@@ -92,6 +94,12 @@ interface StructFrame {
   readonly fields: Map<string, FieldValue>;
   readonly active: Set<string>;
   materialized?: Struct;
+}
+
+interface CompositeCopy {
+  copiesStruct: boolean;
+  unsupportedShape: boolean;
+  unresolvedStructural: boolean;
 }
 
 interface Source {
@@ -846,15 +854,17 @@ class DeferredFields {
     const source = this.source(frame, selection, path, "alias");
     const constraint = source.value;
     this.budget.consume(span, constraint.branches.length);
-    const copiesStruct =
-      constraint.branches.some((branch) => branch.kind !== "scalar") &&
+    const copy: CompositeCopy = { copiesStruct: false, unsupportedShape: false, unresolvedStructural: false };
+    if (constraint.branches.some((branch) => branch.kind !== "scalar")) {
       this.checkCompositeAlias(
         constraint,
         field.value,
         path,
         span,
         reference.operation === undefined && reference.closedDestination === true,
+        copy,
       );
+    }
 
     const first = constraint.branches[0];
     const live =
@@ -865,8 +875,18 @@ class DeferredFields {
         first.kind !== "scalar" ||
         first.labelKeys !== undefined ||
         !("literal" in first));
-    const value = meet(constraint, field.value, this.budget, path.length);
-    const prepared = copiesStruct ? { ...reference, copiesStruct: true as const } : reference;
+    const transferred =
+      copy.copiesStruct && !this.requireConcrete && this.copyUsesRecursiveClosure(frame, span)
+        ? this.closeAliasValue(constraint, path, path.length, span)
+        : constraint;
+    const value = meet(transferred, field.value, this.budget, path.length);
+    const prepared = copy.copiesStruct
+      ? {
+          ...reference,
+          copiesStruct: true as const,
+          ...(copy.unsupportedShape ? {} : { checkStructCopy: true as const }),
+        }
+      : reference;
 
     return {
       presence: field.presence,
@@ -881,18 +901,24 @@ class DeferredFields {
     path: Path,
     span: Span,
     closedDestination: boolean,
-  ): boolean {
+    copy: CompositeCopy,
+  ): void {
     const first = source.branches[0];
     if (source.branches.length !== 1 || first === undefined) {
       reject("unsupported", "A composite CUE alias needs an unambiguous source", path, [span]);
     }
 
-    const copiesStruct = this.checkAliasValue(source, path, path.length, span);
-    if (copiesStruct && (closedDestination || this.hasClosedAliasDestination(destination, path, path.length, span))) {
-      reject("unsupported", "A composite CUE alias with a closed destination needs shared closure", path, [span]);
+    this.checkAliasValue(source, path, path.length, span, copy);
+    if (copy.copiesStruct && copy.unresolvedStructural) {
+      reject("unsupported", "A composite CUE alias needs unambiguous nested structural sources", path, [span]);
     }
 
-    return copiesStruct;
+    if (
+      copy.copiesStruct &&
+      (closedDestination || this.hasClosedAliasDestination(destination, path, path.length, span))
+    ) {
+      reject("unsupported", "A composite CUE alias with a closed destination needs shared closure", path, [span]);
+    }
   }
 
   private hasClosedAliasDestination(destination: Choice, path: Path, depth: number, span: Span): boolean {
@@ -923,16 +949,22 @@ class DeferredFields {
     return false;
   }
 
-  private checkAliasValue(source: Choice, path: Path, depth: number, span: Span): boolean {
+  private checkAliasValue(source: Choice, path: Path, depth: number, span: Span, copy: CompositeCopy): void {
     this.budget.consume(span, 1 + source.branches.length);
     if (depth > limits.depth) {
       reject("limit", "CUE composite alias nesting limit exceeded", path, [span]);
     }
 
-    let copiesStruct = false;
+    const visit = (part: Choice): void => {
+      this.checkAliasValue(part, path, depth + 1, span, copy);
+    };
     for (const atom of source.branches) {
+      if (atom.kind !== "scalar" && source.branches.length > 1) copy.unresolvedStructural = true;
+
       if (atom.kind === "struct") {
-        copiesStruct = true;
+        copy.copiesStruct = true;
+        if (!atom.closed && atom.pattern === undefined) copy.unsupportedShape = true;
+
         if (
           (atom.definitions?.size ?? 0) > 0 ||
           atom.labelRules?.some((rule) => rule.bindings !== undefined) === true
@@ -950,22 +982,82 @@ class DeferredFields {
             reject("unsupported", "A composite CUE alias cannot rebind references inside its source", path, [span]);
           }
 
-          this.checkAliasValue(field.value, path, depth + 1, span);
+          visit(field.value);
         }
 
-        if (atom.pattern) this.checkAliasValue(atom.pattern, path, depth + 1, span);
+        if (atom.pattern) visit(atom.pattern);
 
-        for (const rule of atom.labelRules ?? []) this.checkAliasValue(rule.value, path, depth + 1, span);
+        for (const rule of atom.labelRules ?? []) visit(rule.value);
       } else if (atom.kind === "list") {
-        for (const item of atom.prefix) {
-          copiesStruct = this.checkAliasValue(item, path, depth + 1, span) || copiesStruct;
+        for (const item of atom.prefix) visit(item);
+
+        if (atom.rest) visit(atom.rest);
+      } else if (atom.type === "any" || atom.labelKeys !== undefined) {
+        copy.unsupportedShape = true;
+      }
+    }
+  }
+
+  private copyUsesRecursiveClosure(destination: StructFrame, span: Span): boolean {
+    for (let frame: StructFrame | undefined = destination; frame; frame = frame.parent) {
+      this.budget.consume(span);
+      if (frame.atom.recursivelyClosed === true) return true;
+    }
+
+    return false;
+  }
+
+  private closeAliasValue(source: Choice, path: Path, depth: number, span: Span): Choice {
+    this.budget.consume(span, 1 + source.branches.length);
+    if (depth > limits.depth) reject("limit", "CUE composite alias nesting limit exceeded", path, [span]);
+
+    const visit = (part: Choice): Choice => this.closeAliasValue(part, path, depth + 1, span);
+    let replacements: Map<Atom, Atom> | undefined;
+    for (const atom of source.branches) {
+      let replacement = atom;
+      if (atom.kind === "struct") {
+        let fields: Map<string, FieldValue> | undefined;
+        for (const [key, field] of atom.fields) {
+          const value = visit(field.value);
+          if (value !== field.value) {
+            fields ??= new Map(atom.fields);
+            fields.set(key, { ...field, value });
+          }
         }
 
-        if (atom.rest) copiesStruct = this.checkAliasValue(atom.rest, path, depth + 1, span) || copiesStruct;
+        const pattern = atom.pattern && visit(atom.pattern);
+        const rules = atom.labelRules?.map((rule) => {
+          const value = visit(rule.value);
+          return value === rule.value ? rule : { ...rule, value };
+        });
+        if (
+          !atom.closed ||
+          fields ||
+          pattern !== atom.pattern ||
+          rules?.some((rule, index) => rule !== atom.labelRules?.[index]) === true
+        ) {
+          replacement = closeLabels({
+            ...atom,
+            fields: fields ?? atom.fields,
+            pattern,
+            ...(rules === undefined ? {} : { labelRules: rules }),
+          });
+        }
+      } else if (atom.kind === "list" && inheritsListClosure(atom)) {
+        const prefix = atom.prefix.map(visit);
+        const rest = atom.rest && visit(atom.rest);
+        if (rest !== atom.rest || prefix.some((item, index) => item !== atom.prefix[index])) {
+          replacement = { ...atom, prefix, rest };
+        }
+      }
+
+      if (replacement !== atom) {
+        replacements ??= new Map(source.branches.map((original) => [original, original]));
+        replacements.set(atom, replacement);
       }
     }
 
-    return copiesStruct;
+    return replacements ? this.replaceBranches(source, [...replacements.values()], replacements) : source;
   }
 
   private indexedAlias(

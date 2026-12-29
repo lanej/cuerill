@@ -1523,5 +1523,19 @@ test('list alias validation bounds nested equality work and projects alias const
   const struct = load('#D: {source!: {item!: int}, copy: source}');
   assert.match(struct.types('#D').declaration, /"copy": \{ "item": number \}/);
   assert.ok(struct.types('#D').runtimeOnly.includes('composite field unification'));
-  assert.throws(() => struct.compile('#D'), error => error.diagnostic?.code === 'unsupported');
+  assert.equal(struct.compile('#D').check({source:{item:1},copy:{item:1}}), true);
+});
+
+test('compiled struct aliases report missing source fields at the copied destination', () => {
+  const source = '#D: {source!: {id!: string, flag?: bool}, copy: source}';
+  const program = load([{file:'copy.cue',text:source}]);
+  const validator = program.compile('#D');
+  const input = {source:{id:'fixed',flag:true},copy:{id:'fixed'}};
+  assert.equal(validator.check(input), false);
+  const result = validator.validate(input);
+  assert.equal(result.error.code, 'conflict');
+  assert.deepEqual(result.error.path, ['copy']);
+  assert.equal(result.error.sources[0].file, 'copy.cue');
+  assert.equal(validator.check({source:{id:'fixed'},copy:{id:'fixed',flag:true}}), true);
+  assert.throws(() => program.jsonSchema('#D'), error => error.diagnostic?.code === 'unsupported');
 });
