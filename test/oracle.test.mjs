@@ -2048,7 +2048,6 @@ test('struct comprehension checks inactive names and rejects unresolved expansio
     'x: {flag: bool, if flag {value: 1}} & {flag: true}',
     'x: {flag: true, if flag {flag: false}}',
     'x: {a: int, if true {a: 1}, if a > 0 {b: 2}}',
-    'x: {if true {[string]: int}, y: 1}',
     'x: {if true {1}}',
     'x: {if true {close({a:1})}, b:2}',
     'name: "known"\nx: {(name):1, if true {a:2}}',
@@ -2162,4 +2161,144 @@ test('already grouped generated defaults fail closed while concrete narrowing st
     assert.equal(completed.ok, true);
     assert.deepEqual({ ...completed.value }, JSON.parse(concrete.stdout));
   }
+});
+
+test('generated patterns constrain sibling fields and retain iteration bindings', () => {
+  const cases = [
+    'x: {if true {[string]:int}, a:1, b:2}',
+    'x: {if true {[string]:int}, a:"wrong"} | {fallback:true}',
+    'x: {for n in [1,2,3] {[string]: >=n}, a:3}',
+    'x: {for n in [1,2,3] {[string]: >=n}, a:2} | {fallback:true}',
+    'x: {a:int, b:a, if true {["a"]:1}}',
+    'x: {if true {a:int, ["a"]: *1 | int}, a: 3}',
+    'x: {if true {a:int, ["a"]: *1 | int}, if true {["a"]: >=2}, a:2}',
+    'x: {if true {if true {["p"]:int}}, p:2}',
+    'x: {if true {{[=~"^p"]: int} & {note:"local"}}, p1:2}',
+    'x: {["a"]: <=3, if true {["a"]: >=2}, a:3}',
+    'x: {["a"]: <=3, if true {["a"]: >=2}, a:1} | {fallback:true}',
+    'x: {a:true, if a {["a"]: bool}, b:a}',
+    'x: {a:true, if a {a:true, ["a"]: bool}, b:a}',
+    'x: {a:true, if a {["n"]: int}, n:2}',
+    'x: {if false {[string]: int}, n: "unchanged"}',
+    'if true {["metric"]: int}\nmetric: 1\nx: metric',
+    's: {if true {[string]: int}, a:1}, x: s.a',
+  ];
+  for (const source of cases) {
+    const official = reference(source, ['export', '-e', 'x', '-']);
+    assert.equal(official.status, 0, source + '\n' + official.stderr);
+    assert.deepEqual(JSON.parse(load(source).exportJson('x')), JSON.parse(official.stdout), source);
+  }
+});
+
+test('generated pattern constraints agree in completion, compilation and JSON Schema', async () => {
+  const source = String.raw`
+#Device: {
+  label!: string
+  if true {[=~"^port-"]: int & >=1}
+  for n in [10, 20] {[=~"^port-"]: <=n}
+  if true {["state"]: "ready" | "offline"}
+}
+`;
+  const model = load(source);
+  const check = model.compile('#Device').check;
+  const { default: Ajv2020 } = await import('ajv/dist/2020.js');
+  const projected = new Ajv2020({ strict: true, ownProperties: true }).compile(model.jsonSchema('#Device'));
+  const cases = [
+    { label: 'router' },
+    { label: 'router', 'port-1': 1, 'port-2': 10, state: 'ready' },
+    { label: 'router', 'port-1': 11 },
+    { label: 'router', 'port-1': 0 },
+    { label: 'router', state: 'unknown' },
+    { label: 'router', reserved: true },
+    { label: 'router', 'port-1': true },
+  ];
+  for (const data of cases) {
+    const official = reference(source + '\nx: #Device & ' + JSON.stringify(data), ['export', '-e', 'x', '-']);
+    const completed = model.complete('#Device', data);
+    assert.equal(completed.ok, official.status === 0, JSON.stringify(data));
+    assert.equal(check(data), official.status === 0, JSON.stringify(data));
+    assert.equal(projected(data), official.status === 0, JSON.stringify(data));
+    if (completed.ok) assert.deepEqual({ ...completed.value }, JSON.parse(official.stdout));
+  }
+});
+
+test('generated patterns retain nested definition closure', () => {
+  const source = '#D: {if true {[=~"^slot-"]: {port!:int}}}';
+  const program = load(source);
+  for (const input of [
+    { 'slot-a': { port: 1 } },
+    { 'slot-a': { port: 1, extra: false } },
+    { 'slot-a': {} },
+    { other: { port: 1 } },
+  ]) {
+    const official = reference(source + '\nx: #D & ' + JSON.stringify(input), ['export', '-e', 'x', '-']);
+    assert.equal(program.compile('#D').check(input), official.status === 0, JSON.stringify(input));
+    assert.equal(program.complete('#D', input).ok, official.status === 0, JSON.stringify(input));
+  }
+});
+
+test('generated patterns reject re-expansion and unresolved body composition explicitly', () => {
+  const cases = [
+    'x: {a:true, if a {["a"]: false}} | {fallback:true}',
+    'x: {a:true, if a {a:true, ["a"]: false}} | {fallback:true}',
+    'x: {if true {["a"]:true}, a:bool, if a {b:2}}',
+    'x: {if true {{[string]:int} & {a:1}}}',
+  ];
+  for (const source of cases) {
+    assert.equal(reference(source).status, 0, source);
+    assert.throws(() => load(source), (error) => error instanceof CueError && error.diagnostic.code === 'unsupported', source);
+  }
+
+  const unresolved = 'x: {for n in [1,2] {["a"]: *n | int}, a:int}';
+  assert.notEqual(reference(unresolved).status, 0, unresolved);
+  const program = load(unresolved);
+  assert.equal(program.evaluate().ok, false);
+  const source = unresolved + '\ny: x & {a: 3}';
+  const concrete = reference(source, ['export', '-e', 'y', '-']);
+  assert.equal(concrete.status, 0, concrete.stderr);
+  const result = program.complete('x', {a: 3});
+  assert.equal(result.ok, true);
+  assert.deepEqual({ ...result.value }, JSON.parse(concrete.stdout));
+});
+
+test('generated pattern defaults narrow against named values before competing', () => {
+  for (const source of [
+    'x: {if true {a:>=2,["a"]: *1 | int}, if true {[string]: *2 | int}}',
+    'x: {if true {a:<=1,[string]: *2 | int}, if true {[=~"^a$"]: *1 | int}}',
+    'x: {if true {a: *1 | int, ["a"]: *2 | int}, if true {[string]: >=2}}',
+    'x: {if true {a: *2 | int, [string]: *1 | int}, if true {[=~"^a$"]: <=1}}',
+  ]) {
+    const official = reference(source);
+    assert.equal(official.status, 0, official.stderr);
+    assert.deepEqual(JSON.parse(load(source).exportJson()), JSON.parse(official.stdout), source);
+  }
+});
+
+test('repeated generated defaults cannot replace an eliminated field default ambiguously', () => {
+  const cases = [
+    'x: {if true {[string]:<=2, a:*3|int}, if true {["a"]:*2|1|3}, if true {["a"]:*2|1|3}}',
+    'x: {if true {[string]:<=2, a:*3|int}, if true {["a"]:*2|1|3, [=~"^a"]:*2|1|3}}',
+    'x: {if true {["a"]:*1|2|3, a:*3|int}, if true {["a"]:*1|2|3}, if true {[string]:<=2}}',
+  ];
+  for (const source of cases) {
+    const official = reference(source);
+    assert.notEqual(official.status, 0, source);
+    assert.match(official.stderr, /incomplete value/);
+    const model = load(source);
+    const unresolved = model.evaluate();
+    assert.equal(unresolved.ok, false, source);
+    assert.equal(unresolved.error.code, 'unsupported', source);
+    for (const data of [{a: 1}, {a: 2}, {a: 3}]) {
+      const expected = reference(source + '\ny: x & ' + JSON.stringify(data), ['export', '-e', 'y', '-']);
+      const completed = model.complete('x', data);
+      assert.equal(completed.ok, expected.status === 0, source);
+      assert.equal(model.compile('x').check(data), expected.status === 0, source);
+      if (completed.ok) assert.deepEqual({ ...completed.value }, JSON.parse(expected.stdout));
+    }
+  }
+
+  const single = 'x: {if true {[string]:<=2, a:*3|int}, if true {["a"]:*2|1|3}}';
+  const official = reference(single);
+  assert.equal(official.status, 0, official.stderr);
+  assert.deepEqual(JSON.parse(load(single).exportJson()), JSON.parse(official.stdout));
 });

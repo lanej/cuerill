@@ -986,3 +986,17 @@ test('struct comprehensions expose their declarations and bound expansion work',
   assert.throws(() => load(`xs: [${items}]\nx: {for a in xs for b in xs for c in xs {value: a+b+c}}`),
     (error) => error instanceof CueError && error.diagnostic.code === 'limit');
 });
+
+test('generated pattern matching consumes the shared semantic work budget', () => {
+  const iterations = Array(220).fill('1').join(',');
+  const fields = Array.from({length: 550}, (_, index) => `item${index}: 1`).join(',');
+  const source = `x: {for value in [${iterations}] {[=~"^item"]: >=value}, ${fields}}`;
+  assert.throws(() => load(source), (error) =>
+    error instanceof CueError && error.diagnostic.code === 'limit' && /semantic work/.test(error.message));
+
+  const universalIterations = Array(300).fill('1').join(',');
+  const universalFields = Array.from({length: 1000}, (_, index) => `item${index}: 1`).join(',');
+  const conflicting = `x: {for value in [${universalIterations}] {[string]: false}, ${universalFields}}`;
+  assert.throws(() => load(conflicting), (error) =>
+    error instanceof CueError && error.diagnostic.code === 'limit' && /semantic work/.test(error.message));
+});
