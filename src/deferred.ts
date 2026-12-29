@@ -156,7 +156,6 @@ interface UntaggedAlternatives {
 }
 
 class DeferredFields {
-  private readonly budget = new Budget();
   private readonly viability = new WeakMap<Atom, boolean>();
   private readonly occurrences = new Occurrence();
   private activeFields = 0;
@@ -164,7 +163,11 @@ class DeferredFields {
   private readonly untagged: UntaggedAlternatives[] = [];
   private readonly indexProofs = new WeakMap<Atom, Map<number, IndexedProof>>();
 
-  constructor(private readonly requireConcrete: boolean) {}
+  constructor(
+    private readonly requireConcrete: boolean,
+    private readonly finalValidation = false,
+    private readonly budget = new Budget(),
+  ) {}
 
   resolve(value: Choice, path: Path, parent?: StructFrame, depth = 0): Choice {
     const span = present(value.sources[0]);
@@ -276,6 +279,15 @@ class DeferredFields {
       case "scalar":
         return atom;
       case "struct":
+        if (this.finalValidation && this.alternativeDepth === 0 && atom.conditionalGuard === undefined) {
+          for (const [name, field] of atom.fields) {
+            this.budget.consume(present(field.value.sources[0]));
+            if (field.presence === "required") {
+              return reject("required", "Required field has no value", [...path, name], field.value.sources);
+            }
+          }
+        }
+
         if (!this.requireConcrete && atom.conditionalGuard !== undefined) {
           const { name, domain, regular } = atom.conditionalGuard;
           throw new IncompleteGuard({
@@ -904,6 +916,9 @@ class DeferredFields {
         !this.requireConcrete &&
         candidates.every((atom) => boundType(atom) !== undefined || (atom.kind === "scalar" && atom.type === "any"))
       ) {
+        // An incomplete bound does not impose a kind or a comparison during Final.
+        if (this.finalValidation) continue;
+
         throw new IncompleteBound(frame.atom, "A deferred CUE bound needs a concrete source", path, span);
       }
 
@@ -1683,4 +1698,9 @@ class DeferredFields {
 
 export function resolveDeferred(value: Choice, requireConcrete = false): Choice {
   return new DeferredFields(requireConcrete).resolve(value, []);
+}
+
+
+export function resolveFinalDeferred(value: Choice, budget: Budget): Choice {
+  return new DeferredFields(false, true, budget).resolve(value, []);
 }

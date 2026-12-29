@@ -43,7 +43,7 @@ import { violatesPresentListLength } from "./list-length.js";
 import { compileRegex } from "./regex.js";
 import { marshalJson } from "./json-marshal.js";
 import type { FieldOrders } from "./json-marshal.js";
-import { callJson, jsonMember } from "./stdlib-json.js";
+import { callJson, jsonMember, validateJson } from "./stdlib-json.js";
 import { callList, callMatchN } from "./stdlib-list.js";
 import { callStrings } from "./stdlib-strings.js";
 import { callTime, timeMember } from "./stdlib-time.js";
@@ -4345,6 +4345,25 @@ class Analyzer {
     }
 
     if (binding.standard === "encoding/json") {
+      if (member.name === "Validate") {
+        if (expr.arguments.length === 1) {
+          fail("unsupported", "Partial CUE encoding/json.Validate needs deferred JSON decoding", span);
+        }
+        if (expr.arguments.length !== 2) return { branches: [], sources: [span] };
+
+        const [input, schema] = expr.arguments;
+        const text = present(input);
+        const data = builtinOperand(this.operandValue(text, scope, true), this.budget, text.span);
+        return validateJson(
+          data,
+          this.operandValue(present(schema), scope, true),
+          span,
+          this.budget,
+          (document) => this.expr(document, false, scope),
+          (value) => this.containsDeferredValues(value) || this.context.hasConditionalFields,
+        );
+      }
+
       if (member.name === "Marshal" || member.name === "MarshalStream") {
         if (expr.arguments.length !== 1) return { branches: [], sources: [span] };
 

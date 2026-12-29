@@ -1,8 +1,10 @@
 import { CueError, fail, limits } from "./ast.js";
+import { resolveFinalDeferred } from "./deferred.js";
+import { validFinal } from "./final-validation.js";
 import type { Expr, Span } from "./ast.js";
 import { jsonStream, jsonTokens, validJson } from "./json-text.js";
 import { parse } from "./parser.js";
-import { choice } from "./value.js";
+import { choice, joinSources, meet } from "./value.js";
 import type { Atom, Budget, Choice } from "./value.js";
 
 const validTest = { kind: "validJson" } as const;
@@ -167,4 +169,52 @@ export function callJson(
   const indentation = prefix !== undefined && unit !== undefined ? { prefix, unit } : undefined;
   const literal = format(text, span, budget, indentation);
   return choice({ kind: "scalar", type: "string", literal, sources });
+}
+
+
+export function validateJson(
+  input: Atom | undefined,
+  schema: Choice,
+  span: Span,
+  budget: Budget,
+  evaluate: (expr: Expr) => Choice,
+  needsResolution: (value: Choice) => boolean,
+): Choice {
+  const sources = [span];
+  const bottom = { branches: [], sources };
+  const text = textArgument(input);
+  if (text === undefined) return bottom;
+
+  budget.consume(span, 1 + Math.ceil(text.length / 8));
+  if (!validJson(text)) return bottom;
+
+  const document = parseDocument(text, span, budget, 1);
+  if (document === undefined) return bottom;
+
+  const unified = meet(evaluate(document), schema, budget);
+  try {
+    const value = needsResolution(unified) ? resolveFinalDeferred(unified, budget) : unified;
+    if (!validFinal(value, budget)) return { branches: [], sources: joinSources(sources, unified.sources) };
+
+    return choice({ kind: "scalar", type: "bool", literal: true, sources });
+  } catch (error) {
+    if (!(error instanceof CueError)) throw error;
+
+    const diagnostic = error.diagnostic;
+    const at = joinSources(sources, diagnostic.sources);
+    if (diagnostic.code === "conflict" || diagnostic.code === "type" || diagnostic.code === "required") {
+      return { branches: [], sources: at };
+    }
+
+    if (diagnostic.code === "incomplete") {
+      throw new CueError({
+        ...diagnostic,
+        code: "unsupported",
+        message: "CUE JSON final validation cannot resolve a schema dependency",
+        sources: at,
+      });
+    }
+
+    throw new CueError({ ...diagnostic, sources: at });
+  }
 }

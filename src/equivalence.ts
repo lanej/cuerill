@@ -1,15 +1,64 @@
 import { sameStringLimit } from "./ordering.js";
 import { sameStringTests } from "./string-tests.js";
+import type { LabelMatcher } from "./label.js";
 import { fail, limits, present } from "./ast.js";
 import { sameListNeedles } from "./list-equality.js";
 import { sameListMatches } from "./list-match.js";
 import { sameListLength } from "./list-length.js";
 import type { Span } from "./ast.js";
 import { sameDefinitions } from "./value.js";
-import type { Atom, Budget, Choice, Limit } from "./value.js";
+import type { Atom, Budget, Choice, Limit, Struct } from "./value.js";
 
 function sameLimit(left: Limit | undefined, right: Limit | undefined): boolean {
   return left === right || (left !== undefined && right?.value === left.value && right.inclusive === left.inclusive);
+}
+
+function sameFinalLabels(
+  left: Struct,
+  right: Struct,
+  sameChild: (a: Choice | undefined, b: Choice | undefined) => boolean,
+  spend: (units?: number) => void,
+): boolean {
+  function sameArray<T>(
+    a: readonly T[] | undefined,
+    b: readonly T[] | undefined,
+    equal: (first: T, second: T) => boolean,
+  ): boolean {
+    return (
+      a === b ||
+      (a !== undefined &&
+        b !== undefined &&
+        a.length === b.length &&
+        a.every((first, index) => {
+          spend();
+          return equal(first, present(b[index]));
+        }))
+    );
+  }
+
+  function sameMatcher(a: LabelMatcher, b: LabelMatcher): boolean {
+    if (a === b || (a.kind === "all" && b.kind === "all")) return true;
+    if (!("text" in a) || !("text" in b) || a.kind !== b.kind) return false;
+
+    spend(1 + Math.ceil(Math.min(a.text.length, b.text.length) / 32));
+    return a.text === b.text;
+  }
+
+  return (
+    sameArray(left.labelRules, right.labelRules, (a, b) =>
+      a.bindings === b.bindings && sameMatcher(a.matcher, b.matcher) && sameChild(a.value, b.value),
+    ) &&
+    sameArray(left.labelClosures, right.labelClosures, (a, b) => {
+      if (a.fields.size !== b.fields.size || !sameArray(a.matchers, b.matchers, sameMatcher)) return false;
+
+      for (const key of a.fields.keys()) {
+        spend(1 + Math.ceil(key.length / 32));
+        if (!b.fields.has(key)) return false;
+      }
+
+      return true;
+    })
+  );
 }
 
 /** Compare normalized alternatives, optionally ignoring constraints on fields and elements that are not present. */
@@ -18,7 +67,7 @@ export function sameAlternative(
   right: Atom,
   budget: Budget,
   span: Span,
-  mode: "constraints" | "declaredFields",
+  mode: "constraints" | "declaredFields" | "final",
   depth = 0,
 ): boolean {
   budget.consume(span);
@@ -165,7 +214,7 @@ export function sameAlternative(
 
   if (left.kind === "list" && right.kind === "list") {
     const matchingTail =
-      mode === "constraints"
+      mode !== "declaredFields"
         ? sameChild(left.rest, right.rest)
         : (left.rest === undefined) === (right.rest === undefined);
 
@@ -199,12 +248,11 @@ export function sameAlternative(
     return false;
   }
 
-  if (
-    mode === "constraints" &&
-    (left.labelRules !== right.labelRules ||
-      left.labelClosures !== right.labelClosures ||
-      !sameChild(left.pattern, right.pattern))
-  ) {
+  if (mode !== "declaredFields" && !sameChild(left.pattern, right.pattern)) return false;
+  if (mode === "constraints" && (left.labelRules !== right.labelRules || left.labelClosures !== right.labelClosures)) {
+    return false;
+  }
+  if (mode === "final" && !sameFinalLabels(left, right, sameChild, (units) => budget.consume(span, units))) {
     return false;
   }
 
