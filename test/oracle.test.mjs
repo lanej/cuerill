@@ -6174,12 +6174,104 @@ test('hidden live definitions preserve incompleteness and reject definite confli
   const scoped = '#API:{n!:int,#Job:{doubled:n*2},job!:#Job}';
   const oracle = reference(scoped + '\nx:#API & {n:2, job:{}}', ['export','-e','x','-']);
   assert.equal(oracle.status, 0, oracle.stderr);
-  assert.throws(() => load(scoped), error => error.diagnostic?.code === 'unsupported');
+  const qualified = load(scoped);
+  assert.equal(qualified.complete('#API.#Job', {}).error.code, 'unsupported');
+  assert.throws(() => qualified.compile('#API.#Job'), error => error.diagnostic?.code === 'unsupported');
 
   const refined = '#API:{#Job:{n:*2|int, doubled:n*2},v:1}\nx:#API & {#Job:{n:3}}';
   const refinedOracle = reference(refined, ['export','-e','x','-']);
   assert.equal(refinedOracle.status, 0, refinedOracle.stderr);
   assert.throws(() => load(refined), error => error.diagnostic?.code === 'unsupported');
+});
+
+test('captured nested definitions read their enclosing receiver during completion and validation', () => {
+  const schema = String.raw`
+#Service:{
+  base!: int
+  name!: string
+  #Job:{out:base*2, label:"\(name)"}
+  job!:#Job
+  detail:{
+    #Check:{value:base*2, value:6}
+    ready: true
+  }
+}
+#Both:{first!: #Service, second!: #Service}
+`;
+  const program = load(schema);
+  const validator = program.compile('#Service');
+  for (const [input, supplied] of [
+    [{base:3,name:'east',job:{}}, {base:3,name:'east',job:{out:6,label:'east'},detail:{ready:true}}],
+    [{base:2,name:'east',job:{}}, {base:2,name:'east',job:{out:4,label:'east'},detail:{ready:true}}],
+    [{base:3,name:'west',job:{out:4}}, {base:3,name:'west',job:{out:4,label:'west'},detail:{ready:true}}],
+    [{base:3,name:'west',job:{}}, {base:3,name:'west',job:{out:6,label:'west'},detail:{ready:true}}],
+  ]) {
+    for (const [data, compiled] of [[input, false], [supplied, true]]) {
+      const source = schema + '\nx:#Service & ' + JSON.stringify(data);
+      const official = reference(source, ['export','-e','x','-']);
+      const result = program.complete('#Service', data);
+      const valid = official.status === 0;
+      assert.equal(result.ok, valid, source + '\n' + official.stderr);
+      if (result.ok) {
+        const expected = JSON.parse(official.stdout);
+        assert.deepEqual(JSON.parse(JSON.stringify(result.value)), expected);
+        assert.deepEqual(JSON.parse(load(source).exportJson('x')), expected);
+        assert.equal(validator.check(expected), true);
+        assert.equal(validator.validate(expected).ok, true);
+      }
+      if (compiled) {
+        assert.equal(validator.check(data), valid);
+        assert.equal(validator.validate(data).ok, valid);
+      }
+    }
+  }
+  const first = {base:3,name:'east',job:{out:6,label:'east'},detail:{ready:true}};
+  const second = {base:3,name:'west',job:{out:6,label:'west'},detail:{ready:true}};
+  const both = program.compile('#Both');
+  assert.equal(both.check({first,second}), true);
+  assert.equal(both.check({first,second:{...second,job:first.job}}), false);
+
+  const hidden = {base:2,name:'east',job:{out:4,label:'east'},detail:{ready:true}};
+  assert.deepEqual(validator.validate(hidden).error.path, ['detail','#Check']);
+  assert.throws(() => program.jsonSchema('#Service'), error => error.diagnostic?.code === 'unsupported');
+  assert.ok(program.types('#Service').runtimeOnly.includes('live definition captures'));
+});
+
+test('hidden captures participate in fallback, recursion, and JSON final validation', () => {
+  const schema = `
+import "encoding/json"
+#Choice:*{kind:"a",n:*1|int,#D:{check:n*2,check:6}} | {kind:"b",n:3}
+#Node:{n!:int,next?:#Node,#D:{check:n*2,check:6}}
+#Envelope:{text!:json.Validate(#Node)}
+`;
+  const program = load(schema);
+  for (const [name, input, expected] of [
+    ['#Choice', {}, {kind:'b',n:3}],
+    ['#Choice', {kind:'a',n:3}, {kind:'a',n:3}],
+    ['#Choice', {kind:'a',n:2}, undefined],
+    ['#Node', {n:3,next:{n:3}}, {n:3,next:{n:3}}],
+    ['#Node', {n:3,next:{n:2}}, undefined],
+    ['#Envelope', {text:'{"n":3,"next":{"n":3}}'}, {text:'{"n":3,"next":{"n":3}}'}],
+    ['#Envelope', {text:'{"n":3,"next":{"n":2}}'}, undefined],
+  ]) {
+    const source = schema + '\nx:' + name + ' & ' + JSON.stringify(input);
+    const official = reference(source, ['export','-e','x','-']);
+    const valid = expected !== undefined;
+    assert.equal(official.status === 0, valid, source + '\n' + official.stderr);
+    const result = program.complete(name, input);
+    assert.equal(result.ok, valid, source);
+    if (result.ok) assert.deepEqual(JSON.parse(JSON.stringify(result.value)), expected, source);
+    const validator = program.compile(name);
+    const concrete = expected ?? input;
+    assert.equal(validator.check(concrete), valid, source);
+    assert.equal(validator.validate(concrete).ok, valid, source);
+  }
+
+  const validator = program.compile('#Node');
+  let deep = {n:3};
+  for (let depth = 0; depth < 110; depth++) deep = {n:3,next:deep};
+  assert.equal(validator.check(deep), false);
+  assert.equal(validator.validate(deep).error.code, 'limit');
 });
 
 test('inconsistent nested definitions reject invisible configurations in all projections', async () => {

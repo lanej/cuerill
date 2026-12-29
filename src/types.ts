@@ -1,3 +1,4 @@
+import { hasCapturedDefinitions } from "./deferred.js";
 import { isExtendedNumber } from "./numeric.js";
 import { listLengthRange } from "./list-length.js";
 import { fail, limits, present } from "./ast.js";
@@ -292,6 +293,8 @@ export function generate(
           return atom.type;
         case "struct": {
           if (invalidDefinition(atom, budget, depth)) return "never";
+
+          if (hasCapturedDefinitions(atom)) runtimeOnly.add("live definition captures");
 
           if (atom.closed) {
             runtimeOnly.add("exact object keys");

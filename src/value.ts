@@ -762,6 +762,7 @@ function permitsLabel(atom: Struct, key: string, budget: Budget): boolean {
 // These definitions have passed standalone live-field analysis. Refinements
 // of their owning struct can require checking those definitions again.
 export const liveNestedDefinitions = new WeakSet<Choice>();
+export const capturedNestedDefinitions = new WeakSet<Choice>();
 
 export function combineDefinitions(
   a: NestedDefinitions,
