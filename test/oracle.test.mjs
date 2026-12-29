@@ -9301,3 +9301,119 @@ test('compiled live indexes do not infer one struct schema for heterogeneous can
   }
   assert.match(program.types('#D').declaration, /"selected": unknown/);
 });
+
+test('computed ordering bounds match CUE with exact arithmetic and defaults', () => {
+  const cases = [
+    ['{floor!: number, fee!: number, ceiling!: number, amount: >=(floor + fee) & <ceiling}', [
+      {floor: 0.1, fee: 0.2, ceiling: 1, amount: 0.3},
+      {floor: 0.1, fee: 0.2, ceiling: 1, amount: 0.29999999999999993},
+      {floor: 0.1, fee: 0.2, ceiling: 1, amount: 1},
+    ]],
+    ['{denominator!: int, amount: <(1 / denominator)}', [
+      {denominator: 3, amount: 0.3333333333333333},
+      {denominator: 3, amount: 0.33333333333333337},
+      {denominator: 0, amount: 0},
+    ]],
+    ['{count!: int, amount: <(count + 9007199254740992)}', [
+      {count: 1, amount: 9007199254740991},
+      {count: -3, amount: 9007199254740991},
+    ]],
+    ['{prefix!: string, suffix!: string, output!: >=(prefix + suffix)}', [
+      {prefix: 'caf', suffix: 'é', output: 'café'},
+      {prefix: 'caf', suffix: 'é', output: 'cafe'},
+    ]],
+    ['{fee: *2|number, costs!: {[string]: number}, key!: string, amount: (*5|8) & >=(costs[key] + fee)}', [
+      {key: 'x', costs: {x: 3}},
+      {key: 'x', costs: {x: 4}},
+      {key: 'x', costs: {x: 7}},
+      {key: 'missing', costs: {x: 7}, amount: 8},
+    ]],
+    ['{items!: [...int], amount: >=len(items) & <=(len(items) + 2)}', [
+      {items: [1, 2], amount: 2},
+      {items: [1, 2], amount: 4},
+      {items: [1, 2], amount: 5},
+    ]],
+    ['*{tag: "x", base?: int, amount: 3 & >=(base + 1)} | {tag: "y", amount: 4}', [
+      {},
+      {tag: 'x', base: 2},
+      {tag: 'x', base: 3},
+    ]],
+  ];
+
+  for (const [shape, inputs] of cases) {
+    const schema = '#D: ' + shape;
+    const model = load(schema);
+    const check = model.compile('#D');
+    for (const input of inputs) {
+      const source = schema + '\nx: #D & ' + JSON.stringify(input);
+      const official = reference(source, ['export', '-e', 'x', '-']);
+      const completed = model.complete('#D', input);
+      assert.equal(completed.ok, official.status === 0, source + '\n' + official.stderr);
+      if (completed.ok) {
+        const expected = JSON.parse(official.stdout);
+        assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected, source);
+        assert.deepEqual(JSON.parse(load(source).exportJson('x')), expected, source);
+        assert.equal(check.check(expected), true, source);
+        assert.equal(check.validate(expected).ok, true, source);
+      } else {
+        assert.equal(check.check(input), false, source);
+        assert.equal(check.validate(input).ok, false, source);
+      }
+    }
+  }
+
+  const model = load([{file: 'price.cue', text: '#D: {floor!: number, fee!: number, amount!: >=(floor + fee)}'}]);
+  const failure = model.compile('#D').validate({floor: 2, fee: 3, amount: 4}).error;
+  assert.equal(failure.code, 'conflict');
+  assert.deepEqual(failure.path, ['amount']);
+  assert.equal(failure.sources[0].file, 'price.cue');
+  assert.ok(model.types('#D').runtimeOnly.includes('computed field bounds'));
+  assert.throws(() => model.jsonSchema('#D'), error => error.diagnostic?.code === 'unsupported');
+
+  const fixed = load('#D: {amount!: >=(0.1 + 0.2)}');
+  assert.equal(fixed.jsonSchema('#D').properties.amount.minimum, 0.3);
+});
+
+test('JSON final validation distinguishes incomplete computed bounds from invalid operands', () => {
+  const cases = [
+    ['{i?:int, floors!: [...number], out: >=(floors[i] + 1)}', [
+      {floors: [5], out: 7},
+      {i: 0, floors: [5], out: 7},
+      {i: 0, floors: [5], out: 5},
+      {i: 1, floors: [5], out: 7},
+      {i: -1, floors: [5], out: 7},
+    ]],
+    ['{fee?:number, i?:int, floors!: [...number], out: >=(fee + floors[i])}', [
+      {i: 0, floors: [5], out: 'no concrete threshold'},
+      {i: 1, floors: [5], out: 7},
+      {i: -1, floors: [5], out: 7},
+    ]],
+    ['{fee?:number, key!:string, floors!: {a: number}, out: >=(fee + floors[key])}', [
+      {key: 'a', floors: {a: 5}, out: 7},
+      {key: 'missing', floors: {a: 5}, out: 7},
+    ]],
+    ['{i?:int, floors!: [...[...number]], out: >=len(floors[i])}', [
+      {floors: [[5]], out: 0},
+      {i: 0, floors: [[5]], out: 0},
+      {i: 1, floors: [[5]], out: 2},
+    ]],
+    ['{fee?:number, divisor?:number, out: >=(fee + (divisor / 0))}', [
+      {out: 5},
+      {divisor: 1, out: 5},
+    ]],
+  ];
+  for (const [shape, inputs] of cases) {
+    const schema = 'import "encoding/json"\n#D: ' + shape + '\n#Wrap: {doc!: json.Validate(#D)}';
+    const model = load(schema);
+    const validator = model.compile('#Wrap');
+    for (const data of inputs) {
+      const input = {doc: JSON.stringify(data)};
+      const source = schema + '\nx: #Wrap & ' + JSON.stringify(input);
+      const official = reference(source, ['export', '-e', 'x', '-']);
+      const valid = official.status === 0;
+      assert.equal(model.complete('#Wrap', input).ok, valid, source + '\n' + official.stderr);
+      assert.equal(validator.check(input), valid, source);
+      assert.equal(validator.validate(input).ok, valid, source);
+    }
+  }
+});

@@ -4,8 +4,17 @@ import { interpolationScalar, literalInterpolation, renderInterpolation } from "
 import type { InterpolationPart } from "./interpolation.js";
 import { arithmeticSource, scalarSource } from "./comparison.js";
 import type { ComparisonOperand } from "./comparison.js";
-import { exactNumber } from "./arithmetic.js";
-import { arithmeticIndexKey, arithmeticResult, arithmeticScalar, concreteArithmeticOperand, runArithmetic } from "./arithmetic-plan.js";
+import { authoredNumber, exactNumber } from "./arithmetic.js";
+import {
+  arithmeticIndexKey,
+  arithmeticResult,
+  arithmeticScalar,
+  concreteArithmeticOperand,
+  incompleteArithmetic,
+  invalidArithmeticOperand,
+  runArithmetic,
+  runFinalArithmetic,
+} from "./arithmetic-plan.js";
 import type { ArithmeticInput } from "./arithmetic-plan.js";
 import { CueError, fail, limits, present } from "./ast.js";
 import type { Diagnostic, ErrorCode, Path, Span } from "./ast.js";
@@ -40,7 +49,6 @@ import type {
   PathReference,
   IndexKey,
   IndexedStep,
-  ComputationReference,
   AliasReference,
   Atom,
   BoundReference,
@@ -586,7 +594,7 @@ class DeferredFields {
         return field;
       }
 
-      if (bounds && this.alternativeDepth > 0 && field.value.foldMayDefer && error instanceof IncompleteBound) {
+      if (this.alternativeDepth > 0 && field.value.foldMayDefer && error instanceof IncompleteBound) {
         return reject(
           "unsupported",
           "A disjunctive field with an unresolved bound needs branch-local default evaluation",
@@ -690,10 +698,21 @@ class DeferredFields {
     path: Path,
   ): FieldValue {
     let value = field.value;
-    const live: ComputationReference[] = [];
+    const live: FieldReference[] = [];
+    const hasComputedBound = references.some(
+      (reference) => reference.operation === "arithmetic" && reference.bound !== undefined,
+    );
     for (const reference of references) {
       const { span } = reference;
       if (!isComputationReference(reference)) {
+        if (hasComputedBound && isBoundReference(reference)) {
+          const resolved = this.bounds(frame, { ...field, value }, [reference], path);
+          value = resolved.value;
+          if (resolved.references !== undefined) live.push(...resolved.references);
+
+          continue;
+        }
+
         return reject(
           "unsupported",
           "Combining deferred computations with other live CUE field constraints is unsupported",
@@ -719,11 +738,16 @@ class DeferredFields {
           continue;
         }
 
-        const result = runArithmetic(
-          reference.plan,
-          (source) => this.arithmeticInput(frame, source, path),
-          this.budget,
-        );
+        const computedBound = reference.bound !== undefined;
+        const result = this.finalValidation && computedBound
+          ? runFinalArithmetic(reference.plan, (source) => this.finalArithmeticInput(frame, source, path), this.budget)
+          : runArithmetic(
+              reference.plan,
+              (source) => this.arithmeticInput(frame, source, path, computedBound),
+              this.budget,
+            );
+        if (result === incompleteArithmetic) continue;
+
         if (result === undefined) {
           value = { branches: [], sources: [span] };
         } else if (typeof result === "object" && "input" in result) {
@@ -735,9 +759,21 @@ class DeferredFields {
           );
           live.push(reference);
         } else {
-          value = meet(value, choice(arithmeticResult(result, span)), this.budget, path.length);
+          const constraint = reference.bound === undefined
+            ? arithmeticResult(result, span)
+            : bound(reference.bound, typeof result === "string" ? result : authoredNumber(result), span);
+          value = meet(value, choice(constraint), this.budget, path.length);
         }
       } catch (error) {
+        if (
+          reference.operation === "arithmetic" &&
+          reference.bound !== undefined &&
+          error instanceof CueError &&
+          error.diagnostic.code === "incomplete"
+        ) {
+          throw new IncompleteBound(frame.atom, error.diagnostic.message, path, span);
+        }
+
         if (error instanceof CueError && error.diagnostic.path.length === 0) {
           return reject(error.diagnostic.code, error.diagnostic.message, path, error.diagnostic.sources);
         }
@@ -955,9 +991,43 @@ class DeferredFields {
     };
   }
 
-  private arithmeticInput(frame: StructFrame, reference: OperandReference, path: Path): ArithmeticInput | undefined {
+  private finalArithmeticInput(frame: StructFrame, reference: OperandReference, path: Path) {
+    try {
+      if (reference.operation === "length") return this.arithmeticInput(frame, reference, path, true);
+
+      const source = this.source(frame, reference, path, "bound");
+      const operands = presentOperandBranches(source.value, (units) => {
+        this.budget.consume(reference.span, units);
+      });
+      this.budget.consume(reference.span, operands.length);
+      if (operands.length === 0) return undefined;
+
+      if (source.mayBeAbsent) return incompleteArithmetic;
+
+      const concrete = concreteArithmeticOperand(operands, this.budget, reference.span);
+      if (concrete !== undefined) return concrete;
+
+      if (operands.length === 1) {
+        const operand = present(operands[0]);
+        if (operand.kind !== "scalar" || operand.literal !== undefined) return invalidArithmeticOperand;
+      }
+
+      return incompleteArithmetic;
+    } catch (error) {
+      if (error instanceof CueError && error.diagnostic.code === "incomplete") return incompleteArithmetic;
+
+      throw error;
+    }
+  }
+
+  private arithmeticInput(
+    frame: StructFrame,
+    reference: OperandReference,
+    path: Path,
+    computedBound = false,
+  ): ArithmeticInput | undefined {
     if (reference.operation === "length") {
-      const length = this.lengthOperand(frame, reference, path);
+      const length = this.lengthOperand(frame, reference, path, computedBound);
 
       if (length === "live") return { input: "number" };
 
@@ -965,7 +1035,7 @@ class DeferredFields {
     }
 
     const { span } = reference;
-    const located = this.source(frame, reference, path, "arithmetic");
+    const located = this.source(frame, reference, path, computedBound ? "bound" : "arithmetic");
     const candidates = this.requireConcrete
       ? located.value.branches
       : presentOperandBranches(located.value, (units) => {
@@ -1681,8 +1751,13 @@ class DeferredFields {
     };
   }
 
-  private lengthOperand(frame: StructFrame, reference: LengthReference, path: Path): number | "live" | undefined {
-    const { constraint, live } = this.prepareLength(frame, reference, path);
+  private lengthOperand(
+    frame: StructFrame,
+    reference: LengthReference,
+    path: Path,
+    computedBound = false,
+  ): number | "live" | undefined {
+    const { constraint, live } = this.prepareLength(frame, reference, path, computedBound);
     if (live) return "live";
 
     const atom = constraint.branches[0];
@@ -1694,9 +1769,10 @@ class DeferredFields {
     frame: StructFrame,
     reference: LengthReference,
     path: Path,
+    computedBound = false,
   ): { constraint: Choice; live: boolean } {
     const { span } = reference;
-    const source = this.source(frame, reference, path, "length");
+    const source = this.source(frame, reference, path, computedBound && this.finalValidation ? "bound" : "length");
     // Counting a concrete container's fields or items doesn't read their values.
     const binding =
       !this.requireConcrete && source.value.branches.length > 1

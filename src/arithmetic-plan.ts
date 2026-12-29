@@ -140,12 +140,38 @@ function inputType(input: ArithmeticInput): "number" | "string" {
   return typeof input === "string" ? "string" : "number";
 }
 
+export const incompleteArithmetic = Symbol("incomplete CUE arithmetic");
+export const invalidArithmeticOperand = Symbol("invalid CUE arithmetic operand");
+
+type FinalArithmeticInput = ArithmeticInput | typeof incompleteArithmetic | typeof invalidArithmeticOperand;
+
 export function runArithmetic(
   plan: readonly ArithmeticStep[],
   read: (reference: OperandReference) => ArithmeticInput | undefined,
   budget: Budget,
 ): ArithmeticInput | undefined {
-  const stack: (ArithmeticInput | undefined)[] = [];
+  const result = runArithmeticSteps(plan, read, budget, false);
+
+  return typeof result === "symbol" ? undefined : result;
+}
+
+export function runFinalArithmetic(
+  plan: readonly ArithmeticStep[],
+  read: (reference: OperandReference) => FinalArithmeticInput | undefined,
+  budget: Budget,
+): ArithmeticInput | typeof incompleteArithmetic | undefined {
+  const result = runArithmeticSteps(plan, read, budget, true);
+
+  return result === invalidArithmeticOperand ? undefined : result;
+}
+
+function runArithmeticSteps(
+  plan: readonly ArithmeticStep[],
+  read: (reference: OperandReference) => FinalArithmeticInput | undefined,
+  budget: Budget,
+  final: boolean,
+): FinalArithmeticInput | undefined {
+  const stack: (FinalArithmeticInput | undefined)[] = [];
   for (const step of plan) {
     budget.consume(step.span);
     switch (step.kind) {
@@ -157,17 +183,32 @@ export function runArithmetic(
         break;
       case "sign": {
         const operand = stack.pop();
-        if (operand === undefined || inputType(operand) !== "number") return undefined;
+        let result: FinalArithmeticInput | undefined;
+        if (operand === incompleteArithmetic) {
+          result = operand;
+        } else if (operand === undefined || operand === invalidArithmeticOperand || inputType(operand) !== "number") {
+          if (!final) return undefined;
+        } else {
+          result = typeof operand === "object" && !dynamic(operand) && step.op === "-" ? negate(operand) : operand;
+        }
 
-        stack.push(typeof operand === "object" && !dynamic(operand) && step.op === "-" ? negate(operand) : operand);
+        stack.push(result);
         break;
       }
       case "binary": {
         const right = stack.pop();
         const left = stack.pop();
-        if (left === undefined || right === undefined) return undefined;
 
-        if (dynamic(left) || dynamic(right)) {
+        // A definite failure of either subexpression dominates an incomplete operand in Final.
+        if (left === undefined || right === undefined) {
+          if (!final) return undefined;
+
+          stack.push(undefined);
+        } else if (left === incompleteArithmetic || right === incompleteArithmetic) {
+          stack.push(incompleteArithmetic);
+        } else if (left === invalidArithmeticOperand || right === invalidArithmeticOperand) {
+          stack.push(undefined);
+        } else if (dynamic(left) || dynamic(right)) {
           const type = inputType(left);
           const rightType = inputType(right);
           if (step.op === "*" && type !== rightType) {
@@ -179,7 +220,7 @@ export function runArithmetic(
           stack.push({ input: type });
         } else {
           const result = applyArithmetic(step.op, left, right, step.span, budget);
-          if (result === undefined) return undefined;
+          if (result === undefined && !final) return undefined;
 
           stack.push(result);
         }
