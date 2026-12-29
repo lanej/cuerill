@@ -79,6 +79,8 @@ If later data revives a branch in a grouped disjunction and Cuerill cannot resol
 
 Use `list.IsSortedStrings` or `list.IsSortedStrings()` to require strings in nondecreasing UTF-8 order. Equal neighbors are allowed. An open list can acquire entries during unification or completion. Generated TypeScript preserves string element types and reports general ordering as a runtime constraint. JSON Schema can project an already sorted fixed tuple or a list limited to at most one item. Other ordering constraints report `unsupported` during schema export.
 
+Use `list.Contains(value)` to require an equal list member. Multiple membership constraints each require a match. Equality compares whole values, including nested list positions and object fields independent of their order. Authored CUE retains numeric kinds. JSON Schema projects representable membership through `contains` and `const`. A needle such as `1.0` can match authored CUE floats, while JavaScript input has no integral float kind. Completion evaluates the schema and input together, like an inline CUE conjunct.
+
 ## Data and trust boundaries
 
 Give validation and completion values from a JSON parser or equivalent plain, enumerable-data trees. The compiler assumes input is ordinary data and accesses properties directly. Pass ordinary data without accessors or proxies. The compiler accesses properties directly, and proxies can run traps during completion. Cycles in data trees and unsupported numeric values are rejected when traversed. Reject precision-sensitive numbers at the host's JSON decoding boundary if a lossy decoder could already have rounded them.

@@ -1,5 +1,6 @@
 import { sameStringTests } from "./string-tests.js";
 import { fail, limits, present } from "./ast.js";
+import { sameListNeedles } from "./list-equality.js";
 import { sameListLength } from "./list-length.js";
 import type { Span } from "./ast.js";
 import type { Atom, Budget, Choice, Limit } from "./value.js";
@@ -158,6 +159,9 @@ export function sameAlternative(
       sameListLength(left.lengthBounds, right.lengthBounds) &&
       left.uniqueItems === right.uniqueItems &&
       left.sortedStrings === right.sortedStrings &&
+      sameListNeedles(left.contains, right.contains, (units) => {
+        budget.consume(span, units);
+      }) &&
       left.prefix.length === right.prefix.length &&
       matchingTail &&
       left.prefix.every((item, index) => sameChild(item, present(right.prefix[index])))

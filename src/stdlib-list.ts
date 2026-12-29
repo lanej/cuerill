@@ -1,13 +1,10 @@
 import { fail, limits, present } from "./ast.js";
 import type { Span } from "./ast.js";
 import { builtinOperand } from "./builtins.js";
-import { equal } from "./comparison.js";
-import { concreteOperand } from "./concrete.js";
-import type { Concrete } from "./concrete.js";
 import { conflictsAtPresentListConstraints, violatesPresentListConstraints } from "./list-constraints.js";
 import { numericListRange, reduceNumericList } from "./stdlib-list-numeric.js";
 import { authoredStringOrder, compareListStrings } from "./string-list-order.js";
-import { authoredUniqueness } from "./unique-items.js";
+import { authoredMembership, authoredUniqueness, listNeedle } from "./list-equality.js";
 import { choice, joinSources, viable } from "./value.js";
 import type { Atom, Budget, Choice, Constraint, List } from "./value.js";
 
@@ -43,15 +40,6 @@ function flatten(
   }
 
   return true;
-}
-
-function concreteItems(list: List, budget: Budget, span: Span): Concrete[] {
-  return list.prefix.map((item) => {
-    const value = concreteOperand(item, budget, span);
-    if (!value) fail("unsupported", "CUE list comparison requires concrete elements", span);
-
-    return value;
-  });
 }
 
 type StringLiteral = Constraint & { readonly literal: string };
@@ -95,10 +83,6 @@ export function callList(name: string, args: readonly (Atom | undefined)[], span
   const arity = arities.get(name);
   if (arity === undefined) fail("unsupported", `Unsupported CUE list function ${name}`, span);
 
-  if (name === "Contains" && args.length === arity - 1) {
-    fail("unsupported", `CUE list.${name} as a list constraint is unsupported`, span);
-  }
-
   let sources: readonly Span[] = [span];
   for (const argument of args) {
     budget.consume(span);
@@ -109,6 +93,23 @@ export function callList(name: string, args: readonly (Atom | undefined)[], span
   const boolean = (literal: boolean) => choice({ kind: "scalar", type: "bool", literal, sources });
   const list = (prefix: readonly Choice[]) => choice({ kind: "list", prefix, rest: undefined, sources });
   const first = args[0];
+  const spend = (units: number) => {
+    budget.consume(span, units);
+    return true;
+  };
+  if (name === "Contains" && args.length === 1) {
+    if (!first) return bottom;
+
+    return choice({
+      kind: "list",
+      prefix: [],
+      rest: choice({ kind: "scalar", type: "any", sources }),
+      lengthBounds: { minimum: 0, maximum: Infinity, withoutShape: true },
+      contains: [listNeedle(first, span, spend)],
+      sources,
+    });
+  }
+
   if ((name === "UniqueItems" || name === "IsSortedStrings") && args.length === 0) {
     return choice({
       kind: "list",
@@ -254,11 +255,15 @@ export function callList(name: string, args: readonly (Atom | undefined)[], span
       const target = args[1];
       if (!target || (target.kind === "scalar" && !("literal" in target))) return bottom;
 
-      const needle = concreteOperand(choice(target), budget, span);
+      const needle = listNeedle(target, span, spend);
+      if (needle.text === undefined && needle.invalid !== true) return bottom;
 
-      return needle
-        ? boolean(concreteItems(first, budget, span).some((item) => equal(item, needle, budget, span, true)))
-        : bottom;
+      const result = authoredMembership(first, [needle], spend);
+      if (result === "limit") fail("limit", "CUE membership work limit exceeded", span);
+
+      if (result === "unknown") fail("unsupported", "Cannot establish equality for one or more list items", span);
+
+      return boolean(result === "match");
     }
 
     case "UniqueItems": {

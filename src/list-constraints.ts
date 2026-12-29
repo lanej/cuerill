@@ -1,11 +1,23 @@
 import { fail, limits, present } from "./ast.js";
 import { violatesPresentListLength } from "./list-length.js";
 import { authoredStringOrder } from "./string-list-order.js";
-import { authoredUniqueness, keyStability } from "./unique-items.js";
+import { authoredMembership, authoredUniqueness, keyStability } from "./list-equality.js";
 import type { Atom, Choice, List } from "./value.js";
 
 export function violatesPresentListConstraints(list: List, spend: (units?: number) => void, direct = true): boolean {
   if (direct && violatesPresentListLength(list)) return true;
+
+  if (list.contains !== undefined && list.lengthBounds?.withoutShape !== true) {
+    const contains = authoredMembership(list, list.contains, (units) => {
+      spend(units);
+      return true;
+    });
+    if (contains === "missing" || (direct && contains === "incomplete")) return true;
+
+    if (contains === "unknown") {
+      fail("unsupported", "Cannot resolve membership while selecting a CUE list alternative", present(list.sources[0]));
+    }
+  }
 
   if (list.sortedStrings === true) {
     const order = authoredStringOrder(list, (units) => {

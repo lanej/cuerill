@@ -6,7 +6,7 @@ import type { LabelMatcher } from "./label.js";
 import { listLengthRange } from "./list-length.js";
 import { dataStringOrder } from "./string-list-order.js";
 import { stringTestsWork } from "./string-tests.js";
-import { dataUniqueness } from "./unique-items.js";
+import { dataMembership, dataUniqueness } from "./list-equality.js";
 import { acceptsScalar, isNumber } from "./value.js";
 import type { Atom, Choice, Constraint, Struct } from "./value.js";
 
@@ -343,6 +343,16 @@ class Compiler {
             return fuel.remaining >= 0 && level + depth + 1 <= limits.depth;
           });
 
+        const needles = atom.contains;
+        const membership =
+          needles === undefined
+            ? undefined
+            : (input: readonly unknown[], fuel: Fuel, level: number) =>
+                dataMembership(input, needles, (units, depth) => {
+                  fuel.remaining -= units;
+                  return fuel.remaining >= 0 && level + depth + 1 <= limits.depth;
+                });
+
         const order = (input: readonly unknown[], fuel: Fuel) =>
           dataStringOrder(input, (units) => {
             fuel.remaining -= units;
@@ -363,6 +373,7 @@ class Compiler {
             }
 
             return (
+              (membership === undefined || membership(input, fuel, level) === "match") &&
               (atom.sortedStrings !== true || order(input, fuel).kind === "sorted") &&
               (atom.uniqueItems !== true || uniqueness(input, fuel, level).kind === "unique")
             );
@@ -387,6 +398,13 @@ class Compiler {
                 return error;
               }
             }
+            const contains = membership?.(input, fuel, path.length) ?? "match";
+            if (contains !== "match") {
+              return contains === "limit"
+                ? failure(path, "limit", "Validation membership work limit exceeded")
+                : failure(path, "conflict", "List does not contain every required value");
+            }
+
             if (atom.sortedStrings === true) {
               const result = order(input, fuel);
               if (result.kind === "limit") {

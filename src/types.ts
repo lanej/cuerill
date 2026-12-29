@@ -256,6 +256,8 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
 
           if (atom.uniqueItems === true) runtimeOnly.add("unique list items");
 
+          if (atom.contains !== undefined) runtimeOnly.add("required list members");
+
           const elements = atom.sortedStrings === true ? sortedListElements(atom, budget) : atom;
           const prefix = elements.prefix.map((item) => render(item, depth + 1));
           if (elements.rest) {

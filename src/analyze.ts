@@ -33,7 +33,7 @@ import { violatesPresentListLength } from "./list-length.js";
 import { compileRegex } from "./regex.js";
 import { callList } from "./stdlib-list.js";
 import { callStrings } from "./stdlib-strings.js";
-import { authoredUniqueness, keyStability } from "./unique-items.js";
+import { authoredUniqueness, keyStability } from "./list-equality.js";
 import {
   bound,
   Budget,

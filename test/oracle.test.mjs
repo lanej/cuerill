@@ -3212,7 +3212,7 @@ test('list calls respect file-local aliases and reject unsupported use or excess
   );
 
   for (const expression of [
-    'l.MatchN(1, int)', 'l.UniqueItems([<1, <1])', 'l.Contains([int, 1],1)', 'l.Take(and([[1,2]]),1)',
+    'l.MatchN(1, int)', 'l.UniqueItems([<1, <1])', 'l.Contains([{a:1}],{a:<1})', 'l.Take(and([[1,2]]),1)',
     'l.SortStrings([and(["a"]), "b"])',
   ]) {
     assert.throws(
@@ -3806,4 +3806,119 @@ test('list length survives conflicting elements but not incompatible shapes', ()
     assert.equal(actual.ok, oracle.status === 0, source + '\n' + oracle.stderr);
     if (actual.ok) assert.equal(actual.value, JSON.parse(oracle.stdout), source);
   }
+});
+
+test('list.Contains constraints and calls agree with CUE on equality, alternatives and late data', () => {
+  const expressions = [
+    'l.Contains(1)', 'l.Contains(int)', 'l.Contains() | 9',
+    'l.Contains("a") & []', 'l.Contains("a") & ["a"]', 'l.Contains(1) & [1.0]',
+    'l.Contains(1.0) & [1.00]', 'l.Contains(null) & [null]',
+    'l.Contains({x:1}) & [{x:1,y:2}]', 'l.Contains({x:1,y?:2}) & [{x:1}]',
+    'l.Contains([1]) & [[1,...int]]', 'l.Contains({x:1}) & [close({x:1})]',
+    'l.Contains(int) & [int] | 9', '[[l.Contains(int) & [1]]] | 9', 'l.Contains(*1|2) & [1]', 'l.Contains(1|2) & [1] | 9',
+    'l.Contains({x:int}) & [{x:1}] | 9', 'l.Contains({x!:1}) & [{x:1}] | 9',
+    'l.Contains({x:int}) & [{x:int}] | 9',
+    '(l.Contains("a") & ["b",...string] | 9) & ["b","a"]',
+    '(l.Contains("a") & [string] | 9) & ["a"]',
+    '[[l.Contains("a") & [string]]] | 9', '[[l.Contains("a") & ["b",...string]]] | 9',
+    '[[l.Contains("a") & ["b",*"b"|"a"]]] | 9',
+    '((l.Contains("a") & ["b",...string]) | *9) | 8',
+    'l.Contains("a") & l.Contains("b") & ["a","b"]',
+    'l.Contains("a") & l.Contains("b") & ["a"] | 9',
+    'l.Contains("a") & l.IsSortedStrings & ["a","b"]',
+    'l.Contains("a") & l.IsSortedStrings & ["b","a"] | 9',
+    'len(l.Contains("a") & ["b"])', '(l.Contains("a") & ["b"]) == _|_',
+    'l.Contains(["a",string],"a")', 'l.Contains([int,1],1)', 'l.Contains([string],"a")',
+    'l.Contains([1|2],1)', 'l.Contains([*1|2],1)', 'l.Contains([1],*1|2)',
+    'l.Contains([{x!:1}],{x!:1})', 'l.Contains([{x:int}],{x:int})',
+    'l.Contains([["b","a"]], l.IsSortedStrings & ["b","a"])',
+    'l.Contains(l.IsSortedStrings & ["b","a"]) & [["b","a"]]',
+    'l.Contains([{a:["b","a"]}], {a:l.IsSortedStrings & ["b","a"]})',
+    'l.Contains([[1]], l.MinItems(2) & [1])',
+    'l.Contains([[1]], l.MinItems(2) & [1,...int]) | 9',
+    'l.Contains([[1]], l.MaxItems(0) & [1,...int]) | 9',
+    'l.Contains([{a:["a"]}], {a:l.IsSortedStrings & [string]}) | 9',
+    'l.Contains([[["a"]]], [l.IsSortedStrings & [string]]) | 9',
+    'l.Contains([{}], l.UniqueItems & [int,int]) | 9',
+    'l.Contains([{}], l.UniqueItems & [1,*1|2]) | 9',
+    'l.Contains([{}], l.UniqueItems & [*1|2,1]) | 9',
+    'l.Contains([{}], l.UniqueItems & [{a:1},{a:1}]) | 9',
+    'l.Contains([{}], l.UniqueItems & [{a:1},close({a:1})]) | 9',
+    '[[l.Contains(l.UniqueItems & [1,*1|2]) & []]] | 9',
+    'l.Contains([{}], [l.UniqueItems]) | 9',
+    'l.Contains([{}], {a:l.Contains(int)&[1]}) | 9',
+    'l.Contains([{}], {a:l.IsSortedStrings}) | 9',
+    'l.Contains([["a"]], l.IsSortedStrings & [string]) | 9',
+    '((l.Contains(1) & [>=1]) | *9) | 8', '{a!:l.Contains(1)&[>=1]} | 9',
+  ];
+  for (const expression of expressions) {
+    const source = 'import l "list"\nx: ' + expression;
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    const actual = load(source).evaluate('x');
+    assert.equal(actual.ok, oracle.status === 0, source + '\n' + oracle.stderr);
+    if (actual.ok) assert.deepEqual(JSON.parse(JSON.stringify(actual.value)), JSON.parse(oracle.stdout), source);
+  }
+});
+
+test('membership agrees across completion, compiled validation and portable schema projection', async () => {
+  const source = `
+import "list"
+#Record: {
+  entries!: list.Contains({b:[1,false],a:"x"}) & list.Contains(null) & [..._]
+  tags: list.Contains("a") & (*["a"] | [...string])
+}
+#IntegralFloat: list.Contains(1.0)
+#NestedFloat: list.Contains({a:[1.0]})
+#BadOrder: list.Contains({a:list.IsSortedStrings & ["z","a"]})
+#BadLength: list.Contains(list.MinItems(2) & ["a"])
+`;
+  const program = load([{ file: 'contains.cue', text: source }]);
+  const compiled = program.compile('#Record');
+  const { default: Ajv2020 } = await import('ajv/dist/2020.js');
+  const ajv = new Ajv2020({ strict: true, ownProperties: true });
+  const jsonSchema = program.jsonSchema('#Record');
+  const projected = ajv.compile(jsonSchema);
+  const equal = { a: 'x', b: [1,false] };
+  const required = [equal, null];
+  for (const input of [
+    { entries: required }, { entries: [1,null,equal], tags: ['z','a'] },
+    { entries: [] }, { entries: [equal] }, { entries: [null] },
+    { entries: [{a:'x',b:[1,false],c:true}, null] },
+    { entries: [{a:'x',b:[false,1]}, null] }, { entries: [{a:'x',b:[1.5,false]}, null] },
+    { entries: required, tags: ['b'] }, { entries: required, tags: [] }, { entries: required, tags: ['a','a'] },
+  ]) {
+    const oracle = reference(source + '\nx: #Record & ' + JSON.stringify(input), ['export', '-e', 'x', '-']);
+    const result = program.complete('#Record', input);
+    const candidate = { tags: ['a'], ...input };
+    const label = JSON.stringify(input) + '\n' + oracle.stderr;
+    assert.equal(result.ok, oracle.status === 0, label);
+    assert.equal(compiled.check(candidate), result.ok, label);
+    assert.equal(compiled.validate(candidate).ok, result.ok, label);
+    assert.equal(projected(candidate), result.ok, label);
+    if (result.ok) assert.deepEqual(JSON.parse(JSON.stringify(result.value)), JSON.parse(oracle.stdout), label);
+  }
+  assert.ok(program.types('#Record').runtimeOnly.includes('required list members'));
+  const bad = compiled.validate({ entries: [equal], tags: ['a'] });
+  assert.equal(bad.error.code, 'conflict');
+  assert.deepEqual(bad.error.path, ['entries']);
+  assert.ok(bad.error.sources.some(({ file, line }) => file === 'contains.cue' && line === 4));
+  for (const [name, input] of [
+    ['#IntegralFloat',[1]], ['#NestedFloat',[{a:[1]}]],
+    ['#BadOrder',[{a:['z','a']}]], ['#BadLength',[['a']]],
+  ]) {
+    assert.equal(program.compile(name).check(input), false);
+    assert.equal(ajv.compile(program.jsonSchema(name))(input), false);
+  }
+});
+
+test('membership shares validation fuel across checks and diagnostics', () => {
+  const program = load('import "list"\n#T: list.Contains("needle")\n#Either: (list.Contains("needle") & [..._]) | [..._]');
+  const validator = program.compile('#T');
+  const large = ['a'.repeat(250000), 'needle'];
+  assert.equal(validator.check(large), false);
+  assert.equal(validator.validate(large).error.code, 'limit');
+  assert.equal(program.compile('#Either').check(large), false);
+  assert.equal(program.compile('#Either').validate(large).error.code, 'limit');
+  assert.equal(program.complete('#T', large).error.code, 'limit');
+  assert.equal(validator.check(['needle', 'a'.repeat(250000)]), true);
 });

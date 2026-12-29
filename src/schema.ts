@@ -1,4 +1,6 @@
 import { fail, limits, present } from "./ast.js";
+import { concreteOperand } from "./concrete.js";
+import type { Concrete } from "./concrete.js";
 import type { Json } from "./evaluate.js";
 import { escapePatternLiteral, labelPatternSource, labelSteps, testLabel } from "./label.js";
 import type { LabelMatcher } from "./label.js";
@@ -9,7 +11,7 @@ import {
   permanentStringConflict,
   sortedListElements,
 } from "./string-list-order.js";
-import { Budget } from "./value.js";
+import { Budget, choice as singleChoice } from "./value.js";
 import type { Atom, Choice } from "./value.js";
 
 type Schema = boolean | { [key: string]: Json };
@@ -29,6 +31,39 @@ export function generateSchema(value: Choice): { [key: string]: Json } {
     if (budget.remaining < 0 || depth > limits.depth || size > limits.source) {
       fail("limit", "JSON Schema generation limit exceeded", present(value.sources[0]));
     }
+  }
+
+  function constant(value: Concrete, depth: number): Json | undefined {
+    spend(12, depth);
+    if (value.kind === "scalar") {
+      if (value.type === "float" && typeof value.literal === "number" && Number.isInteger(value.literal)) {
+        return undefined;
+      }
+
+      return value.literal;
+    }
+
+    if (value.kind === "list") {
+      const items: Json[] = [];
+      for (const item of value.items) {
+        const entry = constant(item, depth + 1);
+        if (entry === undefined) return undefined;
+
+        items.push(entry);
+      }
+
+      return items;
+    }
+
+    const fields: [string, Json][] = [];
+    for (const [name, field] of value.fields) {
+      const entry = constant(field, depth + 1);
+      if (entry === undefined) return undefined;
+
+      fields.push([name, entry]);
+    }
+
+    return Object.fromEntries(fields);
   }
 
   function choice(input: Choice, depth: number): Schema {
@@ -252,8 +287,24 @@ export function generateSchema(value: Choice): { [key: string]: Json } {
           elements = { ...input, ...sortedListElements(input, budget) };
         }
 
+        const members: { contains: Schema }[] = [];
+        if (input.contains !== undefined) {
+          const span = present(input.sources[0]);
+          for (const needle of input.contains) {
+            if (!needle.concrete) return false;
+
+            const target = concreteOperand(singleChoice(needle.atom), budget, span);
+            const entry = target === undefined ? undefined : constant(target, depth + 1);
+            if (entry === undefined) return false;
+
+            members.push({ contains: { const: entry } });
+          }
+        }
+
         return {
           type: "array",
+          ...(members.length === 1 ? present(members[0]) : {}),
+          ...(members.length > 1 ? { allOf: members } : {}),
           minItems: minimum,
           ...(input.uniqueItems === true ? { uniqueItems: true } : {}),
           ...(input.rest !== undefined && Number.isFinite(maximum) ? { maxItems: maximum } : {}),

@@ -9,7 +9,8 @@ import type { RegexConstraint } from "./regex.js";
 import { matchesStringTests, stringTestsWork } from "./string-tests.js";
 import type { StringTest } from "./string-tests.js";
 import { authoredStringOrder, permanentStringConflict } from "./string-list-order.js";
-import { authoredUniqueness, keyStability } from "./unique-items.js";
+import { authoredUniqueness, keyStability, needleIdentity } from "./list-equality.js";
+import type { ListNeedle } from "./list-equality.js";
 
 interface Located {
   readonly sources: readonly Span[];
@@ -93,6 +94,7 @@ export interface List extends Located {
   readonly lengthBounds?: ListLength;
   readonly uniqueItems?: true;
   readonly sortedStrings?: true;
+  readonly contains?: readonly ListNeedle[];
   readonly sliceOrigin?: { readonly span: Span; readonly writtenList: boolean };
 }
 
@@ -471,6 +473,17 @@ function listMeet(
   const sliceOrigin = a.sliceOrigin && b.sliceOrigin && (a.sliceOrigin.writtenList ? a.sliceOrigin : b.sliceOrigin);
 
   const bounds = intersectListLength(a.lengthBounds, b.lengthBounds);
+  let contains = a.contains ?? b.contains;
+  if (a.contains && b.contains) {
+    const needles = new Map<string, ListNeedle>();
+    for (const group of [a.contains, b.contains]) {
+      for (const needle of group) {
+        budget.consume(present(sources[0]), 1 + Math.ceil((needle.text?.length ?? 0) / 32));
+        needles.set(needleIdentity(needle), needle);
+      }
+    }
+    contains = [...needles.values()];
+  }
 
   return {
     kind: "list",
@@ -480,6 +493,7 @@ function listMeet(
     ...(bounds ? { lengthBounds: bounds } : {}),
     ...(a.uniqueItems || b.uniqueItems ? { uniqueItems: true } : {}),
     ...(a.sortedStrings || b.sortedStrings ? { sortedStrings: true } : {}),
+    ...(contains ? { contains } : {}),
     ...(sliceOrigin ? { sliceOrigin } : {}),
   };
 }
