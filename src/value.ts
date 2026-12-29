@@ -96,6 +96,8 @@ export type AliasReference = PathReference & {
   readonly copiesStruct?: true;
   readonly checkStructCopy?: true;
   readonly closedDestination?: true;
+  /** This bare alias is part of an authored, scalar-constrained local cycle. */
+  readonly scalarCycle?: true;
 };
 export type LengthReference = PathReference & { readonly operation: "length" };
 export type OperandReference = AliasReference | LengthReference;

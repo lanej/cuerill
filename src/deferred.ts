@@ -425,6 +425,11 @@ class DeferredFields {
     const cached = frame.fields.get(name);
     if (cached) return cached;
 
+    if (references.some((item) => item.operation === undefined && item.scalarCycle === true)) {
+      this.scalarAliasCycle(frame, name, path, reference.span);
+      return present(frame.fields.get(name));
+    }
+
     if (frame.active.has(name)) {
       return reject("cycle", "Cyclic CUE field reference", path, sources);
     }
@@ -463,6 +468,87 @@ class DeferredFields {
     } finally {
       frame.active.delete(name);
       this.activeFields--;
+    }
+  }
+
+  private scalarAliasCycle(frame: StructFrame, first: string, path: Path, span: Span): void {
+    const members = new Map<string, AliasReference>();
+    let name = first;
+    let shared: Choice | undefined;
+    let marked = 0;
+    let unresolvedDefaults = false;
+    while (!members.has(name)) {
+      this.budget.consume(span);
+      if (members.size >= limits.depth) {
+        return reject("limit", "CUE scalar alias cycle exceeds the reference limit", path, [span]);
+      }
+
+      const field = frame.atom.fields.get(name);
+      const references = field?.references ?? [];
+      this.budget.consume(span, references.length);
+      const edge = references.find(
+        (item): item is AliasReference => item.operation === undefined && item.scalarCycle === true,
+      );
+      if (
+        field?.presence !== "regular" ||
+        edge === undefined ||
+        references.some((item) => !sameFieldReference(item, edge))
+      ) {
+        return reject("unsupported", "A CUE scalar alias cycle needs regular fields and a single local source", path, [
+          span,
+        ]);
+      }
+
+      const value = field.value;
+      this.budget.consume(span, value.branches.length);
+      if (value.branches.some((atom) => atom.kind !== "scalar" || atom.labelKeys !== undefined)) {
+        return reject("unsupported", "A CUE scalar alias cycle needs scalar constraints", path, value.sources);
+      }
+
+      if (value.defaults !== undefined || value.conjoinedDefaults !== undefined) {
+        marked++;
+      }
+
+      unresolvedDefaults ||=
+        value.unresolvedDefaults === true ||
+        value.groupedDefaultMarks === true ||
+        value.patternDefaults === "ambiguous";
+      shared = shared === undefined ? value : meet(shared, value, this.budget, path.length);
+      members.set(name, edge);
+      name = edge.name;
+    }
+
+    if (name !== first || shared === undefined) {
+      return reject("unsupported", "A CUE scalar alias cycle needs a closed chain in the same struct", path, [span]);
+    }
+
+    if (
+      !this.requireConcrete &&
+      shared.branches.length > 1 &&
+      (marked > 1 || unresolvedDefaults || shared.unresolvedDefaults === true)
+    ) {
+      return reject(
+        "unsupported",
+        "Competing defaults in a CUE scalar alias cycle need branch-local evaluation",
+        path,
+        [span],
+      );
+    }
+
+    // Completion shares the meet. Compiled validation checks equality with a
+    // representative field when the common value is not already a single literal.
+    const atom = shared.branches[0];
+    const live =
+      this.requireConcrete &&
+      atom !== undefined &&
+      (shared.branches.length !== 1 || atom.kind !== "scalar" || atom.literal === undefined);
+    for (const [member, edge] of members) {
+      this.budget.consume(edge.span);
+      frame.fields.set(member, {
+        presence: "regular",
+        value: shared,
+        ...(live && member !== first ? { references: [{ name: first, span: edge.span }] } : {}),
+      });
     }
   }
 

@@ -192,6 +192,12 @@ service: {
 }
 ```
 
+## Scalar alias cycles
+
+Regular fields in the same struct can form a cycle of direct sibling aliases with an authored scalar constraint. For example, `#Pair: {a: b & int, b: a}` completes either supplied field into both fields. Each member contributes its scalar constraints. If the common constraint supplies a single default, completion can use it without external data. Conflicting values fail at a member of the cycle.
+
+Compiled validation requires every regular member in the concrete input and checks that their values agree. TypeScript projects the common scalar types and records live equality in `runtimeOnly`. JSON Schema can project a fixed literal and reports live equality as unsupported. Unanchored cycles, members declared with `?` or `!`, composite aliases, nonlocal paths, and cycles through computations remain outside this subset. Defaults on multiple members require branch-local evaluation when several values still satisfy the shared constraint.
+
 ## Indexes supplied by related fields
 
 A field can select a map entry or list element using a lexical reference. For example, `target: routes[environment].target` uses the supplied environment string, and `selected: options[choice.index]` uses the supplied nonnegative integer. The receiver and the key can come from different enclosing scopes. The selection can continue through static fields or indexes.
