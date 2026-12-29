@@ -13682,3 +13682,171 @@ test('compiled string lists preserve destination diagnostics and share work limi
   assert.match(exhausted.error.message, /stringList work limit/);
   assert.equal(model.complete('#Rule', {raw: 'a'.repeat(300000)}).error.code, 'limit');
 });
+
+test('live strings.Join agrees in authored evaluation, completion and compiled validation', () => {
+  for (const [definitions, fields, inputs] of [
+    ['', 'xs!:[...string],sep!:string,out:strings.Join(xs,sep)', [
+      {xs: ['α','💫'], sep: '/'}, {xs: [], sep: '/'}, {xs: ['','a',''], sep: '::'},
+      {xs: ['a','b'], sep: ''}, {xs: ['a'], sep: '/', out: 'a/'}, {xs: ['a',2], sep: '/'},
+      {xs: ['a'], sep: 1}, {xs: ['a']}, {xs: ['a','b'], sep: '/', out: 'b/a'},
+    ]],
+    ['', 'xs:*["a"]|[...string],out:strings.Join(xs,"/")', [
+      {}, {xs: ['a','b']}, {xs: ['a','b'], out: 'a/b'},
+    ]],
+    ['', 'xs:["a",...string],out:strings.Join(xs,"/")', [
+      {}, {xs: ['a','b']}, {xs: ['a','b'], out: 'a/b'}, {xs: ['x','b']},
+    ]],
+    ['', 'a!:string,b:*"β"|string,node:{let Joined=strings.Join([a,b],"·"),out:Joined}', [
+      {a: 'a'}, {a: 'a', b: ''}, {a: 'a', b: 'α', node: {out: 'a·α'}},
+    ]],
+    ['#Labels:["α","β"]\n', 'sep!:string,out:strings.Join(#Labels,strings.TrimSpace(sep))', [
+      {sep: ' / '}, {sep: ' '}, {sep: ' / ', out: 'α/β'},
+    ]],
+    ['', 'raw!:string,sep!:string,out:strings.Join(strings.Split(strings.TrimSpace(raw),sep),"/")', [
+      {raw: ' a,b ', sep: ','}, {raw: '', sep: ''}, {raw: 'α,β', sep: ','}, {raw: 'a,b', sep: ',', out: 'ab'},
+    ]],
+    ['', 'raw!:string,parts:strings.Split(raw,","),out:strings.Join(parts,"/")', [
+      {raw: 'α,β'}, {raw: ''}, {raw: 'α,β', parts: ['α','β'], out: 'α/β'}, {raw: 'α,β', parts: ['α'], out: 'α'},
+    ]],
+    ['', 'raw!:string,out:strings.Join(strings.Runes(raw),"/")', [
+      {raw: ''}, {raw: 'α'},
+    ]],
+    ['', 'map!:{[string]:[...string]},key!:string,out:strings.Join(map[key],"/")', [
+      {map: {p: ['a','b']}, key: 'p'}, {map: {p: ['a','b']}, key: 'q'},
+    ]],
+  ]) {
+    const schema = 'import "strings"\n' + definitions + '#Rule:{' + fields + '}';
+    const model = load(schema);
+    const compiled = model.compile('#Rule');
+    assert.ok(model.types('#Rule').runtimeOnly.includes('computed field equality'));
+    assert.throws(() => model.jsonSchema('#Rule'), error => error.diagnostic?.code === 'unsupported');
+    for (const input of inputs) {
+      const source = schema + '\nx:#Rule & ' + JSON.stringify(input);
+      const oracle = reference(source, ['export', '-e', 'x', '-']);
+      const valid = oracle.status === 0;
+      const evaluated = load(source).evaluate('x');
+      const completed = model.complete('#Rule', input);
+      assert.equal(evaluated.ok, valid, source + '\n' + JSON.stringify(evaluated) + '\n' + oracle.stderr);
+      assert.equal(completed.ok, valid, source + '\n' + JSON.stringify(completed) + '\n' + oracle.stderr);
+      const data = valid ? JSON.parse(oracle.stdout) : input;
+      if (valid) {
+        assert.deepEqual(JSON.parse(JSON.stringify(evaluated.value)), data, source);
+        assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), data, source);
+      }
+
+      assert.equal(compiled.check(data), valid, source);
+      assert.equal(compiled.validate(data).ok, valid, source);
+    }
+  }
+});
+
+test('JSON Final checks Join argument kinds and defers incomplete elements in order', () => {
+  for (const [fields, inputs] of [
+    ['xs:_,sep:_,out:strings.Join(xs,sep)', [
+      {}, {out: 4}, {xs: 42}, {sep: 42}, {xs: [1]}, {xs: [1], sep: '/'}, {xs: [], sep: '/'},
+      {xs: ['a'], sep: '/', out: 'a'}, {xs: ['a'], sep: '/', out: 'wrong'},
+    ]],
+    ['xs:[1,string],sep:string,out:strings.Join(xs,sep)', [{}, {sep: '/'}]],
+    ['xs:[string,1],sep:string,out:strings.Join(xs,sep)', [{}, {sep: '/'}, {xs: ['a',1], sep: '/'}]],
+    ['xs:_,sep:_,out:strings.Join(xs,strings.TrimSpace(sep))', [
+      {}, {xs: 42}, {sep: 42}, {xs: 42, sep: '/'}, {xs: ['a'], sep: '/'}, {xs: ['a'], sep: 1},
+    ]],
+    ['a:string,b:_,out:strings.Join([a,b],"/")', [{}, {b: 1}, {a: 'a', b: 1}, {a: 'a', b: 'b', out: 'a/b'}]],
+    ['raw:_,parts:strings.Split(raw,","),out:strings.Join(parts,"/")', [
+      {}, {out: 1}, {raw: 1}, {raw: 'a,b', out: 'a/b'}, {raw: 'a,b', out: 'a'},
+    ]],
+    ['raw:_,out:strings.Join(strings.Split(raw,","),"/")', [{}, {out: 1}, {raw: 1}, {raw: 'a,b', out: 'a/b'}]],
+    ['raw:string,sep:string,out:strings.Join([raw,time.FormatDuration(time.ParseDuration(sep))],",")', [
+      {}, {out: 1}, {sep: 'bad'}, {sep: '1h'}, {raw: 'a', sep: 'bad'}, {raw: 'a', sep: '1h', out: 'a,1h0m0s'},
+    ]],
+    ['raw:string,sep:string,out:strings.Join([raw,time.ParseDuration("bad")],sep)', [
+      {}, {raw: 'x'}, {sep: '/'}, {raw: 'x', sep: '/'},
+    ]],
+    ['raw:string,sep:string,out:strings.Join([time.ParseDuration("bad"),raw],strings.TrimSpace(sep))', [
+      {}, {raw: 'x'}, {sep: '/'}, {raw: 'x', sep: '/'},
+    ]],
+    ['xs:[...string] & list.MinItems(2),sep:string,out:strings.Join(xs,sep)', [
+      {}, {sep: '/'}, {sep: '/',xs: []}, {sep: '/',xs: ['a']}, {sep: '/',xs: ['a','b']},
+    ]],
+    ['xs:["a",...string] & list.MinItems(2),sep:string,out:strings.Join(xs,sep)', [
+      {sep: '/'}, {sep: '/',xs: ['a']}, {sep: '/',xs: ['a','b']},
+    ]],
+    ['xs:[...string] & list.MinItems(2) & list.MaxItems(1),sep:string,out:strings.Join(xs,sep)', [
+      {sep: '/'}, {sep: '/',xs: []}, {sep: '/',xs: ['a']}, {sep: '/',xs: ['a','b']},
+    ]],
+    ['xs:[..._|_] & list.MinItems(2),sep:string,out:strings.Join(xs,sep)', [
+      {sep: '/'}, {sep: '/',xs: []},
+    ]],
+    ['xs:_,sep:_,out:strings.Join(xs,sep) & list.MinItems(1)', [
+      {}, {out: []}, {xs: ['a'], sep: '/'}, {xs: ['a'], sep: '/', out: []},
+    ]],
+  ]) {
+    for (const named of [false, true]) {
+      const rule = '{' + fields + '}';
+      for (const input of inputs) {
+        const extras = (fields.includes('time.') ? '\n"time"' : '') + (fields.includes('list.') ? '\n"list"' : '');
+        const source = 'import ("encoding/json"\n"strings"' + extras + ')\n' + (named ? '#Rule:' + rule + '\n' : '') +
+          'x:json.Validate(' + JSON.stringify(JSON.stringify(input)) + ',' + (named ? '#Rule' : rule) + ')';
+        const oracle = reference(source, ['export', '-e', 'x', '-']);
+        const actual = load(source).evaluate('x');
+        assert.equal(actual.ok, oracle.status === 0, source + '\n' + JSON.stringify(actual) + '\n' + oracle.stderr);
+      }
+    }
+  }
+});
+
+test('JSON Final rejects Join validator groupings it cannot defer explicitly', () => {
+  for (const [extra, result, text] of [
+    ['', 'strings.MinRunes(2) & =~"z"', '{"out":"a"}'],
+    ['', '(strings.MinRunes(2) | "a")', '{"out":""}'],
+    ['\n"time"', 'time.Duration', '{"out":"bad"}'],
+  ]) {
+    const source = 'import ("encoding/json"\n"strings"' + extra + ')\nx:json.Validate(' + JSON.stringify(text) +
+      ',{xs:_,sep:_,out:strings.Join(xs,sep) & ' + result + '})';
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    assert.equal(oracle.status, 0, oracle.stderr);
+    assert.throws(() => load(source), error => error.diagnostic?.code === 'unsupported');
+  }
+
+});
+
+test('compilation rejects cyclic strings.Join dependencies', () => {
+  for (const [fields, data] of [
+    ['out:strings.Join([out],",")', {out: 'a'}],
+    ['a:strings.Join([b],","),b:strings.Join([a],",")', {a: 'a', b: 'a'}],
+  ]) {
+    const schema = 'import "strings"\n#Rule:{' + fields + '}';
+    const source = schema + '\nx:#Rule & ' + JSON.stringify(data);
+    assert.notEqual(reference(source, ['export', '-e', 'x', '-']).status, 0, source);
+    assert.throws(() => load(schema).compile('#Rule'), error => error.diagnostic?.code === 'cycle', source);
+  }
+});
+
+test('Join cycles that CUE can anchor with supplied values remain explicit', () => {
+  for (const fields of [
+    'xs:["a"],out:strings.Join(xs,out)',
+    'xs:strings.Split(out,"/"),out:strings.Join(xs,"/")',
+  ]) {
+    const schema = 'import "strings"\n#Rule:{' + fields + '}';
+    const source = schema + '\nx:#Rule & {out:"a"}';
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    assert.equal(oracle.status, 0, source + '\n' + oracle.stderr);
+    const model = load(schema);
+    assert.equal(model.complete('#Rule', {out: 'a'}).error.code, 'unsupported');
+    assert.throws(() => model.compile('#Rule'), error => error.diagnostic?.code === 'unsupported', source);
+  }
+});
+
+test('compiled Join preserves diagnostics and bounds output growth', () => {
+  const schema = 'import "strings"\n#Rule:{xs!:[...string],sep!:string,out:strings.Join(xs,sep)}';
+  const model = load(schema);
+  const compiled = model.compile('#Rule');
+  const wrong = compiled.validate({xs: ['a','b'], sep: '/', out: 'a'});
+  assert.equal(wrong.error.code, 'conflict');
+  assert.deepEqual(wrong.error.path, ['out']);
+  assert.ok(wrong.error.sources.some(span => schema.slice(span.start, span.end) === 'strings.Join(xs,sep)'));
+  const tooLong = {xs: ['a','b','c'], sep: '-'.repeat(550000)};
+  assert.equal(model.complete('#Rule', tooLong).error.code, 'limit');
+  assert.equal(compiled.check({...tooLong, out: ''}), false);
+  assert.equal(compiled.validate({...tooLong, out: ''}).error.code, 'limit');
+});

@@ -4,7 +4,13 @@ import { builtinOperand, utf8Length } from "./builtins.js";
 import { violatesPresentListConstraints } from "./list-constraints.js";
 import { matchesStringTests, runeCount, stringTestsWork } from "./string-tests.js";
 import type { ContentTest } from "./string-tests.js";
-import { readCallArgument, readTextArgument as text } from "./call-argument.js";
+import {
+  classifyCallArgument,
+  invalidCallArgument,
+  pendingCallArgument,
+  readCallArgument,
+  readTextArgument as text,
+} from "./call-argument.js";
 import type { CallArgumentKind } from "./call-argument.js";
 import { choice } from "./value.js";
 import type { Atom, Budget, Choice, Kind } from "./value.js";
@@ -273,32 +279,10 @@ export function callStrings(name: string, args: readonly (Atom | undefined)[], s
   }
 
   if (name === "Join") {
-    if (
-      args.length !== 2 ||
-      first?.kind !== "list" ||
-      first.lengthBounds?.withoutShape === true ||
-      violatesPresentListConstraints(first, (units) => {
-        budget.consume(span, units);
-      }) ||
-      separator === undefined
-    ) {
-      return bottom;
-    }
+    if (args.length !== 2 || separator === undefined) return bottom;
 
-    const parts: string[] = [];
-    let size = separator.length * Math.max(0, first.prefix.length - 1);
-    for (const item of first.prefix) {
-      budget.consume(span);
-      const part = text(builtinOperand(item, budget, span));
-      if (part === undefined) return bottom;
-
-      size += part.length;
-      parts.push(part);
-    }
-    if (size > limits.string) fail("limit", "CUE strings.Join output exceeds the string limit", span);
-
-    budget.consume(span, 1 + Math.ceil(size / 32));
-    return scalar("string", parts.join(separator));
+    const joined = joinCueList(first, separator, span, budget);
+    return typeof joined === "string" ? scalar("string", joined) : bottom;
   }
 
   if (!isStringListFunction(name)) {
@@ -310,6 +294,71 @@ export function callStrings(name: string, args: readonly (Atom | undefined)[], s
   }
 
   return stringListValue(name, value, separator ?? "", sources, budget);
+}
+
+export function joinStringValues<T extends symbol | undefined>(
+  count: number,
+  separator: string,
+  span: Span,
+  budget: Budget,
+  read: (index: number) => string | T,
+): string | T {
+  const parts: string[] = [];
+  let size = separator.length * Math.max(0, count - 1);
+  for (let index = 0; index < count; index++) {
+    budget.consume(span);
+    const part = read(index);
+    if (typeof part !== "string") return part;
+
+    size += part.length;
+    parts.push(part);
+  }
+
+  if (size > limits.string) fail("limit", "CUE strings.Join output exceeds the string limit", span);
+
+  budget.consume(span, 1 + Math.ceil(size / 32));
+  return parts.join(separator);
+}
+
+export function joinCueList(
+  atom: Atom | undefined,
+  separator: string,
+  span: Span,
+  budget: Budget,
+  final = false,
+): string | typeof pendingCallArgument | undefined {
+  if (atom?.kind !== "list") return undefined;
+
+  if (atom.lengthBounds?.withoutShape === true) return pendingCallArgument;
+
+  const length = atom.lengthBounds;
+  const pendingMinimum =
+    final && atom.rest !== undefined && length !== undefined && atom.prefix.length < length.minimum;
+  // Final leaves an open list's minimum pending, even when another bound
+  // would prevent extension. Its other tests still apply to the prefix.
+  const checked = pendingMinimum ? { ...atom, lengthBounds: { ...length, minimum: atom.prefix.length } } : atom;
+  if (
+    violatesPresentListConstraints(checked, (units) => {
+      budget.consume(span, units);
+    })
+  ) {
+    return undefined;
+  }
+
+  if (pendingMinimum) return pendingCallArgument;
+
+  return joinStringValues(atom.prefix.length, separator, span, budget, (index) => {
+    const element = present(atom.prefix[index]);
+    if (element.branches.length === 0) return undefined;
+
+    const item = builtinOperand(element, budget, span);
+    if (item === undefined) return pendingCallArgument;
+
+    const value = classifyCallArgument("string", item);
+    if (typeof value === "string") return value;
+
+    return value === invalidCallArgument ? undefined : pendingCallArgument;
+  });
 }
 
 export type StringListFunction = "Runes" | "Split";

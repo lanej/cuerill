@@ -186,6 +186,21 @@ export interface StringListReference {
   };
 }
 
+export type StringJoinInput =
+  | { readonly kind: "field"; readonly source: AliasReference }
+  | { readonly kind: "list"; readonly items: readonly ScalarCallArgument[] }
+  | { readonly kind: "call"; readonly plan: StringListReference["plan"] }
+  | { readonly kind: "fixed"; readonly value: Choice };
+
+export interface StringJoinReference {
+  readonly operation: "stringJoin";
+  readonly span: Span;
+  readonly plan: {
+    readonly input: StringJoinInput;
+    readonly separator: ScalarCallArgument;
+  };
+}
+
 export type ComputationReference =
   | ArithmeticReference
   | InterpolationReference
@@ -195,7 +210,8 @@ export type ComputationReference =
   | JsonDecodeReference
   | JsonMarshalReference
   | ListSliceReference
-  | StringListReference;
+  | StringListReference
+  | StringJoinReference;
 export type FieldReference = DirectReference | ComputationReference;
 
 export function isComputationReference(reference: FieldReference): reference is ComputationReference {
@@ -208,7 +224,8 @@ export function isComputationReference(reference: FieldReference): reference is 
     reference.operation === "jsonDecode" ||
     reference.operation === "jsonMarshal" ||
     reference.operation === "listSlice" ||
-    reference.operation === "stringList"
+    reference.operation === "stringList" ||
+    reference.operation === "stringJoin"
   );
 }
 
