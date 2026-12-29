@@ -1,3 +1,5 @@
+import { combineAlternatives } from "./disjunction.js";
+import type { Alternative } from "./disjunction.js";
 import { CueBytes } from "./bytes.js";
 import { isDefinitionName, isHiddenFieldKey, isHiddenName, isScopedName } from "./field-name.js";
 import { invalidInterpolationValue, literalInterpolation, renderInterpolation } from "./interpolation.js";
@@ -35,7 +37,6 @@ import { concreteOperand } from "./concrete.js";
 import { booleanValue, combineLogical } from "./predicate.js";
 import { predeclaredType } from "./predeclared.js";
 import type { PredicatePlan } from "./predicate.js";
-import { sameAlternative } from "./equivalence.js";
 import { hasCapturedDefinitions, inspectNestedDefinition, resolveCloseFields } from "./deferred.js";
 import { checkJsonSchemaBeforeData } from "./json-validation.js";
 import { evaluate } from "./evaluate.js";
@@ -48,7 +49,7 @@ import {
   testLabel,
 } from "./label.js";
 import { authoredLiteralChoice } from "./literal-defaults.js";
-import { conflictsAtPresentListConstraints, definitionNeedsBranchEvaluation, hasListTests } from "./list-constraints.js";
+import { definitionNeedsBranchEvaluation, hasListTests } from "./list-constraints.js";
 import { isListLengthOperator, violatesPresentListLength } from "./list-length.js";
 import { isNumeric, sameScalar } from "./numeric.js";
 import { marshalJson } from "./json-marshal.js";
@@ -104,6 +105,8 @@ import type {
   AliasReference,
   FieldReference,
   ScalarCallReference,
+  ScalarChoicePlan,
+  ScalarChoiceReference,
   StringJoinInput,
   StringListReference,
   LengthReference,
@@ -128,11 +131,6 @@ interface LetBinding {
 type StructExpr = Extract<Expr, { kind: "struct" }>;
 type Reference = Extract<Expr, { kind: "reference" }>;
 type BuiltinCall = Extract<Expr, { kind: "builtin" }>;
-interface Alternative {
-  readonly value: Choice;
-  readonly marked: boolean;
-  readonly span: Span;
-}
 type Binding = readonly Declaration[];
 interface ResolvedSlice {
   readonly range: readonly [start: number, end: number | undefined] | undefined;
@@ -1193,6 +1191,99 @@ class Analyzer {
     });
   }
 
+  private layeredChoice(
+    declarations: readonly FieldDecl[],
+    scope: Scope,
+  ): ScalarChoiceReference | undefined {
+    if (scope.parent === undefined || !declarations.some(({ value }) => value.kind === "and" || value.kind === "or")) {
+      return undefined;
+    }
+
+    const expressions = declarations.map(({ value }) => value);
+    const references = new Map<Expr, AliasReference>();
+    const collect = (expr: Expr, inChoice: boolean, depth: number): void => {
+      this.budget.consume(expr.span);
+      if (depth > limits.depth) fail("limit", "CUE field choice nesting limit exceeded", expr.span);
+
+      if (expr.kind === "or" || expr.kind === "and") {
+        for (const item of expr.values) collect(item, inChoice || expr.kind === "or", depth + 1);
+
+        return;
+      }
+
+      if (!inChoice) return;
+
+      if (expr.kind === "default" || expr.kind === "sign") {
+        collect(expr.value, true, depth + 1);
+      } else if (expr.kind === "arithmetic") {
+        collect(expr.first, true, depth + 1);
+        for (const term of expr.terms) collect(term.value, true, depth + 1);
+      } else if (expr.kind === "integerArithmetic") {
+        collect(expr.left, true, depth + 1);
+        collect(expr.right, true, depth + 1);
+      } else if (expr.kind === "reference") {
+        const source = this.definitionOperand(expr, scope);
+        if (source !== undefined) references.set(expr, source);
+      }
+    };
+    for (const expr of expressions) collect(expr, false, 0);
+
+    if (references.size === 0) return undefined;
+
+    const reads: OperandReference[] = [];
+    const read = (expr: Expr) => {
+      if (expr.kind !== "reference") return undefined;
+
+      return references.get(expr) ?? this.definitionOperand(expr, scope);
+    };
+    const lower = (expr: Expr, depth: number): ScalarChoicePlan => {
+      const { span } = expr;
+      this.budget.consume(span);
+      if (depth > limits.depth) fail("limit", "CUE field choice nesting limit exceeded", span);
+
+      if (expr.kind === "or") {
+        const operands = expr.values.map((item) => ({
+          marked: item.kind === "default",
+          plan: lower(item.kind === "default" ? item.value : item, depth + 1),
+        }));
+        return { kind: "or", operands, span };
+      }
+
+      if (expr.kind === "and") {
+        const operands = Array.from(this.conjuncts(expr.values), (item) => lower(item, depth + 1));
+        return { kind: "and", operands, span };
+      }
+
+      const source = read(expr);
+      if (source !== undefined) {
+        reads.push(source);
+        return { kind: "definition", source, span };
+      }
+
+      if (expr.kind === "arithmetic" || expr.kind === "integerArithmetic" || expr.kind === "sign") {
+        const arithmetic = this.arithmeticPlan(expr, scope, read);
+        if (arithmetic !== undefined && arithmetic.reads.length > 0) {
+          reads.push(...arithmetic.reads);
+          return { kind: "arithmetic", steps: arithmetic.plan, span };
+        }
+      }
+
+      const value = this.expr(expr, scope.closed, scope);
+      if (value.branches.some((atom) => atom.kind !== "scalar")) {
+        fail("unsupported", "A layered CUE field choice requires scalar alternatives", span);
+      }
+
+      return { kind: "value", value, span };
+    };
+
+    const span = present(declarations[0]).span;
+    const operands = expressions.map((expr) => lower(expr, 0));
+    const plan = operands.length === 1 ? present(operands[0]) : { kind: "and" as const, operands, span };
+    this.registerArithmeticScopes(reads);
+    this.deferred = true;
+    return { operation: "scalarChoice", span, plan, reads };
+  }
+
   private field(scope: Scope, name: string, span: Span, assemblingStruct = false): FieldValue {
     this.materializeComprehensions(scope);
     const embeddings = this.namedEmbeddings(scope);
@@ -1237,11 +1328,14 @@ class Analyzer {
     return this.resolve(declarations, name, span, () => {
       const first = present(declarations[0]);
       let presence = first.presence;
-      const references: FieldReference[] = [];
-      let value = this.fieldConstraint(first, scope, declarations, references);
+      const layered = this.layeredChoice(declarations, scope);
+      const references: FieldReference[] = layered === undefined ? [] : [layered];
+      let value = layered === undefined
+        ? this.fieldConstraint(first, scope, declarations, references)
+        : choice({ kind: "scalar", type: "any", sources: [layered.span] });
       for (const declaration of declarations.slice(1)) {
         presence = withPresence(presence, declaration.presence);
-        value = this.meet(value, this.fieldConstraint(declaration, scope, declarations, references));
+        if (layered === undefined) value = this.meet(value, this.fieldConstraint(declaration, scope, declarations, references));
       }
 
       if (
@@ -5635,37 +5729,6 @@ class Analyzer {
     });
   }
 
-  private inheritedDefaults(value: Choice, span: Span): { selected?: readonly Atom[]; pending?: readonly Atom[] } {
-    if (!value.defaults || value.branches.length <= 1) {
-      return {};
-    }
-
-    const presentBranches: Atom[] = [];
-    const pending: Atom[] = [];
-    for (const branch of value.branches) {
-      const conflicts = conflictsAtPresentListConstraints(branch, (units) => {
-        this.budget.consume(span, units);
-      });
-      (conflicts ? pending : presentBranches).push(branch);
-    }
-
-    const first = presentBranches[0];
-    if (!first || presentBranches.every((branch) => sameAlternative(first, branch, this.budget, span, "constraints"))) {
-      // A group that collapses to one present alternative has no preference to pass outward.
-      return pending.length > 0 ? { pending } : {};
-    }
-
-    if (presentBranches.every((branch) => sameAlternative(first, branch, this.budget, span, "declaredFields"))) {
-      fail(
-        "unsupported",
-        "Inheriting a CUE default from equivalent shapes with distinct constraints or provenance is unsupported",
-        span,
-      );
-    }
-
-    return { selected: value.defaults };
-  }
-
   private negation(expr: Expr, scope: Scope): boolean | undefined {
     const branches = this.presentOperands(this.operandValue(expr, scope), expr.span);
     let boolean: boolean | undefined;
@@ -6760,25 +6823,8 @@ class Analyzer {
     hasMarks: boolean,
     sources: readonly Span[],
   ): Choice {
-    const branches: Atom[] = [];
-    const defaults: Atom[] = [];
-    const pendingListDefaults: Atom[] = [];
-    let unresolvedListDefaults = false;
-    let nested = false;
-    let groupedDefaultMarks = false;
-    let conjoinedDefaults: Choice["conjoinedDefaults"];
-    let unresolved = false;
-    let patternDefaults: Choice["patternDefaults"];
-    let conjunctCount = 0;
-    let markedConjunct = false;
-    let needsClosure = false;
-    let embedsShallowDefinition = false;
-    let importClosure: Choice["importClosure"];
-    let closeOperand = true;
-    for (const { value, marked, span } of alternatives) {
-      this.budget.consume(span);
-      groupedDefaultMarks ||= value.defaults !== undefined || value.groupedDefaultMarks === true;
-      const surviving = value.branches.filter((atom) => viable(atom, this.budget));
+    const closure = { needsClosure: false, embedsShallowDefinition: false, closeOperand: true };
+    const result = combineAlternatives(alternatives, hasMarks, sources, this.budget, (value, surviving, span) => {
       if (
         this.context.hasNestedDefinitions &&
         surviving.some((atom) => definitionNeedsBranchEvaluation(atom, this.budget))
@@ -6790,80 +6836,21 @@ class Analyzer {
         );
       }
 
-      closeOperand &&=
+      closure.closeOperand &&=
         this.context.structOperands.has(value) ||
         this.context.closeDisjunctions.has(value) ||
         surviving.every((atom) => atom.kind === "scalar" || atom.kind === "list");
-      needsClosure ||= this.context.closedConjunctions.has(value);
-      embedsShallowDefinition ||= surviving.length > 0 && this.context.shallowDefinitions.has(value);
-      if (surviving.length > 0 && value.importClosure !== undefined) {
-        importClosure =
-          importClosure === undefined || importClosure === value.importClosure ? value.importClosure : "merged";
-      }
-
-      branches.push(...surviving);
-      const inheritance = marked || !hasMarks ? this.inheritedDefaults(value, span) : {};
-      const inherited = inheritance.selected;
-      for (const pending of [...(value.pendingListDefaults ?? []), ...(inheritance.pending ?? [])]) {
-        if (surviving.includes(pending) && !pendingListDefaults.includes(pending)) pendingListDefaults.push(pending);
-      }
-      unresolvedListDefaults ||= surviving.length > 0 && value.unresolvedListDefaults === true;
-      unresolved ||= surviving.length > 0 && value.unresolvedDefaults === true;
-      if (surviving.length > 0 && conjoinedDefaults !== "competing") {
-        conjoinedDefaults = value.conjoinedDefaults ?? conjoinedDefaults;
-      }
-
-      if (surviving.length > 0 && value.disjunctiveConjuncts) {
-        conjunctCount = Math.max(conjunctCount, value.disjunctiveConjuncts.count);
-        markedConjunct ||= value.disjunctiveConjuncts.marked;
-      }
-
-      const state = value.patternDefaults;
-      if (
-        surviving.length > 0 &&
-        state !== undefined &&
-        (patternDefaults === undefined ||
-          state === "ambiguous" ||
-          (state === "marked" && patternDefaults === "unmarked"))
-      ) {
-        patternDefaults = state;
-      }
-
-      if (marked || (!hasMarks && inherited !== undefined)) {
-        nested ||= inherited !== undefined;
-        defaults.push(...(inherited ?? surviving).filter((atom) => surviving.includes(atom)));
-      }
-
-      if (branches.length > limits.alternatives) {
-        fail("limit", "Too many disjunction alternatives", span);
-      }
-    }
-
-    const result: Choice = {
-      branches,
-      sources,
-      foldMayDefer: true,
-      ...(defaults.length > 0 ? { defaults } : {}),
-      ...(nested ? { nestedDefaults: true } : {}),
-      ...(groupedDefaultMarks ? { groupedDefaultMarks: true } : {}),
-      ...(unresolved ? { unresolvedDefaults: true } : {}),
-      ...(conjoinedDefaults === undefined ? {} : { conjoinedDefaults }),
-      ...(pendingListDefaults.length > 0 ? { pendingListDefaults } : {}),
-      ...(unresolvedListDefaults ? { unresolvedListDefaults: true } : {}),
-      ...(patternDefaults !== undefined ? { patternDefaults } : {}),
-      ...(importClosure !== undefined ? { importClosure } : {}),
-      ...(conjunctCount > 1
-        ? { disjunctiveConjuncts: { count: conjunctCount, marked: markedConjunct || defaults.length > 0 } }
-        : {}),
-    };
-    if (needsClosure) {
+      closure.needsClosure ||= this.context.closedConjunctions.has(value);
+      closure.embedsShallowDefinition ||= surviving.length > 0 && this.context.shallowDefinitions.has(value);
+    });
+    if (closure.needsClosure) {
       this.context.closedConjunctions.add(result);
     }
-    if (closeOperand && branches.some((atom) => atom.kind === "struct")) {
+    if (closure.closeOperand && result.branches.some((atom) => atom.kind === "struct")) {
       this.context.closeDisjunctions.add(result);
     }
 
-    if (embedsShallowDefinition && branches.length === 1) {
+    if (closure.embedsShallowDefinition && result.branches.length === 1) {
       this.context.shallowDefinitions.add(result);
     }
 
