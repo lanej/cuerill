@@ -19,6 +19,7 @@ import {
   permanentStringConflict,
   sortedListElements,
 } from "./string-list-order.js";
+import { isTimeTest } from "./string-tests.js";
 import { Budget, choice as singleChoice, invalidDefinition } from "./value.js";
 import type { Atom, Choice } from "./value.js";
 
@@ -246,6 +247,15 @@ export function generateSchema(value: Choice): { [key: string]: Json } {
         let minimum = 0;
         let maximum: number | undefined;
         for (const test of input.stringTests ?? []) {
+          if (isTimeTest(test)) {
+            spend(1, depth);
+            if (!("literal" in input)) {
+              fail("unsupported", "JSON Schema export does not support CUE time validation", present(input.sources[0]));
+            }
+
+            continue;
+          }
+
           if ("count" in test) {
             spend(1, depth);
             if (test.kind === "minRunes") {

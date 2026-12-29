@@ -1,6 +1,15 @@
-export type StringTest =
+import { isCalendarDate, isTimestamp } from "./calendar.js";
+
+export type ContentTest =
   | { readonly kind: "minRunes" | "maxRunes"; readonly count: number }
   | { readonly kind: "prefix" | "suffix" | "contains"; readonly text: string };
+
+export type TimeTest = { readonly kind: "calendarDate" | "timestamp" };
+export type StringTest = ContentTest | TimeTest;
+
+export function isTimeTest(test: StringTest): test is TimeTest {
+  return test.kind === "calendarDate" || test.kind === "timestamp";
+}
 
 export function runeCount(value: string): number {
   let count = 0;
@@ -14,7 +23,9 @@ export function runeCount(value: string): number {
 export function stringTestsWork(value: string, tests: readonly StringTest[]): number {
   let units = 0;
   for (const test of tests) {
-    if (test.kind === "contains") {
+    if (test.kind === "calendarDate") {
+      units++;
+    } else if (test.kind === "contains") {
       units += 1 + Math.ceil((value.length * test.text.length) / 32);
     } else {
       const size = "text" in test ? Math.min(value.length, test.text.length) : value.length;
@@ -32,6 +43,8 @@ export function matchesStringTests(value: string, tests: readonly StringTest[]):
       if (test.kind === "minRunes" ? runes < test.count : runes > test.count) {
         return false;
       }
+    } else if (isTimeTest(test)) {
+      if (!(test.kind === "calendarDate" ? isCalendarDate(value) : isTimestamp(value))) return false;
     } else if (test.kind === "contains") {
       if (!value.includes(test.text)) return false;
     } else if (test.kind === "prefix") {
@@ -56,12 +69,13 @@ export function sameStringTests(
         const other = b?.[index];
         spend(1 + ("text" in test ? Math.ceil(test.text.length / 32) : 0));
 
-        return (
-          other?.kind === test.kind &&
-          ("count" in test
-            ? "count" in other && test.count === other.count
-            : "text" in other && test.text === other.text)
-        );
+        if (other?.kind !== test.kind) return false;
+
+        if ("count" in test) return "count" in other && test.count === other.count;
+
+        if ("text" in test) return "text" in other && test.text === other.text;
+
+        return true;
       }) ??
         true))
   );
