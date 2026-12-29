@@ -377,7 +377,7 @@ export function stringListValue(
     prefix.push(choice({ kind: "scalar", type, literal, sources }));
     return true;
   });
-  return choice({ kind: "list", prefix, rest: undefined, generatedStringList: true, sources });
+  return choice({ kind: "list", prefix, rest: undefined, generatedList: true, sources });
 }
 
 export function visitStringList(

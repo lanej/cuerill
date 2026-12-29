@@ -1,3 +1,4 @@
+import type { ListTransform } from "./stdlib-list.js";
 import type { NumericReducer } from "./stdlib-list-numeric.js";
 import { isHiddenFieldKey, memberName } from "./field-name.js";
 import { CueBytes } from "./bytes.js";
@@ -208,6 +209,16 @@ export interface NumericReductionReference {
   readonly plan: { readonly name: NumericReducer; readonly source: AliasReference };
 }
 
+export interface ListTransformReference {
+  readonly operation: "listTransform";
+  readonly span: Span;
+  readonly plan: {
+    readonly name: ListTransform;
+    readonly source: AliasReference | Choice;
+    readonly arguments: readonly ScalarCallArgument[];
+  };
+}
+
 export type ComputationReference =
   | ArithmeticReference
   | InterpolationReference
@@ -219,7 +230,8 @@ export type ComputationReference =
   | ListSliceReference
   | StringListReference
   | StringJoinReference
-  | NumericReductionReference;
+  | NumericReductionReference
+  | ListTransformReference;
 export type FieldReference = DirectReference | ComputationReference;
 
 export function isComputationReference(reference: FieldReference): reference is ComputationReference {
@@ -234,7 +246,8 @@ export function isComputationReference(reference: FieldReference): reference is 
     reference.operation === "listSlice" ||
     reference.operation === "stringList" ||
     reference.operation === "stringJoin" ||
-    reference.operation === "numericReduction"
+    reference.operation === "numericReduction" ||
+    reference.operation === "listTransform"
   );
 }
 
@@ -366,7 +379,7 @@ export interface List extends Located {
   readonly matches?: readonly ListMatch[];
   readonly sliceOrigin?: { readonly span: Span; readonly writtenList: boolean };
   /** Preserve definite index failures through aliases during JSON Final. */
-  readonly generatedStringList?: true;
+  readonly generatedList?: true;
 }
 
 export interface RecursiveDefinition {
@@ -1407,7 +1420,7 @@ function listMeet(
     ...(contains ? { contains } : {}),
     ...(matches ? { matches } : {}),
     ...(sliceOrigin ? { sliceOrigin } : {}),
-    ...(a.generatedStringList || b.generatedStringList ? { generatedStringList: true } : {}),
+    ...(a.generatedList || b.generatedList ? { generatedList: true } : {}),
   };
 }
 

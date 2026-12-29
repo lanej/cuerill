@@ -1,6 +1,6 @@
 import { CueError, fail, limits, present } from "./ast.js";
 import type { Span } from "./ast.js";
-import { inspectFinalDeferred, ReducerIndexPhaseError, resolveFinalDeferred } from "./deferred.js";
+import { inspectFinalDeferred, ListCallIndexPhaseError, resolveFinalDeferred } from "./deferred.js";
 import { finalValidationBudget, isFinalValidationBudget, validFinal } from "./final-validation.js";
 import { jsonDocumentValue, parseJsonDocument } from "./json-document.js";
 import { arithmeticSource } from "./arithmetic-plan.js";
@@ -62,7 +62,8 @@ function checkFinalValidatorGroups(schema: Choice, budget: Budget, seen = new We
               reference.operation === "listValidator" ||
               reference.operation === "stringList" ||
               reference.operation === "stringJoin" ||
-              reference.operation === "numericReduction",
+              reference.operation === "numericReduction" ||
+              reference.operation === "listTransform",
           ) &&
           field.value.branches.some(hasListTests)
         ) {
@@ -92,7 +93,8 @@ function checkFinalValidatorGroups(schema: Choice, budget: Budget, seen = new We
               reference.operation === "jsonDecode" ||
               reference.operation === "jsonMarshal" ||
               reference.operation === "stringJoin" ||
-              reference.operation === "numericReduction"
+              reference.operation === "numericReduction" ||
+              reference.operation === "listTransform"
             ) {
               return true;
             }
@@ -131,7 +133,10 @@ function checkFinalValidatorGroups(schema: Choice, budget: Budget, seen = new We
         if (
           validators.length > 0 &&
           field.references.some(
-            (reference) => reference.operation === "stringJoin" || reference.operation === "numericReduction",
+            (reference) =>
+              reference.operation === "stringJoin" ||
+              reference.operation === "numericReduction" ||
+              reference.operation === "listTransform",
           ) &&
           field.value.branches.some((branch) => branch.kind === "scalar" && branch.regex !== undefined)
         ) {
@@ -182,7 +187,7 @@ export function checkJsonSchemaBeforeData(
 
     // Named schemas have already attempted to compile this pattern. Data
     // cannot repair that error by overriding a default.
-    if (named && (error instanceof RegexCompileError || error instanceof ReducerIndexPhaseError)) throw error;
+    if (named && (error instanceof RegexCompileError || error instanceof ListCallIndexPhaseError)) throw error;
 
     // A schema that still needs its input is checked after unification.
     return named && (error.diagnostic.code === "conflict" || error.diagnostic.code === "type") ? "conflict" : undefined;

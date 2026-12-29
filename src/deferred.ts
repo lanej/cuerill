@@ -49,6 +49,7 @@ import { decodeJson, jsonDocumentValue } from "./json-document.js";
 import { createStringTest, joinCueList, joinStringValues, stringListItemType, stringListValue } from "./stdlib-strings.js";
 import { RegexCompileError } from "./re2-syntax.js";
 import { listMembershipConstraint } from "./list-equality.js";
+import { checkListTransformOutput, transformLiveList } from "./stdlib-list.js";
 import { reduceLiveNumericList } from "./stdlib-list-numeric.js";
 import { hasListTests } from "./list-constraints.js";
 import { listLengthConstraint, listLengthRange } from "./list-length.js";
@@ -100,6 +101,7 @@ import type {
   StringJoinReference,
   StringJoinInput,
   NumericReductionReference,
+  ListTransformReference,
   ComputationReference,
   OperandReference,
   ScalarCallReference,
@@ -148,7 +150,7 @@ class IncompleteBound extends CueError {
 
 class IncompleteGuard extends CueError {}
 
-export class ReducerIndexPhaseError extends CueError {}
+export class ListCallIndexPhaseError extends CueError {}
 
 class UnresolvedFinalSource extends CueError {}
 
@@ -437,8 +439,11 @@ class DeferredFields {
         if (input.kind === "field") inspectPath(input.source);
         else if (input.kind === "list") inspectScalarCall(input.items, ref.span);
         else if (input.kind === "call") inspectScalarCall(input.plan.arguments, ref.span);
-      } else if (ref.operation === "numericReduction") {
-        inspectPath(ref.plan.source);
+      } else if (ref.operation === "numericReduction" || ref.operation === "listTransform") {
+        const { source } = ref.plan;
+        if (!("branches" in source)) inspectPath(source);
+
+        if (ref.operation === "listTransform") inspectScalarCall(ref.plan.arguments, ref.span);
       } else if (ref.operation === "listSlice") {
         inspectPath(ref.plan.source);
         for (const bound of [ref.plan.start, ref.plan.end]) {
@@ -1042,7 +1047,8 @@ class DeferredFields {
     };
     if (this.finalValidation && (hasListValidator || references.some(
       (reference) =>
-        reference.operation === "stringList" || reference.operation === "stringJoin" || reference.operation === "numericReduction",
+        reference.operation === "stringList" || reference.operation === "stringJoin" ||
+        reference.operation === "numericReduction" || reference.operation === "listTransform",
     ))) {
       const fixed = value.branches.find(hasListTests);
       if (fixed?.kind === "list") {
@@ -1105,8 +1111,13 @@ class DeferredFields {
           const result = this.fieldComputation(frame, reference, path);
           const { constraint, pending } = result;
           if (this.finalValidation && pending?.operation === "jsonDecode" && pending.closed === true &&
-            this.needsPendingJsonClosure(value, span)) {
+            this.needsPendingCompositeClosure(value, span)) {
             return reject("unsupported", "CUE JSON final validation needs nested closure for a pending decoder", path, [span]);
+          }
+
+          if (this.finalValidation && pending?.operation === "listTransform" &&
+            this.copyUsesRecursiveClosure(frame, span) && this.needsPendingCompositeClosure(value, span)) {
+            return reject("unsupported", "CUE JSON Final needs closure for a pending list transformation", path, [span]);
           }
 
           const atom = constraint.branches[0];
@@ -1252,7 +1263,113 @@ class DeferredFields {
         return this.stringJoin(frame, reference, path);
       case "numericReduction":
         return this.numericReduction(frame, reference, path);
+      case "listTransform":
+        return this.listTransform(frame, reference, path);
     }
+  }
+
+  private listTransform(
+    frame: StructFrame,
+    reference: ListTransformReference,
+    path: Path,
+  ): { constraint: Choice; pending?: ListTransformReference } {
+    const { span, plan } = reference;
+    const sources = [span];
+    const unknown = choice({ kind: "scalar", type: "any", sources });
+    const bottom = { constraint: { branches: [], sources } };
+    const incomplete = () => {
+      if (this.finalValidation) return { constraint: unknown, pending: reference };
+
+      return reject("incomplete", "A live CUE list transform needs a list and integer arguments", path, sources);
+    };
+
+    const readers = this.scalarArgumentReaders(frame, path);
+    let source: Source;
+    let args: ScalarCallArgument[];
+    try {
+      source = "branches" in plan.source
+        ? { value: plan.source, path, parent: frame, mayBeAbsent: false }
+        : this.source(frame, plan.source, path, "listTransform");
+      args = plan.arguments.map((argument) =>
+        resolveScalarArgument(argument, "int", this.budget, readers, this.finalValidation),
+      );
+    } catch (error) {
+      if (error instanceof CueError && error.diagnostic.code === "cycle") {
+        return reject("unsupported", "A cyclic CUE list transform needs a supplied-value fixpoint", path, sources);
+      }
+
+      if (this.finalValidation && error instanceof CueError && error.diagnostic.code === "incomplete") return incomplete();
+
+      throw error;
+    }
+
+    if (this.requireConcrete) {
+      const rest = plan.name === "SortStrings"
+        ? choice({ kind: "scalar", type: "string", sources })
+        : this.listTransformItemType(reference, source.value) ?? unknown;
+      return { constraint: choice({ kind: "list", prefix: [], rest, sources }), pending: reference };
+    }
+
+    if (source.value.branches.length === 0 || args.includes(undefined)) return bottom;
+
+    if (source.pendingIndex || source.pendingFinal || args.includes(unresolvedCallArgument)) return incomplete();
+
+    if (args.includes(invalidCallArgument)) return bottom;
+
+    if (plan.name === "FlattenN" && !args.every((argument) => typeof argument === "number")) return incomplete();
+
+    if (source.mayBeAbsent) return incomplete();
+
+    const materialized = this.resolve(source.value, source.path, source.parent, source.path.length);
+    if (materialized.branches.length === 0) return bottom;
+
+    const list = builtinOperand(materialized, this.budget, span);
+    if (list === undefined || (list.kind === "scalar" && list.type === "any")) return incomplete();
+
+    if (this.finalValidation && plan.name === "FlattenN" && list.kind === "scalar" && list.literal === undefined) {
+      return incomplete();
+    }
+
+    if (list.kind !== "list") return bottom;
+
+    if (!args.every((argument) => typeof argument === "number")) return incomplete();
+
+    const result = transformLiveList(plan.name, list, args[0], args[1], span, this.budget, this.finalValidation);
+    if (result === pendingCallArgument) return incomplete();
+
+    if (result === undefined) return bottom;
+
+    checkListTransformOutput(result, span, this.budget);
+    return { constraint: result };
+  }
+
+  private listTransformItemType(reference: ListTransformReference, value: Choice): Choice | undefined {
+    const { span, plan: { name } } = reference;
+    if (name === "FlattenN") return undefined;
+
+    const items = new Set<Atom>();
+    const project = (choice: Choice, listDepth: number): boolean => {
+      for (const atom of choice.branches) {
+        this.budget.consume(span);
+        if (listDepth === 0) {
+          items.add(atom);
+          if (items.size > limits.alternatives) return false;
+        } else {
+          if (atom.kind !== "list") return false;
+
+          const itemDepth = listDepth - 1;
+          if (atom.prefix.some((item) => !project(item, itemDepth)) ||
+            (atom.rest !== undefined && !project(atom.rest, itemDepth))) {
+            return false;
+          }
+        }
+      }
+
+      return true;
+    };
+    if (!project(value, name === "Concat" ? 2 : 1) || items.size === 0) return undefined;
+
+    return { branches: [...items], sources: [span] };
   }
 
   private numericReduction(
@@ -1699,7 +1816,7 @@ class DeferredFields {
     });
   }
 
-  private needsPendingJsonClosure(value: Choice, span: Span, depth = 0): boolean {
+  private needsPendingCompositeClosure(value: Choice, span: Span, depth = 0): boolean {
     this.budget.consume(span);
     if (depth > limits.depth) fail("limit", "CUE JSON decoding nesting limit exceeded", span);
 
@@ -1709,13 +1826,13 @@ class DeferredFields {
         if (depth > 0) return true;
 
         for (const field of atom.fields.values()) {
-          if (this.needsPendingJsonClosure(field.value, span, depth + 1)) return true;
+          if (this.needsPendingCompositeClosure(field.value, span, depth + 1)) return true;
         }
       } else if (atom.kind === "list") {
         if (depth > 0 && atom.prefix.length > 0) return true;
 
-        return atom.prefix.some((item) => this.needsPendingJsonClosure(item, span, depth + 1)) ||
-          (atom.rest !== undefined && this.needsPendingJsonClosure(atom.rest, span, depth + 1));
+        return atom.prefix.some((item) => this.needsPendingCompositeClosure(item, span, depth + 1)) ||
+          (atom.rest !== undefined && this.needsPendingCompositeClosure(atom.rest, span, depth + 1));
       }
 
       return atom.kind === "recursive";
@@ -3017,18 +3134,21 @@ class DeferredFields {
     return replacements ? replaceBranches(source, [...replacements.values()], replacements, this.budget) : source;
   }
 
-  private finalReducerIndex<T extends PathReference>(
+  private finalListCallIndex<T extends PathReference>(
     frame: StructFrame,
     reference: T,
     path: Path,
+    projection: "reduction" | "listTransform",
   ): Omit<T, "indexPath"> | undefined {
     const { indexPath, ...base } = reference;
     const { name, span, scope } = reference;
     const selectors = [...(reference.selectors ?? [])];
     const undecided = (at: Span): never => {
-      throw new ReducerIndexPhaseError({
+      throw new ListCallIndexPhaseError({
         code: "unsupported",
-        message: "CUE Final needs a resolved dynamic list reducer receiver and index",
+        message: projection === "reduction"
+          ? "CUE Final needs a resolved dynamic list reducer receiver and index"
+          : "CUE Final needs a resolved dynamic list transform receiver and index",
         path: diagnosticPath(path),
         sources: [at],
       });
@@ -3039,7 +3159,7 @@ class DeferredFields {
         continue;
       }
 
-      const receiver = this.source(frame, { name, span, selectors, ...(scope === undefined ? {} : { scope }) }, path, "reduction");
+      const receiver = this.source(frame, { name, span, selectors, ...(scope === undefined ? {} : { scope }) }, path, projection);
       if (receiver.value.branches.length === 0) return undefined;
 
       if (receiver.mayBeAbsent || receiver.pendingFinal || receiver.pendingIndex) return undecided(step.span);
@@ -3054,7 +3174,7 @@ class DeferredFields {
 
         key = arithmeticIndexKey(value);
       } else {
-        const read = this.source(frame, step, path, "reduction");
+        const read = this.source(frame, step, path, projection);
         if (read.value.branches.length === 0) return undefined;
 
         if (read.mayBeAbsent || read.pendingFinal || read.pendingIndex) return undecided(step.span);
@@ -3499,11 +3619,11 @@ class DeferredFields {
     reference: DirectReference,
     destination: Path,
     preparePath?:
-      "alias" | "arithmetic" | "bound" | "indexReceiver" | "interpolation" | "length" | "marshal" | "membership" | "predicate" | "reduction",
+      "alias" | "arithmetic" | "bound" | "indexReceiver" | "interpolation" | "length" | "marshal" | "membership" | "predicate" | "reduction" | "listTransform",
   ): Source {
     if (reference.indexPath !== undefined) {
-      const selected = this.finalValidation && preparePath === "reduction"
-        ? this.finalReducerIndex(frame, reference, destination)
+      const selected = this.finalValidation && (preparePath === "reduction" || preparePath === "listTransform")
+        ? this.finalListCallIndex(frame, reference, destination, preparePath)
         : this.indexedAlias(frame, reference, destination);
       if (selected === undefined || "pending" in selected) {
         const sources = [reference.span];
@@ -3570,7 +3690,7 @@ class DeferredFields {
       return { presence: "regular", value };
     };
     const target = hidden?.index === 0 ? readHidden(owner.atom, hidden.key) : owner.atom.fields.get(name);
-    const deferredProjection = preparePath === "reduction" || preparePath === "marshal";
+    const deferredProjection = preparePath === "reduction" || preparePath === "listTransform" || preparePath === "marshal";
     const pendingProjection = this.finalValidation && deferredProjection;
     const pendingProjectionSource = (path: Path, parent: StructFrame, computed = false): Source => ({
       value: choice({ kind: "scalar", type: "any", sources: [span] }),
@@ -3735,8 +3855,8 @@ class DeferredFields {
         } else if (atom.kind === "list" && typeof key === "number") {
           const [minimum, maximum] = listLengthRange(atom);
           const item = atom.prefix[key] ?? (acceptShape && key < maximum ? atom.rest : undefined);
-          if (item === undefined && this.finalValidation && atom.generatedStringList === true && key >= maximum) {
-            return reject("type", "CUE selects an out-of-range element of a generated string list", destination, [span]);
+          if (item === undefined && this.finalValidation && atom.generatedList === true && key >= maximum) {
+            return reject("type", "CUE selects an out-of-range element of a generated list", destination, [span]);
           }
 
           if (item === undefined && projectionBeforeData !== undefined && (key < 0 || key >= maximum)) {
