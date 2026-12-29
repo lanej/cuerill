@@ -1,3 +1,4 @@
+import { isExtendedNumber } from "./numeric.js";
 import { fail, limits, present } from "./ast.js";
 import { concreteOperand } from "./concrete.js";
 import type { Concrete } from "./concrete.js";
@@ -48,7 +49,7 @@ export function generateSchema(value: Choice): { [key: string]: Json } {
   function constant(value: Concrete, depth: number): Json | undefined {
     spend(12, depth);
     if (value.kind === "scalar") {
-      if (typeof value.literal === "bigint") return undefined;
+      if (isExtendedNumber(value.literal)) return undefined;
 
       if (value.type === "float" && typeof value.literal === "number" && Number.isInteger(value.literal)) {
         return undefined;
@@ -108,8 +109,8 @@ export function generateSchema(value: Choice): { [key: string]: Json } {
       }
 
       const { lower, upper, literal } = count;
-      if (typeof literal === "bigint" || typeof lower?.value === "bigint" || typeof upper?.value === "bigint") {
-        fail("unsupported", "JSON Schema export cannot represent a wide CUE integer", present(count.sources[0]));
+      if (isExtendedNumber(literal) || isExtendedNumber(lower?.value) || isExtendedNumber(upper?.value)) {
+        fail("unsupported", "JSON Schema export cannot represent an exact CUE number outside the JavaScript range", present(count.sources[0]));
       }
 
       let minimum = 0;
@@ -212,8 +213,8 @@ export function generateSchema(value: Choice): { [key: string]: Json } {
         if (input.type === "any") return jsonValue;
 
         const { lower, upper, literal } = input;
-        if (typeof literal === "bigint" || typeof lower?.value === "bigint" || typeof upper?.value === "bigint") {
-          fail("unsupported", "JSON Schema export cannot represent a wide CUE integer", present(input.sources[0]));
+        if (isExtendedNumber(literal) || isExtendedNumber(lower?.value) || isExtendedNumber(upper?.value)) {
+          fail("unsupported", "JSON Schema export cannot represent an exact CUE number outside the JavaScript range", present(input.sources[0]));
         }
 
         let type: string = input.type;

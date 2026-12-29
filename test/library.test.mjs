@@ -105,7 +105,7 @@ test('numeric boundaries never truncate a CUE integer literal', () => {
   assert.equal(wide.compile('#Wide').check(9007199254740993n), false);
   assert.match(wide.types('#Wide').declaration, /type Wide = never/);
   assert.throws(() => wide.jsonSchema('#Wide'), error => error.diagnostic.code === 'unsupported');
-  for (const literal of ['1e-400', '010']) {
+  for (const literal of ['1e-1025', '010']) {
     assert.throws(() => load('x: ' + literal), { name: 'CueError' });
   }
   const { check } = load('#N: int').compile('#N');

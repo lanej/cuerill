@@ -19,15 +19,75 @@ export function decimalKey(text: string): string {
   return digits.length === 0 ? "0" : (text.startsWith("-") ? "-" : "") + digits + ":" + String(scale);
 }
 
-export type CueNumber = number | bigint;
+/** A normalized finite fractional value that cannot round-trip through a JavaScript number. */
+export class ExactDecimal {
+  constructor(readonly coefficient: bigint, readonly scale: number) {}
 
-export function isNumeric(value: unknown): value is CueNumber {
-  return typeof value === "number" || typeof value === "bigint";
+  toString(): string {
+    const negative = this.coefficient < 0n;
+    const digits = String(negative ? -this.coefficient : this.coefficient);
+    return (negative ? "-" : "") + formatDecimal(digits, this.scale);
+  }
 }
 
-export function packInteger(value: bigint): CueNumber {
+export type ExtendedNumber = bigint | ExactDecimal;
+export type CueNumber = number | ExtendedNumber;
+
+export function isExtendedNumber(value: unknown): value is ExtendedNumber {
+  return typeof value === "bigint" || value instanceof ExactDecimal;
+}
+
+export function isNumeric(value: unknown): value is CueNumber {
+  return typeof value === "number" || isExtendedNumber(value);
+}
+
+export function sameScalar(left: unknown, right: unknown): boolean {
+  return (
+    left === right ||
+    (left instanceof ExactDecimal &&
+      right instanceof ExactDecimal &&
+      left.scale === right.scale &&
+      left.coefficient === right.coefficient)
+  );
+}
+
+export function negateNumeric(value: CueNumber): CueNumber {
+  return value instanceof ExactDecimal ? new ExactDecimal(-value.coefficient, value.scale) : -value;
+}
+
+export function decimalParts(value: CueNumber): { coefficient: bigint; scale: number } {
+  if (value instanceof ExactDecimal) return value;
+
+  const [digits, scale] = decimalKey(String(value)).split(":");
+  return { coefficient: BigInt(present(digits)), scale: Number(scale ?? 0) };
+}
+
+export function compareNumeric(left: CueNumber, right: CueNumber): number {
+  if (!(left instanceof ExactDecimal) && !(right instanceof ExactDecimal)) {
+    return left < right ? -1 : left > right ? 1 : 0;
+  }
+
+  const a = decimalParts(left);
+  const b = decimalParts(right);
+  const scale = Math.max(a.scale, b.scale);
+  const x = a.coefficient * 10n ** BigInt(scale - a.scale);
+  const y = b.coefficient * 10n ** BigInt(scale - b.scale);
+  return x < y ? -1 : x > y ? 1 : 0;
+}
+
+export function packInteger(value: bigint): number | bigint {
   const number = Number(value);
   return Number.isSafeInteger(number) ? number : value;
+}
+
+export function packDecimal(coefficient: bigint, scale: number): CueNumber {
+  if (scale === 0) return packInteger(coefficient);
+  if (scale < 0) return packInteger(coefficient * 10n ** BigInt(-scale));
+
+  const spelling = String(coefficient) + "e-" + String(scale);
+  const value = Number(spelling);
+  if (Number.isFinite(value) && decimalKey(spelling) === decimalKey(String(value))) return value;
+  return new ExactDecimal(coefficient, scale);
 }
 
 export function parseNumeric(text: string, span: Span): { value: CueNumber; numberText?: string } {
@@ -85,23 +145,20 @@ export function parseNumeric(text: string, span: Span): { value: CueNumber; numb
 
     return { value: Number.isSafeInteger(value) ? value : BigInt(spelling) };
   }
-  if (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value))) {
-    const [digits, scaleText] = decimalKey(spelling).split(":");
-    const scale = Number(scaleText ?? 0);
-    if (scale > 0) fail("unsupported", "CUE nonintegral decimal exceeds the supported JavaScript range", span);
-    if (scale < -1024) fail("limit", "CUE integer exponent exceeds the exact numeric limit", span);
-
-    return { value: BigInt(present(digits)) * 10n ** BigInt(-scale), numberText: decimalText(spelling) };
+  const key = decimalKey(spelling);
+  if (
+    Number.isFinite(value) &&
+    (!Number.isInteger(value) || Number.isSafeInteger(value)) &&
+    key === decimalKey(String(value))
+  ) {
+    return { value: value === 0 ? 0 : value, numberText: decimalText(spelling) };
   }
 
-  if (decimalKey(spelling) !== decimalKey(String(value))) {
-    fail("unsupported", "CUE decimal cannot round-trip through a JavaScript number", span);
-  }
+  const [digits, scaleText] = key.split(":");
+  const scale = Number(scaleText ?? 0);
+  if (Math.abs(scale) > 1024) fail("limit", "CUE decimal exponent exceeds the exact numeric limit", span);
 
-  return {
-    value: value === 0 ? 0 : value,
-    numberText: decimalText(spelling),
-  };
+  return { value: packDecimal(BigInt(present(digits)), scale), numberText: decimalText(spelling) };
 }
 
 export function decimalScale(spelling: string): number {

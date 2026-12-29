@@ -1,3 +1,4 @@
+import { sameScalar } from "./numeric.js";
 import { sameStringLimit } from "./ordering.js";
 import { sameStringTests } from "./string-tests.js";
 import type { LabelMatcher } from "./label.js";
@@ -10,7 +11,7 @@ import { sameDefinitions } from "./value.js";
 import type { Atom, Budget, Choice, Limit, Struct } from "./value.js";
 
 function sameLimit(left: Limit | undefined, right: Limit | undefined): boolean {
-  return left === right || (left !== undefined && right?.value === left.value && right.inclusive === left.inclusive);
+  return left === right || (left !== undefined && right !== undefined && sameScalar(right.value, left.value) && right.inclusive === left.inclusive);
 }
 
 function sameFinalLabels(
@@ -98,7 +99,7 @@ export function sameAlternative(
           : 0;
       budget.consume(span, Math.ceil(units / 32));
 
-      return left.literal === right.literal;
+      return sameScalar(left.literal, right.literal);
     }
 
     const spend = (units: number) => {

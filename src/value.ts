@@ -4,7 +4,7 @@ import type { ArithmeticStep } from "./arithmetic-plan.js";
 import { fail, limits, present } from "./ast.js";
 import type { Bound, Presence, Scalar, Span } from "./ast.js";
 import { labelRegexWork, labelSteps, testLabel } from "./label.js";
-import { isNumeric } from "./numeric.js";
+import { compareNumeric, ExactDecimal, isNumeric, sameScalar } from "./numeric.js";
 import type { CueNumber } from "./numeric.js";
 import { bindLabel } from "./label-binding.js";
 import type { LabelMatcher } from "./label.js";
@@ -469,16 +469,16 @@ export function acceptsScalar(value: unknown, scalar: Constraint, budget?: Budge
 }
 
 function satisfiesRefinements(value: unknown, scalar: Constraint, budget?: Budget): boolean {
-  if ("literal" in scalar && scalar.literal !== value) {
+  if ("literal" in scalar && !sameScalar(scalar.literal, value)) {
     return false;
   }
 
   if (isNumeric(value)) {
-    if (scalar.lower && (value < scalar.lower.value || (value === scalar.lower.value && !scalar.lower.inclusive))) {
+    if (scalar.lower && !satisfiesOrder(scalar.lower.inclusive ? ">=" : ">", compareNumeric(value, scalar.lower.value))) {
       return false;
     }
 
-    if (scalar.upper && (value > scalar.upper.value || (value === scalar.upper.value && !scalar.upper.inclusive))) {
+    if (scalar.upper && !satisfiesOrder(scalar.upper.inclusive ? "<=" : "<", compareNumeric(value, scalar.upper.value))) {
       return false;
     }
   }
@@ -553,17 +553,25 @@ function moreRestrictive(first: Limit | undefined, second: Limit | undefined, hi
     return first ?? second;
   }
 
-  if (first.value === second.value) {
-    return first.inclusive ? second : first;
-  }
+  const order = compareNumeric(first.value, second.value);
+  if (order === 0) return first.inclusive ? second : first;
 
-  return first.value > second.value === higher ? first : second;
+  return (order > 0) === higher ? first : second;
 }
 
 function integerLimit(limit: Limit, lower: boolean): CueNumber {
   const { value, inclusive } = limit;
   if (typeof value === "bigint") {
     return inclusive ? value : value + (lower ? 1n : -1n);
+  }
+
+  if (value instanceof ExactDecimal) {
+    const whole = value.coefficient / 10n ** BigInt(value.scale);
+    // This representation is always nonintegral, so an exclusive bound
+    // admits the same integer endpoints as an inclusive one.
+    if (lower) return value.coefficient > 0n ? whole + 1n : whole;
+
+    return value.coefficient < 0n ? whole - 1n : whole;
   }
 
   if (lower) return inclusive ? Math.ceil(value) : Math.floor(value) + 1;
@@ -600,7 +608,7 @@ function scalarMeet(a: Constraint, b: Constraint, sources: readonly Span[], budg
     return undefined;
   }
 
-  if ("literal" in a && "literal" in b && a.literal !== b.literal) {
+  if ("literal" in a && "literal" in b && !sameScalar(a.literal, b.literal)) {
     return undefined;
   }
 
@@ -610,11 +618,12 @@ function scalarMeet(a: Constraint, b: Constraint, sources: readonly Span[], budg
     if (type === "int") {
       const min = integerLimit(lower, true);
       const max = integerLimit(upper, false);
-      if (min > max) {
+      if (compareNumeric(min, max) > 0) {
         return undefined;
       }
-    } else if (lower.value > upper.value || (lower.value === upper.value && (!lower.inclusive || !upper.inclusive))) {
-      return undefined;
+    } else {
+      const order = compareNumeric(lower.value, upper.value);
+      if (order > 0 || (order === 0 && (!lower.inclusive || !upper.inclusive))) return undefined;
     }
   }
 
@@ -1047,7 +1056,7 @@ function meetConditionalGuard(
     first.kind === "scalar" &&
     "literal" in first &&
     domain.branches.every(
-      (atom) => atom.kind === "scalar" && atom.type === first.type && atom.literal === first.literal,
+      (atom) => atom.kind === "scalar" && atom.type === first.type && sameScalar(atom.literal, first.literal),
     )
   ) {
     return undefined;
@@ -1241,7 +1250,7 @@ export function viable(atom: Atom, budget: Budget, depth = 0, memo?: WeakMap<Ato
 
 function sameLiteral(atom: Atom | undefined, expected: Constraint): boolean {
   return (
-    atom?.kind === "scalar" && "literal" in atom && atom.type === expected.type && atom.literal === expected.literal
+    atom?.kind === "scalar" && "literal" in atom && atom.type === expected.type && sameScalar(atom.literal, expected.literal)
   );
 }
 

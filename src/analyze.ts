@@ -40,7 +40,7 @@ import {
 import { authoredLiteralChoice } from "./literal-defaults.js";
 import { conflictsAtPresentListConstraints, definitionNeedsBranchEvaluation } from "./list-constraints.js";
 import { violatesPresentListLength } from "./list-length.js";
-import { isNumeric } from "./numeric.js";
+import { isNumeric, sameScalar } from "./numeric.js";
 import { compileRegex } from "./regex.js";
 import { marshalJson } from "./json-marshal.js";
 import type { FieldOrders } from "./json-marshal.js";
@@ -1970,7 +1970,7 @@ class Analyzer {
           (branch) =>
             branch.kind === "scalar" &&
             branch.type === first.type &&
-            branch.literal === first.literal &&
+            sameScalar(branch.literal, first.literal) &&
             (role !== "interpolation operand" || branch.numberText === first.numberText),
         )
       )
@@ -3143,7 +3143,7 @@ class Analyzer {
         return (
           right.kind === "scalar" &&
           left.type === right.type &&
-          left.literal === right.literal &&
+          sameScalar(left.literal, right.literal) &&
           left.numberText === right.numberText
         );
       })

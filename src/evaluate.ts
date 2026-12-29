@@ -1,4 +1,6 @@
+import { isExtendedNumber, sameScalar } from "./numeric.js";
 import { CueError, limits, present } from "./ast.js";
+import type { ExtendedNumber } from "./numeric.js";
 import type { Diagnostic, ErrorCode, Path, Scalar, Span } from "./ast.js";
 import { resolveDeferred } from "./deferred.js";
 import { sameListLength, violatesPresentListLength } from "./list-length.js";
@@ -17,7 +19,7 @@ import {
 } from "./value.js";
 import type { Atom, Choice, Constraint, Limit, Struct } from "./value.js";
 
-export type Json = Exclude<Scalar, bigint> | Json[] | { [key: string]: Json };
+export type Json = Exclude<Scalar, ExtendedNumber> | Json[] | { [key: string]: Json };
 
 export function issue(code: ErrorCode, message: string, path: Path, sources: readonly Span[]): CueError {
   return new CueError({ code, message, path, sources });
@@ -43,7 +45,7 @@ export function encodeJson(value: Json): string {
 }
 
 function sameLimit(left: Limit | undefined, right: Limit | undefined): boolean {
-  return left === right || (left !== undefined && right?.value === left.value && right.inclusive === left.inclusive);
+  return left === right || (left !== undefined && right !== undefined && sameScalar(right.value, left.value) && right.inclusive === left.inclusive);
 }
 
 export interface ExportProjection<T> {
@@ -56,8 +58,8 @@ export interface ExportProjection<T> {
 
 const jsonProjection: ExportProjection<Json> = {
   scalar: (value, constraint, path) => {
-    if (typeof value === "bigint") {
-      throw issue("unsupported", "CUE number exceeds the JavaScript safe integer range", path, constraint.sources);
+    if (isExtendedNumber(value)) {
+      throw issue("unsupported", "CUE number cannot be represented exactly by a JavaScript number", path, constraint.sources);
     }
 
     return value;
@@ -178,7 +180,7 @@ class Exporter<T> {
 
     if (left.kind === "scalar" && right.kind === "scalar") {
       if ("literal" in left || "literal" in right) {
-        return left.type === right.type && left.literal === right.literal;
+        return left.type === right.type && sameScalar(left.literal, right.literal);
       }
 
       const spend = (units: number) => {
@@ -272,7 +274,7 @@ class Exporter<T> {
         if ("literal" in atom) {
           if (typeof atom.literal === "string") {
             this.characters += atom.literal.length;
-          } else if (typeof atom.literal === "bigint") {
+          } else if (isExtendedNumber(atom.literal)) {
             this.characters += String(atom.literal).length;
           }
 
@@ -430,7 +432,7 @@ export function evaluate(value: Choice, deferred = false): Evaluation {
 }
 
 const canonicalProjection: ExportProjection<string> = {
-  scalar: (value) => typeof value === "bigint" ? String(value) : JSON.stringify(value),
+  scalar: (value) => isExtendedNumber(value) ? String(value) : JSON.stringify(value),
   list: (items) => "[" + items.join(",") + "]",
   struct: (entries) => {
     const sorted = [...entries].sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0);

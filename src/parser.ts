@@ -17,7 +17,7 @@ import type {
   Selector,
   Span,
 } from "./ast.js";
-import { isNumeric, parseNumeric } from "./numeric.js";
+import { isNumeric, negateNumeric, parseNumeric } from "./numeric.js";
 import { scanString } from "./string.js";
 
 interface Token {
@@ -507,7 +507,7 @@ class Parser {
 
       return {
         ...operand,
-        value: -operand.value,
+        value: negateNumeric(operand.value),
         span: this.span(span),
         ...(numberText === undefined
           ? {}

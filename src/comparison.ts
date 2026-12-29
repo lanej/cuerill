@@ -1,6 +1,6 @@
 import { arithmeticScalar, runArithmetic, scalarArithmeticOperand } from "./arithmetic-plan.js";
 import type { ArithmeticStep } from "./arithmetic-plan.js";
-import { isNumeric } from "./numeric.js";
+import { compareNumeric, isNumeric, sameScalar } from "./numeric.js";
 import { present } from "./ast.js";
 import type { ComparisonOperator, Scalar, Span } from "./ast.js";
 import type { Concrete } from "./concrete.js";
@@ -118,11 +118,11 @@ export function compareScalar(
       budget.consume(span, Math.ceil(Math.min(a.length, b.length) / 32));
     }
 
-    return (a === b) === (op === "==");
+    return sameScalar(a, b) === (op === "==");
   }
 
   if (typeof a === "number" && typeof b === "number") return satisfiesOrder(op, a - b);
-  if (isNumeric(a) && isNumeric(b)) return satisfiesOrder(op, a < b ? -1 : a > b ? 1 : 0);
+  if (isNumeric(a) && isNumeric(b)) return satisfiesOrder(op, compareNumeric(a, b));
 
   if (typeof a === "string" && typeof b === "string") {
     budget.consume(span, stringOrderWork(a, b));

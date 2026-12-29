@@ -1,4 +1,5 @@
 import type { Scalar } from "./ast.js";
+import { isExtendedNumber } from "./numeric.js";
 import type { Atom } from "./value.js";
 
 interface Discriminator {
@@ -35,7 +36,7 @@ function discriminatorTags(
 
     for (const atom of field.value.branches) {
       spend();
-      if (atom.kind !== "scalar" || atom.literal === undefined) return undefined;
+      if (atom.kind !== "scalar" || atom.literal === undefined || isExtendedNumber(atom.literal)) return undefined;
 
       // Compare JavaScript values because validation has no access to CUE number spelling.
       const prior = tags.get(atom.literal);

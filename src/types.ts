@@ -1,3 +1,4 @@
+import { isExtendedNumber } from "./numeric.js";
 import { listLengthRange } from "./list-length.js";
 import { fail, limits, present } from "./ast.js";
 import type { Span } from "./ast.js";
@@ -238,8 +239,8 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
           }
 
           if ("literal" in atom) {
-            if (typeof atom.literal === "bigint") {
-              runtimeOnly.add("literals outside the safe JavaScript integer range");
+            if (isExtendedNumber(atom.literal)) {
+              runtimeOnly.add("literals outside the exact JavaScript numeric representation");
               return "never";
             }
 
