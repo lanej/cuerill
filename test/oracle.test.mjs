@@ -5096,6 +5096,47 @@ test('bounded RE2 agrees on grouping, alternation, repetition and Unicode runes'
   }
 });
 
+test('inline RE2 flags agree on LF boundaries, scope, and dot matching', () => {
+  const cases = [
+    ['(?m)^cat$', ['cat', 'x\ncat\ny', 'x\rcat\ry', 'x\u2028cat\u2029y', 'cat\r\n', 'cat\n']],
+    ['(?m)^(cat|dog)+$', ['catdog', 'x\ndogcat\ny', 'x\rdog\ry', 'dog\r\n', 'cat\n']],
+    [String.raw`(?m)\Acat\z`, ['cat', 'x\ncat', 'cat\n', 'cat\r']],
+    ['(?m)^a$(?-m:$)', ['x\na', 'a\n', 'x\na\n', 'a']],
+    ['^(?s:a.b).c$', ['a\nbxc', 'a\nb\nc', 'a\rb\u2028c', 'a😀bxc']],
+    ['(?s)^a.(?-s:.)b$', ['a\nxb', 'ax\nb', 'a\r\u2029b', 'a😀\nb']],
+    ['^a(?s).b|^c.d$', ['a\nb', 'c\nd', 'a\u2029b', 'c\rd']],
+    ['^(a(?s).b|c.d)e.f$', ['c\ndexf', 'a\nbexf', 'c\nd e f', 'a\nbe\nf']],
+    ['^(?U)a+?b$', ['ab', 'aaaaab', 'aaaaa', 'ba']],
+    ['^a(?s){2}$', ['a', 'aa', 'aaa', 'a\na']],
+    ['^a*(?s)*$', ['', 'aaa', 'a\na', 'b']],
+    ['(?m)^$', ['', 'x', 'x\n\ny', '\r', '\n']],
+  ];
+
+  for (const [pattern, inputs] of cases) {
+    const schema = '#Text: string & =~' + JSON.stringify(pattern);
+    const program = load(schema);
+    const validator = program.compile('#Text');
+    for (const input of inputs) {
+      const expression = JSON.stringify(input) + ' =~ ' + JSON.stringify(pattern);
+      const oracle = reference('x: ' + expression, ['export', '-e', 'x', '-']);
+      assert.equal(oracle.status, 0, expression + '\n' + oracle.stderr);
+      const expected = JSON.parse(oracle.stdout);
+      assert.equal(validator.check(input), expected, expression);
+      assert.equal(validator.validate(input).ok, expected, expression);
+      assert.equal(program.complete('#Text', input).ok, expected, expression);
+      assert.equal(load(schema + '\nx: #Text & ' + JSON.stringify(input)).evaluate().ok, expected, expression);
+      assert.equal(load('x: ' + expression).evaluate('x').value, expected, expression);
+    }
+  }
+
+  for (const pattern of ['(?m-:x)', '(?m--s:x)', '(?m)*', '(?x)x', '(?s-i:x)']) {
+    const expression = '"x" =~ ' + JSON.stringify(pattern);
+    const oracle = reference('x: ' + expression, ['export', '-e', 'x', '-']);
+    assert.equal(oracle.status === 0, pattern === '(?s-i:x)', pattern);
+    assert.throws(() => load('x: ' + expression), (error) => error.diagnostic.code === 'unsupported', pattern);
+  }
+});
+
 test('new regex label patterns share matching through closures, completion and validation', () => {
   const source = String.raw`
 #Table: {
@@ -5127,6 +5168,8 @@ test('portable regex projection agrees with Ajv and rejects bounded-engine-only 
   const source = String.raw`
 #Name: =~"^(?:cache|store)$"
 #Suffix: =~"^x|y$"
+#Line: =~"(?m)^cat$"
+#DotAll: =~"(?s)^a.b$"
 #Pair: =~"^..$"
 #Space: =~"^[[:space:]]$"
 #Word: =~"^\\b[a-z]{3}\\b$"
@@ -5134,10 +5177,10 @@ test('portable regex projection agrees with Ajv and rejects bounded-engine-only 
 #Linear: =~"^(a+)+$"
 `;
   const program = load(source);
-  for (const name of ['#Name','#Suffix','#Pair','#Space','#Word','#Labels']) {
+  for (const name of ['#Name','#Suffix','#Line','#DotAll','#Pair','#Space','#Word','#Labels']) {
     const check = program.compile(name).check;
     const projected = ajv.compile(program.jsonSchema(name));
-    const strings = ['cache','store','ax','xb','aa','bb','ab','axy','xyb','cat','x','a😀','😀😀','a\u2028','a\n','\r','\v','\u00a0'];
+    const strings = ['x\ncat\ny','x\r cat','a\nb','cache','store','ax','xb','aa','bb','ab','axy','xyb','cat','x','a😀','😀😀','a\u2028','a\n','\r','\v','\u00a0'];
     const data = name === '#Labels' ? strings.map(key => ({[key]: 1})) : strings;
     for (const input of data) {
       assert.equal(projected(input), check(input), name + ' / ' + JSON.stringify(input));
