@@ -8007,6 +8007,162 @@ test('definition-only namespaces share closure across named embeddings', () => {
   }
 });
 
+test('nested definition bodies share recursive closure after three authored layers', () => {
+  const layers = [
+    '{ns:{#Item:{name!:string, size:*1|int, config:{a:1}, items:[{a:1}]}}}',
+    '{ns:{#Item:{size:*2|int, config:{b:2}, items:[{b:2}]}}}',
+    '{ns:{#Item:{size:2, config:{c:3}, items:[{c:3}], optional?:bool}}}',
+  ];
+  const inputs = [
+    [{name:'ok'}, true],
+    [{name:'ok', optional:true}, true],
+    [{name:'ok', size:1}, false],
+    [{name:'ok', config:{unexpected:1}}, false],
+    [{name:'ok', items:[{unexpected:1}]}, false],
+    [{name:'ok', extra:true}, false],
+    [{name:'ok', optional:3}, false],
+    [{}, false],
+  ];
+  for (const order of [[0,1,2],[0,2,1],[1,0,2],[1,2,0],[2,0,1],[2,1,0]]) {
+    const schema = '#Root:' + order.map((index) => layers[index]).join(' & ');
+    const model = load(schema);
+    const name = '#Root.ns.#Item';
+    const validator = model.compile(name);
+    assert.match(model.types(name).declaration, /"name": string/);
+    for (const [input, valid] of inputs) {
+      const source = schema + '\nout:' + name + ' & ' + JSON.stringify(input);
+      const oracle = reference(source, ['export','-e','out','-']);
+      assert.equal(oracle.status === 0, valid, source + '\n' + oracle.stderr);
+      const authored = load(source).evaluate('out');
+      const completed = model.complete(name, input);
+      assert.equal(authored.ok, valid, source);
+      assert.equal(completed.ok, valid, source);
+      const expected = valid ? JSON.parse(oracle.stdout) : input;
+      if (valid) {
+        assert.deepEqual(JSON.parse(JSON.stringify(authored.value)), expected, source);
+        assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected, source);
+      }
+      assert.equal(validator.check(expected), valid, source);
+      assert.equal(validator.validate(expected).ok, valid, source);
+    }
+  }
+});
+
+test('layered nested definitions retain explicit closure and ellipses at their own receivers', () => {
+  const cases = [
+    ['{a:1}', '{b:2}', '', true],
+    ['{a:1}', '{b:2}', '& {extra:3}', false],
+    ['{a:1,...}', '{b:2}', '& {extra:3}', true],
+    ['{p:{a:1,...}}', '{p:{b:2}}', '& {p:{extra:3}}', true],
+    ['{p:{a:1,...}}', '{p:{b:2}}', '& {extra:3}', false],
+    ['{p:{f:*1|int}}', '{p:{f:*2|int}}', '& {p:{f:>=2}}', true],
+    ['close({a:1})', '{b:2}', '', false],
+    ['close({p:{a:1}})', '{p:{b:2}}', '& {p:{extra:3}}', true],
+    ['{p:close({a:1})}', '{p:{b:2}}', '', false],
+    ['{p:#Independent}', '{p:{b:2}}', '', false],
+    ['close({a:1})', '{b?:int}', '', true],
+  ];
+  for (const [a, b, additional, valid] of cases) {
+    for (const [left, right] of [[a,b],[b,a]]) {
+      const source = '#Independent:{a:1}\nns:{#S:' + left + '} & {#S:' + right + '}\nout:ns.#S ' + additional;
+      const official = reference(source, ['export','-e','out','-']);
+      assert.equal(official.status === 0, valid, source + '\n' + official.stderr);
+      const result = load(source).evaluate('out');
+      assert.equal(result.ok, valid, source);
+      if (result.ok) assert.deepEqual(JSON.parse(JSON.stringify(result.value)), JSON.parse(official.stdout), source);
+      else assert.notEqual(result.error.code, 'unsupported', source);
+    }
+  }
+
+  for (const source of [
+    'ns:close({#S:{a:1}}) & close({#S:{b:2}})\nout:ns.#S',
+    'ns:{#Top:{#S:{a:1}}} & {#Top:{#S:{b:2}}}\nout:ns.#Top.#S',
+    'ns:{#Top:{#S:{b:2}}} & {#Top:{#S:{a:1}}}\nout:ns.#Top.#S',
+  ]) {
+    const official = reference(source, ['export','-e','out','-']);
+    assert.equal(official.status, 0, source + '\n' + official.stderr);
+    assert.deepEqual(JSON.parse(load(source).exportJson('out')), JSON.parse(official.stdout), source);
+  }
+
+  for (const required of [
+    'ns:{#S:close({a:1})} & {#S:{b!:int}}',
+    'ns:{#S:{b!:int}} & {#S:close({a:1})}',
+  ]) {
+    assert.notEqual(reference(required, ['export','-e','ns','-']).status, 0);
+    assert.equal(load(required).evaluate('ns').error.code, 'conflict');
+  }
+
+  for (const [first, second] of [
+    ['{p:{f:*1|int}}','{p:{f:*2|int}}'],
+    ['{p:{f:*2|int}}','{p:{f:*1|int}}'],
+  ]) {
+    const schema = '#R:{ns:{#S:' + first + '}} & {ns:{#S:' + second + '}} & {ns:{#S:{p:{f:>=2}}}}';
+    const source = schema + '\nout:#R.ns.#S';
+    const official = reference(source, ['export','-e','out','-']);
+    assert.equal(official.status, 0, source + '\n' + official.stderr);
+    const expected = JSON.parse(official.stdout);
+    assert.deepEqual(expected, {p:{f:2}});
+    const model = load(source);
+    assert.deepEqual(JSON.parse(model.exportJson('out')), expected);
+    assert.deepEqual(JSON.parse(JSON.stringify(model.complete('#R.ns.#S', {}).value)), expected);
+    assert.equal(model.compile('#R.ns.#S').check(expected), true);
+    assert.equal(model.compile('#R.ns.#S').check({p:{f:3}}), true);
+  }
+
+  const independent = '#A:{ns:{#S:{a:1}}}\n#B:{ns:{#S:{b:2}}}\nns:#A & #B';
+  assert.notEqual(reference(independent, ['export','-e','ns','-']).status, 0);
+  assert.equal(load(independent).evaluate('ns').error.code, 'conflict');
+});
+
+test('layered scalar defaults leave explicit values available when selection needs reevaluation', () => {
+  const schema = '#R:{ns:{#S:{list:[{f:*1|int}]}}} & {ns:{#S:{list:[{f:*3|int}]}}} & {ns:{#S:{list:[{f:2|*3}]}}}';
+  const name = '#R.ns.#S';
+  const model = load(schema);
+  assert.notEqual(reference(schema + '\nout:' + name, ['export','-e','out','-']).status, 0);
+  assert.equal(model.evaluate(name).error.code, 'unsupported');
+  assert.equal(model.complete(name, {}).error.code, 'unsupported');
+  const validator = model.compile(name);
+  for (const [f, valid] of [[2,true],[3,true],[4,false]]) {
+    const input = {list:[{f}]};
+    const official = reference(schema + '\nout:' + name + ' & ' + JSON.stringify(input), ['export','-e','out','-']);
+    assert.equal(official.status === 0, valid, official.stderr);
+    const result = model.complete(name, input);
+    assert.equal(result.ok, valid);
+    assert.equal(validator.check(input), valid);
+    assert.equal(validator.validate(input).ok, valid);
+    if (result.ok) assert.deepEqual(JSON.parse(JSON.stringify(result.value)), JSON.parse(official.stdout));
+  }
+});
+
+test('composite nested definition closure spans named embeddings and preserves file provenance', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'cuerill-composite-closure-'));
+  try {
+    const base = {file:join(directory, 'base.cue'),text:'package shapes\n#Base:{ns:{#S:{name!:string, n:*1|int, p:{a:1}}}}'};
+    const extra = {file:join(directory, 'extra.cue'),text:'package shapes\n#Extra:{ns:{#S:{n:2, p:{b:2}}}}'};
+    for (const embeddings of ['#Base,#Extra','#Extra,#Base']) {
+      const root = {file:join(directory, 'root.cue'),text:'package shapes\n#R:{' + embeddings + '}\nout:#R.ns.#S & {name:"ok"}'};
+      const files = [root,base,extra];
+      for (const {file, text} of files) writeFileSync(file, text);
+      for (const order of [files,files.toReversed()]) {
+        const official = reference('', ['export','-e','out',...order.map(({file}) => file)]);
+        assert.equal(official.status, 0, official.stderr);
+        const model = load(order);
+        const expected = JSON.parse(official.stdout);
+        assert.deepEqual(JSON.parse(model.exportJson('out')), expected);
+        assert.deepEqual(JSON.parse(JSON.stringify(model.complete('#R.ns.#S', {name:'ok'}).value)), expected);
+        const validator = model.compile('#R.ns.#S');
+        assert.equal(validator.check(expected), true);
+        const invalid = validator.validate({...expected, n:1});
+        assert.equal(invalid.ok, false);
+        assert.deepEqual(invalid.error.path, ['n']);
+        for (const {file} of [base,extra]) assert.ok(invalid.error.sources.some((span) => span.file === file));
+      }
+    }
+  } finally {
+    rmSync(directory, {recursive:true, force:true});
+  }
+});
+
 test('missing or indistinguishable definition receivers remain explicit', () => {
   const cases = [
     ['{a!: {#V:1},v:a.#V}', [{}, {a:{}}], [false, true], false],
@@ -8485,12 +8641,14 @@ test('nested schema reevaluation and definition equality limits fail explicitly'
     'import "list"\n#X: {#A:list.MinItems(1)&[...int]} | 9\nx:#X & {}',
     'import "list"\nx: list.Contains([{#A:1,a:2}], {#A:2,a:2})',
     'import "list"\nx: list.Contains([{#A:1,a:2}], {a:2})',
-    'r: {#S:{x:1}} & {#S:{y:2}}',
     'import "list"\nx: (*{#A:[...int],v:1} | {#A:[1],v:2}) & {#A:list.MinItems(1)}',
     'import "list"\n#R: *{#A:[...int],v:1} | {#A:[1],v:2}\nx: #R & {#A:list.MinItems(1)}',
     'import "list"\nx: (*{v:1} | {v:2}) & {#A:list.MinItems(1)&[...int]}',
     'import "list"\nx: (*{v:1} | {v:2}) & {child:{#A:list.MinItems(1)&[...int]},v:1}',
-    'r:close({#S:{x:1}}) & close({#S:{y:2}})\nx:r.#S',
+    'r:{#S:{[string]:int}} & {#S:{y:2}}',
+    'ns:{#S:{f:(*3|1)|2}} & {#S:{f:int}} & {#S:{f:>=2}}\nout:ns.#S',
+    '#Embed:{#Q:{a:1}}\nns:{#Top:{#Q:{#D:{c:3}}}} & {#Top:{#Embed}}\nout:ns.#Top.#Q',
+    '#A:{p:{#S:{a:1}}}\n#B:{p:{#S:close({b:2})}}\n#R:{#A,#B}\nx:#R.p.#S',
   ];
   for (const source of cases) {
     assert.throws(() => load(source), (error) => error.diagnostic?.code === 'unsupported', source);
