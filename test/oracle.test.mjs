@@ -13010,3 +13010,129 @@ test('predicates with scalar calls share bounded diagnostics and the Final fixed
     assert.throws(() => load(source).evaluate('x'), error => error.diagnostic?.code === 'unsupported', source);
   }
 });
+
+test('live scalar calls render field interpolation in evaluation, completion and compilation', () => {
+  const cases = [
+    [String.raw`timeout!:string,label:"retry=\(time.FormatDuration(2*time.ParseDuration(timeout)))"`, [
+      {timeout: '250ms'}, {timeout: '-1ns'}, {timeout: 'bad'}, {}, {timeout: '250ms', label: 'retry=250ms'},
+    ]],
+    [String.raw`raw!:string,label:"nanoseconds=\(time.ParseDuration(raw)); compare=\(time.ParseDuration(raw)-9223372036854775800)"`, [
+      {raw: '9223372036854775807ns'}, {raw: '9223372036854775808ns'}, {raw: '-9223372036854775808ns'},
+    ]],
+    [String.raw`key!:string,lookup!:{[string]:string},label:"\(strings.TrimSpace(lookup[key]))?\(strings.HasPrefix(lookup[key],key))"`, [
+      {key: 'a', lookup: {a: ' a '}}, {key: 'a', lookup: {a: 'a '}}, {key: 'missing', lookup: {a: 'a'}},
+    ]],
+    [String.raw`title: *" a "|string,node:{let clean = strings.TrimSpace(title),label:#"clean=\#(clean); count=\#(strings.Count(title,"a")+1)"#}`, [
+      {}, {title: ' aa '}, {title: ' ø ', node: {label: 'clean=ø; count=2'}},
+    ]],
+    [String.raw`text!:string,ratio!:number,label:"\(strings.Count(text,"a") / ratio) :: \(text)"`, [
+      {text: 'aaa', ratio: 2}, {text: 'a', ratio: 3}, {text: 'a', ratio: 0},
+    ]],
+    [String.raw`text!:string,label:"status=\(strings.HasSuffix(strings.TrimSpace(text),"!"))"`, [
+      {text: ' x! '}, {text: ' x '}, {text: ' x ', label: 'status=true'},
+    ]],
+  ];
+  for (const [fields, inputs] of cases) {
+    const modules = ['time', 'strings'].filter(module => fields.includes(module + '.'));
+    const schema = 'import (' + modules.map(module => JSON.stringify(module)).join('\n') + ')\n#Rule:{' + fields + '}';
+    const model = load(schema);
+    const compiled = model.compile('#Rule');
+    assert.throws(() => model.jsonSchema('#Rule'), error => error.diagnostic?.code === 'unsupported');
+    for (const input of inputs) {
+      const source = schema + '\nx:#Rule & ' + JSON.stringify(input);
+      const official = reference(source, ['export', '-e', 'x', '-']);
+      const valid = official.status === 0;
+      const evaluated = load(source).evaluate('x');
+      const completed = model.complete('#Rule', input);
+      assert.equal(evaluated.ok, valid, source + '\n' + JSON.stringify(evaluated) + '\n' + official.stderr);
+      assert.equal(completed.ok, valid, source + '\n' + JSON.stringify(completed) + '\n' + official.stderr);
+      const concrete = valid ? JSON.parse(official.stdout) : input;
+      if (valid) {
+        assert.deepEqual(JSON.parse(JSON.stringify(evaluated.value)), concrete, source);
+        assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), concrete, source);
+      }
+      assert.equal(compiled.check(concrete), valid, source + '\n' + JSON.stringify(compiled.validate(concrete)));
+      assert.equal(compiled.validate(concrete).ok, valid, source);
+    }
+  }
+});
+
+test('JSON Final distinguishes pending calls in interpolation from hard errors', () => {
+  const cases = [
+    [String.raw`raw:string,label:"retry=\(time.FormatDuration(time.ParseDuration(raw)*2))"`, [
+      '{}', '{"label":4}', '{"raw":"bad"}', '{"raw":"250ms","label":"retry=500ms"}', '{"raw":"250ms","label":"retry=250ms"}',
+    ]],
+    [String.raw`raw?:string,label:"\(time.ParseDuration(raw)-1)"`, [
+      '{}', '{"label":"bad"}', '{"raw":"1ns","label":"0"}', '{"raw":"2ns","label":"0"}',
+    ]],
+    [String.raw`n:int,label:"\(time.ParseDuration(n))"`, ['{}', '{"label":4}', '{"n":1}']],
+    [String.raw`raw:string,label:"\(strings.TrimSpace(raw)) \(time.ParseDuration("bad"))"`, [
+      '{}', '{"label":""}', '{"raw":"a"}',
+    ]],
+    [String.raw`n:int,label:"\(strings.Repeat("a",n))"`, [
+      '{}', '{"label":"bad"}', '{"n":-1}', '{"n":2,"label":"aa"}', '{"n":2,"label":"a"}',
+    ]],
+    [String.raw`raw:string,label:"\(time.ParseDuration(raw)/2)"`, [
+      '{"raw":"9223372036854775807ns","label":"4611686018427387903.5"}', '{"raw":"1ns","label":"0.5"}',
+    ]],
+  ];
+  for (const [fields, inputs] of cases) {
+    const modules = ['time', 'strings'].filter(module => fields.includes(module + '.')).concat('encoding/json');
+    for (const named of [true, false]) {
+      const rule = '{' + fields + '}';
+      const preamble = 'import (' + modules.map(module => JSON.stringify(module)).join('\n') + ')\n' +
+        (named ? '#Rule:' + rule + '\n' : '');
+      for (const input of inputs) {
+        const source = preamble + 'x:json.Validate(' + JSON.stringify(input) + ',' + (named ? '#Rule' : rule) + ')';
+        const official = reference(source, ['export', '-e', 'x', '-']);
+        const actual = load(source).evaluate('x');
+        assert.equal(actual.ok, official.status === 0, source + '\n' + JSON.stringify(actual) + '\n' + official.stderr);
+      }
+    }
+  }
+});
+
+test('scalar calls in interpolation share work limits and the JSON Final fixed-test boundary', () => {
+  const schema = String.raw`import "time"
+#Rule:{raw!:string,label:"ns=\(time.ParseDuration(raw))"}`;
+  const model = load(schema);
+  const compiled = model.compile('#Rule');
+  const invalid = compiled.validate({raw: '1ns', label: 'ns=0'});
+  assert.equal(invalid.error.code, 'conflict');
+  assert.deepEqual(invalid.error.path, ['label']);
+  assert.ok(invalid.error.sources.some(span => schema.slice(span.start, span.end) === String.raw`"ns=\(time.ParseDuration(raw))"`));
+
+  const raw = '0.' + '0'.repeat(250000) + '1s';
+  assert.equal(compiled.check({raw, label: 'ns=0'}), false);
+  assert.equal(compiled.validate({raw, label: 'ns=0'}).error.code, 'limit');
+  assert.equal(model.complete('#Rule', {raw}).error.code, 'limit');
+
+  const fields = String.raw`{raw:string,label:"\(strings.TrimSpace(raw))" & time.Duration}`;
+  for (const named of [true, false]) {
+    const source = 'import ("strings"\n"time"\n"encoding/json")\n' + (named ? '#Rule:' + fields + '\n' : '') +
+      'x:json.Validate("{\\"label\\":\\"bad\\"}",' + (named ? '#Rule' : fields) + ')';
+    assert.equal(reference(source, ['export', '-e', 'x', '-']).status, 0, source);
+    assert.throws(() => load(source).evaluate('x'), error => error.diagnostic?.code === 'unsupported', source);
+  }
+});
+
+test('JSON Final defers an unrenderable value after an incomplete interpolation part', () => {
+  const cases = [
+    String.raw`{a:string,out:"\(strings.TrimSpace(a))/\(null)"}`,
+    String.raw`{a:string,b:null,out:"\(strings.TrimSpace(a))/\(b)"}`,
+    String.raw`{a:string,b:null,out:"\(b)/\(strings.TrimSpace(a))"}`,
+    String.raw`{a:string,out:"\(strings.TrimSpace(a))/\(time.ParseDuration("bad"))"}`,
+  ];
+  for (const rule of cases) {
+    for (const named of [false, true]) {
+      const duration = rule.includes('time.') ? '\n"time"' : '';
+      const preamble = 'import ("strings"\n"encoding/json"' + duration + ')\n' + (named ? '#Rule:' + rule + '\n' : '');
+      for (const input of ['{}', '{"a":"x"}', '{"out":"x"}', '{"a":"x","out":"x"}']) {
+        const source = preamble + 'x:json.Validate(' + JSON.stringify(input) + ',' + (named ? '#Rule' : rule) + ')';
+        const official = reference(source, ['export', '-e', 'x', '-']);
+        const actual = load(source).evaluate('x');
+        assert.equal(actual.ok, official.status === 0, source + '\n' + JSON.stringify(actual) + '\n' + official.stderr);
+      }
+    }
+  }
+});

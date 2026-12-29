@@ -128,6 +128,7 @@ export interface InterpolationReference {
   readonly operation: "interpolation";
   readonly span: Span;
   readonly plan: readonly InterpolationPart[];
+  readonly hasScalarCalls?: true;
   readonly authored?: { readonly text: string; used: boolean };
 }
 
