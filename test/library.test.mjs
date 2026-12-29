@@ -1176,3 +1176,20 @@ test('compiled sibling bounds share validation work across failed structural alt
   assert.equal(failure.ok, false);
   assert.equal(failure.error.code, 'limit');
 });
+
+
+test('compiled lexical bound reads share the structure traversal work budget', () => {
+  const program = load('#Window: {limit!: int, rows!: [...{amount!: <=limit}]}');
+  const validator = program.compile('#Window');
+  const row = {amount: 1};
+  const small = {limit: 2, rows: Array(500).fill(row)};
+  assert.equal(validator.check(small), true);
+  assert.deepEqual(validator.validate(small), {ok: true});
+
+  const large = {limit: 2, rows: Array(63_000).fill(row)};
+  assert.equal(validator.check(large), false);
+  const failure = validator.validate(large);
+  assert.equal(failure.ok, false);
+  assert.equal(failure.error.code, 'limit');
+  assert.equal(validator.check(small), true);
+});

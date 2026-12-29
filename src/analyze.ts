@@ -823,23 +823,33 @@ class Analyzer {
   }
 
   private fieldBound(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
-    if (
-      expr.kind !== "bound" ||
-      typeof expr.value === "number" ||
-      expr.value.kind !== "reference" ||
-      expr.value.selectors !== undefined ||
-      !scope.names.has(expr.value.name) ||
-      expr.value.name.startsWith("#")
-    ) {
+    if (expr.kind !== "bound" || typeof expr.value === "number" || expr.value.kind !== "reference") {
       return undefined;
     }
+
+    const direct =
+      expr.value.selectors === undefined && scope.names.has(expr.value.name) && !expr.value.name.startsWith("#");
+    const scoped = direct ? undefined : this.scopedReference(expr.value, scope, false);
+    const packagePath =
+      !direct &&
+      !scoped &&
+      !expr.value.name.startsWith("#") &&
+      expr.value.selectors !== undefined &&
+      this.findLexicalScope(scope, expr.value.name, expr.value.span) === this.root;
+    if (!direct && !scoped && !packagePath) return undefined;
 
     const placeholder = choice({ kind: "scalar", type: "any", sources: [expr.span] });
     const late: FieldValue = { presence: "regular", value: placeholder };
     const value = this.reference(expr.value, scope, false, late);
     if (value === placeholder) {
+      if (packagePath) {
+        fail("unsupported", "A live package-qualified CUE bound requires its original package receiver", expr.span);
+      }
+
       this.deferred = true;
-      references.push({ name: expr.value.name, span: expr.span, operation: expr.op });
+      if (scoped) this.referencedScopes.add(scoped.scope);
+
+      references.push({ ...(scoped ?? { name: expr.value.name }), span: expr.span, operation: expr.op });
 
       return placeholder;
     }
@@ -855,11 +865,12 @@ class Analyzer {
   private scopedReference(
     expr: Reference,
     destination: Scope,
+    allowPackageSelf = true,
   ): (FieldReference & { readonly scope: symbol }) | undefined {
     if (expr.name.startsWith("#")) return undefined;
 
     const origin = this.findLexicalScope(destination, expr.name, expr.span);
-    if (origin === undefined) return undefined;
+    if (origin === undefined || (!allowPackageSelf && origin === this.root)) return undefined;
 
     const group = origin.groups.get(expr.name);
     if (group === undefined) return undefined;

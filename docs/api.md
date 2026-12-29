@@ -184,19 +184,21 @@ service: {
 }
 ```
 
-## Bounds from sibling fields
+## Bounds from related fields
 
-A field can use a numeric or string sibling as the operand of `<`, `<=`, `>`, or `>=`. For example, `#Window: {start!: number, end!: number & >=start}` checks that `end` is at least `start`. Completion resolves the source from the unified object and can use a concrete authored default. The reusable compiled validator compares the two supplied values, including when the schema is used for elements of a list. Two bounds can read each other when both fields have concrete values, or when both fields declare the same ordered type in a compiled schema. An absent optional destination imposes no bound. A supplied destination still needs its source, even if the source declaration is optional.
+A field can use a numeric or string field in its lexical scope as the operand of `<`, `<=`, `>`, or `>=`. For example, `#Window: {start!: number, end!: number & >=start}` checks that `end` is at least `start`. Completion resolves the source from the unified object and can use a concrete authored default. The reusable compiled validator compares the two supplied values, including when the schema is used for elements of a list. Two bounds can read each other when both fields have concrete values, or when both fields declare the same ordered type in a compiled schema. An absent optional destination imposes no bound. A supplied destination still needs its source, even if the source declaration is optional.
 
-Each struct alternative resolves sibling bounds against its own fields. Completion can eliminate an alternative whose bound conflicts with supplied values and then use a surviving default or fallback. An incomplete bound in a field of the alternative itself can also eliminate a branch. An incomplete nested bound, a disjunctive destination that still needs its source, and competing defaults from multiple disjunctive conjuncts can require branch-local evaluation and report `unsupported`. Compiled validation can check both discriminated and overlapping alternatives, including inside lists. For a nested bound under an untagged alternative, compilation requires every arm to require the source at the same field path.
+A bound can read a path such as `settings.min`, `limits[0].max`, or `settings["min-value"]`. Nested objects and list elements can read fields from their enclosing struct. Each occurrence of a reused definition sees its own lexical receiver.
 
-TypeScript emits the fields and lists the cross-field bound in `runtimeOnly`. JSON Schema exports the corresponding numeric limit if the source is fixed and present. JSON Schema export reports `unsupported` for a live sibling bound, which the compiled validator can check. Bounds that read a qualified selector or combine with a deferred alias or length on the same field remain outside this subset.
+Each struct alternative resolves bounds against its own fields and enclosing scopes. Completion can eliminate an alternative whose bound conflicts with supplied values and then use a surviving default or fallback. An incomplete bound in a field of the alternative itself can also eliminate a branch. An incomplete nested bound, a disjunctive destination that still needs its source, and competing defaults from multiple disjunctive conjuncts can require branch-local evaluation and report `unsupported`. Compiled validation can check both discriminated and overlapping alternatives, including inside lists. For a nested bound under an untagged alternative, compilation requires every arm to require the source at the same field path.
+
+TypeScript emits the fields and lists the cross-field bound in `runtimeOnly`. JSON Schema exports the corresponding numeric limit if the source is fixed and present. JSON Schema export reports `unsupported` for a live sibling bound, which the compiled validator can check. Live package-qualified sources, data-dependent selectors, ambiguous source receivers, and bounds that combine with a deferred alias or length on the same field remain outside this subset.
 
 ## String ordering bounds
 
 Use `>"a"` or `>="a" & <"z"` to constrain string values. A bound can also read a string sibling, as in `{start!: string, end!: >=start}`. Ordering follows the lexical order of UTF-8 bytes, equivalent to Unicode code point order for well-formed strings. This can compare normalized date strings in chronological order when their format sorts that way. Calendar validity needs its own constraint. [CUE language specification](https://cuelang.org/docs/reference/spec/#comparison-operators)
 
-A concrete result that satisfies a string bound can project to a literal in TypeScript and JSON Schema. TypeScript lists unresolved string ordering bounds in `runtimeOnly`. JSON Schema reports `unsupported` for unresolved string bounds. A live sibling source must have a uniformly numeric or uniformly string schema for compilation.
+A concrete result that satisfies a string bound can project to a literal in TypeScript and JSON Schema. TypeScript lists unresolved string ordering bounds in `runtimeOnly`. JSON Schema reports `unsupported` for unresolved string bounds. A live source must have a uniformly numeric or uniformly string schema for compilation.
 
 ## Labels and selection
 
