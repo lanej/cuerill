@@ -103,6 +103,7 @@ import type {
   ScalarCallReference,
   LengthReference,
   IndexedStep,
+  IndexKey,
   OperandReference,
   RecursiveDefinition,
   Struct,
@@ -1432,6 +1433,7 @@ class Analyzer {
     owner: Binding,
     references: FieldReference[],
   ): Choice {
+    const explicitSliceList = expr.kind === "and" && expr.values.some((term) => term.kind === "list");
     const operand = (value: Expr, allowPackageReceiver = false) =>
       this.labelString(value, scope) ??
       (scope.parent === undefined ? undefined : this.fieldBound(value, scope, references)) ??
@@ -1442,6 +1444,7 @@ class Analyzer {
       this.fieldScalarCall(value, scope, owner, references) ??
       this.fieldJsonDecode(value, scope, references) ??
       this.fieldJsonMarshal(value, scope, references) ??
+      this.fieldListSlice(value, scope, references, explicitSliceList) ??
       this.fieldListValidator(value, scope, references) ??
       this.fieldLength(value, scope, references) ??
       this.fieldAlias(value, scope, references, allowPackageReceiver);
@@ -1752,6 +1755,65 @@ class Analyzer {
     references.push({ operation: "listValidator", span: expr.span, plan: { operator, operand } });
 
     return choice({ kind: "scalar", type: "any", sources: [expr.span] });
+  }
+
+  private fieldListSlice(
+    expr: Expr,
+    scope: Scope,
+    references: FieldReference[],
+    explicitList: boolean,
+  ): Choice | undefined {
+    if (expr.kind !== "reference" || scope.parent === undefined) return undefined;
+
+    const slice = expr.selectors?.at(-1);
+    if (slice === undefined || !("kind" in slice)) return undefined;
+
+    const prefix = expr.selectors?.slice(0, -1) ?? [];
+    const origin = this.findLexicalScope(scope, expr.name, expr.span);
+    if (origin === undefined || isScopedName(expr.name) || this.visibleLet(origin, expr.name, expr.span) !== undefined) return undefined;
+
+    const receiver = prefix.length === 0
+      ? { kind: "reference" as const, name: expr.name, span: expr.span }
+      : { ...expr, selectors: prefix };
+    const indexed = this.indexedReference(receiver, scope);
+    const source = indexed !== undefined && !("kind" in indexed) ? indexed : this.scopedReference(indexed ?? receiver, scope);
+    if (source === undefined) return undefined;
+
+    const start = slice.start === undefined ? 0 : this.liveSliceBound(slice.start, scope);
+    const end = slice.end === undefined ? undefined : this.liveSliceBound(slice.end, scope);
+    if (start === undefined || (slice.end !== undefined && end === undefined)) return undefined;
+
+    if (typeof start === "number" && typeof end !== "object" && this.deferredOperand(receiver, scope, undefined, true) === undefined) {
+      return undefined;
+    }
+
+    this.registerArithmeticScopes([source]);
+    this.deferred = true;
+    references.push({ operation: "listSlice", span: expr.span, plan: { source, start, end, explicitList } });
+    return choice({ kind: "scalar", type: "any", sources: [expr.span] });
+  }
+
+  private liveSliceBound(expr: Expr, scope: Scope): number | IndexKey | undefined {
+    const candidate = this.liveLetExpression(expr, scope) ?? expr;
+    const read = this.deferredOperand(candidate, scope);
+    if (read !== undefined && read.operation === undefined) {
+      this.registerArithmeticScopes([read]);
+      return read;
+    }
+
+    if (candidate.kind === "arithmetic" || candidate.kind === "integerArithmetic" || candidate.kind === "sign" ||
+      (candidate.kind === "builtin" && candidate.name === "len")) {
+      const arithmetic = this.arithmeticPlan(candidate, scope, (part) => this.deferredOperand(part, scope));
+      if (arithmetic !== undefined && arithmetic.reads.length > 0) {
+        this.registerArithmeticScopes(arithmetic.reads);
+        return { plan: arithmetic.plan, span: expr.span };
+      }
+    }
+
+    const value = this.literalOperand(candidate, scope, "index");
+    if (value?.type === "float") fail("unsupported", "Floating-point CUE slice bounds are unsupported", expr.span);
+
+    return this.nonnegativeInteger(value);
   }
 
   private fieldJsonMarshal(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {

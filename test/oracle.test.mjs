@@ -13453,3 +13453,124 @@ test('live JSON marshaling rejects ambiguous field order and reports validation 
   assert.equal(compiled.validate(data).error.code, 'limit');
   assert.equal(model.complete('#Rule', {src: data.src}).error.code, 'limit');
 });
+
+test('live list slices agree in authored evaluation, completion and compiled validation', () => {
+  for (const [fields, inputs] of [
+    ['src!:[...int],out:src[:] & [..._]', [
+      {src: [1,2]}, {src: [], out: []}, {src: [1,2], out: [1,2]}, {src: [1,2], out: [1,3]}, {src: 'bad'},
+    ]],
+    ['src:[1,...int],out:src[1:] & [..._]', [
+      {}, {src: [1,2,3]}, {src: [1,2], out: [2]}, {src: [1,2], out: []},
+    ]],
+    ['src!:[...int],start!:int,end!:int,out:src[start:end] & [..._]', [
+      {src: [1,2], start: 1, end: 2}, {src: [1,2], start: 2, end: 2}, {src: [1,2], start: 1, end: 3},
+      {src: [1,2], start: 1, end: 2, out: [2]}, {src: [1,2], start: 2, end: 1}, {src: [1,2], start: -1, end: 0},
+      {src: [1,2], start: 0.5, end: 1}, {src: [1,2], start: 0},
+    ]],
+    ['src!:[...int],start:*1|int,nested:{out:src[start:start+1] & [..._]}', [
+      {src: [1,2]}, {src: [1,2], start: 0}, {src: [1,2], start: 2},
+    ]],
+    ['keys!:{[string]:[...int]},key!:string,out:keys[key][1:] & [..._]', [
+      {keys: {p: [1,2]}, key: 'p'}, {keys: {p: [1,2]}, key: 'q'},
+    ]],
+    ['src!:[...[...int]],out:src[1:] & [..._]', [
+      {src: [[1],[2,3]]}, {src: [[1],[2,3]], out: [[2,3]]}, {src: [[1],[2,3]], out: [[3,2]]},
+    ]],
+    ['src!:[...int],out:src[1:len(src)] & [..._]', [
+      {src: [1,2,3]}, {src: [1]}, {src: []},
+    ]],
+  ]) {
+    const schema = '#Rule:{' + fields + '}';
+    const model = load(schema);
+    const compiled = model.compile('#Rule');
+    assert.ok(model.types('#Rule').runtimeOnly.includes('list slice equality'));
+    assert.throws(() => model.jsonSchema('#Rule'), error => error.diagnostic?.code === 'unsupported');
+    for (const input of inputs) {
+      const source = schema + '\nx:#Rule & ' + JSON.stringify(input);
+      const oracle = reference(source, ['export', '-e', 'x', '-']);
+      const valid = oracle.status === 0;
+      const evaluated = load(source).evaluate('x');
+      const completed = model.complete('#Rule', input);
+      assert.equal(evaluated.ok, valid, source + '\n' + JSON.stringify(evaluated) + '\n' + oracle.stderr);
+      assert.equal(completed.ok, valid, source + '\n' + JSON.stringify(completed) + '\n' + oracle.stderr);
+      const data = valid ? JSON.parse(oracle.stdout) : input;
+      if (valid) {
+        assert.deepEqual(JSON.parse(JSON.stringify(evaluated.value)), data, source);
+        assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), data, source);
+      }
+
+      assert.equal(compiled.check(data), valid, source);
+      assert.equal(compiled.validate(data).ok, valid, source);
+    }
+  }
+});
+
+test('JSON Final distinguishes unresolved live slice indexes from out-of-range indexes', () => {
+  for (const fields of [
+    'src:[...int],hi:int,out:src[:hi] & [..._]',
+    'src!:[...int],lo!:int,hi!:int,out:src[lo:hi] & [..._]',
+    'src:[...int],lo:int,out:src[lo:1] & [..._]',
+    'src:[...int],lo:string,hi:int,out:src[lo:hi] & [..._]',
+    'src:[...int],lo:int,hi:string,out:src[lo:hi] & [..._]',
+    'src:[...int],lo:string|int,hi:int,out:src[lo:hi] & [..._]',
+    'src:[...int],lo:int,hi:int|string,out:src[lo:hi] & [..._]',
+    'src:[...int],lo:*1|int,hi:int,out:src[lo:hi] & [..._]',
+    'src:[...int],hi:int,out:src[1:hi] & [..._]',
+    'src:[...int],lo:int,hi:int,out:src[lo:hi] & [..._]',
+  ]) {
+    for (const named of [false, true]) {
+      const rule = '{' + fields + '}';
+      for (const input of [
+        {}, {out: [1]}, {out: 1}, {src: [1]}, {src: [1], lo: 0, hi: 1}, {src: [1], lo: 0, hi: 2},
+        {src: [1], lo: -1, hi: 1}, {src: [1], lo: 0, hi: 1, out: []}, {src: [1], lo: 0, hi: 1, out: [1]},
+        {hi: -1}, {hi: 1}, {lo: 0}, {lo: 2},
+      ]) {
+        const source = 'import "encoding/json"\n' + (named ? '#Rule:' + rule + '\n' : '') +
+          'x:json.Validate(' + JSON.stringify(JSON.stringify(input)) + ',' + (named ? '#Rule' : rule) + ')';
+        const oracle = reference(source, ['export', '-e', 'x', '-']);
+        const result = load(source).evaluate('x');
+        assert.equal(result.ok, oracle.status === 0, source + '\n' + JSON.stringify(result) + '\n' + oracle.stderr);
+      }
+    }
+  }
+});
+
+test('JSON Final checks selectors on the named schema slice before applying data', () => {
+  for (const named of [true, false]) {
+    const fields = '{src:[...int],lo:*0|int,hi:*0|int,out:src[lo:hi] & [..._],after:out[0]}';
+    const source = 'import "encoding/json"\n' + (named ? '#Rule:' + fields + '\n' : '') +
+      'x:json.Validate(' + JSON.stringify('{"src":[1,2],"lo":0,"hi":1}') + ',' + (named ? '#Rule' : fields) + ')';
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    assert.equal(oracle.status === 0, !named, oracle.stderr);
+    assert.equal(load(source).evaluate('x').ok, !named, source);
+  }
+});
+
+test('live list slices report destination diagnostics and reject unresolved closure explicitly', () => {
+  const schema = '#Rule:{src!:[...int],hi!:int,out:src[:hi] & [..._]}';
+  const model = load(schema);
+  const validator = model.compile('#Rule');
+  const failure = validator.validate({src: [1,2], hi: 3, out: [1,2]});
+  assert.equal(failure.error.code, 'conflict');
+  assert.deepEqual(failure.error.path, ['out']);
+  assert.ok(failure.error.sources.some(span => schema.slice(span.start, span.end) === 'src[:hi]'));
+
+  const src = Array(75000).fill(1);
+  const oversized = {src, hi: src.length, out: src};
+  assert.equal(validator.check(oversized), false);
+  assert.equal(validator.validate(oversized).error.code, 'limit');
+  assert.deepEqual(validator.validate(oversized).error.path, ['out']);
+
+  const wildcard = load('#Rule:{src!:[..._],lo!:_,out:src[lo:1] & [..._]}').compile('#Rule');
+  assert.equal(wildcard.validate({src: [1], lo: 0.1, out: []}).error.code, 'unsupported');
+
+  const bare = '#Rule:{src!:[...int],out:src[:]}';
+  assert.throws(() => load(bare).compile('#Rule'), error => error.diagnostic?.code === 'unsupported');
+  assert.equal(load(bare).complete('#Rule', {src: [1]}).error.code, 'unsupported');
+  const structs = '#Rule:{src!:[...{x!:int}],out:src[:] & [..._]}';
+  assert.equal(load(structs).complete('#Rule', {src: [{x: 1}]}).error.code, 'unsupported');
+
+  const forFinal = 'import "encoding/json"\nx:json.Validate(' + JSON.stringify('{"src":[1,2]}') +
+    ',{src:[...int],out:src[:] & [..._]})';
+  assert.throws(() => load(forFinal), error => error.diagnostic?.code === 'unsupported');
+});

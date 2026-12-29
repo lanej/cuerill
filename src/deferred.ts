@@ -94,6 +94,7 @@ import type {
   Kind,
   LengthReference,
   ListValidatorReference,
+  ListSliceReference,
   OperandReference,
   ScalarCallReference,
   Struct,
@@ -422,6 +423,14 @@ class DeferredFields {
         else inspectPath(operand);
       } else if (ref.operation === "scalarCall") {
         inspectScalarCall(ref.plan.arguments, ref.span);
+      } else if (ref.operation === "listSlice") {
+        inspectPath(ref.plan.source);
+        for (const bound of [ref.plan.start, ref.plan.end]) {
+          if (typeof bound === "object") {
+            if ("plan" in bound) inspectArithmetic(bound.plan);
+            else inspectPath(bound);
+          }
+        }
       } else if (ref.operation === "jsonMarshal") {
         inspectPath(ref.plan.operand);
       } else if (ref.operation === "jsonDecode") {
@@ -1074,7 +1083,7 @@ class DeferredFields {
 
       try {
         if (reference.operation !== "arithmetic") {
-          const result = this.scalarComputation(frame, reference, path);
+          const result = this.fieldComputation(frame, reference, path);
           const { constraint, pending } = result;
           if (this.finalValidation && pending?.operation === "jsonDecode" && pending.closed === true &&
             this.needsPendingJsonClosure(value, span)) {
@@ -1198,9 +1207,9 @@ class DeferredFields {
     };
   }
 
-  private scalarComputation(
+  private fieldComputation(
     frame: StructFrame,
-    reference: InterpolationReference | PredicateReference | ScalarCallReference | ListValidatorReference | JsonDecodeReference | JsonMarshalReference,
+    reference: InterpolationReference | PredicateReference | ScalarCallReference | ListValidatorReference | JsonDecodeReference | JsonMarshalReference | ListSliceReference,
     path: Path,
   ) {
     switch (reference.operation) {
@@ -1216,6 +1225,183 @@ class DeferredFields {
         return this.jsonDecode(frame, reference, path);
       case "jsonMarshal":
         return this.jsonMarshal(frame, reference, path);
+      case "listSlice":
+        return this.listSlice(frame, reference, path);
+    }
+  }
+
+  private listSlice(
+    frame: StructFrame,
+    reference: ListSliceReference,
+    path: Path,
+  ): { constraint: Choice; pending?: ListSliceReference } {
+    const { span, plan } = reference;
+    const sources = [span];
+    const unknown = choice({ kind: "scalar", type: "any", sources });
+    const impossible = { branches: [], sources };
+    // Keep definition inspection independent of data that can extend an open source.
+    if (this.inspectingDefinition) return { constraint: unknown, pending: reference };
+
+    let located: Source;
+    try {
+      located = this.source(frame, plan.source, path, "predicate");
+    } catch (error) {
+      if (this.finalValidation && error instanceof CueError && error.diagnostic.code === "incomplete") {
+        return { constraint: unknown, pending: reference };
+      }
+
+      throw error;
+    }
+
+    const needsListClosure = !plan.explicitList && this.copyUsesRecursiveClosure(frame, span);
+    if (this.requireConcrete) {
+      const items = new Set<Atom>();
+      for (const atom of located.value.branches) {
+        this.budget.consume(span);
+        if (atom.kind === "list") {
+          for (const item of atom.prefix) this.collectSliceItems(items, item, span);
+
+          if (atom.rest !== undefined) this.collectSliceItems(items, atom.rest, span);
+        } else if (atom.kind === "scalar" && atom.type === "any") {
+          this.collectSliceItems(items, unknown, span);
+        }
+      }
+
+      return {
+        constraint: choice({
+          kind: "list",
+          prefix: [],
+          rest: items.size > 0 ? { branches: [...items], sources } : unknown,
+          sources,
+        }),
+        pending: needsListClosure ? { ...reference, needsListClosure: true } : reference,
+      };
+    }
+
+    if (needsListClosure) {
+      return reject("unsupported", "A live CUE slice in a definition needs an explicit destination list", path, sources);
+    }
+
+    if (located.mayBeAbsent) {
+      if (this.finalValidation) return { constraint: unknown, pending: reference };
+
+      return reject("incomplete", "CUE list slicing needs a supplied list", path, sources);
+    }
+
+    const alternatives = presentOperandBranches(located.value, (units) => {
+      this.budget.consume(span, units);
+    });
+    const source = alternatives[0];
+    if (source === undefined) return { constraint: impossible };
+
+    if (alternatives.length > 1) {
+      return reject("unsupported", "A live CUE slice needs an unambiguous source list", path, located.value.sources);
+    }
+
+    if (source.kind === "scalar" && source.type === "any" && this.finalValidation) return { constraint: impossible };
+
+    if (source.kind === "scalar" && (source.type === "bytes" || source.type === "any")) {
+      return reject("unsupported", "Live CUE slicing needs a list source with known shape", path, source.sources);
+    }
+
+    if (source.kind !== "list" || source.lengthBounds?.withoutShape === true) return { constraint: impossible };
+
+    const start = this.liveSliceBound(frame, plan.start, path);
+    if (start === undefined || (start !== pendingIndexKey && (start < 0 || start > source.prefix.length))) {
+      return { constraint: impossible };
+    }
+
+    // CUE checks the low endpoint before it resolves the high endpoint.
+    let end: number | typeof pendingIndexKey | undefined = pendingIndexKey;
+    if (start !== pendingIndexKey) {
+      end = plan.end === undefined ? source.prefix.length : this.liveSliceBound(frame, plan.end, path);
+    }
+
+    if (start === pendingIndexKey || end === pendingIndexKey) {
+      if (this.finalValidation) {
+        // Final compares a known low endpoint with zero when an explicit high endpoint is pending.
+        return start !== pendingIndexKey && start > 0
+          ? { constraint: impossible }
+          : { constraint: unknown, pending: reference };
+      }
+
+      return reject("incomplete", "CUE list slicing needs concrete endpoints", path, sources);
+    }
+
+    if (end === undefined || start > end || end > source.prefix.length) return { constraint: impossible };
+
+    this.budget.consume(span, end - start);
+    const prefix = source.prefix.slice(start, end);
+    for (const item of prefix) {
+      const copy = { copiesStruct: false, unsupportedShape: false, unresolvedStructural: false };
+      this.checkAliasValue(item, path, path.length + 1, span, copy);
+      if (copy.copiesStruct) {
+        return reject("unsupported", "Live CUE slices of struct elements need copied list closure", path, item.sources);
+      }
+    }
+
+    return { constraint: choice({ kind: "list", prefix, rest: undefined, sources: joinSources(sources, source.sources) }) };
+  }
+
+  private liveSliceBound(
+    frame: StructFrame,
+    index: number | IndexKey,
+    path: Path,
+  ): number | typeof pendingIndexKey | undefined {
+    if (typeof index === "number") return index;
+
+    const { span } = index;
+    try {
+      if ("plan" in index) {
+        const result = runArithmetic(index.plan, (operand) => this.arithmeticInput(frame, operand, path), this.budget);
+        if (typeof result === "object" && "float" in result && result.float) {
+          return reject("unsupported", "Floating-point CUE slice bounds are unsupported", path, [span]);
+        }
+
+        return integerArithmeticCount(result, span);
+      }
+
+      const source = this.source(frame, index, path, "predicate");
+      const candidates = presentOperandBranches(source.value, (units) => {
+        this.budget.consume(span, units);
+      });
+      const first = candidates[0];
+      if (first === undefined) return undefined;
+
+      if (source.mayBeAbsent || (candidates.length > 1 && candidates.some((atom) =>
+        !sameAlternative(first, atom, this.budget, span, "constraints"),
+      ))) {
+        return pendingIndexKey;
+      }
+
+      if (first.kind === "scalar" && first.type === "float" && first.literal !== undefined) {
+        return reject("unsupported", "Floating-point CUE slice bounds are unsupported", path, first.sources);
+      }
+
+      const selected = classifyCallArgument("exactInt", first);
+      if (selected === invalidCallArgument) return undefined;
+
+      if (typeof selected !== "number" && typeof selected !== "bigint") return pendingIndexKey;
+
+      // A BigInt endpoint is outside every bounded list, but it remains an
+      // integer while the other endpoint is pending.
+      if (typeof selected === "bigint") return selected < 0n ? -Infinity : Infinity;
+
+      return selected;
+    } catch (error) {
+      if (this.finalValidation && error instanceof CueError && error.diagnostic.code === "incomplete") {
+        return pendingIndexKey;
+      }
+
+      throw error;
+    }
+  }
+
+  private collectSliceItems(items: Set<Atom>, item: Choice, span: Span): void {
+    this.budget.consume(span, item.branches.length);
+    for (const atom of item.branches) {
+      items.add(atom);
+      if (items.size > limits.alternatives) fail("limit", "Too many item alternatives in a live CUE list slice", span);
     }
   }
 
@@ -3107,7 +3293,7 @@ class DeferredFields {
 
     const selectors = reference.selectors ?? [];
     let pendingFinal = false;
-    let decodedBeforeData = false;
+    let projectionBeforeData: string | undefined;
     let computedMarshalSource = false;
     const recordPending = () => {
       pendingFinal = true;
@@ -3119,7 +3305,12 @@ class DeferredFields {
           return reject("unsupported", "A compiled CUE selector needs a known decoded JSON shape", destination, [span]);
         }
 
-        decodedBeforeData ||= this.inspectNamedConstraints;
+        if (this.inspectNamedConstraints) projectionBeforeData = "decoded JSON";
+      }
+
+      if (next !== undefined && this.inspectNamedConstraints &&
+        field.references?.some((ref) => ref.operation === "listSlice") === true) {
+        projectionBeforeData = "sliced list";
       }
 
       if (
@@ -3225,14 +3416,14 @@ class DeferredFields {
             if (prepareSelector || projecting) field = this.patternSource(atom, key, path.length, span);
           }
 
-          if (field === undefined && (decodedBeforeData || pendingMarshal)) {
+          if (field === undefined && (projectionBeforeData !== undefined || pendingMarshal)) {
             // Data-only structs enter through top without closure flags. In a definition
             // the receiver still inherits closure when it has no open field constraints.
             const dataClosed = pendingMarshal && atom.authoredFieldOrder === true && !atom.hasEllipsis &&
               atom.pattern === undefined && atom.labelRules === undefined && this.copyUsesRecursiveClosure(parent, span);
             if (dataClosed || !permitsLabel(atom, key, this.budget)) {
-              const message = decodedBeforeData
-                ? "A named CUE schema selects a missing decoded JSON field before unification"
+              const message = projectionBeforeData !== undefined
+                ? `A named CUE schema selects a missing ${projectionBeforeData} field before unification`
                 : "CUE JSON marshaling selects a prohibited field";
               return reject("type", message, destination, [span]);
             }
@@ -3249,8 +3440,8 @@ class DeferredFields {
         } else if (atom.kind === "list" && typeof key === "number") {
           const [minimum, maximum] = listLengthRange(atom);
           const item = atom.prefix[key] ?? (acceptShape && key < maximum ? atom.rest : undefined);
-          if (item === undefined && decodedBeforeData && (key < 0 || key >= maximum)) {
-            return reject("type", "A named CUE schema selects a missing decoded JSON index before unification", destination, [span]);
+          if (item === undefined && projectionBeforeData !== undefined && (key < 0 || key >= maximum)) {
+            return reject("type", `A named CUE schema selects a missing ${projectionBeforeData} index before unification`, destination, [span]);
           }
 
           if (item === undefined && (prepareSelector || projecting || preparePath === "bound" || preparePath === "membership") && key >= maximum) {

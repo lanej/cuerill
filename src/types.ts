@@ -145,6 +145,8 @@ export function generate(
       consume(field.value, depth);
       if (reference.operation === "listValidator") {
         runtimeOnly.add(reference.plan.operator === "Contains" ? "required list members" : "list length bounds");
+      } else if (reference.operation === "listSlice") {
+        runtimeOnly.add("list slice equality");
       } else if (reference.operation === "jsonMarshal") {
         runtimeOnly.add("marshaled JSON equality");
       } else if (reference.operation === "jsonDecode") {
