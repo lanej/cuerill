@@ -194,9 +194,9 @@ service: {
 
 ## Recursive struct definitions
 
-A named struct can refer to itself through an optional field, a map pattern, or the tail of an open list. For example, `#Node: {name!: string, children: [...#Node], next?: #Node | null}` describes a finite tree. `complete()` fills regular defaults in each node, and compiled validation checks every supplied child against the same closed definition. The evaluator and validator apply their usual work and depth limits as the tree grows.
+A named struct can refer to itself or to other structs in the same lexical scope. For example, `#Node: {name!: string, children: [...#Node], next?: #Node | null}` describes a finite tree. Mutually recursive links can all be optional, or a cycle can pass through a map pattern or open list tail. For example, `#Directory: {entries: [...#Entry]}` can pair with `#Entry: {child!: #Directory}`. An empty directory terminates that cycle.
 
-TypeScript emits recursive aliases, and JSON Schema uses local `$ref` definitions. Recursion through mandatory fields, mutually recursive definitions, and live computations within recursive definitions remain outside this subset.
+`complete()` fills regular defaults at each node, and compiled validation checks every supplied child against its closed definition. The evaluator and validator apply their usual work and depth limits. TypeScript emits recursive aliases, and JSON Schema uses local `$ref` definitions. A cycle made entirely of mandatory links fails explicitly. A cycle mixing mandatory and optional links without a map pattern or list tail reports `unsupported` because its result can depend on which definition CUE reads first. Live field computations and recursive links across lexical scopes remain outside this subset.
 
 ## Scalar alias cycles
 

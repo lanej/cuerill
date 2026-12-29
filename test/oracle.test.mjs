@@ -278,8 +278,92 @@ test('recursive definitions retain lexical identity, closure, and depth limits',
   assert.equal(recursive.check(cyclic), false);
   assert.equal(node.complete('#Node', cyclic).error.code, 'cycle');
   assert.throws(() => load('#Node:{id!:int,next:#Node}'), (error) => error.diagnostic?.code === 'cycle');
-  assert.throws(() => load('#A:{next?:#B}\n#B:{next?:#A}'), (error) => error.diagnostic?.code === 'cycle');
   assert.throws(() => load('#Node:{id!:int,next?:#Node,copy:id}'), (error) => error.diagnostic?.code === 'unsupported');
+});
+
+test('mutually recursive definitions validate optional links and required links through list and map guards', async () => {
+  const { default: Ajv2020 } = await import('ajv/dist/2020.js');
+  for (const [first, second, input, bad] of [
+    [
+      '#A:{name!:string,next?:#B}',
+      '#B:{id!:int,next?:#A}',
+      {name:'a',next:{id:3,next:{name:'leaf'}}},
+      {name:'a',next:{id:3,next:{id:5}}},
+    ],
+    [
+      '#A:{name!:string,items:[...#B]}',
+      '#B:{id!:int,child!:#A}',
+      {name:'dir',items:[{id:3,child:{name:'nested'}}]},
+      {name:'dir',items:[{id:3,child:{name:'nested',extra:true}}]},
+    ],
+    [
+      '#A:{entries:{[string]:#B}}',
+      '#B:{name!:string,index!:#A}',
+      {entries:{nested:{name:'item',index:{entries:{}}}}},
+      {entries:{nested:{name:'item',index:{entries:{other:{name:'missing-index'}}}}}},
+    ],
+  ]) {
+    for (const order of [[first,second],[second,first]]) {
+      const schema = order.join('\n');
+      const program = load(schema);
+      const validator = program.compile('#A');
+      const json = new Ajv2020({strict:false, ownProperties:true}).compile(program.jsonSchema('#A'));
+      assert.match(program.types('#A').declaration, /\btype B =/);
+      assert.match(program.types(['#B', '#A']).declaration, /export type B =/);
+      for (const data of [input,bad]) {
+        const source = schema + '\nout:#A & ' + JSON.stringify(data);
+        const official = reference(source, ['export','-e','out','-']);
+        const result = program.complete('#A', data);
+        assert.equal(result.ok, official.status === 0, source + '\n' + official.stderr);
+        assert.equal(validator.check(data), validator.validate(data).ok, source);
+        assert.equal(validator.check(data), json(data), source);
+        if (result.ok) {
+          const expected = JSON.parse(official.stdout);
+          assert.deepEqual(JSON.parse(JSON.stringify(result.value)), expected, source);
+          assert.deepEqual(JSON.parse(load(source).exportJson('out')), expected, source);
+          assert.equal(validator.check(expected), true, source);
+          assert.equal(json(expected), true, source);
+        }
+      }
+    }
+  }
+});
+
+test('mandatory cycles and order-sensitive optional return links fail explicitly', () => {
+  const first = '#A:{child!:#B}';
+  const second = '#B:{parent?:#A}';
+  const expression = '\nout:#A & {child:{parent:{child:{}}}}';
+  const forward = first + '\n' + second;
+  const reverse = second + '\n' + first;
+  assert.equal(reference(forward + expression, ['export','-e','out','-']).status, 0);
+  assert.notEqual(reference(reverse + expression, ['export','-e','out','-']).status, 0);
+  for (const source of [forward,reverse]) {
+    assert.throws(() => load(source), error => error.diagnostic?.code === 'unsupported' &&
+      /evaluation order/.test(error.message));
+  }
+  assert.throws(() => load('#A:{child!:#B}\n#B:{parent!:#A}'), error => error.diagnostic?.code === 'cycle');
+
+  const shadowed = '#A:{local:{#B:int,value!:#B}}\n#B:{root!:#A}';
+  const complete = {root:{local:{value:1}}};
+  const official = reference(shadowed + '\nout:#B & ' + JSON.stringify(complete), ['export','-e','out','-']);
+  assert.equal(official.status, 0, official.stderr);
+  assert.equal(load(shadowed).compile('#B').check(complete), true);
+});
+
+test('refinements of mutually recursive structs see every body regardless of declaration order', () => {
+  const first = '#A:{name!:string,next?:#B}';
+  const second = '#B:{id!:int,next?:#A}';
+  const refine = '#K:#A & {name:"start",next:{id:2,next:{name:"end"}}}';
+  for (const lines of [[first,refine,second], [refine,second,first], [second,first,refine]]) {
+    const schema = lines.join('\n');
+    const source = schema + '\nout:#K';
+    const official = reference(source, ['export','-e','out','-']);
+    assert.equal(official.status, 0, source + '\n' + official.stderr);
+    const expected = JSON.parse(official.stdout);
+    const program = load(source);
+    assert.deepEqual(JSON.parse(program.exportJson('out')), expected, source);
+    assert.equal(program.compile('#K').check(expected), true, source);
+  }
 });
 
 test('anchored scalar alias cycles share values and constraints across a receiver', () => {
