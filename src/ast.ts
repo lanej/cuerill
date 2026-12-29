@@ -111,6 +111,7 @@ export type LabelPattern = Located &
 export type Declaration = Located &
   (
     | Comprehension
+    | { readonly kind: "ellipsis" }
     | { readonly kind: "let"; readonly name: string; readonly value: Expr }
     | {
         readonly kind: "field";

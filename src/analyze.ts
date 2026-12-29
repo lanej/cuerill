@@ -113,6 +113,7 @@ interface NamedEmbeddings {
   readonly fields: ReadonlyMap<string, readonly FieldValue[]>;
   readonly definitions: readonly Struct[];
   readonly lexicalScopes: ReadonlySet<symbol>;
+  readonly hasEllipsis: boolean;
 }
 
 interface Scope {
@@ -120,6 +121,7 @@ interface Scope {
   readonly parent: Scope | undefined;
   readonly owner: Binding | undefined;
   readonly closed: boolean;
+  readonly hasEllipsis: boolean;
   readonly groups: Map<string, FieldDecl[]>;
   readonly patterns: readonly PatternDecl[];
   readonly names: ReadonlySet<string>;
@@ -142,6 +144,7 @@ interface Scope {
     reads: Set<string> | undefined;
     failure: readonly Span[] | undefined;
     embeddedClosure?: EmbeddingClosure;
+    hasEllipsis?: true;
     nestedDefinitions?: NestedDefinitions;
     generatedPatterns?: readonly Patterns[];
     resolvedPatterns?: Patterns;
@@ -226,6 +229,7 @@ function fieldScope(declarations: readonly Declaration[], closed: boolean, paren
     parent,
     owner,
     closed,
+    hasEllipsis: declarations.some((declaration) => declaration.kind === "ellipsis"),
     groups: declarationsByName(fields),
     patterns: declarations.filter((declaration) => declaration.kind === "pattern"),
     names: new Set(fields.filter((field) => !field.quoted).map((field) => field.name)),
@@ -280,6 +284,8 @@ class Analyzer {
   private readonly listItems = new WeakMap<Scope, WeakMap<Expr, Choice>>();
   private readonly scopes = new WeakMap<Scope, WeakMap<StructExpr, Scope>>();
   private readonly checkedComprehensions = new WeakSet<Expr>();
+  private readonly shallowEmbeddingValues = new WeakSet<Choice>();
+  private readonly checkedEmbeddedClosures = new WeakSet<Struct>();
   private readonly labelValues = new WeakSet<Reference>();
   private readonly patterns = new WeakMap<Scope, Patterns>();
   private readonly root: Scope;
@@ -721,7 +727,7 @@ class Analyzer {
         presence = withPresence(presence, contribution.presence);
         // An embedded choice may hide the order of several marked conjuncts from this merge.
         const groupedDefaults = originalGroupedDefaults || contribution.value.disjunctiveConjuncts?.marked === true;
-        if (scope.comprehensions?.embeddedClosure) {
+        if (scope.comprehensions?.embeddedClosure || scope.comprehensions?.hasEllipsis) {
           this.checkEmbeddedOverlap(value, contribution.value);
         }
 
@@ -2574,6 +2580,7 @@ class Analyzer {
     const reads = new Set<string>();
     let closureSources: readonly Span[] | undefined;
     let recursive = false;
+    const contributions = { shallow: false, count: 0 };
     let nested: NestedDefinitions = {};
     state.reads = reads;
     try {
@@ -2590,7 +2597,10 @@ class Analyzer {
             fail("unsupported", "A CUE struct comprehension must yield an unambiguous struct", node.body.span);
           }
 
+          this.checkEmbeddedClosures(atom);
           yielded.push(atom);
+          contributions.count++;
+          contributions.shallow ||= this.context.shallowClosed.has(value) || this.shallowEmbeddingValues.has(value);
           return true;
         };
         const expanded = this.comprehension(node, scope, scope.closed, (body, bodyScope) => {
@@ -2604,6 +2614,8 @@ class Analyzer {
         }
 
         for (const atom of yielded) {
+          if (atom.hasEllipsis) state.hasEllipsis = true;
+
           if (atom.definitions) nested = combineDefinitions(nested, atom, this.budget, 0, node.body.span);
 
           if (atom.closed) {
@@ -2649,6 +2661,13 @@ class Analyzer {
             }
           }
         }
+      }
+
+      if (
+        contributions.shallow &&
+        (scope.hasEllipsis || (state.hasEllipsis && (contributions.count > 1 || scope.groups.size > 0)))
+      ) {
+        fail("unsupported", "Combining CUE ellipses and embedded shallow closure needs shared closure", first.span);
       }
 
       for (const [key, contributions] of fields) {
@@ -2749,6 +2768,8 @@ class Analyzer {
     const definitions: Struct[] = [];
     const lexicalScopes = new Set<symbol>();
     const reads = new Set<string>();
+    let hasEllipsis = false;
+    let shallow = false;
     state.reads = reads;
     try {
       for (const declaration of state.declarations) {
@@ -2774,6 +2795,11 @@ class Analyzer {
 
         if (atom.definitions) definitions.push(atom);
 
+        this.checkEmbeddedClosures(atom);
+        hasEllipsis ||= atom.hasEllipsis === true;
+        const shallowDefinition = this.context.shallowClosed.has(value);
+        shallow ||= shallowDefinition;
+
         for (const token of atom.lexicalScopes ?? []) {
           this.budget.consume(declaration.span);
           lexicalScopes.add(token);
@@ -2781,13 +2807,19 @@ class Analyzer {
 
         for (const [name, field] of atom.fields) {
           this.budget.consume(declaration.span, 1 + Math.ceil(name.length / 32));
-          const embedded = this.context.shallowClosed.has(value)
-            ? { ...field, value: this.close(field.value, 1) }
-            : field;
+          const embedded = shallowDefinition ? { ...field, value: this.close(field.value, 1) } : field;
           const group = fields.get(name);
           if (group) group.push(embedded);
           else fields.set(name, [embedded]);
         }
+      }
+
+      if (shallow && (scope.hasEllipsis || (hasEllipsis && (state.declarations.length > 1 || scope.groups.size > 0)))) {
+        fail(
+          "unsupported",
+          "Combining CUE ellipses and embedded shallow closure needs shared closure",
+          present(state.declarations[0]).span,
+        );
       }
 
       for (const name of reads) {
@@ -2801,10 +2833,42 @@ class Analyzer {
         }
       }
 
-      return (state.value = { fields, definitions, lexicalScopes });
+      return (state.value = { fields, definitions, lexicalScopes, hasEllipsis });
     } finally {
       delete state.reads;
     }
+  }
+
+  private checkEmbeddedClosures(atom: Struct): void {
+    if (this.checkedEmbeddedClosures.has(atom)) return;
+
+    const checked = new WeakSet<Choice>();
+    const visit = (value: Choice, depth: number): void => {
+      const span = present(value.sources[0]);
+      this.budget.consume(span, 1 + value.branches.length);
+      if (depth > limits.depth) fail("limit", "CUE embedding closure exceeds the nesting limit", span);
+
+      if (checked.has(value)) return;
+
+      checked.add(value);
+      for (const branch of value.branches) {
+        if (branch.kind === "struct") {
+          if (branch.closed && branch.hasEllipsis) {
+            fail("unsupported", "Embedding nested CUE ellipses across independent closure requires re-expansion", span);
+          }
+
+          for (const field of branch.fields.values()) visit(field.value, depth + 1);
+          if (branch.pattern) visit(branch.pattern, depth + 1);
+
+          for (const rule of branch.labelRules ?? []) visit(rule.value, depth + 1);
+        } else if (branch.kind === "list") {
+          for (const item of branch.prefix) visit(item, depth + 1);
+          if (branch.rest) visit(branch.rest, depth + 1);
+        }
+      }
+    };
+    for (const field of atom.fields.values()) visit(field.value, 0);
+    this.checkedEmbeddedClosures.add(atom);
   }
 
   private plainEmbeddingValue(value: Choice, depth = 0, merged = false): boolean {
@@ -2995,6 +3059,8 @@ class Analyzer {
 
     if (this.referencedScopes.has(scope.token)) lexicalScopes.add(scope.token);
 
+    const hasEllipsis =
+      scope.hasEllipsis || embeddings?.hasEllipsis === true || scope.comprehensions?.hasEllipsis === true;
     const atom: Struct = {
       kind: "struct",
       fields,
@@ -3003,6 +3069,7 @@ class Analyzer {
       pattern: undefined,
       ...patterns,
       closed: false,
+      ...(hasEllipsis ? { hasEllipsis: true } : {}),
       sources: [span],
       ...(authoredFieldOrder ? { authoredFieldOrder: true } : {}),
     };
@@ -3699,10 +3766,13 @@ class Analyzer {
     }
 
     const atom = value.branches[0];
+    if (this.context.shallowDefinitions.has(value) && value.branches.length === 1 && atom?.kind === "struct") {
+      const embedded = choice(this.closeStructAtom(atom, 0));
+      this.shallowEmbeddingValues.add(embedded);
+      return embedded;
+    }
 
-    return this.context.shallowDefinitions.has(value) && value.branches.length === 1 && atom?.kind === "struct"
-      ? choice(this.closeStructAtom(atom, 0))
-      : value;
+    return value;
   }
 
   private standardCall(expr: Extract<Expr, { kind: "call" }>, scope: Scope): Choice {
@@ -3870,7 +3940,7 @@ class Analyzer {
     let flag: string | undefined;
     for (const declaration of expr.declarations) {
       this.budget.consume(declaration.span);
-      if (declaration.kind === "field") continue;
+      if (declaration.kind === "field" || declaration.kind === "ellipsis") continue;
 
       if (declaration.kind !== "comprehension" || declaration.clauses.length !== 1) return undefined;
 
@@ -3905,7 +3975,9 @@ class Analyzer {
     for (const { node, clause } of guarded) {
       if (
         node.body.kind !== "struct" ||
-        node.body.declarations.some((member) => member.kind !== "field" || member.name === flag)
+        node.body.declarations.some(
+          (member) => member.kind !== "ellipsis" && (member.kind !== "field" || member.name === flag),
+        )
       ) {
         return undefined;
       }

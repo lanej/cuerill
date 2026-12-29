@@ -222,6 +222,8 @@ export interface Struct extends Located, NestedDefinitions {
   readonly labelRules?: readonly LabelRule[];
   readonly labelClosures?: readonly LabelClosure[];
   readonly closed: boolean;
+  /** An ellipsis prevents this receiver from imposing a new label closure. */
+  readonly hasEllipsis?: true;
   readonly authoredFieldOrder?: true;
   readonly recursivelyClosed?: true;
 }
@@ -575,6 +577,8 @@ function labelClosure(atom: Struct): LabelClosure {
 }
 
 export function closeLabels(atom: Struct): Struct {
+  if (atom.hasEllipsis) return atom;
+
   return {
     ...atom,
     closed: true,
@@ -736,7 +740,14 @@ function structMeet(
   const guard = a.conditionalGuard ?? b.conditionalGuard;
   const pendingGuard = guard === undefined ? undefined : meetConditionalGuard(guard, a, b, present(sources[0]));
   const fields = new Map<string, FieldValue>();
-  const selective = a.labelRules !== undefined || b.labelRules !== undefined;
+  const hasEllipsis = a.hasEllipsis || b.hasEllipsis;
+  // Preserve universal patterns even when another operand supplies a closed
+  // label set. An embedding can later lift that set and expose the pattern.
+  const hasClosedLabels = (a.closed && a.pattern === undefined) || (b.closed && b.pattern === undefined);
+  const selective =
+    a.labelRules !== undefined ||
+    b.labelRules !== undefined ||
+    (hasClosedLabels && (a.pattern !== undefined || b.pattern !== undefined));
   for (const key of new Set([...a.fields.keys(), ...b.fields.keys()])) {
     const left = a.fields.get(key);
     const right = b.fields.get(key);
@@ -805,6 +816,7 @@ function structMeet(
     fields,
     pattern,
     closed: a.closed || b.closed,
+    ...(hasEllipsis ? { hasEllipsis: true } : {}),
     ...(pendingGuard === undefined ? {} : { conditionalGuard: pendingGuard }),
     ...(a.recursivelyClosed || b.recursivelyClosed ? { recursivelyClosed: true } : {}),
     sources,

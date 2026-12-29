@@ -89,6 +89,8 @@ export function checkDeclarations(declarations: readonly Declaration[], known: K
   };
   const inScope: KnownName = (name, span, use) => lookup(name, span, use);
   for (const declaration of declarations) {
+    if (declaration.kind === "ellipsis") continue;
+
     if (declaration.kind === "let") {
       const { name, span, value } = declaration;
       const enclosing = known(name, span, false);
