@@ -60,16 +60,28 @@ export interface Limit {
   readonly inclusive: boolean;
 }
 
-export interface SiblingReference {
+export interface FieldReference {
   readonly name: string;
   readonly span: Span;
+  readonly scope?: symbol;
+  readonly selectors?: readonly (string | number)[];
   readonly operation?: "length";
+}
+
+export function sameFieldReference(left: FieldReference, right: FieldReference): boolean {
+  return (
+    left.name === right.name &&
+    left.operation === right.operation &&
+    left.scope === right.scope &&
+    left.selectors?.length === right.selectors?.length &&
+    (left.selectors?.every((part, index) => part === right.selectors?.[index]) ?? true)
+  );
 }
 
 export interface FieldValue {
   readonly presence: Presence;
   readonly value: Choice;
-  readonly references?: readonly SiblingReference[];
+  readonly references?: readonly FieldReference[];
 }
 
 export interface LabelRule {
@@ -93,6 +105,7 @@ export interface NestedDefinitions {
 export interface Struct extends Located, NestedDefinitions {
   readonly kind: "struct";
   readonly fields: ReadonlyMap<string, FieldValue>;
+  readonly lexicalScopes?: ReadonlySet<symbol>;
   readonly pattern: Choice | undefined;
   readonly labelRules?: readonly LabelRule[];
   readonly labelClosures?: readonly LabelClosure[];
@@ -574,7 +587,23 @@ function structMeet(
 
   const nested =
     a.definitions || b.definitions ? combineDefinitions(a, b, budget, depth, present(sources[0])) : undefined;
-  const result: Struct = { kind: "struct", fields, pattern, closed: a.closed || b.closed, sources, ...nested };
+  const scopes =
+    a.lexicalScopes && b.lexicalScopes
+      ? new Set([...a.lexicalScopes, ...b.lexicalScopes])
+      : (a.lexicalScopes ?? b.lexicalScopes);
+  if (a.lexicalScopes && b.lexicalScopes) {
+    budget.consume(present(sources[0]), a.lexicalScopes.size + b.lexicalScopes.size);
+  }
+
+  const result: Struct = {
+    kind: "struct",
+    fields,
+    pattern,
+    closed: a.closed || b.closed,
+    sources,
+    ...nested,
+    ...(scopes ? { lexicalScopes: scopes } : {}),
+  };
   if (!selective) {
     return result;
   }

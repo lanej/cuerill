@@ -51,6 +51,7 @@ import {
   labelConstraint,
   meet,
   presentOperandBranches,
+  sameFieldReference,
   viable,
   withPresence,
 } from "./value.js";
@@ -61,7 +62,7 @@ import type {
   FieldValue,
   LabelRule,
   NestedDefinitions,
-  SiblingReference,
+  FieldReference,
   Struct,
 } from "./value.js";
 
@@ -94,6 +95,7 @@ interface EmbeddingClosure {
 }
 
 interface Scope {
+  readonly token: symbol;
   readonly parent: Scope | undefined;
   readonly owner: Binding | undefined;
   readonly closed: boolean;
@@ -187,6 +189,7 @@ function fieldScope(declarations: readonly Declaration[], closed: boolean, paren
   const comprehensions = declarations.filter((declaration) => declaration.kind === "comprehension");
 
   return {
+    token: Symbol(),
     parent,
     owner,
     closed,
@@ -236,6 +239,7 @@ class Analyzer {
   private readonly viability = new WeakMap<Choice, boolean>();
   private readonly pendingProjections = new Map<Binding, ProjectionCheck>();
   private readonly active = new Set<Binding | Expr | ComprehensionClause>();
+  private readonly referencedScopes = new Set<symbol>();
   private readonly listItems = new WeakMap<Scope, WeakMap<Expr, Choice>>();
   private readonly scopes = new WeakMap<Scope, WeakMap<StructExpr, Scope>>();
   private readonly checkedComprehensions = new WeakSet<Expr>();
@@ -588,7 +592,7 @@ class Analyzer {
     return this.resolve(declarations, name, span, () => {
       const first = present(declarations[0]);
       let presence = first.presence;
-      const references: SiblingReference[] = [];
+      const references: FieldReference[] = [];
       let value = this.fieldConstraint(first, scope, declarations, references);
       for (const declaration of declarations.slice(1)) {
         presence = withPresence(presence, declaration.presence);
@@ -611,7 +615,9 @@ class Analyzer {
       const originalGroupedDefaults = original.value.disjunctiveConjuncts?.marked === true;
       const seen = {
         alias: new Set(
-          references.filter((reference) => reference.operation === undefined).map((reference) => reference.name),
+          references
+            .filter((reference) => reference.operation === undefined && reference.scope === undefined)
+            .map((reference) => reference.name),
         ),
         length: new Set(
           references.filter((reference) => reference.operation === "length").map((reference) => reference.name),
@@ -629,7 +635,10 @@ class Analyzer {
         for (const reference of contribution.references ?? []) {
           this.budget.consume(reference.span);
           const names = seen[reference.operation ?? "alias"];
-          if (!names.has(reference.name)) {
+          if (reference.scope !== undefined) {
+            this.budget.consume(reference.span, references.length * (1 + (reference.selectors?.length ?? 0)));
+            if (!references.some((existing) => sameFieldReference(existing, reference))) references.push(reference);
+          } else if (!names.has(reference.name)) {
             names.add(reference.name);
             references.push(reference);
           }
@@ -727,12 +736,7 @@ class Analyzer {
     return result;
   }
 
-  private fieldConstraint(
-    declaration: FieldDecl,
-    scope: Scope,
-    owner: Binding,
-    references: SiblingReference[],
-  ): Choice {
+  private fieldConstraint(declaration: FieldDecl, scope: Scope, owner: Binding, references: FieldReference[]): Choice {
     const expr = declaration.value;
     if (
       expr.kind === "builtin" &&
@@ -782,12 +786,82 @@ class Analyzer {
         references.push(target);
         return choice({ kind: "scalar", type: "any", sources: [expr.span] });
       }
+
+      const scoped = this.scopedReference(expr, scope);
+      if (scoped !== undefined) {
+        const late: FieldValue = {
+          presence: "regular",
+          value: choice({ kind: "scalar", type: "any", sources: [expr.span] }),
+          references: [scoped],
+        };
+        const value = this.reference(expr, scope, false, late);
+        if (value === late.value) {
+          this.deferred = true;
+          this.referencedScopes.add(scoped.scope);
+          references.push(scoped);
+        }
+
+        return value;
+      }
     }
 
     return this.expr(expr, scope.closed, scope, owner);
   }
 
-  private sibling(expr: Reference, scope: Scope): SiblingReference | undefined {
+  private scopedReference(
+    expr: Reference,
+    destination: Scope,
+  ): (FieldReference & { readonly scope: symbol }) | undefined {
+    if (expr.name.startsWith("#")) return undefined;
+
+    const origin = this.findLexicalScope(destination, expr.name, expr.span);
+    if (origin === undefined) return undefined;
+
+    const group = origin.groups.get(expr.name);
+    if (group === undefined) return undefined;
+
+    // A self-qualified path follows the current instance of its authored declaration.
+    let anchor = origin;
+    const parts: (string | number)[] = [expr.name];
+    for (let scope: Scope | undefined = destination; scope && scope !== origin; scope = scope.parent) {
+      this.budget.consume(expr.span);
+      if (scope.owner === group && expr.selectors !== undefined) {
+        anchor = scope;
+        parts.pop();
+        break;
+      }
+    }
+
+    // References to independent package values keep their original meaning.
+    if (anchor === this.root) return undefined;
+
+    for (const selector of expr.selectors ?? []) {
+      this.budget.consume(selector.span);
+      if ("name" in selector && !selector.definition) {
+        parts.push(selector.name);
+      } else if ("index" in selector && selector.index.kind === "literal") {
+        const { value, decimal } = selector.index;
+        if (
+          typeof value === "string" ||
+          (typeof value === "number" && decimal !== true && Number.isSafeInteger(value) && value >= 0)
+        ) {
+          parts.push(value);
+        } else {
+          return undefined;
+        }
+      } else {
+        return undefined;
+      }
+    }
+
+    const name = parts[0];
+
+    return typeof name === "string"
+      ? { name, span: expr.span, scope: anchor.token, selectors: parts.slice(1) }
+      : undefined;
+  }
+
+  private sibling(expr: Reference, scope: Scope): FieldReference | undefined {
     const { name, selectors, span } = expr;
     if (selectors === undefined) {
       return scope.names.has(name) ? { name, span } : undefined;
@@ -1035,6 +1109,7 @@ class Analyzer {
     selectors: readonly ResolvedSelector[],
     start: number,
     inheritClosure = false,
+    late?: FieldValue,
   ): FieldValue {
     const pending: ProjectionCheck[] = [];
     let scope = owner;
@@ -1064,7 +1139,7 @@ class Analyzer {
 
       const childLabel = "name" in next ? next : this.selectorField(next);
       const child = childLabel
-        ? this.declaredChild(operand, scope, scope.closed, childLabel, group, "name" in next)
+        ? this.declaredChild(operand, scope, scope.closed, childLabel, group, late === undefined && "name" in next)
         : undefined;
       if (!child || !childLabel) {
         break;
@@ -1085,15 +1160,22 @@ class Analyzer {
     }
 
     const binding = scope.groups.get(label.name);
-    if (!selected && index < selectors.length && binding && this.active.has(binding)) {
-      fail("unsupported", "Selecting from a CUE field still being unified is unsupported", label.span);
+    if (!selected && binding && this.active.has(binding)) {
+      if (late) return late;
+
+      if (index < selectors.length) {
+        fail("unsupported", "Selecting from a CUE field still being unified is unsupported", label.span);
+      }
     }
+
+    // A pattern can refer to its receiver's fields before that pattern has been applied.
+    if (late && !selected && !scope.fields.has(label.name) && this.active.has(scope.patterns)) return late;
 
     const source = selected ?? this.field(scope, label.name, label.span);
     const context = inheritClosure ? "definition" : "live";
     const receiver = inheritClosure ? this.closeSelection(source) : source;
-    const field = this.select(receiver, selectors, index, context, false, observeDefinitions);
-    if (field.value.branches.length > 0) {
+    const field = this.select(receiver, selectors, index, context, false, observeDefinitions, late);
+    if (field !== late && field.value.branches.length > 0) {
       for (const projection of pending) {
         this.pendingProjections.set(projection.binding, projection);
       }
@@ -1120,6 +1202,7 @@ class Analyzer {
     context: SelectionContext = "live",
     writtenList = false,
     observeDefinitions = false,
+    late?: FieldValue,
   ): FieldValue {
     let field = initial;
     let impossibleParent: Span | undefined;
@@ -1147,6 +1230,8 @@ class Analyzer {
       }
 
       if (field.presence !== "regular" || field.references !== undefined || candidates.length !== 1 || !atom) {
+        if (late) return late;
+
         fail("unsupported", "A CUE selector requires an unambiguous regular value", span);
       }
 
@@ -1172,6 +1257,8 @@ class Analyzer {
       if (bracket && typeof selector.key === "number" && atom.kind === "list") {
         const item = atom.prefix[selector.key];
         if (!item && atom.rest && context === "live") {
+          if (late) return late;
+
           fail("unsupported", "An index into an open list tail requires a supplied element", span);
         }
 
@@ -1200,6 +1287,8 @@ class Analyzer {
           fail("unsupported", "Selecting through an impossible CUE struct is unsupported", impossibleParent);
         }
 
+        if (late && !atom.closed) return late;
+
         if (!bracket && !fromImport) {
           const kind = label.definition ? "definition" : "field";
           fail("reference", `Unknown CUE ${kind} ${label.name}`, span);
@@ -1209,8 +1298,12 @@ class Analyzer {
           fail("unsupported", `An index into an open struct requires a supplied field ${label.name}`, span);
         }
       } else if (!bracket) {
+        if (late && atom.kind === "scalar" && atom.type === "any") return late;
+
         fail("unsupported", "A CUE field selector requires an unambiguous regular struct", span);
       }
+
+      if (late && atom.kind === "scalar" && atom.type === "any") return late;
 
       return { presence: "regular", value: { branches: [], sources: [span] } };
     }
@@ -1447,7 +1540,7 @@ class Analyzer {
     return value;
   }
 
-  private reference(expr: Reference, scope: Scope, allowStruct = false): Choice {
+  private reference(expr: Reference, scope: Scope, allowStruct = false, late?: FieldValue): Choice {
     const { name, span } = expr;
     const selectors = expr.selectors?.map((selector) => this.resolveSelector(selector, scope));
     const origin = this.lexicalScope(scope, name, span);
@@ -1494,8 +1587,10 @@ class Analyzer {
       }
 
       packageField = origin === this.root;
-      field = this.fieldSelection(origin, name, span, selectors ?? [], 0);
+      field = this.fieldSelection(origin, name, span, selectors ?? [], 0, false, late);
     }
+
+    if (late && field === late) return late.value;
 
     if (field.presence === "regular" && field.references === undefined && field.value.branches.length === 0) {
       return field.value;
@@ -1532,6 +1627,15 @@ class Analyzer {
       field.value.branches.length !== 1 ||
       (!concreteScalar && !singleStruct && !definitionSlice && !fixedIndex)
     ) {
+      if (
+        late &&
+        (field.presence !== "regular" ||
+          field.references !== undefined ||
+          field.value.branches.every((branch) => branch.kind === "scalar"))
+      ) {
+        return late.value;
+      }
+
       fail(
         "unsupported",
         indexed
@@ -1848,6 +1952,7 @@ class Analyzer {
     const fields = new Map<string, FieldValue>();
     const patterns = this.pattern(scope);
     const embeddedDefinitions: Struct[] = [];
+    const lexicalScopes = new Set<symbol>();
     for (const [name, group] of scope.definitionGroups) {
       this.definition(scope, name, present(group[0]).span);
     }
@@ -1868,6 +1973,11 @@ class Analyzer {
         }
 
         if (atom.definitions) embeddedDefinitions.push(atom);
+
+        for (const token of atom.lexicalScopes ?? []) {
+          this.budget.consume(declaration.span);
+          lexicalScopes.add(token);
+        }
 
         for (const [name, field] of atom.fields) {
           if (fields.has(name)) {
@@ -1909,9 +2019,12 @@ class Analyzer {
       nested = combineDefinitions(nested, scope.comprehensions.nestedDefinitions, this.budget, 0, span);
     }
 
+    if (this.referencedScopes.has(scope.token)) lexicalScopes.add(scope.token);
+
     const atom: Struct = {
       kind: "struct",
       fields,
+      ...(lexicalScopes.size > 0 ? { lexicalScopes } : {}),
       ...nested,
       pattern: undefined,
       ...patterns,
