@@ -1208,3 +1208,95 @@ test('dynamic label dependencies resolve across same-package files', () => {
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test('bracket selection agrees with official CUE across structs, lists, and selector chains', () => {
+  for (const [source, valid] of [
+    ['x: [1, 2][0]', true],
+    ['x: [1, 2][*1 | int]', true],
+    ['a: [1, 2]\ni: *1 | int\nx: a[i]', true],
+    ['a: {b: 1}\nk: *"b" | string\nx: a[k]', true],
+    ['a: [{b: [1, 2]}]\ni: 0\nx: a[i].b[1]', true],
+    ['a: [[1, 2]]\nx: a[0]', true],
+    ['#D: [{b: 1}]\nx: #D[0]', true],
+    ['#Use: #D[0]\n#D: [{b: 1}]\nx: #Use', true],
+    ['#Use: #D["node"]\n#D: {node: {b: 1}}\nx: #Use', true],
+    ['#Use: #D[0] & {c: 2}\n#D: [{b: 1}]\nx: #Use', false],
+    ['#Use: #D[0]["absent"] | 9\n#D: [{b: 1}]\nx: #Use', true],
+    ['#D: [{b: 1}]\n#Use: #D[0]["absent"] | 9\nx: #Use', true],
+    ['#Use: #D["nested"]["absent"] | 9\n#D: {nested: {b: 1}}\nx: #Use', true],
+    ['#D: {nested: {b: 1}}\n#Use: #D["nested"]["absent"] | 9\nx: #Use', true],
+    ['#Use: #D["a"]["absent"] | 9\n#D: close({a: {b: 1}})\nx: #Use', true],
+    ['#D: close({a: {b: 1}})\n#Use: #D["a"]["absent"] | 9\nx: #Use', true],
+    ['#Use: #D[1] | 9\n#D: [1, ...int]\nx: #Use', true],
+    ['#D: *{a: 1} | {a: 2}\nx: #D["a"]', true],
+    ['a: {("a.b"): 2}\nx: a["a.b"]', true],
+    ['a: {(key): 2, key: "λ"}\nx: a[a.key]', true],
+    ['#D: {b: 1}\nx: #D["b"]', true],
+    ['#D: {b: 1}\nx: #D["absent"] | 9', true],
+    ['a: [1, ...int] & [int, 2]\nx: a[1]', true],
+    ['a: [1, ...int]\nx: a[0]', true],
+    ['a: [1, ...int]\nx: a[1]', false],
+    ['a: [a[1], 1]\nx: a[0]', true],
+    ['#A: [#A[1], 1]\nx: #A[0]', true],
+    ['x: [[1, 2]][0][1]', true],
+    ['x: [1, 2][2] | 7', true],
+    ['x: [1, 2][-1] | 7', true],
+    ['x: [1, 2][1.0] | 7', true],
+    ['x: [1, 2][1e0] | 7', true],
+    ['x: [1, 2][1Ki] | 7', true],
+    ['x: [1, 2][0x1]', true],
+    ['x: [1, 2][1 | 0]', false],
+    ['x: [1, 2]["0"]', false],
+    ['x: {a!: 1}["a"]', false],
+    ['x: {a?: 1}["a"]', false],
+    ['x: "abc"[0]', false],
+    ['x: {a: 1}["missing"] | 7', true],
+    ['x: {a: 1, b: _|_}["a"]', true],
+    ['x: [1, _|_][0]', true],
+    ['a: [1, _|_]\nx: a[0]', false],
+    ['x: (*[1] | [2])[0]', true],
+    ['x: {a: {b: 1}}["a"]', true],
+    ['x: [1][0,]', true],
+    ['x: [1][0\n]', true],
+  ]) {
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    assert.equal(oracle.status === 0, valid, source + '\n' + oracle.stderr);
+    if (valid) {
+      assert.deepEqual(JSON.parse(load(source).exportJson('x')), JSON.parse(oracle.stdout), source);
+    } else {
+      assert.throws(() => load(source).exportJson('x'), CueError, source);
+    }
+  }
+});
+
+test('index selections drive generated contracts and share scalar sibling completion', async () => {
+  const { default: Ajv2020 } = await import('ajv/dist/2020.js');
+  const source = '#Options: [{value: 3}, {value: 5}]\n#Which: 1\n#D: {limit!: int & >=3, choice: #Options[#Which]["value"]}';
+  const model = load(source);
+  const validate = model.compile('#D');
+  const json = new Ajv2020({ strict: true, ownProperties: true }).compile(model.jsonSchema('#D'));
+  assert.match(model.types('#D').declaration, /"choice": 5/);
+  for (const [input, valid] of [
+    [{limit: 3}, true], [{limit: 5, choice: 5}, true], [{limit: 2}, false],
+    [{limit: 3, choice: 3}, false], [{limit: 4, unexpected: 1}, false],
+  ]) {
+    const data = JSON.stringify(input);
+    const oracle = reference(source + '\nx: #D & ' + data, ['export', '-e', 'x', '-']);
+    assert.equal(oracle.status === 0, valid, data + '\n' + oracle.stderr);
+    const done = model.complete('#D', input);
+    assert.equal(done.ok, valid, data);
+    const value = done.ok ? JSON.parse(JSON.stringify(done.value)) : input;
+    if (done.ok) assert.deepEqual(value, JSON.parse(oracle.stdout), data);
+    assert.equal(validate.check(value), valid, data);
+    assert.equal(validate.validate(value).ok, valid, data);
+    assert.equal(json(value), valid, data);
+  }
+
+  const authored = 'settings: {key: "source", source!: int, copy: settings[key]}';
+  const deferred = load(authored);
+  const oracle = reference(authored + '\nsettings: {source: 4}', ['export', '-e', 'settings', '-']);
+  assert.equal(oracle.status, 0, oracle.stderr);
+  const done = deferred.complete('settings', {source: 4});
+  assert.equal(done.ok, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(done.value)), JSON.parse(oracle.stdout));
+});

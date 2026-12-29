@@ -1,5 +1,5 @@
 import { fail, limits, present } from "./ast.js";
-import type { CueFile, Declaration, Expr, FieldSelector, Span } from "./ast.js";
+import type { CueFile, Declaration, Expr, FieldSelector, IndexSelector, Selector, Span } from "./ast.js";
 import { evaluate } from "./evaluate.js";
 import { compileLabelPattern, labelPatternSource, labelSteps, literalLabels, testLabel } from "./label.js";
 import { compileRegex } from "./regex.js";
@@ -23,6 +23,7 @@ type DefDecl = Extract<Declaration, { kind: "definition" | "embedding" }>;
 type StructExpr = Extract<Expr, { kind: "struct" }>;
 type Reference = Extract<Expr, { kind: "reference" }>;
 type Binding = readonly Declaration[];
+type ResolvedSelector = FieldSelector | { readonly key: string | number | undefined; readonly span: Span };
 
 interface Scope {
   readonly parent: Scope | undefined;
@@ -119,7 +120,8 @@ class Analyzer {
   // CUE treats closing a recursively closed reference or a disjunction differently.
   private readonly structOperands = new WeakSet<Choice>();
   private readonly shallowClosed = new WeakSet<Choice>();
-  private readonly active = new Set<Binding>();
+  private readonly active = new Set<Binding | Expr>();
+  private readonly listItems = new WeakMap<Expr, Choice>();
   private readonly scopes = new WeakMap<StructExpr, Scope>();
   private readonly patterns = new WeakMap<Scope, Patterns>();
   private readonly definitions = new Map<string, Choice>();
@@ -163,7 +165,7 @@ class Analyzer {
     };
   }
 
-  private resolve<T>(binding: Binding, name: string, span: Span, get: () => T): T {
+  private resolve<T>(binding: Binding | Expr, name: string, span: Span, get: () => T): T {
     if (this.active.has(binding)) {
       fail("cycle", `Cyclic CUE reference ${name}`, span);
     }
@@ -406,7 +408,128 @@ class Analyzer {
     }
 
     const owner = this.lexicalScope(scope, name, span).groups.get(name);
-    return owner === scope.owner ? selectors[0] : undefined;
+    if (owner !== scope.owner) {
+      return undefined;
+    }
+
+    return this.selectorField(this.resolveSelector(present(selectors[0]), scope));
+  }
+
+  private resolveSelector(selector: Selector, scope: Scope): ResolvedSelector {
+    if ("name" in selector) {
+      return selector;
+    }
+
+    return { key: this.indexKey(selector, scope), span: selector.span };
+  }
+
+  private indexKey(selector: IndexSelector, scope: Scope): string | number | undefined {
+    const { index } = selector;
+    const value = this.indexValue(index, scope);
+    const candidates = this.selectionDefaults(value) ? present(value.defaults) : value.branches;
+    for (const candidate of candidates) {
+      const size = candidate.kind === "scalar" && typeof candidate.literal === "string" ? candidate.literal.length : 0;
+      this.budget.consume(index.span, 1 + Math.ceil(size / 32));
+    }
+
+    const first = candidates[0];
+    if (!first) {
+      return undefined;
+    }
+
+    if (
+      candidates.length > 1 &&
+      !(
+        first.kind === "scalar" &&
+        "literal" in first &&
+        candidates.every(
+          (branch) => branch.kind === "scalar" && branch.type === first.type && branch.literal === first.literal,
+        )
+      )
+    ) {
+      fail("unsupported", "A CUE index must resolve to a single concrete key", index.span);
+    }
+
+    if (first.kind !== "scalar") {
+      return undefined;
+    }
+
+    if (!("literal" in first)) {
+      fail("unsupported", "A CUE index must resolve to a single concrete key", index.span);
+    }
+
+    if (typeof first.literal === "string") {
+      return first.literal;
+    }
+
+    if (first.type === "int" && typeof first.literal === "number" && first.literal >= 0) {
+      return first.literal;
+    }
+
+    return undefined;
+  }
+
+  private indexValue(index: Expr, scope: Scope): Choice {
+    // A package scalar has no enclosing value that complete() could narrow.
+    if (
+      index.kind === "reference" &&
+      index.selectors === undefined &&
+      !index.name.startsWith("#") &&
+      this.findLexicalScope(scope, index.name, index.span) === this.root
+    ) {
+      const field = this.field(this.root, index.name, index.span);
+      if (field.presence === "regular" && field.references === undefined) {
+        return field.value;
+      }
+    }
+
+    return this.expr(index, scope.closed, scope);
+  }
+
+  private selectionDefaults(value: Choice): boolean {
+    return (
+      value.defaults !== undefined &&
+      value.defaults.length > 0 &&
+      value.unresolvedDefaults !== true &&
+      value.patternDefaults !== "ambiguous"
+    );
+  }
+
+  private selectorField(selector: ResolvedSelector): FieldSelector | undefined {
+    if ("name" in selector) {
+      return selector;
+    }
+
+    return typeof selector.key === "string" ? { name: selector.key, span: selector.span } : undefined;
+  }
+
+  private listItem(expr: Expr, closed: boolean, scope: Scope): Choice {
+    const cached = this.listItems.get(expr);
+    if (cached) {
+      return cached;
+    }
+
+    return this.resolve(expr, "list item", expr.span, () => {
+      const result = this.expr(expr, closed, scope);
+      this.listItems.set(expr, result);
+
+      return result;
+    });
+  }
+
+  private declaredListItem(
+    expr: Expr | undefined,
+    selector: ResolvedSelector,
+    scope: Scope,
+    closed: boolean,
+  ): FieldValue | undefined {
+    if (expr?.kind !== "list" || !("key" in selector) || typeof selector.key !== "number") {
+      return undefined;
+    }
+
+    const item = expr.prefix[selector.key];
+
+    return item ? { presence: "regular", value: this.listItem(item, closed, scope) } : undefined;
   }
 
   private structScope(expr: StructExpr, parent: Scope, closed: boolean, owner?: Binding): Scope {
@@ -440,6 +563,7 @@ class Analyzer {
     closed: boolean,
     label: FieldSelector,
     owner: Binding | undefined,
+    reportMissing: boolean,
   ): Scope | undefined {
     if (expr?.kind !== "struct") {
       return undefined;
@@ -453,7 +577,7 @@ class Analyzer {
       return scope;
     }
 
-    if (!scope.hasEmbeddings && !scope.dynamic?.reads) {
+    if (reportMissing && !scope.hasEmbeddings && !scope.dynamic?.reads) {
       fail("reference", `Unknown CUE field ${label.name}`, label.span);
     }
 
@@ -464,12 +588,14 @@ class Analyzer {
     owner: Scope,
     name: string,
     span: Span,
-    selectors: readonly FieldSelector[],
+    selectors: readonly ResolvedSelector[],
     start: number,
+    inheritClosure = false,
   ): FieldValue {
     const pending: ProjectionCheck[] = [];
     let scope = owner;
     let label = { name, span };
+    let selected: FieldValue | undefined;
     let index = start;
     for (; index < selectors.length; index++) {
       this.materializeLabels(scope);
@@ -480,29 +606,39 @@ class Analyzer {
 
       const next = present(selectors[index]);
       const declaration = group.length === 1 ? group[0] : undefined;
-      const child = this.declaredChild(
-        declaration?.presence === "regular" ? declaration.value : undefined,
-        scope,
-        scope.closed,
-        next,
-        group,
-      );
-      if (!child) {
+      const operand = declaration?.presence === "regular" ? declaration.value : undefined;
+      const item = this.declaredListItem(operand, next, scope, scope.closed);
+      if (item) {
+        scope.dynamic?.reads?.add(label.name);
+        pending.push({ binding: group, parent: scope, name: label.name, span: next.span });
+        selected = item;
+        index++;
+        break;
+      }
+
+      const childLabel = this.selectorField(next);
+      const child = childLabel
+        ? this.declaredChild(operand, scope, scope.closed, childLabel, group, "name" in next)
+        : undefined;
+      if (!child || !childLabel) {
         break;
       }
 
       scope.dynamic?.reads?.add(label.name);
       pending.push({ binding: group, parent: scope, name: label.name, span: next.span });
       scope = child;
-      label = next;
+      label = childLabel;
     }
 
     const binding = scope.groups.get(label.name);
-    if (index < selectors.length && binding && this.active.has(binding)) {
+    if (!selected && index < selectors.length && binding && this.active.has(binding)) {
       fail("unsupported", "Selecting from a CUE field still being unified is unsupported", label.span);
     }
 
-    const field = this.select(this.field(scope, label.name, label.span), selectors, index);
+    const source = selected ?? this.field(scope, label.name, label.span);
+    const field = inheritClosure
+      ? this.select(this.closeSelection(source), selectors, index, "definition")
+      : this.select(source, selectors, index);
     if (field.value.branches.length > 0) {
       for (const projection of pending) {
         this.pendingProjections.set(projection.binding, projection);
@@ -523,39 +659,72 @@ class Analyzer {
     return possible;
   }
 
-  private select(initial: FieldValue, selectors: readonly FieldSelector[], start: number): FieldValue {
+  private select(
+    initial: FieldValue,
+    selectors: readonly ResolvedSelector[],
+    start: number,
+    context: "live" | "definition" | "inline" = "live",
+  ): FieldValue {
     let field = initial;
     let impossibleParent: Span | undefined;
     for (let index = start; index < selectors.length; index++) {
-      const { name, span } = present(selectors[index]);
+      const selector = present(selectors[index]);
+      const { span } = selector;
       this.budget.consume(span);
       if (field.presence === "regular" && field.value.branches.length === 0) {
         return field;
       }
 
-      const atom = field.value.branches[0];
-      if (field.presence !== "regular" || field.value.branches.length !== 1 || atom?.kind !== "struct") {
-        fail("unsupported", "A CUE field selector requires an unambiguous regular struct", span);
+      const bracket = "key" in selector;
+      const label = this.selectorField(selector);
+      const candidates =
+        context !== "live" && this.selectionDefaults(field.value)
+          ? present(field.value.defaults)
+          : field.value.branches;
+      const atom = candidates[0];
+      if (field.presence !== "regular" || field.references !== undefined || candidates.length !== 1 || !atom) {
+        fail("unsupported", "A CUE selector requires an unambiguous regular value", span);
       }
 
-      if (!this.hasValue(field.value)) {
+      if (context !== "inline" && !this.hasValue(field.value)) {
         impossibleParent ??= span;
       }
 
-      const next = atom.fields.get(name);
-      if (!next) {
+      if (bracket && typeof selector.key === "number" && atom.kind === "list") {
+        const item = atom.prefix[selector.key];
+        if (!item && atom.rest && context === "live") {
+          fail("unsupported", "An index into an open list tail requires a supplied element", span);
+        }
+
+        field = { presence: "regular", value: item ?? { branches: [], sources: [span] } };
+        continue;
+      }
+
+      if (label && atom.kind === "struct") {
+        const next = atom.fields.get(label.name);
+        if (next) {
+          field = next;
+          continue;
+        }
+
         if (impossibleParent) {
           fail("unsupported", "Selecting through an impossible CUE struct is unsupported", impossibleParent);
         }
 
-        fail("reference", `Unknown CUE field ${name}`, span);
+        if (!bracket) {
+          fail("reference", `Unknown CUE field ${label.name}`, span);
+        }
+
+        if (context === "live" && !atom.closed) {
+          fail("unsupported", `An index into an open struct requires a supplied field ${label.name}`, span);
+        }
+      } else if (!bracket) {
+        fail("unsupported", "A CUE field selector requires an unambiguous regular struct", span);
       }
 
-      field = next;
+      return { presence: "regular", value: { branches: [], sources: [span] } };
     }
 
-    // A child that is itself bottom stays bottom regardless of which enclosing
-    // constraints have been evaluated. Other projections can depend on order.
     if (impossibleParent && field.value.branches.length !== 0) {
       fail("unsupported", "Selecting through an impossible CUE struct is unsupported", impossibleParent);
     }
@@ -563,18 +732,32 @@ class Analyzer {
     return field;
   }
 
-  private definitionSelection(name: string, span: Span, path: readonly FieldSelector[]): FieldValue {
+  private closeSelection(field: FieldValue): FieldValue {
+    return { ...field, value: this.close(field.value, 1) };
+  }
+
+  private definitionSelection(name: string, span: Span, path: readonly ResolvedSelector[]): FieldValue {
     const cached = this.definitions.get(name);
     if (cached) {
-      return this.select({ presence: "regular", value: cached }, path, 0);
+      return this.select({ presence: "regular", value: cached }, path, 0, "definition");
     }
 
     const group = this.defDecls.get(name);
     const declaration = group?.length === 1 ? group[0] : undefined;
     const first = present(path[0]);
-    const scope = this.declaredChild(declaration?.value, this.root, true, first, group);
-    if (scope && group) {
-      const field = this.fieldSelection(scope, first.name, first.span, path, 1);
+    const label = this.selectorField(first);
+    const item = this.declaredListItem(declaration?.value, first, this.root, true);
+    let field: FieldValue | undefined;
+    if (item) {
+      field = this.select(this.closeSelection(item), path, 1, "definition");
+    } else if (label) {
+      const scope = this.declaredChild(declaration?.value, this.root, true, label, group, "name" in first);
+      if (scope) {
+        field = this.fieldSelection(scope, label.name, label.span, path, 1, true);
+      }
+    }
+
+    if (field && group) {
       if (field.value.branches.length > 0) {
         this.pendingProjections.set(group, { binding: group, parent: undefined, name, span });
       }
@@ -586,11 +769,44 @@ class Analyzer {
       fail("unsupported", "Selecting from a CUE definition still being unified is unsupported", span);
     }
 
-    return this.select({ presence: "regular", value: this.definition(name, span) }, path, 0);
+    return this.select({ presence: "regular", value: this.definition(name, span) }, path, 0, "definition");
+  }
+
+  private fixedProjection(value: Choice, depth = 0): boolean {
+    const span = present(value.sources[0]);
+    this.budget.consume(span);
+    if (depth > limits.depth) {
+      fail("limit", "CUE projection nesting limit exceeded", span);
+    }
+
+    const atom = value.branches[0];
+    if (value.branches.length !== 1 || !atom) {
+      return false;
+    }
+
+    switch (atom.kind) {
+      case "scalar":
+        return "literal" in atom;
+      case "list":
+        return atom.rest === undefined && atom.prefix.every((item) => this.fixedProjection(item, depth + 1));
+      case "struct":
+        if (!atom.closed || atom.pattern || atom.labelRules) {
+          return false;
+        }
+
+        for (const field of atom.fields.values()) {
+          if (field.presence !== "regular" || field.references || !this.fixedProjection(field.value, depth + 1)) {
+            return false;
+          }
+        }
+
+        return true;
+    }
   }
 
   private reference(expr: Reference, scope: Scope, allowStruct = false): Choice {
-    const { name, span, selectors } = expr;
+    const { name, span } = expr;
+    const selectors = expr.selectors?.map((selector) => this.resolveSelector(selector, scope));
     if (name.startsWith("#") && selectors === undefined) {
       return this.definition(name, span);
     }
@@ -612,6 +828,13 @@ class Analyzer {
     const atom = field.value.branches[0];
     const concreteScalar = atom?.kind === "scalar" && "literal" in atom;
     const singleStruct = allowStruct && selectors === undefined && atom?.kind === "struct";
+    const indexed = selectors?.some((selector) => "key" in selector) === true;
+    const fixedIndex =
+      indexed &&
+      !concreteScalar &&
+      field.presence === "regular" &&
+      field.references === undefined &&
+      this.fixedProjection(field.value);
     if (singleStruct && !packageField) {
       fail("unsupported", "close() requires an unqualified package field for struct references", span);
     }
@@ -620,9 +843,15 @@ class Analyzer {
       field.presence !== "regular" ||
       field.references !== undefined ||
       field.value.branches.length !== 1 ||
-      (!concreteScalar && !singleStruct)
+      (!concreteScalar && !singleStruct && !fixedIndex)
     ) {
-      fail("unsupported", "A CUE field reference must resolve to a concrete regular scalar", span);
+      fail(
+        "unsupported",
+        indexed
+          ? "An indexed CUE reference must resolve to a concrete scalar or fixed composite"
+          : "A CUE field reference must resolve to a concrete regular scalar",
+        span,
+      );
     }
 
     return field.value;
@@ -861,6 +1090,16 @@ class Analyzer {
         return choice({ kind: "scalar", type: "string", regex: [compileRegex(expr.pattern, expr.span)], sources });
       case "reference":
         return this.reference(expr, scope, allowStructReference);
+      case "selection": {
+        const receiver = this.expr(expr.value, closed, scope);
+        const selectors = expr.selectors.map((selector) => this.resolveSelector(selector, scope));
+        const field = this.select({ presence: "regular", value: receiver }, selectors, 0, "inline");
+        if (field.presence !== "regular" || field.references !== undefined) {
+          fail("unsupported", "A CUE selection must resolve to a regular value", expr.span);
+        }
+
+        return field.value;
+      }
       case "struct":
         return this.structOperand(
           this.struct(expr.declarations, this.structScope(expr, scope, closed, owner), expr.span),
@@ -871,7 +1110,7 @@ class Analyzer {
         return choice({
           kind: "list",
           sources,
-          prefix: expr.prefix.map((item) => this.expr(item, closed, scope)),
+          prefix: expr.prefix.map((item) => this.listItem(item, closed, scope)),
           rest: expr.rest ? this.expr(expr.rest, closed, scope) : undefined,
         });
       case "default":

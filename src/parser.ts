@@ -1,5 +1,5 @@
 import { fail, limits, present } from "./ast.js";
-import type { Bound, CueFile, Declaration, Expr, FieldSelector, LabelPattern, Presence, Span } from "./ast.js";
+import type { Bound, CueFile, Declaration, Expr, LabelPattern, Presence, Selector, Span } from "./ast.js";
 import { parseNumeric } from "./numeric.js";
 import { scanString } from "./string.js";
 
@@ -291,30 +291,52 @@ class Parser {
     }
   }
 
-  private reference(name: string, span: Span): Expr {
-    const selectors: FieldSelector[] = [];
-    while (this.peek().span.line === this.tokens[this.index - 1]?.endLine && this.accept(".")) {
-      const label = this.take();
-      if (
-        !identifier.test(label.text) &&
-        (label.value === undefined || !label.text.startsWith('"') || label.text.startsWith('"""'))
-      ) {
-        fail("unsupported", "A CUE field selector must use a static label", label.span);
-      }
-
-      if (selectors.length >= limits.depth) {
-        fail("limit", "CUE selector depth limit exceeded", label.span);
-      }
-
-      selectors.push({ name: label.value ?? label.text, span: label.span });
+  private primary(): Expr {
+    const operand = this.operand();
+    if (!this.hasSelector()) {
+      return operand;
     }
 
-    return selectors.length > 0
-      ? { kind: "reference", name, selectors, span: this.span(span) }
-      : { kind: "reference", name, span };
+    const selectors: Selector[] =
+      operand.kind === "reference" || operand.kind === "selection" ? [...(operand.selectors ?? [])] : [];
+    while (this.hasSelector()) {
+      const operator = this.take();
+      if (selectors.length >= limits.depth) {
+        fail("limit", "CUE selector depth limit exceeded", operator.span);
+      }
+
+      if (operator.text === "[") {
+        const index = this.expression();
+        this.accept(",");
+        this.expect("]");
+        selectors.push({ index, span: this.span(operator.span) });
+      } else {
+        const label = this.take();
+        if (
+          !identifier.test(label.text) &&
+          (label.value === undefined || !label.text.startsWith('"') || label.text.startsWith('"""'))
+        ) {
+          fail("unsupported", "A CUE field selector must use a static label", label.span);
+        }
+
+        selectors.push({ name: label.value ?? label.text, span: label.span });
+      }
+    }
+
+    const span = this.span(operand.span);
+
+    return operand.kind === "reference" || operand.kind === "selection"
+      ? { ...operand, selectors, span }
+      : { kind: "selection", value: operand, selectors, span };
   }
 
-  private primary(): Expr {
+  private hasSelector(): boolean {
+    const next = this.peek();
+
+    return next.span.line === this.tokens[this.index - 1]?.endLine && (next.text === "." || next.text === "[");
+  }
+
+  private operand(): Expr {
     const token = this.take();
     const { text, span } = token;
     switch (text) {
@@ -346,7 +368,7 @@ class Parser {
       }
       case "close": {
         if (this.peek().span.line !== span.line || !this.accept("(")) {
-          return this.reference(text, span);
+          return { kind: "reference", name: text, span };
         }
 
         const value = this.expression();
@@ -390,7 +412,7 @@ class Parser {
       }
       default:
         if (identifier.test(text) || definition.test(text)) {
-          return this.reference(text, span);
+          return { kind: "reference", name: text, span };
         }
 
         if (token.value !== undefined) {

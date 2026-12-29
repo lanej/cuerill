@@ -11,7 +11,18 @@ import type { TypeOptions } from "./types.js";
 import type { Choice } from "./value.js";
 
 export { CueError } from "./ast.js";
-export type { CueFile, Declaration, Diagnostic, Expr, FieldSelector, LabelPattern, Path, Span } from "./ast.js";
+export type {
+  CueFile,
+  Declaration,
+  Diagnostic,
+  Expr,
+  FieldSelector,
+  IndexSelector,
+  LabelPattern,
+  Path,
+  Selector,
+  Span,
+} from "./ast.js";
 export type { Validator } from "./compiler.js";
 export type { Evaluation, Json } from "./evaluate.js";
 export { parse } from "./parser.js";

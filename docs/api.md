@@ -74,3 +74,5 @@ The default limits are 64 source files, 1,000,000 UTF-16 code units per package,
 Cuerill's JSON export provides deterministic serialization under this version's policy. Applications with existing hashes should verify compatibility and version any change to their canonical form.
 
 A parenthesized field label such as `(key): value` must resolve to a concrete string during loading. It can contribute constraints to an existing field and can be selected through its enclosing struct. It does not introduce a lexical identifier. Labels that depend on data supplied later through `complete()` are unsupported.
+
+Bracket selection reads a struct field by concrete string or a present list element by nonnegative CUE integer. It can be chained with dot selection. A list tail constraint does not create elements. An index into a missing field or open tail of a live ordinary field requires data and fails explicitly. Projection from a named value requires a concrete scalar or a fixed composite when the selection uses brackets.
