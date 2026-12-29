@@ -3209,14 +3209,12 @@ test('defaulted conditional fields retain independent alternatives and required 
   }
 });
 
-test('grouped or competing discriminator defaults and defaulted guards with live fields need branch-local evaluation', () => {
+test('grouped or competing discriminator defaults need branch-local evaluation', () => {
   for (const [source, exports] of [
     ['#D:{k:(*"a"|"b")|*"c", if k=="a" {p:1}}\nx:#D & {k:*"b"|"a"}', false],
     ['#D:{k:*"a"|"b", if k=="a" {p:1}}\nx:#D & {k:(*"b"|"a")|*"c"}', false],
     ['#D:{k:*"a"|"b"|"c", if k=="a" {p?:int}}\nx:#D & {k:*"b"|string} & {k:*"c"|"a"}', false],
     ['#D:{k:*"a"|"b"|"c", if k=="a" {p?:int}}\nx:#D & {k:*"b"|string} & {k:"a"|"c"}', true],
-    ['#D:{k:*"a"|"b", if k=="a" {p:k}}\nx:#D & {p:"b"}', true],
-    ['#D:{k:"a"|"b", if k=="a" {p:k}}\nx:#D & {k:*"a"|"b", p:"b"}', true],
   ]) {
     const official = reference(source, ['export', '-e', 'x', '-']);
     assert.equal(official.status === 0, exports, source + '\n' + official.stderr);
@@ -8439,8 +8437,99 @@ test('reading a guard distinguishes its supplied value from an implicit default'
   const source = schema + '\nx: #D & ' + JSON.stringify(input);
   const official = reference(source, ['export', '-e', 'x', '-']);
   assert.equal(official.status, 0, official.stderr);
-  assert.deepEqual(JSON.parse(official.stdout), {k:'a',p:'b'});
-  assert.equal(model.complete('#D', input).error.code, 'unsupported');
+  const expected = JSON.parse(official.stdout);
+  assert.deepEqual(expected, {k:'a',p:'b'});
+  const completed = model.complete('#D', input);
+  assert.equal(completed.ok, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected);
+  assert.deepEqual(JSON.parse(load(source).exportJson('x')), expected);
+  assert.equal(validator.check(expected), false);
+  assert.equal(validator.validate(expected).ok, false);
+
+  const authored = '#D:{k:"a"|"b", if k=="a" {p:k}}\nx:#D & {k:*"a"|"b", p:"b"}';
+  const authoredOracle = reference(authored, ['export', '-e', 'x', '-']);
+  assert.equal(authoredOracle.status, 0, authoredOracle.stderr);
+  assert.deepEqual(JSON.parse(load(authored).exportJson('x')), JSON.parse(authoredOracle.stdout));
+});
+
+test('defaulted guard domains flow through local, enclosing, and qualified aliases', () => {
+  const cases = [
+    ['{flag:*true|bool, if flag {out:flag, copy:out}}', [
+      {}, {out:false}, {copy:false}, {out:false,copy:true}, {flag:true,out:false}, {flag:false},
+    ]],
+    ['{outer:{name:*"a"|"b", if name=="a" {nested:{out:name}}}, copied:outer.name}', [
+      {}, {outer:{nested:{out:'b'}}}, {outer:{nested:{out:'b'}},copied:'b'},
+      {outer:{name:'a',nested:{out:'b'}}}, {outer:{name:'b'},copied:'b'},
+      {outer:{name:'b'},copied:'a'},
+    ]],
+    ['{name:*"a"|"b", zone:*"east"|"west", if name=="a" && zone=="east" {label:name, region:zone}}', [
+      {}, {label:'b',region:'west'}, {name:'a',label:'b'}, {zone:'east',label:'b'},
+      {zone:'east',region:'west'}, {name:'b',zone:'east',label:'a'},
+    ]],
+    ['close({name:*"a"|"b", ("slot-"+name):name})', [
+      {}, {'slot-a':'b'}, {name:'a','slot-a':'b'}, {name:'b','slot-b':'b'},
+    ]],
+    ['{name:*"a"|"b"|"c", if name=="a" {out:name}} & {name:"a"|"b"}', [
+      {}, {out:'b'}, {out:'c'}, {name:'a',out:'b'},
+    ]],
+  ];
+  for (const [shape, inputs] of cases) {
+    const schema = 'import "encoding/json"\n#D:' + shape + '\n#Wrap:{doc!:json.Validate(#D)}';
+    const model = load([{file:'selectors.cue', text:schema}]);
+    const validator = model.compile('#D');
+    const json = model.compile('#Wrap');
+    for (const input of inputs) {
+      const source = schema + '\nx: #D & ' + JSON.stringify(input);
+      const expected = reference(source, ['export', '-e', 'x', '-']);
+      const result = model.complete('#D', input);
+      assert.equal(result.ok, expected.status === 0, source + '\n' + expected.stderr);
+      assert.equal(load(source).evaluate('x').ok, result.ok, source);
+      if (result.ok) {
+        assert.deepEqual(JSON.parse(JSON.stringify(result.value)), JSON.parse(expected.stdout), source);
+      }
+      assert.equal(validator.validate(input).ok, validator.check(input), source);
+
+      const wrapper = {doc:JSON.stringify(input)};
+      const jsonSource = schema + '\nx: #Wrap & ' + JSON.stringify(wrapper);
+      const expectedJson = reference(jsonSource, ['export', '-e', 'x', '-']);
+      const valid = expectedJson.status === 0;
+      assert.equal(model.complete('#Wrap', wrapper).ok, valid, jsonSource + '\n' + expectedJson.stderr);
+      assert.equal(json.check(wrapper), valid, jsonSource);
+      assert.equal(json.validate(wrapper).ok, valid, jsonSource);
+    }
+  }
+});
+
+test('guard computations select the default as a concrete operand', () => {
+  const cases = [
+    ['{key:*"a"|"bb", if key=="a" {out:len(key)}}', [1, 2]],
+    ['{key:*"a"|"b", if key=="a" {out:"prefix-"+key}}', ['prefix-a', 'prefix-b']],
+    [String.raw`{key:*"a"|"b", if key=="a" {out:"\(key)"}}`, ['a', 'b']],
+    ['{amount:*1|2, if amount==1 {out:amount+1}}', [2, 3]],
+    ['{amount:*1|2, if amount==1 {out!:>=amount}}', [1, 0, 2]],
+    ['{flag:*true|false, if flag {out:!flag}}', [false, true]],
+    ['{index:*"a"|"b", table:{a:1,b:2}, if index=="a" {out:table[index]}}', [1, 2]],
+  ];
+  for (const [shape, values] of cases) {
+    const schema = 'import "encoding/json"\n#D:' + shape + '\n#Wrap:{doc!:json.Validate(#D)}';
+    const model = load(schema);
+    const validateJson = model.compile('#Wrap');
+    for (const input of [{}, ...values.map((out) => ({out}))]) {
+      const source = schema + '\nx: #D & ' + JSON.stringify(input);
+      const expected = reference(source, ['export', '-e', 'x', '-']);
+      const result = model.complete('#D', input);
+      assert.equal(result.ok, expected.status === 0, source + '\n' + expected.stderr);
+      if (result.ok) {
+        assert.deepEqual(JSON.parse(JSON.stringify(result.value)), JSON.parse(expected.stdout), source);
+      }
+      const wrapper = {doc:JSON.stringify(input)};
+      const jsonSource = schema + '\nx: #Wrap & ' + JSON.stringify(wrapper);
+      const expectedJson = reference(jsonSource, ['export', '-e', 'x', '-']);
+      const valid = expectedJson.status === 0;
+      assert.equal(validateJson.check(wrapper), valid, jsonSource + '\n' + expectedJson.stderr);
+      assert.equal(validateJson.validate(wrapper).ok, valid, jsonSource);
+    }
+  }
 });
 
 test('overlapping tag sets preserve branch checks without requiring scalar dispatch', () => {
