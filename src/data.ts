@@ -22,6 +22,7 @@ export class DataReader {
     private readonly budget?: Budget,
     private readonly baseDepth = 0,
     private readonly shareText?: (units: number) => boolean,
+    private readonly closed = false,
   ) {}
 
   read(input: unknown, path: Path): Choice {
@@ -138,6 +139,6 @@ export class DataReader {
         : current;
       fields.set(name, { presence: "regular", value });
     }
-    return choice({ kind: "struct", fields, pattern: undefined, closed: false, sources: this.sources });
+    return choice({ kind: "struct", fields, pattern: undefined, closed: this.closed, sources: this.sources });
   }
 }

@@ -31,7 +31,7 @@ import { DataReader } from "./data.js";
 import { marshalJsonText } from "./json-marshal.js";
 import { evaluateExternal } from "./evaluate.js";
 import { changesFieldName, isHiddenFieldKey, memberName } from "./field-name.js";
-import { hasCapturedDefinitions, validateCapturedDefinitions } from "./deferred.js";
+import { hasCapturedDefinitions, resolveCompiledComprehension, resolveDeferred, validateCapturedDefinitions } from "./deferred.js";
 import type { CaptureFrame } from "./deferred.js";
 import { decodeJson, jsonDocumentValue } from "./json-document.js";
 import { validFinal } from "./final-validation.js";
@@ -817,6 +817,21 @@ function checkFieldComputation(
       }
 
       return { code: "conflict", message: "List length does not satisfy its CUE bounds" };
+    } else if (reference.operation === "comprehension") {
+      if (fuel.scope === undefined) fail("unsupported", "Compiled CUE comprehension needs its lexical receiver", reference.span);
+
+      const shareText = (size: number) => {
+        fuel.text -= size;
+        return fuel.text >= 0;
+      };
+      const reader = new DataReader(budget, 0, shareText);
+      const expected = resolveCompiledComprehension(reference, fuel.scope, reader, budget);
+      // Validation needs every generated regular field to be present in the supplied output.
+      const data = new DataReader(budget, level + 1, shareText, true).read(actual, []);
+      const result = resolveDeferred(meet(expected, data, budget, level + 1), budget);
+      if (validFinal(result, budget, level + 1)) return undefined;
+
+      return { code: "conflict", message: "Value does not satisfy the generated CUE comprehension" };
     } else if (reference.operation === "listTransform") {
       if (!Array.isArray(actual)) return { code: "type", message: "A CUE list transform needs a destination list" };
 
@@ -1841,6 +1856,8 @@ class Compiler {
               else this.registerReferenceScopes(reference.plan.input);
             } else if (reference.operation === "listTransform") {
               this.registerListTransformScopes(reference);
+            } else if (reference.operation === "comprehension") {
+              this.registerReferenceScopes(reference.plan.source);
             } else if (reference.operation === "stringJoin") {
               const { input, separator } = reference.plan;
               this.registerScalarCallScopes([separator], reference.span);

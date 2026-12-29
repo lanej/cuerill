@@ -3587,7 +3587,6 @@ test('comprehensions check names in skipped clauses and reject deferred or unsup
 
   for (const source of [
     'x: [for v in ([1] | [2]) {v}]',
-    '#D: {xs: [...int], out: [for v in xs {v}]}\nx: #D & {xs: [1,2]}',
     'x: [for k, v in ({b:2} & {a:1}) {k}]',
     'key: "b"\nx: [for k, v in {(key):2, a:1} {k}]',
     'x: [if false {1} else {2}]',
@@ -3596,6 +3595,191 @@ test('comprehensions check names in skipped clauses and reject deferred or unsup
   ]) {
     assert.throws(() => load(source), (error) => error instanceof CueError && error.diagnostic.code === 'unsupported', source);
   }
+});
+
+test('supplied list and map comprehensions agree with official CUE across entry points', () => {
+  const cases = [
+    [
+      '{out:[for i,n in items let v = n*2 if n > 0 {{index:i,value:v}}],items!: [...int]}',
+      [
+        [{items:[1,-2,3]}, true],
+        [{items:[]}, true],
+        [{items:[2],out:[{index:0,value:4}]}, true],
+        [{items:[2],out:[{index:0}]}, true, false],
+        [{items:[2],out:[{index:0,value:3}]}, false],
+        [{items:[2],out:[{index:0,value:4,extra:true}]}, false],
+        [{}, false],
+      ],
+    ],
+    [
+      String.raw`{out:{for name,service in services if service.port > 0 {"\(name)": {port:service.port,protocol:*"https"|string}}},services!: {[string]:{port!:int}}}`,
+      [
+        [{services:{west:{port:0},east:{port:443}}}, true],
+        [{services:{}}, true],
+        [{services:{east:{port:443}},out:{east:{protocol:'http'}}}, true, false],
+        [{services:{east:{port:443}},out:{east:{port:443,protocol:'http'}}}, true],
+        [{services:{east:{port:443}},out:{other:{port:443}}}, false],
+        [{services:{east:{port:443}},out:{}}, true, false],
+        [{services:{east:{}}}, false],
+      ],
+    ],
+    [
+      '{first: out[0], out:[for n in items {n+1}],items!: [...int]}',
+      [[{items:[2,4]}, true], [{items:[]}, false], [{items:[2],out:[3],first:5}, false]],
+    ],
+    [
+      '{base!:int,items!:[...{v!:int,d:v+base}],out:[for n in items {n.d}],if base > 3 {active:true}}',
+      [[{base:4,items:[{v:2}]}, true], [{base:3,items:[{v:2}]}, true], [{base:4,items:[{v:2}],active:false}, false]],
+    ],
+    [
+      '{items!:[...{v!:int,d:v+base}],base!:int,out:[for n in items {n.d}]}',
+      [[{base:4,items:[{v:2}]}, true], [{base:4,items:[{v:2,d:6}],out:[7]}, false]],
+    ],
+    [
+      String.raw`{base!:int,items!:{[string]:{v:base*2}},out:{for key,item in items {"\(key)":item.v}}}`,
+      [[{base:3,items:{west:{}}}, true], [{base:3,items:{west:{v:6}},out:{west:7}}, false]],
+    ],
+    [
+      '{items!:[...{#A:*1|int,v!:int}],out:[for n in items {n.#A}]}',
+      [[{items:[{v:2}]}, true], [{items:[{v:2}],out:[3]}, true], [{items:[{}]}, false]],
+    ],
+    [
+      '{items: [...int], out:[for n in items {n}]}',
+      [[{}, true], [{items:[2,3]}, true]],
+    ],
+  ];
+  for (const [body, inputs] of cases) {
+    const schema = '#Rule:' + body;
+    const program = load(schema);
+    const validator = program.compile('#Rule');
+    for (const [input, valid, compiledInput] of inputs) {
+      const document = JSON.stringify(input);
+      for (const layers of [['#Rule', document], [document, '#Rule']]) {
+        const source = schema + '\nx:' + layers.join(' & ');
+        const official = reference(source, ['export','-e','x','-']);
+        assert.equal(official.status === 0, valid, source + '\n' + official.stderr);
+        const authored = load(source).evaluate('x');
+        const completed = program.complete('#Rule', input);
+        assert.equal(authored.ok, valid, source);
+        assert.equal(completed.ok, valid, source);
+        if (valid) {
+          const expected = JSON.parse(official.stdout);
+          assert.deepEqual(JSON.parse(JSON.stringify(authored.value)), expected, source);
+          assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected, source);
+          assert.equal(validator.check(expected), true, source);
+          assert.equal(validator.validate(expected).ok, true, source);
+        }
+        if (!valid || compiledInput === false) {
+          assert.equal(validator.check(input), false, source);
+          assert.equal(validator.validate(input).ok, false, source);
+        }
+      }
+    }
+  }
+});
+
+test('ordered conditional fields agree with official CUE on narrowing and closure', () => {
+  const cases = [
+    [
+      '{if port > 1024 {tls: *true|bool}, port!:int}',
+      [[{port:80}, true], [{port:1024}, true], [{port:2048}, true], [{port:2048,tls:false}, true],
+       [{port:80,tls:true}, false], [{}, false], [{port:'2048'}, false]],
+    ],
+    [
+      String.raw`{port!:int, if port > 1024 {name:"\(port)"}}`,
+      [[{port:80}, true], [{port:2048}, true], [{port:2048,name:'wrong'}, false]],
+    ],
+    [
+      '{port:*80|int, if port > 1024 {tls: true}}',
+      [[{}, true], [{port:80}, true], [{port:2048}, true], [{port:2048,tls:false}, false]],
+    ],
+    [
+      '{port!:int, tls:true, if port > 1024 {tls: false}}',
+      [[{port:80}, true], [{port:2048}, false]],
+    ],
+    [
+      '{amount!: number, if amount >= 1.25 {flag:true}}',
+      [[{amount:1.24}, true], [{amount:1.25}, true], [{amount:2}, true]],
+    ],
+    [
+      '{key!: string, if key < "m" {flag:true}}',
+      [[{key:'alpha'}, true], [{key:'m'}, true], [{key:'omega'}, true]],
+    ],
+  ];
+  for (const [body, inputs] of cases) {
+    const schema = '#Rule:' + body;
+    const program = load(schema);
+    const validator = program.compile('#Rule');
+    for (const [input, valid] of inputs) {
+      const document = JSON.stringify(input);
+      for (const layers of [['#Rule', document], [document, '#Rule']]) {
+        const source = schema + '\nx:' + layers.join(' & ');
+        const official = reference(source, ['export','-e','x','-']);
+        assert.equal(official.status === 0, valid, source + '\n' + official.stderr);
+        const authored = load(source).evaluate('x');
+        const completed = program.complete('#Rule', input);
+        assert.equal(authored.ok, valid, source);
+        assert.equal(completed.ok, valid, source);
+        const output = valid ? JSON.parse(official.stdout) : input;
+        if (valid) {
+          assert.deepEqual(JSON.parse(JSON.stringify(authored.value)), output, source);
+          assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), output, source);
+        }
+
+        assert.equal(validator.check(output), valid, source);
+        assert.equal(validator.validate(output).ok, valid, source);
+      }
+    }
+  }
+
+  const fixed = 'x:{port:int & 2048, if port > 1024 {tls:true}}';
+  const official = reference(fixed, ['export','-e','x','-']);
+  assert.equal(official.status, 0, official.stderr);
+  assert.deepEqual(JSON.parse(load(fixed).exportJson('x')), JSON.parse(official.stdout));
+
+  for (const constraint of ['port: <1024', 'port: >1024']) {
+    const source = 'x: {port:int, if port > 1024 {tls:true}} & {' + constraint + '}';
+    assert.notEqual(reference(source).status, 0);
+    assert.equal(load(source).evaluate('x').error.code, 'incomplete');
+  }
+});
+
+test('deferred comprehensions report composite destination closure they cannot establish', () => {
+  const cases = [
+    ['{items!:[...int],out:[for n in items {{v:n}}] & [...{z?:int}]}', {items:[1],out:[{z:2}]}],
+    [String.raw`{items!:{[string]:int},out:{for k,n in items {"\(k)":{v:n}}} & {[string]:{z?:int}}}`, {items:{a:1}}],
+    [String.raw`{items!:{[string]:int},out:{for k,n in items {"\(k)":{v:n}}}} & {out:{a:{z:int}}}`, {items:{a:1},out:{a:{z:2}}}],
+  ];
+  for (const [expression, input] of cases) {
+    const schema = '#Rule:' + expression;
+    const source = schema + '\nx:#Rule & ' + JSON.stringify(input);
+    const official = reference(source, ['export','-e','x','-']);
+    assert.equal(official.status, 0, official.stderr);
+    const program = load(schema);
+    assert.equal(load(source).evaluate('x').error.code, 'unsupported', source);
+    assert.equal(program.complete('#Rule', input).error.code, 'unsupported', source);
+    assert.throws(() => program.compile('#Rule'), error => error.diagnostic?.code === 'unsupported', source);
+  }
+});
+
+test('deferred comprehension work is bounded and skipped bodies still resolve names', () => {
+  const unknown = '#Rule:{items!:[...int], out:[for n in items if false {missing}]}';
+  assert.notEqual(reference(unknown + '\nx:#Rule & {items:[]}').status, 0);
+  assert.throws(() => load(unknown), (error) => error.diagnostic?.code === 'reference');
+
+  const model = load([{file:'generated.cue',text:'#Rule:{items!:[...int],out:[for n in items {n*2}]}'}]);
+  const validator = model.compile('#Rule');
+  const items = Array(45_000).fill(1);
+  const input = {items, out:Array(items.length).fill(2)};
+  const completion = model.complete('#Rule', {items});
+  const validation = validator.validate(input);
+  assert.equal(completion.error.code, 'limit');
+  assert.equal(validation.error.code, 'limit');
+  assert.deepEqual(validation.error.path, ['out']);
+  assert.equal(validation.error.sources[0].file, 'generated.cue');
+  assert.equal(validator.check(input), false);
+  assert.throws(() => model.jsonSchema('#Rule'), (error) => error.diagnostic?.code === 'unsupported');
+  assert.ok(model.types('#Rule').runtimeOnly.includes('comprehension expansion'));
 });
 
 test('generated list constraints agree with CUE through completion, validation and projection', () => {

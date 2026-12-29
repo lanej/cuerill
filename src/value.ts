@@ -226,6 +226,17 @@ export interface ListTransformReference {
   };
 }
 
+export interface ComprehensionReference {
+  readonly operation: "comprehension";
+  readonly span: Span;
+  readonly closed?: true;
+  readonly plan: {
+    readonly source: AliasReference;
+    readonly shape: "list" | "struct";
+    expand(source: Choice, closed: boolean, budget: Budget): Choice;
+  };
+}
+
 export type ComputationReference =
   | ArithmeticReference
   | InterpolationReference
@@ -238,7 +249,8 @@ export type ComputationReference =
   | StringListReference
   | StringJoinReference
   | NumericReductionReference
-  | ListTransformReference;
+  | ListTransformReference
+  | ComprehensionReference;
 export type FieldReference = DirectReference | ComputationReference;
 
 export function isComputationReference(reference: FieldReference): reference is ComputationReference {
@@ -254,7 +266,8 @@ export function isComputationReference(reference: FieldReference): reference is 
     reference.operation === "stringList" ||
     reference.operation === "stringJoin" ||
     reference.operation === "numericReduction" ||
-    reference.operation === "listTransform"
+    reference.operation === "listTransform" ||
+    reference.operation === "comprehension"
   );
 }
 
@@ -359,6 +372,7 @@ export interface ConditionalGuard {
   /** Constraints on the discriminator before selecting any conditional fields. */
   readonly domain: Choice;
   readonly regular: boolean;
+  readonly ordered?: true;
 }
 
 export interface Struct extends Located, NestedDefinitions {
@@ -523,7 +537,10 @@ export function activateConditionalGuards(atom: Atom, budget: Budget): Atom | un
 
     const span = present(guard.domain.sources[0]);
     const field = atom.fields.get(name);
-    if (field === undefined || !field.value.branches.some((branch) => sameLiteral(branch, preferred))) return undefined;
+    if (field === undefined) return undefined;
+
+    const value = guard.ordered === true ? meet(field.value, choice(preferred), budget) : field.value;
+    if (value.branches.length === 0 || !value.branches.some((branch) => sameLiteral(branch, preferred))) return undefined;
 
     if (fields === undefined) {
       budget.consume(span, atom.fields.size + conditionalGuards.size);
@@ -531,7 +548,7 @@ export function activateConditionalGuards(atom: Atom, budget: Budget): Atom | un
       pending = new Map(conditionalGuards);
     }
 
-    fields.set(name, { ...field, presence: "regular", defaultedGuard: guard.domain });
+    fields.set(name, { ...field, value, presence: "regular", defaultedGuard: guard.domain });
     present(pending).delete(name);
   }
 
@@ -1367,7 +1384,7 @@ function meetConditionalGuard(
     fail("unsupported", "Grouped defaults in a CUE conditional guard need branch-local evaluation", span);
   }
 
-  return { domain, regular };
+  return { domain, regular, ...(guard.ordered || otherGuard?.ordered ? { ordered: true } : {}) };
 }
 
 function listMeet(

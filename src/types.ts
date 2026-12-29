@@ -155,6 +155,8 @@ export function generate(
         runtimeOnly.add("decoded JSON unification");
       } else if (reference.operation === "scalarCall" && reference.plan.validator !== undefined) {
         runtimeOnly.add("computed string constraints");
+      } else if (reference.operation === "comprehension") {
+        runtimeOnly.add("comprehension expansion");
       } else if (isComputationReference(reference)) {
         runtimeOnly.add(
           reference.operation === "arithmetic" && reference.bound !== undefined
