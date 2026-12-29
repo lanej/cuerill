@@ -45,6 +45,7 @@ import { callStrings } from "./stdlib-strings.js";
 import { callTime, timeMember } from "./stdlib-time.js";
 import { authoredUniqueness, keyStability } from "./list-equality.js";
 import {
+  activateConditionalDefaults,
   bound,
   Budget,
   fieldReferenceSteps,
@@ -177,6 +178,7 @@ export interface ProgramModel {
   readonly root: Choice;
   readonly definitions: ReadonlyMap<string, Choice>;
   readonly deferred: boolean;
+  readonly hasConditionalFields: boolean;
   readonly fields: ReadonlyMap<string, FieldValue>;
 }
 
@@ -274,6 +276,7 @@ export class AnalysisContext {
   hasShallowDefinitionsOrClosedConjunctions = false;
   hasUniqueItems = false;
   hasNestedDefinitions = false;
+  hasConditionalFields = false;
   readonly beforePattern = new WeakMap<FieldValue, Choice>();
 }
 
@@ -382,6 +385,7 @@ class Analyzer {
       fields: root.fields,
       definitions: root.definitions ?? this.root.definitions,
       deferred: this.deferred,
+      hasConditionalFields: this.context.hasConditionalFields,
     };
   }
 
@@ -1979,8 +1983,17 @@ class Analyzer {
 
       const bracket = "key" in selector;
       const label = "name" in selector ? selector : this.selectorField(selector);
-      const candidates = context === "live" ? field.value.branches : this.presentOperands(field.value, span);
+      const value =
+        context === "definition" || context === "importedDefinition"
+          ? activateConditionalDefaults(field.value, this.budget)
+          : field.value;
+      const candidates = context === "live" ? value.branches : this.presentOperands(value, span);
       const atom = candidates[0];
+      const selectedGuard = value !== field.value;
+      if (selectedGuard && value.branches.length === 0) {
+        return { presence: "regular", value: { branches: [], sources: joinSources([span], value.sources) } };
+      }
+
       if (fromImport && field.presence !== "regular") {
         return { presence: "regular", value: { branches: [], sources: joinSources([span], field.value.sources) } };
       }
@@ -2000,7 +2013,7 @@ class Analyzer {
         fail("unsupported", "Selecting through a re-exported CUE definition requires re-expansion", span);
       }
 
-      if (context !== "inline" && !this.hasValue(field.value)) {
+      if (context !== "inline" && !this.hasValue(value)) {
         impossibleParent ??= span;
       }
 
@@ -2046,7 +2059,7 @@ class Analyzer {
 
         if (late && !atom.closed) return late;
 
-        if (!bracket && !fromImport) {
+        if (!bracket && !fromImport && !selectedGuard) {
           const kind = label.definition ? "definition" : "field";
           fail("reference", `Unknown CUE ${kind} ${label.name}`, span);
         }
@@ -3894,7 +3907,14 @@ class Analyzer {
 
     const probed = this.staticLengthArguments?.get(expr);
     const binding = probed?.scope === scope ? probed.value : this.builtinArgument(name, argument, scope, span);
-    const source = builtinOperand(binding, this.budget, span);
+    const value =
+      name === "len" &&
+      argument.kind === "reference" &&
+      argument.name.startsWith("#") &&
+      argument.selectors === undefined
+        ? activateConditionalDefaults(binding, this.budget)
+        : binding;
+    const source = builtinOperand(value, this.budget, span);
     if (name === "len") {
       return builtinLength(source, span, this.budget);
     }
@@ -3989,12 +4009,19 @@ class Analyzer {
 
     const guard: ConditionalGuard = {
       name,
-      domain: {
-        branches: variants.flatMap((variant) => this.expr(variant, closed, scope).branches),
-        sources: [field.value.span],
-      },
+      domain:
+        field.value.kind === "primitive"
+          ? {
+              branches: variants.flatMap((variant) => this.expr(variant, closed, scope).branches),
+              sources: [field.value.span],
+            }
+          : this.expr(field.value, closed, scope),
       regular: field.presence === "regular",
     };
+    if (guard.domain.groupedDefaultMarks === true) {
+      fail("unsupported", "Grouped defaults in a CUE conditional guard need branch-local evaluation", field.value.span);
+    }
+
     const branches: Alternative[] = [];
     for (const variant of variants) {
       const conditions = new Map<Declaration, Expr>();
@@ -4023,6 +4050,7 @@ class Analyzer {
       branches.push({ marked: false, span: expr.span, value });
     }
 
+    this.context.hasConditionalFields = true;
     return this.combineAlternatives(branches, false, [expr.span]);
   }
 
@@ -4035,6 +4063,14 @@ class Analyzer {
     if (conditionalGuard === undefined) return this.structOperand(atom);
 
     const deferred = this.deferred && this.containsDeferredValues(choice(atom));
+    if (deferred && conditionalGuard.domain.defaults !== undefined) {
+      fail(
+        "unsupported",
+        "A defaulted CUE conditional guard with live fields needs branch-local evaluation",
+        expr.span,
+      );
+    }
+
     return this.structOperand({ ...atom, conditionalGuard, ...(deferred ? { deferredConditionalFields: true } : {}) });
   }
 
@@ -4271,6 +4307,7 @@ class Analyzer {
     const pendingListDefaults: Atom[] = [];
     let unresolvedListDefaults = false;
     let nested = false;
+    let groupedDefaultMarks = false;
     let conjoinedDefaults: Choice["conjoinedDefaults"];
     let unresolved = false;
     let patternDefaults: Choice["patternDefaults"];
@@ -4281,6 +4318,7 @@ class Analyzer {
     let importClosure: Choice["importClosure"];
     for (const { value, marked, span } of alternatives) {
       this.budget.consume(span);
+      groupedDefaultMarks ||= value.defaults !== undefined || value.groupedDefaultMarks === true;
       const surviving = value.branches.filter((atom) => viable(atom, this.budget));
       if (
         this.context.hasNestedDefinitions &&
@@ -4344,6 +4382,7 @@ class Analyzer {
       foldMayDefer: true,
       ...(defaults.length > 0 ? { defaults } : {}),
       ...(nested ? { nestedDefaults: true } : {}),
+      ...(groupedDefaultMarks ? { groupedDefaultMarks: true } : {}),
       ...(unresolved ? { unresolvedDefaults: true } : {}),
       ...(conjoinedDefaults === undefined ? {} : { conjoinedDefaults }),
       ...(pendingListDefaults.length > 0 ? { pendingListDefaults } : {}),

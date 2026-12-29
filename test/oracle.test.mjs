@@ -2222,7 +2222,7 @@ test('conditional fields reject live guards outside the finite discriminator sub
   for (const schema of [
     '#D: {enabled?: bool, if enabled {port!: int}}',
     '#D: {kind: string, if kind == "tcp" {port!: int}}',
-    '#D: {kind: *"tcp" | "unix", if kind == "tcp" {port!: int}}',
+    '#D: {kind: *"tcp" | string, if kind == "tcp" {port!: int}}',
     '#D: {enabled!: bool, if enabled {enabled: true}}',
     '#D: {enabled!: bool, admin!: bool, if enabled {port!: int}, if admin {key!: string}}',
   ]) {
@@ -2245,7 +2245,116 @@ test('conditional fields cannot infer a guard from an authored incomplete bool',
   const source = schema + 'config: #D & {enabled: *false | bool}';
   const official = reference(source, ['export', '-e', 'config', '-']);
   assert.equal(official.status, 0, official.stderr);
-  assert.throws(() => load(source), (error) => error instanceof CueError && error.diagnostic.code === 'unsupported');
+  assert.deepEqual(JSON.parse(load(source).exportJson('config')), JSON.parse(official.stdout));
+});
+
+test('defaulted conditional discriminators choose fields during completion and export', async () => {
+  const schema = `
+#Endpoint: {
+  kind: *"tcp" | "unix"
+  if kind == "tcp" { port!: int, host: *"localhost" | string }
+  if kind == "unix" { path!: string }
+}
+`;
+  const program = load(schema);
+  const { check } = program.compile('#Endpoint');
+  const { default: Ajv2020 } = await import('ajv/dist/2020.js');
+  const checkJson = new Ajv2020({ strict: false, ownProperties: true }).compile(program.jsonSchema('#Endpoint'));
+  for (const input of [
+    { port: 80 },
+    { kind: 'tcp', port: 80 },
+    { kind: 'unix', path: '/tmp/service' },
+    { kind: 'unix', port: 80 },
+    { path: '/tmp/service' },
+    { port: '80' },
+    {},
+  ]) {
+    const data = JSON.stringify(input);
+    const source = schema + '\nx: #Endpoint & ' + data;
+    const official = reference(source, ['export', '-e', 'x', '-']);
+    const result = program.complete('#Endpoint', input);
+    assert.equal(result.ok, official.status === 0, data + '\n' + official.stderr);
+    assert.equal(load(source).evaluate('x').ok, result.ok, data);
+    if (result.ok) {
+      const expected = JSON.parse(official.stdout);
+      assert.deepEqual({ ...result.value }, expected, data);
+      assert.deepEqual(JSON.parse(load(source).exportJson('x')), expected, data);
+      assert.equal(check(expected), true, data);
+      assert.equal(checkJson(expected), true, data);
+    } else {
+      assert.equal(check(input), false, data);
+      assert.equal(checkJson(input), false, data);
+    }
+  }
+  assert.equal(check({port: 80, host: 'localhost'}), false);
+  assert.equal(checkJson({port: 80, host: 'localhost'}), false);
+  assert.match(program.types('#Endpoint').declaration, /"kind": "tcp"; "port": number/);
+});
+
+test('defaulted conditional fields retain independent alternatives and required guards', () => {
+  for (const source of [
+    '#D:{enabled:*true|false, if enabled {count:10}}\nx:#D',
+    '#D:{enabled!:*true|false, if enabled {count:10}}\nx:#D',
+    '#D:{enabled!:*true|false, if enabled {count:10}}\nx:#D & {enabled:bool}',
+    '#D:{enabled!:*true|false, if enabled {count:10}}\nx:#D & {enabled:false}',
+    '#D:{mode:*"tcp"|"unix", if mode=="tcp" {port!:int}, if mode=="unix" {path!:string}}\nx:(*#D | {path:string}) & {path:"x"}',
+    '#D:{mode:*"tcp"|"unix", if mode=="tcp" {port!:int}, if mode=="unix" {path!:string}}\nx:(*{nested:#D} | {nested:{path:string}}) & {nested:{path:"x"}}',
+    '#D:{mode:*"tcp"|"unix", if mode=="tcp" {port!:int}, if mode=="unix" {path!:string}}\nx:(*#D | {path:string}) & {path:"x"} & {mode:"unix"}',
+    '#D:{mode:*"tcp"|"unix", if mode=="tcp" {port:80}}\nx:[...#D] & [{}]',
+    '#D:{mode:*"tcp"|"unix", if mode=="tcp" {port:80}}\nx:[#D.mode,#D.port,len(#D)]',
+    '#D:{mode:*"tcp"|"unix", if mode=="unix" {path:"p"}}\nx:[#D.path | 9, #D["path"] | 9]',
+    '#D:{mode:*"tcp"|"unix", if mode=="tcp" {port:80}}\n#R:{end:#D,configuredCount:len(#D)}\nx:#R & {end:{mode:"unix"}}',
+    '#D:{mode:*"tcp"|"unix", if mode=="tcp" {port:80}}\nx:#D & {mode?:"unix"}',
+    '#D:{mode:*"tcp"|*"unix"|"local", if mode=="tcp" {port:80}}\nx:#D',
+    '#D:{mode:*"tcp"|*"unix"|"local", if mode=="tcp" {port:80}}\nx:*#D | {other:1}',
+    '#D:{mode!:*"tcp"|"unix", if mode=="tcp" {port:80}}\nx:*{nested:#D} | {other:1}',
+    '#D:{mode:*"tcp"|*"unix"|"local", if mode=="tcp" {port:80}}\nx:#D & {mode:"tcp"|"local"}',
+    '#A:{mode:*"tcp"|"unix", if mode=="tcp" {port:80},...}\n#B:{mode:*"unix"|"tcp", if mode=="unix" {path:"p"},...}\nx:#A & #B',
+    '#D:{k:*"a"|"b"|"c", if k=="a" {p?:int}}\nx:#D & {k:*"b"|string} & {k:*"c"|"a"} & {k:"a"}',
+  ]) {
+    const official = reference(source, ['export', '-e', 'x', '-']);
+    const program = load(source);
+    assert.equal(program.evaluate('x').ok, official.status === 0, source + '\n' + official.stderr);
+    if (official.status === 0) assert.deepEqual(JSON.parse(program.exportJson('x')), JSON.parse(official.stdout), source);
+  }
+});
+
+test('grouped or competing discriminator defaults and defaulted guards with live fields need branch-local evaluation', () => {
+  for (const [source, exports] of [
+    ['#D:{k:(*"a"|"b")|*"c", if k=="a" {p:1}}\nx:#D & {k:*"b"|"a"}', false],
+    ['#D:{k:*"a"|"b", if k=="a" {p:1}}\nx:#D & {k:(*"b"|"a")|*"c"}', false],
+    ['#D:{k:*"a"|"b"|"c", if k=="a" {p?:int}}\nx:#D & {k:*"b"|string} & {k:*"c"|"a"}', false],
+    ['#D:{k:*"a"|"b"|"c", if k=="a" {p?:int}}\nx:#D & {k:*"b"|string} & {k:"a"|"c"}', true],
+    ['#D:{k:*"a"|"b", if k=="a" {p:k}}\nx:#D & {p:"b"}', true],
+    ['#D:{k:"a"|"b", if k=="a" {p:k}}\nx:#D & {k:*"a"|"b", p:"b"}', true],
+  ]) {
+    const official = reference(source, ['export', '-e', 'x', '-']);
+    assert.equal(official.status === 0, exports, source + '\n' + official.stderr);
+    let result;
+    try {
+      result = load(source).evaluate('x');
+    } catch (error) {
+      if (!error.diagnostic) throw error;
+      result = { ok: false, error: error.diagnostic };
+    }
+    assert.equal(result.error?.code, 'unsupported', source);
+  }
+});
+
+test('authored list.MatchN reports conditional guard domains explicitly', () => {
+  const schema = 'import "list"\n#D:{k:*"a"|"b",if k=="a" {p:1}}';
+  for (const [list, schemaArgument] of [['[#D]', '{k:"b"}'], ['[{p:1}]', '#D']]) {
+    for (const count of [0, 1]) {
+      const source = schema + '\nx:' + list + ' & list.MatchN(' + count + ',' + schemaArgument + ')';
+      const official = reference(source, ['export', '-e', 'x', '-']);
+      assert.equal(official.status === 0, count === 1, source + '\n' + official.stderr);
+      assert.equal(load(source).evaluate('x').error?.code, 'unsupported', source);
+    }
+  }
+  const program = load(schema + '\n#List:[..._] & list.MatchN(1,#D)');
+  for (const project of [program.compile, program.jsonSchema, program.types]) {
+    assert.throws(() => project('#List'), (error) => error.diagnostic?.code === 'unsupported');
+  }
 });
 
 test('finite discriminators select conditional fields in completion and validation', async () => {

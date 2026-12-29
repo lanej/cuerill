@@ -31,7 +31,7 @@ export function conditionalDomain(expr: Expr, budget: Budget): readonly Literal[
     budget.consume(term.span);
     if (term.kind === "or") return term.values.every(collect);
 
-    const member = literal(term);
+    const member = literal(term.kind === "default" ? term.value : term);
     if (member === undefined) return false;
 
     values.set(member.value, member);
