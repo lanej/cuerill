@@ -8,6 +8,20 @@ import type { Atom, Choice, List } from "./value.js";
 
 type ConstraintCheck = "present" | "nested" | "final";
 
+export function hasListTests(atom: Atom): boolean {
+  if (atom.kind !== "list") return false;
+
+  const length = atom.lengthBounds;
+
+  return (
+    (length !== undefined && (length.minimum > 0 || length.maximum !== Infinity)) ||
+    atom.uniqueItems === true ||
+    atom.sortedStrings === true ||
+    atom.contains !== undefined ||
+    atom.matches !== undefined
+  );
+}
+
 export function violatesPresentListConstraints(
   list: List,
   spend: (units?: number) => void,

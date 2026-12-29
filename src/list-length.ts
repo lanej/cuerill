@@ -1,4 +1,34 @@
+import type { Span } from "./ast.js";
 import type { List } from "./value.js";
+
+export type ListLengthOperator = "MinItems" | "MaxItems";
+
+export function isListLengthOperator(name: string): name is ListLengthOperator {
+  return name === "MinItems" || name === "MaxItems";
+}
+
+export function satisfiesListLength(operator: ListLengthOperator, length: number, count: number): boolean {
+  return operator === "MinItems" ? length >= count : length <= count;
+}
+
+/** A list constraint has no present items until another operand supplies a list. */
+export function listLengthConstraint(
+  sources: readonly Span[],
+  operator?: ListLengthOperator,
+  count = 0,
+): List & { readonly lengthBounds: ListLength } {
+  return {
+    kind: "list",
+    prefix: [],
+    rest: { branches: [{ kind: "scalar", type: "any", sources }], sources },
+    lengthBounds: {
+      minimum: operator === "MinItems" ? Math.max(0, count) : 0,
+      maximum: operator === "MaxItems" ? count : Infinity,
+      withoutShape: true,
+    },
+    sources,
+  };
+}
 
 export interface ListLength {
   readonly minimum: number;

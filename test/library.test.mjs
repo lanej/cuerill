@@ -1800,3 +1800,22 @@ test('live strings validators use the shared work budget and field diagnostics',
     assert.deepEqual(result.error.path, ['name']);
   }
 });
+
+test('live list length validation shares the arithmetic work budget', () => {
+  const source = 'import "list"\n#Rule:{n!: int, xs!: list.MaxItems(n' +
+    ' + 0'.repeat(160) + ')}\n#Batch:[...#Rule]';
+  const program = load([{file: 'list.cue', text: source}]);
+  const compiled = program.compile('#Batch');
+  const example = {n: 1, xs: [1]};
+  assert.equal(compiled.check([example]), true);
+
+  const records = Array.from({length: 600}, () => example);
+  assert.equal(compiled.check(records), false);
+  for (const result of [compiled.validate(records), program.complete('#Batch', records)]) {
+    assert.equal(result.ok, false);
+    assert.equal(result.error.code, 'limit');
+    assert.equal(typeof result.error.path[0], 'number');
+    assert.equal(result.error.path[1], 'xs');
+    assert.ok(result.error.sources.some(source => source.file === 'list.cue'));
+  }
+});

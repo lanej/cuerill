@@ -15,6 +15,7 @@ import {
   arithmeticSource,
   concreteArithmeticOperand,
   incompleteArithmetic,
+  integerArithmeticCount,
   invalidArithmeticOperand,
   runArithmetic,
   runFinalArithmetic,
@@ -26,16 +27,16 @@ import { incompletePredicate, mapPredicateOperands, runFinalPredicate, runPredic
 import { sameAlternative } from "./equivalence.js";
 import { discriminator, guardDiscriminator } from "./discriminator.js";
 import {
-  classifyStringArgument,
-  createStringTest,
-  invalidStringArgument,
-  pendingStringArgument,
-  runScalarStringCall,
-  unresolvedStringArgument,
-} from "./stdlib-strings.js";
-import type { StringCallPlan } from "./stdlib-strings.js";
+  classifyCallArgument,
+  invalidCallArgument,
+  pendingCallArgument,
+  unresolvedCallArgument,
+} from "./call-argument.js";
+import type { CallArgument, CallArgumentKind } from "./call-argument.js";
+import { createStringTest, runScalarStringCall } from "./stdlib-strings.js";
 import { RegexCompileError } from "./re2-syntax.js";
-import { listLengthRange } from "./list-length.js";
+import { hasListTests } from "./list-constraints.js";
+import { listLengthConstraint, listLengthRange } from "./list-length.js";
 import { stringOrderWork } from "./ordering.js";
 import { builtinLength, builtinOperand, fixedLength } from "./builtins.js";
 import {
@@ -76,6 +77,7 @@ import type {
   InterpolationReference,
   Kind,
   LengthReference,
+  ListLengthReference,
   OperandReference,
   StringCallReference,
   Struct,
@@ -386,6 +388,10 @@ class DeferredFields {
           if (arithmeticSource(part)) inspectArithmetic(part.steps);
           else if (typeof part === "object") inspectPath(part);
         }
+      } else if (ref.operation === "listLength") {
+        const { operand } = ref.plan;
+        if (arithmeticSource(operand)) inspectArithmetic(operand.steps);
+        else inspectPath(operand);
       } else if (ref.operation === "stringCall") {
         for (const argument of ref.plan.arguments) {
           this.budget.consume(ref.span);
@@ -955,23 +961,49 @@ class DeferredFields {
     let value = field.value;
     let waiting = false;
     const live: FieldReference[] = [];
-    const hasStringValidator = references.some(
+    const hasListValidator = references.some((reference) => reference.operation === "listLength");
+    const hasValidator = hasListValidator || references.some(
       (reference) => reference.operation === "stringCall" && reference.plan.validator !== undefined,
     );
-    const combinesWithBounds = hasStringValidator || references.some(
+    const combinesWithBounds = hasValidator || references.some(
       (reference) => reference.operation === "arithmetic" && reference.bound !== undefined,
     );
-    // An unresolved conjunct can prevent evaluation of a built-in validator.
-    // Preserve proved kinds and native bounds before applying its string test.
-    const provisional = this.finalValidation && hasStringValidator && references.length > 1;
+    // Final keeps built-in tests provisional until every required operand
+    // expression resolves, while preserving subject kinds and explicit shape.
     const refinements: ((subject: Choice) => Choice)[] = [];
     let unsettled = false;
     const meetConstraint = (constraint: Choice) => {
       value = meet(value, constraint, this.budget, path.length);
     };
-    const refinement = (type: Kind, span: Span, apply: (subject: Choice) => Choice) => {
+    if (this.finalValidation && hasListValidator) {
+      const fixed = value.branches.find(hasListTests);
+      if (fixed?.kind === "list") {
+        if (value.branches.length !== 1) {
+          return reject("unsupported", "Mixed fixed and live CUE list validators need a resolved list alternative", path, value.sources);
+        }
+
+        const { lengthBounds, uniqueItems, sortedStrings, contains, matches, ...shape } = fixed;
+        const open = listLengthConstraint(fixed.sources);
+        const provisional = lengthBounds?.withoutShape === true
+          ? { ...shape, lengthBounds: open.lengthBounds }
+          : shape;
+        value = replaceBranches(value, [provisional], new Map([[fixed, provisional]]), this.budget);
+        const constraint = choice({
+          ...open,
+          ...(lengthBounds === undefined ? {} : { lengthBounds: { ...lengthBounds, withoutShape: true } }),
+          ...(uniqueItems === undefined ? {} : { uniqueItems }),
+          ...(sortedStrings === undefined ? {} : { sortedStrings }),
+          ...(contains === undefined ? {} : { contains }),
+          ...(matches === undefined ? {} : { matches }),
+        });
+        refinements.push((subject) => meet(subject, constraint, this.budget, path.length));
+      }
+    }
+
+    const provisional = this.finalValidation && hasValidator && (references.length > 1 || refinements.length > 0);
+    const refinement = (shape: Choice, apply: (subject: Choice) => Choice) => {
       if (provisional) {
-        meetConstraint(choice({ kind: "scalar", type, sources: [span] }));
+        meetConstraint(shape);
         refinements.push(apply);
       } else {
         value = apply(value);
@@ -1005,13 +1037,23 @@ class DeferredFields {
           const result = this.scalarComputation(frame, reference, path);
           const { constraint, pending } = result;
           const atom = constraint.branches[0];
-          if (reference.operation === "stringCall" && reference.plan.validator !== undefined && atom?.kind === "scalar") {
+          const validator = reference.operation === "listLength" ||
+            (reference.operation === "stringCall" && reference.plan.validator !== undefined);
+          if (validator && (atom?.kind === "scalar" || atom?.kind === "list")) {
             if ("abstractOnly" in result) {
               meetConstraint(constraint);
-              const abstract = value.branches.filter((branch) => branch.kind === "scalar" && !("literal" in branch));
+              const abstract = value.branches.filter((branch) => {
+                if (branch.kind === "list") return branch.lengthBounds?.withoutShape === true;
+
+                return branch.kind === "scalar" && !("literal" in branch);
+              });
               value = replaceBranches(value, abstract, new Map(abstract.map((branch) => [branch, branch])), this.budget);
             } else {
-              refinement(atom.type, span, (subject) => meet(subject, constraint, this.budget, path.length));
+              const sources = [span];
+              const shape = atom.kind === "list"
+                ? listLengthConstraint(sources)
+                : { kind: "scalar" as const, type: atom.type, sources };
+              refinement(choice(shape), (subject) => meet(subject, constraint, this.budget, path.length));
             }
           } else {
             meetConstraint(constraint);
@@ -1021,7 +1063,7 @@ class DeferredFields {
           if (pending) {
             if (this.finalValidation) {
               waiting = true;
-              unsettled ||= reference.operation !== "stringCall" || reference.plan.validator === undefined;
+              unsettled ||= !validator;
             } else {
               live.push(pending);
             }
@@ -1107,7 +1149,7 @@ class DeferredFields {
 
   private scalarComputation(
     frame: StructFrame,
-    reference: InterpolationReference | PredicateReference | StringCallReference,
+    reference: InterpolationReference | PredicateReference | StringCallReference | ListLengthReference,
     path: Path,
   ) {
     switch (reference.operation) {
@@ -1117,7 +1159,60 @@ class DeferredFields {
         return this.interpolation(frame, reference, path);
       case "stringCall":
         return this.stringCall(frame, reference, path);
+      case "listLength":
+        return this.listValidator(frame, reference, path);
     }
+  }
+
+  private listValidator(
+    frame: StructFrame,
+    reference: ListLengthReference,
+    path: Path,
+  ): { constraint: Choice; pending?: ListLengthReference; abstractOnly?: true; unsettled?: true } {
+    const { span, plan: { operand, operator } } = reference;
+    const sources = [span];
+    const list = () => choice(listLengthConstraint(sources));
+    let count: CallArgument;
+    try {
+      if (arithmeticSource(operand)) {
+        const result = this.finalValidation
+          ? runFinalArithmetic(operand.steps, (source) => this.finalArithmeticInput(frame, source, path), this.budget)
+          : runArithmetic(operand.steps, (source) => this.arithmeticInput(frame, source, path), this.budget);
+        if (result === incompleteArithmetic) {
+          count = unresolvedCallArgument;
+        } else if (typeof result === "object" && "input" in result) {
+          if (result.input === "number") return { constraint: list(), pending: reference };
+
+          count = invalidCallArgument;
+        } else {
+          count = result === undefined ? undefined : integerArithmeticCount(result, span) ?? invalidCallArgument;
+        }
+      } else {
+        count = this.callArgument(frame, operand, path, "int");
+      }
+    } catch (error) {
+      if (!this.finalValidation || !(error instanceof CueError) || error.diagnostic.code !== "incomplete") throw error;
+
+      count = unresolvedCallArgument;
+    }
+
+    if (typeof count === "number") return { constraint: choice(listLengthConstraint(sources, operator, count)) };
+
+    if (typeof count === "object") return { constraint: list(), pending: reference };
+
+    if (this.finalValidation) {
+      if (count === pendingCallArgument) return { constraint: list(), pending: reference };
+
+      if (count === unresolvedCallArgument) {
+        return { constraint: choice({ kind: "scalar", type: "any", sources }), pending: reference, unsettled: true };
+      }
+
+      if (count === invalidCallArgument) return { constraint: list(), abstractOnly: true };
+    } else if (count === pendingCallArgument || count === unresolvedCallArgument) {
+      return reject("incomplete", "A CUE list length validator needs a concrete count", path, sources);
+    }
+
+    return { constraint: { branches: [], sources } };
   }
 
   private stringCall(
@@ -1138,10 +1233,10 @@ class DeferredFields {
       if (typeof operand !== "object") return operand;
 
       try {
-        return this.stringArgument(frame, operand, path, present(plan.call.parameters[index + offset]));
+        return this.callArgument(frame, operand, path, present(plan.call.parameters[index + offset]));
       } catch (error) {
         if (this.finalValidation && error instanceof CueError && error.diagnostic.code === "incomplete") {
-          return unresolvedStringArgument;
+          return unresolvedCallArgument;
         }
 
         throw error;
@@ -1151,11 +1246,11 @@ class DeferredFields {
 
     // CUE waits for unresolved expressions before checking parameter kinds.
     // A plain typed value still exposes its kind while it is incomplete.
-    if (this.finalValidation && args.includes(unresolvedStringArgument)) {
+    if (this.finalValidation && args.includes(unresolvedCallArgument)) {
       return { constraint: choice({ kind: "scalar", type: "any", sources }), pending: reference, unsettled: true };
     }
 
-    if (args.includes(invalidStringArgument)) {
+    if (args.includes(invalidCallArgument)) {
       if (validator === undefined || !this.finalValidation) return { constraint: bottom };
 
       // A partial call produces a string constraint before its argument is
@@ -1197,19 +1292,19 @@ class DeferredFields {
     };
   }
 
-  private stringArgument(
+  private callArgument(
     frame: StructFrame,
     operand: OperandReference,
     path: Path,
-    kind: "int" | "string",
-  ): StringCallPlan["arguments"][number] {
+    kind: CallArgumentKind,
+  ): CallArgument {
     if (operand.operation === "length") {
       const value = this.lengthOperand(frame, operand, path, this.finalValidation);
-      if (value === "live" && this.finalValidation) return unresolvedStringArgument;
+      if (value === "live" && this.finalValidation) return unresolvedCallArgument;
 
       if (value === undefined) return undefined;
 
-      if (kind !== "int") return invalidStringArgument;
+      if (kind !== "int") return invalidCallArgument;
 
       return value === "live" ? operand : value;
     }
@@ -1217,7 +1312,7 @@ class DeferredFields {
     const source = this.source(frame, operand, path, this.finalValidation ? "bound" : "predicate");
     if (source.value.branches.length === 0) return undefined;
 
-    if (source.mayBeAbsent) return this.requireConcrete ? operand : unresolvedStringArgument;
+    if (source.mayBeAbsent) return this.requireConcrete ? operand : unresolvedCallArgument;
 
     const candidates = this.requireConcrete
       ? source.value.branches
@@ -1230,11 +1325,11 @@ class DeferredFields {
     if (candidates.length > 1 && !candidates.every((atom) =>
       sameAlternative(first, atom, this.budget, operand.span, "constraints"),
     )) {
-      return this.requireConcrete ? operand : unresolvedStringArgument;
+      return this.requireConcrete ? operand : unresolvedCallArgument;
     }
 
-    const value = classifyStringArgument(kind, first);
-    return value === pendingStringArgument && this.requireConcrete ? operand : value;
+    const value = classifyCallArgument(kind, first);
+    return value === pendingCallArgument && this.requireConcrete ? operand : value;
   }
 
   private regexComputation(value: Choice, op: RegexOperator, pattern: ArithmeticValue, span: Span, depth: number): Choice {
@@ -2541,6 +2636,7 @@ class DeferredFields {
       binding.branches.length > 0 &&
       (source.mayBeAbsent ||
         selected === undefined ||
+        (selected.kind === "list" && selected.lengthBounds?.withoutShape === true) ||
         (selected.kind === "scalar" && selected.literal === undefined &&
           (selected.type === "string" || selected.type === "bytes" || selected.type === "any")))
     ) {

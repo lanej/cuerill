@@ -155,6 +155,8 @@ deployments: #Deployments & [{state: "ready"}, {state: "waiting"}, {state: "read
 
 Generated TypeScript reports match counts as a runtime constraint. JSON Schema projects scalar matchers through `contains`, `minContains`, and `maxContains`. Structural matchers report an explicit error during JSON Schema export. Unresolved required fields across structural alternatives and deferred field references in a matcher require more CUE evaluation support.
 
+List length constraints can read counts supplied elsewhere in the struct. For example, `#Order: {min!: int, items!: [...string] & list.MinItems(min)}` checks each order against its supplied minimum. Counts can use supported selectors, lengths, and integer arithmetic. Completion and compiled validation check concrete list lengths, while JSON Final can leave an incomplete count or an open list unresolved. TypeScript projects the list shape and records the length check in `runtimeOnly`. JSON Schema requires a fixed count.
+
 ## Regular expressions
 
 Use CUE's `=~` and `!~` constraints for strings and pattern-field labels. For example, `=~"^([A-Z]+[0-9]+|none)$"` matches `"AB123"` and `"none"`. An unanchored expression searches for a substring. Matching uses Unicode code points, with RE2's ASCII behavior for Perl classes and word boundaries.

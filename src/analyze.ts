@@ -48,14 +48,15 @@ import {
   testLabel,
 } from "./label.js";
 import { authoredLiteralChoice } from "./literal-defaults.js";
-import { conflictsAtPresentListConstraints, definitionNeedsBranchEvaluation } from "./list-constraints.js";
-import { violatesPresentListLength } from "./list-length.js";
+import { conflictsAtPresentListConstraints, definitionNeedsBranchEvaluation, hasListTests } from "./list-constraints.js";
+import { isListLengthOperator, violatesPresentListLength } from "./list-length.js";
 import { isNumeric, sameScalar } from "./numeric.js";
 import { marshalJson } from "./json-marshal.js";
 import type { FieldOrders } from "./json-marshal.js";
 import { callJson, jsonMember, validateJson } from "./stdlib-json.js";
 import { callList, callMatchN } from "./stdlib-list.js";
-import { callStrings, classifyStringArgument, scalarStringCall, unresolvedStringArgument } from "./stdlib-strings.js";
+import { callStrings, scalarStringCall } from "./stdlib-strings.js";
+import { classifyCallArgument, unresolvedCallArgument } from "./call-argument.js";
 import { callTime, timeMember } from "./stdlib-time.js";
 import { authoredUniqueness, keyStability } from "./list-equality.js";
 import {
@@ -1428,17 +1429,35 @@ class Analyzer {
       this.fieldPredicate(value, scope, references) ??
       this.fieldInterpolation(value, scope, references) ??
       this.fieldStringCall(value, scope, owner, references) ??
+      this.fieldListLength(value, scope, references) ??
       this.fieldLength(value, scope, references) ??
       this.fieldAlias(value, scope, references, allowPackageReceiver);
 
     if (scope.parent !== undefined && expr.kind === "and") {
       this.budget.consume(expr.span);
 
-      return this.conjunction(expr.values, (value) => {
+      const grouping = { listAlternatives: 0, hasFixedListTest: false, prunedListTest: false };
+      const result = this.conjunction(expr.values, (value) => {
         const candidate = this.liveLetExpression(value, scope) ?? value;
+        const constraint = operand(candidate) ?? this.expr(value, scope.closed, scope, owner);
+        if (constraint.branches.length > 1 && constraint.branches.some((branch) => branch.kind === "list")) {
+          grouping.listAlternatives = Math.max(grouping.listAlternatives, constraint.branches.length);
+        }
 
-        return operand(candidate) ?? this.expr(value, scope.closed, scope, owner);
+        grouping.hasFixedListTest ||= constraint.branches.some(hasListTests);
+        grouping.prunedListTest ||= candidate.kind === "or" && constraint.branches.length < candidate.values.length &&
+          this.hasListTestExpression(candidate, scope);
+
+        return constraint;
       });
+      if (
+        (grouping.prunedListTest || (grouping.hasFixedListTest && grouping.listAlternatives > result.branches.length)) &&
+        references.some((reference) => reference.operation === "listLength")
+      ) {
+        fail("unsupported", "A fixed CUE list test pruned an alternative before a live list bound could resolve", expr.span);
+      }
+
+      return result;
     }
 
     return operand(expr, declaration.presence === "regular" && expr.kind !== "bound") ??
@@ -1608,8 +1627,7 @@ class Analyzer {
     return choice({ kind: "scalar", type: "any", sources: [expr.span] });
   }
 
-  private stringFunction(expr: Extract<Expr, { kind: "call" }>, scope: Scope) {
-    const { callee } = expr;
+  private standardMember(callee: Expr, scope: Scope, module: "list" | "strings") {
     if (
       callee.kind !== "reference" ||
       callee.selectors?.length !== 1 ||
@@ -1619,10 +1637,68 @@ class Analyzer {
     }
 
     const binding = this.imports.get(callee.span.file)?.get(callee.name);
-    if (binding === undefined || !("standard" in binding) || binding.standard !== "strings") return undefined;
+    if (binding === undefined || !("standard" in binding) || binding.standard !== module) return undefined;
 
     const member = this.selectorField(this.resolveSelector(present(callee.selectors[0]), scope));
-    return member === undefined ? undefined : scalarStringCall(member.name);
+    return member?.name;
+  }
+
+  private stringFunction(expr: Extract<Expr, { kind: "call" }>, scope: Scope) {
+    const name = this.standardMember(expr.callee, scope, "strings");
+
+    return name === undefined ? undefined : scalarStringCall(name);
+  }
+
+  private listLengthOperator(expr: Extract<Expr, { kind: "call" }>, scope: Scope) {
+    const name = this.standardMember(expr.callee, scope, "list");
+
+    return name !== undefined && isListLengthOperator(name) ? name : undefined;
+  }
+
+  private hasListTestExpression(expr: Expr, scope: Scope, depth = 0): boolean {
+    this.budget.consume(expr.span);
+    if (depth > limits.depth) fail("limit", "CUE list validator inspection depth limit exceeded", expr.span);
+
+    if (expr.kind === "and" || expr.kind === "or") {
+      return expr.values.some((term) => this.hasListTestExpression(term, scope, depth + 1));
+    }
+
+    if (expr.kind !== "call" && expr.kind !== "reference") return false;
+
+    const name = this.standardMember(expr.kind === "call" ? expr.callee : expr, scope, "list");
+    if (name === undefined) return false;
+
+    const count = expr.kind === "call" ? expr.arguments.length : 0;
+    if (name === "UniqueItems" || name === "IsSortedStrings") return count === 0;
+
+    return name === "MatchN" ? count === 2 : (name === "Contains" || isListLengthOperator(name)) && count === 1;
+  }
+
+  private fieldListLength(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
+    if (expr.kind !== "call" || scope.parent === undefined || expr.arguments.length !== 1) return undefined;
+
+    const operator = this.listLengthOperator(expr, scope);
+    if (operator === undefined) return undefined;
+
+    const argument = present(expr.arguments[0]);
+    const expression = this.liveLetExpression(argument, scope) ?? argument;
+    let operand: OperandReference | ArithmeticExpression | undefined = this.deferredOperand(expression, scope);
+    if (operand !== undefined) {
+      this.registerArithmeticScopes([operand]);
+    } else if (expression.kind === "arithmetic" || expression.kind === "integerArithmetic" || expression.kind === "sign") {
+      const arithmetic = this.arithmeticPlan(expression, scope, (node) => this.deferredOperand(node, scope));
+      if (arithmetic !== undefined && arithmetic.reads.length > 0) {
+        this.registerArithmeticScopes(arithmetic.reads);
+        operand = { kind: "arithmetic", steps: arithmetic.plan, span: argument.span };
+      }
+    }
+
+    if (operand === undefined) return undefined;
+
+    this.deferred = true;
+    references.push({ operation: "listLength", span: expr.span, plan: { operator, operand } });
+
+    return choice({ kind: "scalar", type: "any", sources: [expr.span] });
   }
 
   private fieldStringCall(expr: Expr, scope: Scope, owner: Binding, references: FieldReference[]): Choice | undefined {
@@ -1654,7 +1730,7 @@ class Analyzer {
       const atom = builtinOperand(value, this.budget, argument.span);
       if (!live) fixedArgument = atom;
 
-      return atom === undefined ? unresolvedStringArgument : classifyStringArgument(present(call.parameters[index + offset]), atom);
+      return atom === undefined ? unresolvedCallArgument : classifyCallArgument(present(call.parameters[index + offset]), atom);
     });
     let fixed: Choice | undefined;
     if (!live && typeof args[0] !== "symbol") {
@@ -2771,7 +2847,8 @@ class Analyzer {
       value.kind === "logicalAnd" ||
       value.kind === "logicalOr" ||
       value.kind === "interpolation" ||
-      (value.kind === "call" && this.stringFunction(value, lexical) !== undefined) ||
+      (value.kind === "call" &&
+        (this.stringFunction(value, lexical) !== undefined || this.listLengthOperator(value, lexical) !== undefined)) ||
       (value.kind === "builtin" && value.name === "len");
     if (!canLower) return undefined;
 

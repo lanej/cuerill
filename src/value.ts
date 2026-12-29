@@ -3,7 +3,7 @@ import { CueBytes } from "./bytes.js";
 import type { InterpolationPart } from "./interpolation.js";
 import type { PredicatePlan } from "./predicate.js";
 import type { StringCallPlan } from "./stdlib-strings.js";
-import type { ArithmeticStep } from "./arithmetic-plan.js";
+import type { ArithmeticExpression, ArithmeticStep } from "./arithmetic-plan.js";
 import { fail, limits, present } from "./ast.js";
 import type { Bound, Presence, RegexOperator, Scalar, Span } from "./ast.js";
 import { labelRegexWork, labelSteps, testLabel } from "./label.js";
@@ -20,7 +20,7 @@ import {
   pendingDefinitionValidator,
 } from "./list-constraints.js";
 import { intersectListLength, violatesPresentListLength } from "./list-length.js";
-import type { ListLength } from "./list-length.js";
+import type { ListLength, ListLengthOperator } from "./list-length.js";
 import { satisfiesOrder, stringOrder, stringOrderWork } from "./ordering.js";
 import type { StringLimit } from "./ordering.js";
 import { compileRegex, regexConstraintsWork, testRegex } from "./regex.js";
@@ -136,7 +136,21 @@ export interface StringCallReference {
   readonly plan: StringCallPlan;
 }
 
-export type ComputationReference = ArithmeticReference | InterpolationReference | PredicateReference | StringCallReference;
+export interface ListLengthReference {
+  readonly operation: "listLength";
+  readonly span: Span;
+  readonly plan: {
+    readonly operator: ListLengthOperator;
+    readonly operand: OperandReference | ArithmeticExpression;
+  };
+}
+
+export type ComputationReference =
+  | ArithmeticReference
+  | InterpolationReference
+  | PredicateReference
+  | StringCallReference
+  | ListLengthReference;
 export type FieldReference = DirectReference | ComputationReference;
 
 export function isComputationReference(reference: FieldReference): reference is ComputationReference {
@@ -144,7 +158,8 @@ export function isComputationReference(reference: FieldReference): reference is 
     reference.operation === "arithmetic" ||
     reference.operation === "interpolation" ||
     reference.operation === "predicate" ||
-    reference.operation === "stringCall"
+    reference.operation === "stringCall" ||
+    reference.operation === "listLength"
   );
 }
 
