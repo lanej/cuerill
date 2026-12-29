@@ -116,8 +116,8 @@ export interface CaptureFrame {
 }
 
 export function hasCapturedDefinitions(atom: Struct): boolean {
-  for (const value of atom.definitions?.values() ?? []) {
-    if (capturedNestedDefinitions.has(value)) return true;
+  for (const [key, value] of atom.definitions ?? []) {
+    if (atom.hiddenConstraints?.has(key) !== true && capturedNestedDefinitions.has(value)) return true;
   }
 
   return false;
@@ -656,7 +656,7 @@ class DeferredFields {
     try {
       for (const [name, value] of frame.atom.definitions) {
         this.budget.consume(present(value.sources[0]));
-        if (!capturedNestedDefinitions.has(value)) continue;
+        if (frame.atom.hiddenConstraints?.has(name) === true || !capturedNestedDefinitions.has(value)) continue;
 
         const resolved = this.resolve(value, [...frame.path, memberName(name)], frame, depth + 1);
         if (!resolved.branches.some((branch) => viable(branch, this.budget, depth + 1))) return name;

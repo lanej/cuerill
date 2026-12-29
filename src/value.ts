@@ -226,6 +226,7 @@ export interface LabelClosure {
 
 export interface NestedDefinitions {
   readonly definitions?: ReadonlyMap<string, Choice>;
+  readonly hiddenConstraints?: ReadonlyMap<string, Exclude<Presence, "regular">>;
   /** These definitions were read before a later conjunct could refine them. */
   readonly definitionReads?: Set<string>;
   readonly recursivelyScopedDefinitions?: ReadonlySet<string>;
@@ -834,6 +835,7 @@ export function combineDefinitions(
       ? {}
       : {
           definitions,
+          ...(namespace.hiddenConstraints === undefined ? {} : { hiddenConstraints: namespace.hiddenConstraints }),
           ...(namespace.definitionReads === undefined ? {} : { definitionReads: namespace.definitionReads }),
           ...(namespace.recursivelyScopedDefinitions === undefined
             ? {}
@@ -855,8 +857,19 @@ export function combineDefinitions(
   const definitions = new Map(left);
   const reads = new Set([...(a.definitionReads ?? []), ...(b.definitionReads ?? [])]);
   const fixed = fixedA && fixedB ? new Set([...fixedA, ...fixedB]) : (fixedA ?? fixedB);
+  const hiddenConstraints = a.hiddenConstraints || b.hiddenConstraints ? new Map(a.hiddenConstraints) : undefined;
   for (const [name, value] of right) {
     const previous = definitions.get(name);
+    if (hiddenConstraints !== undefined) {
+      const presence = b.hiddenConstraints?.get(name) ?? "regular";
+      const joined = previous === undefined ? presence : withPresence(hiddenConstraints.get(name) ?? "regular", presence);
+      if (joined === "regular") {
+        hiddenConstraints.delete(name);
+      } else {
+        hiddenConstraints.set(name, joined);
+      }
+    }
+
     if (previous === undefined || previous === value) {
       definitions.set(name, value);
       continue;
@@ -889,19 +902,26 @@ export function combineDefinitions(
     definitions.set(name, joined);
   }
 
-  return { definitions, definitionReads: reads, ...(fixed ? { recursivelyScopedDefinitions: fixed } : {}) };
+  return {
+    definitions,
+    definitionReads: reads,
+    ...(hiddenConstraints && hiddenConstraints.size > 0 ? { hiddenConstraints } : {}),
+    ...(fixed ? { recursivelyScopedDefinitions: fixed } : {}),
+  };
 }
 
 export function sameDefinitions(left: Struct, right: Struct, same: (first: Choice, other: Choice) => boolean): boolean {
   const a = left.definitions;
   const b = right.definitions;
-  if (a === b) return true;
+  if (a === b && left.hiddenConstraints === right.hiddenConstraints) return true;
 
   if (!a || !b || a.size !== b.size) return false;
 
   for (const [name, value] of a) {
     const other = b.get(name);
-    if (!other || !same(value, other)) return false;
+    if (!other || left.hiddenConstraints?.get(name) !== right.hiddenConstraints?.get(name) || !same(value, other)) {
+      return false;
+    }
   }
   return true;
 }
@@ -934,6 +954,8 @@ export function invalidDefinition(
   const span = present(struct.sources[0]);
   for (const entry of struct.definitions) {
     budget.consume(span);
+    if (struct.hiddenConstraints?.get(entry[0]) === "optional") continue;
+
     const possible = entry[1].branches.some(
       (branch) =>
         viable(branch, budget, depth + 1, memo) &&
@@ -948,6 +970,16 @@ export function invalidDefinition(
     );
     if (!possible) return entry;
   }
+  return undefined;
+}
+
+export function missingHiddenRequirement(atom: Struct, budget: Budget): [string, Choice] | undefined {
+  for (const [key, presence] of atom.hiddenConstraints ?? []) {
+    budget.consume(present(atom.sources[0]));
+
+    if (presence === "required") return [key, present(atom.definitions?.get(key))];
+  }
+
   return undefined;
 }
 

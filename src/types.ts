@@ -11,7 +11,15 @@ import {
 } from "./string-list-order.js";
 import { isTimeTest } from "./string-tests.js";
 import type { TimeTest } from "./string-tests.js";
-import { Budget, invalidDefinition, isBoundReference, isComputationReference, recursiveBody, viable } from "./value.js";
+import {
+  Budget,
+  invalidDefinition,
+  isBoundReference,
+  isComputationReference,
+  missingHiddenRequirement,
+  recursiveBody,
+  viable,
+} from "./value.js";
 import type { Choice, FieldValue } from "./value.js";
 
 export interface TypeOptions {
@@ -304,7 +312,7 @@ export function generate(
 
           return atom.type;
         case "struct": {
-          if (invalidDefinition(atom, budget, depth)) return "never";
+          if (missingHiddenRequirement(atom, budget) || invalidDefinition(atom, budget, depth)) return "never";
 
           if (hasCapturedDefinitions(atom)) runtimeOnly.add("live definition captures");
 

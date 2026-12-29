@@ -111,7 +111,9 @@ export function definitionNeedsBranchEvaluation(atom: Atom, budget: Budget, dept
     choice.branches.some((branch) => definitionNeedsBranchEvaluation(branch, budget, depth + 1));
   if (atom.kind === "list") return atom.prefix.some(nested);
 
-  for (const definition of atom.definitions?.values() ?? []) {
+  for (const [key, definition] of atom.definitions ?? []) {
+    if (atom.hiddenConstraints?.get(key) === "optional") continue;
+
     if (pendingDefinitionValidator(definition, budget) || nested(definition)) return true;
   }
 

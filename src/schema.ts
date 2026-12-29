@@ -23,7 +23,7 @@ import {
   sortedListElements,
 } from "./string-list-order.js";
 import { isTimeTest } from "./string-tests.js";
-import { Budget, choice as singleChoice, invalidDefinition, recursiveBody } from "./value.js";
+import { Budget, choice as singleChoice, invalidDefinition, missingHiddenRequirement, recursiveBody } from "./value.js";
 import type { Atom, Choice, RecursiveDefinition } from "./value.js";
 
 type Schema = boolean | { [key: string]: Json };
@@ -328,7 +328,7 @@ export function generateSchema(value: Choice, prepare: (value: Choice) => Choice
         return result;
       }
       case "struct": {
-        if (invalidDefinition(input, budget, depth)) return false;
+        if (missingHiddenRequirement(input, budget) || invalidDefinition(input, budget, depth)) return false;
 
         if (hasCapturedDefinitions(input)) {
           fail("unsupported", "JSON Schema cannot express live CUE definition captures", present(input.sources[0]));

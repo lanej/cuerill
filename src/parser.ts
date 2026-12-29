@@ -18,7 +18,7 @@ import type {
   Span,
 } from "./ast.js";
 import { isNumeric, negateNumeric, parseNumeric } from "./numeric.js";
-import { normalizeFieldName, streamSafeLabelLimit } from "./field-name.js";
+import { isHiddenName, normalizeFieldName, streamSafeLabelLimit } from "./field-name.js";
 import { CueBytes } from "./bytes.js";
 import { scanString } from "./string.js";
 import { predeclaredType } from "./predeclared.js";
@@ -380,9 +380,9 @@ class Parser {
 
     if (isScopedMember(text)) {
       const hidden = hiddenField.test(text);
-      if (this.peek().text === ":") {
-        this.sameLine(":");
-        this.expect(":");
+      const marker = this.peek().text;
+      if (marker === ":" || (isHiddenName(text) && (marker === "?" || marker === "!"))) {
+        const presence = this.fieldPresence();
         const value = this.expression();
 
         return {
@@ -390,12 +390,13 @@ class Parser {
           name: text,
           value,
           ...(hidden ? { hiddenField: true } : {}),
+          ...(presence === "regular" ? {} : { hiddenPresence: presence }),
           span: this.span(span),
         };
       }
 
       if (hidden) {
-        fail("unsupported", "A CUE hidden field must be a regular declaration", span);
+        fail("unsupported", "A CUE hidden field must have a declaration value", span);
       }
 
       return { kind: "embedding", name: text, value: { kind: "reference", name: text, span }, span };

@@ -19,6 +19,7 @@ import type {
   FieldSelector,
   ImportDeclaration,
   IndexSelector,
+  Presence,
   Selector,
   SliceSelector,
   Scalar,
@@ -156,6 +157,7 @@ interface Scope {
   };
   readonly fields: Map<string, FieldValue>;
   readonly definitionGroups: ReadonlyMap<string, DefDecl[]>;
+  readonly hiddenConstraints?: ReadonlyMap<string, Exclude<Presence, "regular">>;
   readonly definitions: Map<string, Choice>;
   readonly definitionReads: Set<string>;
   readonly locals?: ReadonlyMap<string, () => Choice>;
@@ -258,6 +260,15 @@ function fieldScope(declarations: readonly Declaration[], closed: boolean, paren
   const fields = ordered.filter((field) => field.kind === "field");
   const comprehensions = declarations.filter((declaration) => declaration.kind === "comprehension");
   const embeddings = declarations.filter((declaration) => declaration.kind === "embedding");
+  const definitionGroups = declarationsByName(declarations.filter((declaration) => declaration.kind === "definition"));
+  let hiddenConstraints: Map<string, Exclude<Presence, "regular">> | undefined;
+  for (const [name, group] of definitionGroups) {
+    const presence = group.reduce<Presence>(
+      (current, declaration) => withPresence(current, declaration.hiddenPresence ?? "regular"),
+      "optional",
+    );
+    if (presence !== "regular") (hiddenConstraints ??= new Map()).set(name, presence);
+  }
 
   return {
     token: Symbol(),
@@ -271,7 +282,8 @@ function fieldScope(declarations: readonly Declaration[], closed: boolean, paren
     names: new Set(fields.filter((field) => !field.quoted).map((field) => field.name)),
     ...(embeddings.length > 0 ? { embeddings: { declarations: embeddings } } : {}),
     fields: new Map(),
-    definitionGroups: declarationsByName(declarations.filter((declaration) => declaration.kind === "definition")),
+    definitionGroups,
+    ...(hiddenConstraints === undefined ? {} : { hiddenConstraints }),
     definitions: new Map(),
     definitionReads: new Set(),
     ...(lets ? { lets } : {}),
@@ -556,7 +568,14 @@ class Analyzer {
     for (const [name, declarations] of scope.definitionGroups) {
       this.budget.consume(span);
       const body = declarations[0]?.value;
-      if (declarations.length === 1 && declarations[0]?.hiddenField !== true && body?.kind === "struct") structs.set(name, body);
+      if (
+        declarations.length === 1 &&
+        declarations[0]?.hiddenField !== true &&
+        scope.hiddenConstraints?.has(name) !== true &&
+        body?.kind === "struct"
+      ) {
+        structs.set(name, body);
+      }
     }
 
     const references = new Map<string, Reference[]>();
@@ -2601,7 +2620,7 @@ class Analyzer {
           if (definition !== undefined) {
             if (observeDefinitions || isHiddenName(label.name)) atom.definitionReads?.add(key);
 
-            field = { presence: "regular", value: definition };
+            field = { presence: atom.hiddenConstraints?.get(key) ?? "regular", value: definition };
             continue;
           }
         } else {
@@ -2698,7 +2717,7 @@ class Analyzer {
   ): FieldValue {
     if (start < path.length) return this.definitionSelection(scope, name, span, path, start);
 
-    return { presence: "regular", value: this.definition(scope, name, span) };
+    return { presence: scope.hiddenConstraints?.get(name) ?? "regular", value: this.definition(scope, name, span) };
   }
 
   private definitionSelection(
@@ -2708,6 +2727,10 @@ class Analyzer {
     path: readonly ResolvedSelector[],
     start = 0,
   ): FieldValue {
+    if (origin.hiddenConstraints?.has(name) === true) {
+      fail("unsupported", "A CUE selector through a hidden constraint requires a regular declaration", span);
+    }
+
     const cached = origin.definitions.get(this.definitionKey(name));
     if (cached) {
       return this.select({ presence: "regular", value: cached }, path, start, "definition");
@@ -2904,6 +2927,10 @@ class Analyzer {
     if (scoped && origin !== this.root) origin.definitionReads.add(this.definitionKey(name));
 
     if (scoped && selectors === undefined) {
+      if (origin.hiddenConstraints?.has(name) === true) {
+        fail("unsupported", "A CUE reference to a hidden constraint requires a regular declaration", span);
+      }
+
       const value = this.definition(origin, name, span);
       if (value.importClosure === "view") {
         fail("unsupported", "A local alias of an imported shallow definition requires re-expansion", span);
@@ -3417,6 +3444,10 @@ class Analyzer {
 
         if (origin.parent !== undefined) origin.definitionReads.add(this.definitionKey(declaration.name));
 
+        if (origin.hiddenConstraints?.has(declaration.name) === true) {
+          fail("unsupported", "Embedding a hidden definition constraint requires a regular declaration", declaration.span);
+        }
+
         const value = this.definition(origin, declaration.name, declaration.span);
         const atom = value.branches[0];
         if (
@@ -3690,8 +3721,16 @@ class Analyzer {
         declaration.kind !== "embedding" && declaration.kind !== "dynamicField" && declaration.kind !== "comprehension",
     );
 
-    let nested: NestedDefinitions =
-      scope.definitions.size > 0 ? { definitions: scope.definitions, definitionReads: scope.definitionReads } : {};
+    const hiddenConstraints = scope.hiddenConstraints === undefined
+      ? undefined
+      : new Map([...scope.hiddenConstraints].map(([name, presence]) => [this.definitionKey(name), presence]));
+    let nested: NestedDefinitions = scope.definitions.size > 0
+      ? {
+          definitions: scope.definitions,
+          definitionReads: scope.definitionReads,
+          ...(hiddenConstraints === undefined ? {} : { hiddenConstraints }),
+        }
+      : {};
     for (const embedded of embeddings?.definitions ?? []) {
       nested = combineDefinitions(nested, embedded, this.budget, 0, span);
     }
