@@ -31,8 +31,8 @@ import { builtinLength, builtinOperand, fixedLength, incompatibleElementKinds } 
 import { compare, equalityOperator, matchOperator, regexComparison } from "./comparison.js";
 import type { ComparisonOperand, ComparisonTermPlan } from "./comparison.js";
 import { checkComprehension, checkDeclarations, checkNames } from "./comprehension.js";
-import { conditionalDomain, conditionalGuard, finiteLabel, stringLabelDomain } from "./conditional.js";
-import type { FiniteLabel } from "./conditional.js";
+import { conditionalDomain, conditionalGuard, finiteLabel, oppositeBound, partitionGuard, reverseBound, stringLabelDomain } from "./conditional.js";
+import type { FiniteLabel, GuardPartition, PartitionTest } from "./conditional.js";
 import { concreteOperand } from "./concrete.js";
 import { booleanValue, combineLogical } from "./predicate.js";
 import { predeclaredType } from "./predeclared.js";
@@ -6652,68 +6652,155 @@ class Analyzer {
 
   private orderedConditionalFields(expr: StructExpr, child: Scope, scope: Scope): Choice | undefined {
     const nodes = child.comprehensions?.declarations;
-    const node = nodes?.[0];
-    const clause = node?.clauses[0];
-    const condition = clause?.kind === "if" ? clause.condition : undefined;
-    if (nodes?.length !== 1 || node?.clauses.length !== 1 || condition?.kind !== "comparison" ||
-      condition.terms.length !== 1 || child.dynamic !== undefined || child.embeddings !== undefined ||
-      child.patterns.length > 0 || child.definitionGroups.size > 0 || child.lets !== undefined) return undefined;
+    if (
+      nodes === undefined ||
+      child.dynamic !== undefined ||
+      child.embeddings !== undefined ||
+      child.patterns.length > 0 ||
+      child.definitionGroups.size > 0 ||
+      child.lets !== undefined
+    ) {
+      return undefined;
+    }
 
-    const { first } = condition;
-    const term = present(condition.terms[0]);
-    const bound = term.value;
-    if (first.kind !== "reference" || first.selectors !== undefined || bound.kind !== "literal" ||
-      (!isNumeric(bound.value) && typeof bound.value !== "string")) return undefined;
+    const tests: PartitionTest[] = [];
+    const predicates = new Map<Comprehension, GuardPartition>();
+    for (const node of nodes) {
+      const clause = node.clauses[0];
+      if (node.clauses.length !== 1 || clause?.kind !== "if" || node.body.kind !== "struct") return undefined;
 
-    const opposite = { ">": "<=", ">=": "<", "<": ">=", "<=": ">" } as const;
-    const { op } = term;
-    if (op !== ">" && op !== ">=" && op !== "<" && op !== "<=") return undefined;
+      const predicate = partitionGuard(clause.condition, tests, this.budget);
+      if (predicate === undefined) return undefined;
 
-    const group = child.groups.get(first.name);
-    const source = group?.[0];
-    if (group?.length !== 1 || source === undefined || source.quoted || source.presence === "optional" ||
-      node.body.kind !== "struct" || node.body.declarations.some(
-        (member) => member.kind !== "field" || member.name === first.name,
-      )) return undefined;
+      predicates.set(node, predicate);
+    }
 
-    checkComprehension(node, (name, span) => this.findLexicalScope(child, name, span) !== undefined, this.budget);
-    checkNames(source.value, (name, span) => {
-      if (this.findLexicalScope(child, name, span) === undefined) return false;
+    if (!tests.some((test) => test.kind === "ordered")) return undefined;
 
-      fail("unsupported", "An ordered CUE guard needs an independent scalar domain", span);
-    }, this.budget);
-    const domain = this.expr(source.value, child.closed, scope);
-    const fixed = domain.branches[0];
-    if (source.presence === "regular" && domain.branches.length === 1 &&
-      fixed?.kind === "scalar" && fixed.literal !== undefined) return undefined;
+    const names = new Set<string>();
+    for (const test of tests) {
+      names.add(test.field.name);
+      if (test.kind === "ordered" && test.bound.kind === "reference") names.add(test.bound.name);
+    }
 
-    const numeric = isNumeric(bound.value);
-    if (domain.branches.length === 0 || !domain.branches.every((atom) =>
-      atom.kind === "scalar" && (numeric ? atom.type === "int" || atom.type === "float" || atom.type === "number" : atom.type === "string"),
-    )) return undefined;
+    for (const node of nodes) {
+      if (
+        node.body.kind !== "struct" ||
+        node.body.declarations.some((member) => member.kind !== "field" || names.has(member.name))
+      ) {
+        return undefined;
+      }
 
-    const guard = new Map<string, ConditionalGuard>([
-      [first.name, { domain, regular: source.presence === "regular", ordered: true }],
-    ]);
+      checkComprehension(node, (name, span) => this.findLexicalScope(child, name, span) !== undefined, this.budget);
+    }
+
+    const fields = new Set<FieldDecl>();
+    const families = new Map<string, "number" | "string" | "bool">();
+    const guards = new Map<string, ConditionalGuard>();
+    const family = (kind: string) => (kind === "int" || kind === "float" ? "number" : kind);
+    for (const name of names) {
+      const group = child.groups.get(name);
+      const field = group?.[0];
+      if (group?.length !== 1 || field === undefined || field.quoted || field.presence === "optional") return undefined;
+
+      checkNames(
+        field.value,
+        (reference, span) => {
+          if (this.findLexicalScope(child, reference, span) === undefined) return false;
+
+          fail("unsupported", "An ordered CUE guard needs an independent scalar domain", span);
+        },
+        this.budget,
+      );
+      const domain = this.expr(field.value, child.closed, scope);
+      const type = domain.branches[0];
+      if (type?.kind !== "scalar") return undefined;
+
+      const kind = family(type.type);
+      if (
+        (kind !== "number" && kind !== "string" && kind !== "bool") ||
+        !domain.branches.every((atom) => atom.kind === "scalar" && family(atom.type) === kind)
+      ) {
+        return undefined;
+      }
+
+      const guard: ConditionalGuard = { domain, regular: field.presence === "regular", ordered: true };
+      fields.add(field);
+      families.set(name, kind);
+      if (field.presence !== "regular" || domain.branches.length !== 1 || type.literal === undefined) {
+        guards.set(name, guard);
+      }
+    }
+
+    if (guards.size === 0) return undefined;
+
+    for (const test of tests) {
+      const left = families.get(test.field.name);
+      if (test.kind === "boolean") {
+        if (left !== "bool") return undefined;
+
+        continue;
+      }
+
+      const { bound } = test;
+      const literalFamily = bound.kind === "literal" && isNumeric(bound.value) ? "number" : "string";
+      const right = bound.kind === "reference" ? families.get(bound.name) : literalFamily;
+      if (left === "bool" || left !== right) return undefined;
+    }
+
+    const combinations = 2 ** tests.length;
+    if (combinations > limits.alternatives) fail("limit", "Too many CUE conditional field alternatives", expr.span);
+
+    const partitions = tests.map((test): PartitionTest => {
+      // Keep the check on a live field when the other operand is already concrete.
+      if (
+        test.kind === "ordered" &&
+        test.bound.kind === "reference" &&
+        !guards.has(test.field.name) &&
+        guards.has(test.bound.name)
+      ) {
+        return { ...test, field: test.bound, op: reverseBound[test.op], bound: test.field };
+      }
+
+      return test;
+    });
+
     const branches: Alternative[] = [];
-    for (const active of [true, false]) {
-      const comparison: Expr = { kind: "bound", op: active ? op : opposite[op], value: bound, span: term.span };
+    for (let index = 0; index < combinations; index++) {
+      const outcomes = tests.map((_, position) => (index & (1 << position)) === 0);
+      const constraints = new Map<string, Expr[]>();
+      for (const [position, test] of partitions.entries()) {
+        const span = test.kind === "ordered" ? test.span : test.field.span;
+        this.budget.consume(span);
+        const active = outcomes[position] === true;
+        const constraint: Expr =
+          test.kind === "boolean"
+            ? { kind: "literal", value: active, span }
+            : { kind: "bound", op: active ? test.op : oppositeBound[test.op], value: test.bound, span };
+        const list = constraints.get(test.field.name) ?? [];
+        list.push(constraint);
+        constraints.set(test.field.name, list);
+      }
+
       const declarations = expr.declarations.map((declaration): Declaration => {
         this.budget.consume(declaration.span);
-        if (declaration === source) {
-          const narrowed: Expr = { kind: "and", values: [source.value, comparison], span: source.value.span };
-          return { ...source, presence: "required", value: narrowed };
+        if (declaration.kind === "field" && fields.has(declaration)) {
+          const value: Expr = {
+            kind: "and",
+            values: [declaration.value, ...(constraints.get(declaration.name) ?? [])],
+            span: declaration.value.span,
+          };
+          return { ...declaration, presence: guards.has(declaration.name) ? "required" : declaration.presence, value };
         }
 
-        if (declaration === node) {
-          const fixed: Expr = { kind: "literal", value: active, span: condition.span };
-          return { ...node, clauses: [{ kind: "if", condition: fixed, span: condition.span }] };
-        }
+        if (declaration.kind !== "comprehension") return declaration;
 
-        return declaration;
+        const span = declaration.span;
+        const condition: Expr = { kind: "literal", value: present(predicates.get(declaration))(outcomes), span };
+        return { ...declaration, clauses: [{ kind: "if", condition, span }] };
       });
       const branch: StructExpr = { ...expr, declarations };
-      const value = this.structValue(branch, this.structScope(branch, scope, child.closed, child.owner), guard);
+      const value = this.structValue(branch, this.structScope(branch, scope, child.closed, child.owner), guards);
       branches.push({ marked: false, span: expr.span, value });
     }
 

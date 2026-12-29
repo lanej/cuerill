@@ -1,7 +1,7 @@
 import { CueBytes } from "./bytes.js";
 import { isNumeric, negateNumeric } from "./numeric.js";
 import { fail, limits, present } from "./ast.js";
-import type { Expr, Scalar } from "./ast.js";
+import type { Bound, Expr, Scalar, Span } from "./ast.js";
 import { compareScalar } from "./comparison.js";
 import { combineLogical } from "./predicate.js";
 import type { Budget, Choice } from "./value.js";
@@ -218,4 +218,101 @@ export function conditionalGuard(expr: Expr, budget: Budget): Guard | undefined 
   }
 
   return undefined;
+}
+
+type GuardField = Extract<Expr, { kind: "reference" }>;
+type OrderOperand = GuardField | Literal;
+
+export type PartitionTest =
+  | { readonly kind: "boolean"; readonly field: GuardField }
+  | {
+      readonly kind: "ordered";
+      readonly field: GuardField;
+      readonly op: Bound;
+      readonly bound: OrderOperand;
+      readonly span: Span;
+    };
+
+export type GuardPartition = (outcomes: readonly boolean[]) => boolean;
+
+export const oppositeBound = { ">": "<=", ">=": "<", "<": ">=", "<=": ">" } as const;
+export const reverseBound = { ">": "<", ">=": "<=", "<": ">", "<=": ">=" } as const;
+
+function guardOperand(expr: Expr): OrderOperand | undefined {
+  if (expr.kind === "reference" && expr.selectors === undefined) return expr;
+
+  if (expr.kind === "literal" && (isNumeric(expr.value) || typeof expr.value === "string")) return expr;
+
+  if (expr.kind === "sign" && expr.value.kind === "literal" && isNumeric(expr.value.value)) {
+    const value = expr.op === "-" ? negateNumeric(expr.value.value) : expr.value.value;
+    return { kind: "literal", value, span: expr.span };
+  }
+
+  return undefined;
+}
+
+export function partitionGuard(expr: Expr, tests: PartitionTest[], budget: Budget): GuardPartition | undefined {
+  budget.consume(expr.span);
+  if (expr.kind === "literal" && typeof expr.value === "boolean") {
+    const value = expr.value;
+
+    return () => {
+      budget.consume(expr.span);
+      return value;
+    };
+  }
+
+  if (expr.kind === "not") {
+    const inner = partitionGuard(expr.value, tests, budget);
+    if (inner === undefined) return undefined;
+
+    return (outcomes) => {
+      budget.consume(expr.span);
+      return !inner(outcomes);
+    };
+  }
+
+  if (expr.kind === "logicalAnd" || expr.kind === "logicalOr") {
+    const parts: GuardPartition[] = [];
+    for (const operand of expr.values) {
+      const part = partitionGuard(operand, tests, budget);
+      if (part === undefined) return undefined;
+
+      parts.push(part);
+    }
+
+    const conjunction = expr.kind === "logicalAnd";
+
+    return (outcomes) => {
+      budget.consume(expr.span, 1 + parts.length);
+      return conjunction ? parts.every((part) => part(outcomes)) : parts.some((part) => part(outcomes));
+    };
+  }
+
+  const index = tests.length;
+  if (expr.kind === "reference" && expr.selectors === undefined) {
+    tests.push({ kind: "boolean", field: expr });
+  } else if (expr.kind === "comparison" && expr.terms.length === 1) {
+    const term = expr.terms[0];
+    if (term === undefined || term.op === "==" || term.op === "!=" || term.op === "=~" || term.op === "!~") {
+      return undefined;
+    }
+
+    const left = guardOperand(expr.first);
+    const right = guardOperand(term.value);
+    if (left === undefined || right === undefined) return undefined;
+
+    // Put sibling bounds in one direction so synthetic constraints cannot form cycles.
+    if (left.kind === "reference" && (right.kind === "literal" || left.name < right.name)) {
+      tests.push({ kind: "ordered", field: left, op: term.op, bound: right, span: term.span });
+    } else if (right.kind === "reference" && (left.kind === "literal" || right.name < left.name)) {
+      tests.push({ kind: "ordered", field: right, op: reverseBound[term.op], bound: left, span: term.span });
+    } else {
+      return undefined;
+    }
+  } else {
+    return undefined;
+  }
+
+  return (outcomes) => outcomes[index] === true;
 }

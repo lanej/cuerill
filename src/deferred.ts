@@ -29,6 +29,7 @@ import type { Diagnostic, ErrorCode, Path, RegexOperator, Span } from "./ast.js"
 import { incompletePredicate, mapPredicateOperands, runFinalPredicate, runPredicate } from "./predicate.js";
 import { sameAlternative } from "./equivalence.js";
 import { discriminator, guardDiscriminator } from "./discriminator.js";
+import { oppositeBound } from "./conditional.js";
 import {
   classifyCallArgument,
   invalidCallArgument,
@@ -3177,17 +3178,43 @@ class DeferredFields {
 
     if (discriminator(branches, spend) !== undefined || guardDiscriminator(branches, spend) !== undefined) return true;
 
-    const [left, right] = branches;
-    if (branches.length !== 2 || left?.kind !== "struct" || right?.kind !== "struct") return false;
+    if (!branches.every((branch) => branch.kind === "struct" && branch.conditionalGuards !== undefined)) return false;
+
+    for (const [index, left] of branches.entries()) {
+      for (let other = index + 1; other < branches.length; other++) {
+        spend();
+        const right = present(branches[other]);
+        if (!this.disjointOrderedGuards(left, right, span)) return false;
+      }
+    }
+
+    return true;
+  }
+
+  private disjointOrderedGuards(left: Atom, right: Atom, span: Span): boolean {
+    if (left.kind !== "struct" || right.kind !== "struct") return false;
 
     for (const [name, guard] of left.conditionalGuards ?? []) {
-      spend();
+      this.budget.consume(span);
       if (guard.ordered !== true || right.conditionalGuards?.get(name)?.ordered !== true) continue;
 
       const a = left.fields.get(name);
       const b = right.fields.get(name);
-      if (a !== undefined && b !== undefined && a.references === undefined && b.references === undefined &&
-        meet(a.value, b.value, this.budget).branches.length === 0) return true;
+      if (a === undefined || b === undefined || a.presence === "optional" || b.presence === "optional") continue;
+
+      if (meet(a.value, b.value, this.budget).branches.length === 0) return true;
+
+      for (const first of a.references ?? []) {
+        if (!isBoundReference(first)) continue;
+
+        const opposite = oppositeBound[first.operation];
+        for (const second of b.references ?? []) {
+          this.budget.consume(span, fieldReferenceSteps(first) + fieldReferenceSteps(second));
+          if (second.operation === opposite && sameFieldReference({ ...first, operation: opposite }, second)) {
+            return true;
+          }
+        }
+      }
     }
 
     return false;
