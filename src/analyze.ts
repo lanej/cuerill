@@ -702,8 +702,25 @@ class Analyzer {
       scope.comprehensions?.generatedPatterns,
       scope.comprehensions?.embeddedClosure,
     );
-    scope.fields.set(name, result);
-    return result;
+    const marked = this.markClosedAliasDestination(result);
+    scope.fields.set(name, marked);
+    return marked;
+  }
+
+  private markClosedAliasDestination(field: FieldValue): FieldValue {
+    if (
+      field.references?.some((reference) => reference.operation === undefined) !== true ||
+      !this.containsStruct(field.value, true)
+    ) {
+      return field;
+    }
+
+    const references = field.references.map(
+      (reference): FieldReference =>
+        reference.operation === undefined ? { ...reference, closedDestination: true } : reference,
+    );
+
+    return { ...field, references };
   }
 
   private applyFieldPattern(
@@ -1049,7 +1066,7 @@ class Analyzer {
       value: choice({ kind: "scalar", type: "any", sources: [expr.span] }),
       references: [scoped],
     };
-    const value = this.reference(expr, scope, false, late);
+    const value = this.reference(expr, scope, false, late, true);
     if (value === late.value) {
       this.deferred = true;
       this.referencedScopes.add(scoped.scope);
@@ -2158,7 +2175,13 @@ class Analyzer {
     return value;
   }
 
-  private reference(expr: Reference, scope: Scope, allowStruct = false, late?: FieldValue): Choice {
+  private reference(
+    expr: Reference,
+    scope: Scope,
+    allowStruct = false,
+    late?: FieldValue,
+    allowCompositeAlias = false,
+  ): Choice {
     const { name, span } = expr;
     const selectors = expr.selectors?.map((selector) => this.resolveSelector(selector, scope));
     const origin = this.lexicalScope(scope, name, span);
@@ -2264,7 +2287,8 @@ class Analyzer {
     ) {
       if (
         late &&
-        (field.presence !== "regular" ||
+        (allowCompositeAlias ||
+          field.presence !== "regular" ||
           field.references !== undefined ||
           field.value.branches.every((branch) => branch.kind === "scalar"))
       ) {
@@ -3037,7 +3061,7 @@ class Analyzer {
   private closeStructAtom(atom: Struct, depth: number): Struct {
     const fields = new Map<string, FieldValue>();
     for (const [name, field] of atom.fields) {
-      fields.set(name, { ...field, value: this.close(field.value, depth + 1) });
+      fields.set(name, this.markClosedAliasDestination({ ...field, value: this.close(field.value, depth + 1) }));
     }
     const patterns = this.closePatterns(atom, depth);
     const definitions = atom.definitions;

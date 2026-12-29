@@ -266,6 +266,7 @@ function json(input: unknown, fuel: Fuel, depth: number): boolean {
 const missingFieldSource = Symbol("missing CUE field source");
 const fieldWorkLimit = Symbol("CUE field work limit");
 const invalidFieldIndex = Symbol("invalid CUE field index");
+const unsupportedAlias = Symbol("unsupported CUE alias");
 
 function readFieldSource(input: Record<string, unknown>, reference: PathReference, fuel: Fuel, level: number): unknown {
   const { scope, name, selectors } = reference;
@@ -478,6 +479,47 @@ function fieldLength(source: unknown, fuel: Fuel, level: number): number | typeo
   return undefined;
 }
 
+function equalAliasedLists(
+  source: readonly unknown[],
+  actual: readonly unknown[],
+  fuel: Fuel,
+  depth: number,
+): boolean | typeof fieldWorkLimit | typeof unsupportedAlias {
+  if (!spend(fuel, depth)) return fieldWorkLimit;
+
+  if (source.length !== actual.length) return false;
+
+  for (let index = 0; index < source.length; index++) {
+    if (!spend(fuel, depth + 1)) return fieldWorkLimit;
+
+    if (!Object.hasOwn(source, index) || !Object.hasOwn(actual, index)) return false;
+
+    const left = source[index];
+    const right = actual[index];
+    if (Array.isArray(left) && Array.isArray(right)) {
+      const equal = equalAliasedLists(left, right, fuel, depth + 1);
+      if (equal !== true) return equal;
+
+      continue;
+    }
+
+    if (Array.isArray(left) || Array.isArray(right)) return false;
+
+    if ((left !== null && typeof left === "object") || (right !== null && typeof right === "object")) {
+      return unsupportedAlias;
+    }
+
+    if (typeof left === "string" && typeof right === "string") {
+      fuel.remaining -= Math.ceil(Math.min(left.length, right.length) / 32);
+      if (fuel.remaining < 0) return fieldWorkLimit;
+    }
+
+    if (left !== right) return false;
+  }
+
+  return true;
+}
+
 function withFieldRules(
   shape: Compiled,
   rules: readonly {
@@ -548,8 +590,28 @@ function withFieldRules(
       }
 
       if (reference.operation === undefined) {
+        if (Array.isArray(boundary)) {
+          if (!Array.isArray(actual)) {
+            return { key, reference, code: "type", message: "A CUE list alias requires a list destination" } as const;
+          }
+
+          const equal = equalAliasedLists(boundary, actual, fuel, level + 1);
+          if (equal === true) continue;
+
+          if (equal === fieldWorkLimit) return { key, reference, code: "limit", message: limit } as const;
+
+          if (equal === false) {
+            return { key, reference, code: "conflict", message: "List does not match the CUE alias source" } as const;
+          }
+        }
+
         if (boundary !== null && typeof boundary === "object") {
-          return { key, reference, code: "unsupported", message: "Live CUE alias sources must be scalar" } as const;
+          return {
+            key,
+            reference,
+            code: "unsupported",
+            message: "Compiled composite CUE aliases require lists of scalars or lists",
+          } as const;
         }
 
         if (typeof boundary === "string" && typeof actual === "string") {
@@ -932,6 +994,10 @@ class Compiler {
           if (field.references === undefined) continue;
 
           for (const reference of field.references) {
+            if (reference.operation === undefined && reference.copiesStruct === true) {
+              fail("unsupported", "Compiled CUE aliases cannot check copied struct constraints", reference.span);
+            }
+
             if (reference.operation === "arithmetic") {
               this.registerArithmeticScopes(reference.plan);
             } else if (reference.operation === "interpolation") {

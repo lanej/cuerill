@@ -846,9 +846,15 @@ class DeferredFields {
     const source = this.source(frame, selection, path, "alias");
     const constraint = source.value;
     this.budget.consume(span, constraint.branches.length);
-    if (constraint.branches.some((branch) => branch.kind !== "scalar")) {
-      return reject("unsupported", "Deferred field references require a scalar source", path, [span]);
-    }
+    const copiesStruct =
+      constraint.branches.some((branch) => branch.kind !== "scalar") &&
+      this.checkCompositeAlias(
+        constraint,
+        field.value,
+        path,
+        span,
+        reference.operation === undefined && reference.closedDestination === true,
+      );
 
     const first = constraint.branches[0];
     const live =
@@ -860,12 +866,106 @@ class DeferredFields {
         first.labelKeys !== undefined ||
         !("literal" in first));
     const value = meet(constraint, field.value, this.budget, path.length);
+    const prepared = copiesStruct ? { ...reference, copiesStruct: true as const } : reference;
 
     return {
       presence: field.presence,
       value,
-      ...(live && value.branches.length > 0 ? { references: [reference] } : {}),
+      ...(live && value.branches.length > 0 ? { references: [prepared] } : {}),
     };
+  }
+
+  private checkCompositeAlias(
+    source: Choice,
+    destination: Choice,
+    path: Path,
+    span: Span,
+    closedDestination: boolean,
+  ): boolean {
+    const first = source.branches[0];
+    if (source.branches.length !== 1 || first === undefined) {
+      reject("unsupported", "A composite CUE alias needs an unambiguous source", path, [span]);
+    }
+
+    const copiesStruct = this.checkAliasValue(source, path, path.length, span);
+    if (copiesStruct && (closedDestination || this.hasClosedAliasDestination(destination, path, path.length, span))) {
+      reject("unsupported", "A composite CUE alias with a closed destination needs shared closure", path, [span]);
+    }
+
+    return copiesStruct;
+  }
+
+  private hasClosedAliasDestination(destination: Choice, path: Path, depth: number, span: Span): boolean {
+    this.budget.consume(span, 1 + destination.branches.length);
+    if (depth > limits.depth) {
+      reject("limit", "CUE composite alias nesting limit exceeded", path, [span]);
+    }
+
+    const visit = (value: Choice): boolean => this.hasClosedAliasDestination(value, path, depth + 1, span);
+    for (const atom of destination.branches) {
+      if (atom.kind === "struct") {
+        if (atom.closed) return true;
+
+        for (const field of atom.fields.values()) {
+          if (visit(field.value)) return true;
+        }
+
+        if (atom.pattern && visit(atom.pattern)) return true;
+
+        for (const rule of atom.labelRules ?? []) {
+          if (visit(rule.value)) return true;
+        }
+      } else if (atom.kind === "list" && (atom.prefix.some(visit) || (atom.rest && visit(atom.rest)))) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  private checkAliasValue(source: Choice, path: Path, depth: number, span: Span): boolean {
+    this.budget.consume(span, 1 + source.branches.length);
+    if (depth > limits.depth) {
+      reject("limit", "CUE composite alias nesting limit exceeded", path, [span]);
+    }
+
+    let copiesStruct = false;
+    for (const atom of source.branches) {
+      if (atom.kind === "struct") {
+        copiesStruct = true;
+        if (
+          (atom.definitions?.size ?? 0) > 0 ||
+          atom.labelRules?.some((rule) => rule.bindings !== undefined) === true
+        ) {
+          reject(
+            "unsupported",
+            "A composite CUE alias needs a source without nested definitions or label bindings",
+            path,
+            [span],
+          );
+        }
+
+        for (const field of atom.fields.values()) {
+          if (field.references !== undefined) {
+            reject("unsupported", "A composite CUE alias cannot rebind references inside its source", path, [span]);
+          }
+
+          this.checkAliasValue(field.value, path, depth + 1, span);
+        }
+
+        if (atom.pattern) this.checkAliasValue(atom.pattern, path, depth + 1, span);
+
+        for (const rule of atom.labelRules ?? []) this.checkAliasValue(rule.value, path, depth + 1, span);
+      } else if (atom.kind === "list") {
+        for (const item of atom.prefix) {
+          copiesStruct = this.checkAliasValue(item, path, depth + 1, span) || copiesStruct;
+        }
+
+        if (atom.rest) copiesStruct = this.checkAliasValue(atom.rest, path, depth + 1, span) || copiesStruct;
+      }
+    }
+
+    return copiesStruct;
   }
 
   private indexedAlias(

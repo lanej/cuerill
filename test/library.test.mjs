@@ -1281,14 +1281,14 @@ test('live alias lookups and string equality charge shared validation work', () 
   assert.equal(validator.validate(input).error.code, 'limit');
 });
 
-test('live alias checks reject composite sources explicitly', () => {
+test('live alias checks reject struct sources explicitly', () => {
   const program = load('#D: {source!: _, copy!: source}');
   const validator = program.compile('#D');
-  const input = {source: [1], copy: [1]};
+  const input = {source: {item:1}, copy: {item:1}};
   assert.equal(validator.check({source: 1, copy: 1}), true);
   assert.equal(validator.check(input), false);
   assert.equal(validator.validate(input).error.code, 'unsupported');
-  assert.equal(program.complete('#D', input).error.code, 'unsupported');
+  assert.equal(program.complete('#D', input).ok, true);
 });
 
 test('compiled live length checks expose destination diagnostics and projection limits', () => {
@@ -1504,4 +1504,24 @@ test('live indexed aliases share work across repeated key lookups', () => {
   const data = {key,options:{[key]:1},...destinations};
   assert.equal(validator.check(data), false);
   assert.equal(validator.validate(data).error.code, 'limit');
+});
+
+test('list alias validation bounds nested equality work and projects alias constraints', () => {
+  const program = load('#D: {source!: [...[...string]], copy: source}');
+  const validator = program.compile('#D');
+  assert.match(program.types('#D').declaration, /"copy": \[\.\.\.\(\[\.\.\.\(string\)\[\]\]\)\[\]\]/);
+  assert.throws(() => program.jsonSchema('#D'), error => error.diagnostic?.code === 'unsupported');
+
+  const small = [['a']];
+  assert.equal(validator.check({source:small,copy:small}), true);
+  const wide = Array(1000).fill('a');
+  const large = Array(92).fill(wide);
+  const data = {source:large,copy:large};
+  assert.equal(validator.check(data), false);
+  assert.equal(validator.validate(data).error.code, 'limit');
+
+  const struct = load('#D: {source!: {item!: int}, copy: source}');
+  assert.match(struct.types('#D').declaration, /"copy": \{ "item": number \}/);
+  assert.ok(struct.types('#D').runtimeOnly.includes('composite field unification'));
+  assert.throws(() => struct.compile('#D'), error => error.diagnostic?.code === 'unsupported');
 });
