@@ -831,3 +831,45 @@ test('compound label predicates bound syntax, external completion, and both vali
   assert.equal(program.complete('data', input).error.code, 'limit');
   assert.throws(() => load('data: { [' + union(65) + ']: int }'), (error) => error.diagnostic?.code === 'limit');
 });
+
+test('dynamic label AST spans, lexical scope, and generated fields stay distinct', () => {
+  const source = '#D: {key: "field", (key)!: int, ("maybe")?: bool}';
+  const ast = parse(source, 'schema.cue');
+  const [definition] = ast.declarations;
+  const dynamic = definition.value.declarations[1];
+  assert.equal(dynamic.kind, 'dynamicField');
+  assert.equal(source.slice(dynamic.label.span.start, dynamic.label.span.end), 'key');
+  assert.equal(dynamic.label.span.file, 'schema.cue');
+  assert.equal(dynamic.presence, 'required');
+  const program = load(source);
+  assert.equal(program.types('#D').declaration, 'export type D = { "field": number; "key": "field"; "maybe"?: boolean };\n');
+  assert.equal(program.compile('#D').check({ key: 'field', field: 1 }), true);
+  assert.equal(program.compile('#D').check({ key: 'field' }), false);
+  assert.throws(() => load('x: {("only"): 1, b: only}'), (error) => error.diagnostic?.code === 'reference');
+});
+
+test('labels requiring late data or an unresolved dependency fail explicitly', () => {
+  for (const source of [
+    'x: {(key): 1, key: "a" | "b"}',
+    'x: {(key): 1, key: *"a" | string}',
+    'x: {(key): 1, key?: "a"}',
+    'x: {(1): 1}',
+    'x: {(_): 1}',
+    'x: {(null): 1}',
+    'x: {(key): 1, key: string} & {key: "a"}',
+    '#D: {key!: string, (key): int}',
+    'x: {key: "key", (key): string}',
+  ]) {
+    assert.throws(() => load(source), (error) => error.diagnostic?.code === 'unsupported', source);
+  }
+  assert.throws(() => load('x: {(key): 1, key: other, other: key}'), (error) => error.diagnostic?.code === 'cycle');
+});
+
+test('reused long dynamic label values consume the shared analysis budget', () => {
+  const key = JSON.stringify('x'.repeat(32_000));
+  const fields = '(#Key): 1, '.repeat(300);
+  assert.throws(
+    () => load('#Key: ' + key + '\nx: {' + fields + '}'),
+    (error) => error.diagnostic?.code === 'limit',
+  );
+});

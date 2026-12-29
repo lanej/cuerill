@@ -1125,3 +1125,86 @@ test('bottom and contradictory finite selectors fail explicitly when their CUE o
     assert.throws(() => load(source), (error) => error.diagnostic?.code === 'unsupported', source);
   }
 });
+
+test('concrete dynamic labels agree with CUE across scope, presence, and patterns', () => {
+  for (const [source, valid] of [
+    ['x: {(key): 1, key: "value"}', true],
+    ['x: {(x.lookup.key): 1, lookup: {key: "value"}}', true],
+    ['key: "outer"\nx: {key: "inner", child: {(key): 1}}', true],
+    ['key: "outer"\nx: {child: {(key): 1}}', true],
+    ['name: "value"\n#Key: name\n(#Key): 1', true],
+    ['x: {(*"a" | string): 1, (string & "b"): 2}', true],
+    ['x: {("a")?: 1}', true],
+    ['x: {("a")!: 1}', false],
+    ['x: {("a"): 1, b: a}', false],
+    ['x: {(key): 1, key: "a", b: x.a}', true],
+    ['y: x.a\nx: {(key): 1, key: "a"}', true],
+    ['x: {key: "a", a?: int, (key): 1, b: a}', true],
+    ['x: {key: "a", a: int, (key)?: 1, b: a}', true],
+    ['x: {key: "a", a: 2, (key): 1}', false],
+    ['x: {key: "key", (key): "key"}', true],
+    ['x: {key: "key", (key): "other"}', false],
+    ['x: {key: "a", ["key"]: "a", (key): 1}', true],
+    ['x: {key: "a", (key): 1, [=~"^a"]: >=2}', false],
+    ['x: {("key"): "a", (x.key): 1}', true],
+    ['x: {("#foo"): 1, ("_foo"): 2, (""): 3, ("λ"): 4}', true],
+    ['x: {("a"): 1, ("a"): int}', true],
+  ]) {
+    const expected = reference(source);
+    assert.equal(expected.status === 0, valid, source + '\n' + expected.stderr);
+    if (valid) {
+      assert.deepEqual(JSON.parse(load(source).exportJson()), JSON.parse(expected.stdout), source);
+    } else {
+      assert.throws(() => load(source).exportJson(), CueError, source);
+    }
+  }
+});
+
+test('resolved dynamic fields are admitted by closure and share validation and completion', async () => {
+  const { default: Ajv2020 } = await import('ajv/dist/2020.js');
+  const source = '#Key: "quota"\n#D: {(#Key)!: int, [=~"^q"]: >=0, ("allow")?: bool, ("__proto__")?: 2, ("v"): *3 | int}';
+  const model = load(source);
+  const compiled = model.compile('#D');
+  const schema = new Ajv2020({ strict: true, ownProperties: true }).compile(model.jsonSchema('#D'));
+  for (const [input, valid] of [
+    [{ quota: 4 }, true],
+    [{ quota: 4, q1: 1, allow: true }, true],
+    [{ quota: 0, q1: 1.5 }, true],
+    [{ quota: 0.5 }, false],
+    [{ quota: -1 }, false],
+    [{ quota: 4, allow: 1 }, false],
+    [{ quota: 4, other: 1 }, false],
+    [{ quota: 4, v: 5 }, true],
+    [{}, false],
+    [JSON.parse('{"quota":4,"__proto__":2}'), true],
+    [JSON.parse('{"quota":4,"__proto__":1}'), false],
+  ]) {
+    const data = JSON.stringify(input);
+    const expected = reference(source + '\nx: #D & ' + data, ['export', '-e', 'x', '-']);
+    assert.equal(expected.status === 0, valid, data + '\n' + expected.stderr);
+    const completion = model.complete('#D', input);
+    assert.equal(completion.ok, valid, data);
+    const actual = completion.ok ? JSON.parse(JSON.stringify(completion.value)) : input;
+    if (completion.ok) assert.deepEqual(actual, JSON.parse(expected.stdout), data);
+    assert.equal(compiled.check(actual), valid, data);
+    assert.equal(compiled.validate(actual).ok, valid, data);
+    assert.equal(schema(actual), valid, data + '\n' + JSON.stringify(schema.errors));
+  }
+});
+
+test('dynamic label dependencies resolve across same-package files', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'cuerill-oracle-labels-'));
+  const files = [
+    { file: join(directory, 'fields.cue'), text: 'package settings\n(label): 7\ncopy: count\n' },
+    { file: join(directory, 'names.cue'), text: 'package settings\nlabel: "count"\ncount: int\n' },
+  ];
+  try {
+    for (const file of files) writeFileSync(file.file, file.text);
+    const expected = reference('', ['export', ...files.map(({ file }) => file)]);
+    assert.equal(expected.status, 0, expected.stderr);
+    assert.deepEqual(JSON.parse(load(files).exportJson()), JSON.parse(expected.stdout));
+    assert.deepEqual(JSON.parse(load([...files].reverse()).exportJson()), JSON.parse(expected.stdout));
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

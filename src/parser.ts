@@ -170,6 +170,16 @@ class Parser {
       return { kind: "pattern", label, value, span: this.span(span) };
     }
 
+    if (text === "(") {
+      const label = this.expression();
+      this.sameLine(")");
+      this.expect(")");
+      const presence = this.fieldPresence();
+      const value = this.expression();
+
+      return { kind: "dynamicField", label, presence, value, span: this.span(span) };
+    }
+
     if (definition.test(text)) {
       if (this.peek().text === ":") {
         this.sameLine(":");
@@ -194,6 +204,13 @@ class Parser {
     }
 
     const name = quoted ? this.string(token) : text;
+    const presence = this.fieldPresence();
+    const value = this.expression();
+
+    return { kind: "field", name, presence, quoted, value, span: this.span(span) };
+  }
+
+  private fieldPresence(): Presence {
     this.sameLine("field marker or colon");
     let presence: Presence = "regular";
     if (this.accept("!")) {
@@ -203,8 +220,8 @@ class Parser {
     }
 
     this.expect(":");
-    const value = this.expression();
-    return { kind: "field", name, presence, quoted, value, span: this.span(span) };
+
+    return presence;
   }
 
   private expression(): Expr {
