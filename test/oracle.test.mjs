@@ -1690,3 +1690,166 @@ test('comparisons distinguish definite conflicts from operands that require late
   assert.throws(() => load(late), (error) => error instanceof CueError && error.diagnostic.code === 'unsupported');
   assert.throws(() => load('x: "abc" =~ "(a|b)c"'), (error) => error.diagnostic.code === 'unsupported');
 });
+
+test('logical operators agree with official CUE on precedence, defaults and type behavior', () => {
+  const cases = [
+    'x: [!false, !!true, true && false, false || true, true || false && false, (true || false) && false]',
+    'x: [!false == true, 1 + 2 == 3 && 4 > 2, true & false || true, true | false || true]',
+    'ready: *true | bool\nx: ready && !false\ny: !(*false | bool)',
+    String.raw`x: ["ok" =~ "^ok$" && 1 < 2, "value=\(true || false)"]`,
+    'x: [true || 1, false && "unused", true || [1, ...int], false && {optional?: int}]',
+    'x: [false && "unused" && true, true || 1 || false, false || false || true]',
+    'x: [(!(1)) | 2, (!(int)) | 2, (!(int | string)) | 2, (!(1 & 2)) | 2]',
+  ];
+  for (const source of cases) {
+    const official = reference(source);
+    assert.equal(official.status, 0, source + '\n' + official.stderr);
+    assert.deepEqual(JSON.parse(load(source).exportJson()), JSON.parse(official.stdout), source);
+  }
+});
+
+test('logical operators require the right operand to resolve in the pinned CUE evaluator', () => {
+  for (const expression of ['true || (1 / 0)', 'false && (1 & 2)', 'true || _|_', 'false || 1', '1 && false']) {
+    const source = 'x: ' + expression;
+    assert.notEqual(reference(source).status, 0, source);
+    const result = load(source).evaluate();
+    assert.equal(result.ok, false, source);
+    assert.equal(result.error.code, 'conflict', source);
+
+    const fallback = `x: (${expression}) | 123`;
+    const official = reference(fallback);
+    assert.equal(official.status, 0, official.stderr);
+    assert.deepEqual(JSON.parse(load(fallback).exportJson()), JSON.parse(official.stdout), fallback);
+  }
+
+  for (const source of [
+    'x: (true || int) | false',
+    'x: false && [int]',
+    'x: true || {required!: bool}',
+    'x: true || (1 | 2)',
+    'x: !bool',
+    'x: !(true | false)',
+  ]) {
+    assert.notEqual(reference(source).status, 0, source);
+    assert.throws(() => load(source), (error) => error instanceof CueError && error.diagnostic.code === 'unsupported', source);
+  }
+
+  const unknown = 'x: true || missing';
+  assert.notEqual(reference(unknown).status, 0);
+  assert.throws(() => load(unknown), (error) => error.diagnostic.code === 'reference');
+  const late = '#D: {flag: bool, result: !flag}\nx: #D & {flag: false}';
+  assert.equal(reference(late).status, 0);
+  assert.throws(() => load(late), (error) => error.diagnostic.code === 'unsupported');
+});
+
+test('logical constraints flow through completion, compiled validation and generated types', () => {
+  const schema = '#Toggle: {enabled!: (2 < 3 && !false), ready: *(false || true) | bool}';
+  const program = load(schema);
+  const official = reference(schema + '\nx: #Toggle & {enabled: true}', ['export', '-e', 'x', '-']);
+  assert.equal(official.status, 0, official.stderr);
+  const result = program.complete('#Toggle', { enabled: true });
+  assert.equal(result.ok, true);
+  assert.deepEqual({ ...result.value }, JSON.parse(official.stdout));
+  assert.equal(program.compile('#Toggle').check(result.value), true);
+  assert.equal(program.compile('#Toggle').check({ enabled: false, ready: true }), false);
+  assert.match(program.types('#Toggle').declaration, /"enabled": true/);
+  assert.equal(program.jsonSchema('#Toggle').properties.enabled.const, true);
+});
+
+test('identical scalar branches lose inherited preference inside an enclosing disjunction', () => {
+  for (const expression of [
+    '(*false | bool) & (false && true)',
+    '(*false | bool) & false',
+    '(*false | false)',
+    '(*1 | int) & 1',
+    '(*1.0 | 1.00)',
+    '(*"stable" | string) & "stable"',
+  ]) {
+    const source = `x: (${expression}) | 999`;
+    const official = reference(source);
+    assert.notEqual(official.status, 0, source);
+    assert.match(official.stderr, /incomplete value/);
+    const model = load(source);
+    const result = model.evaluate();
+    assert.equal(result.ok, false, source);
+    assert.equal(result.error.code, 'incomplete', source);
+    assert.equal(model.compile('x').check(999), true, source);
+
+    const marked = `x: *(${expression}) | 999`;
+    const markedOfficial = reference(marked);
+    assert.equal(markedOfficial.status, 0, markedOfficial.stderr);
+    assert.deepEqual(JSON.parse(load(marked).exportJson()), JSON.parse(markedOfficial.stdout), marked);
+  }
+});
+
+test('parentheses cannot move a preference mark into disjunction position', () => {
+  for (const source of ['x: (*false) | true', 'x: ((*(!true))) | true', 'x: *(*false) | 999']) {
+    const official = reference(source);
+    assert.notEqual(official.status, 0, source);
+    assert.match(official.stderr, /preference mark not allowed/);
+    assert.throws(() => load(source), (error) => error instanceof CueError && error.diagnostic.code === 'syntax', source);
+  }
+
+  const source = 'x: [*(!true) | true, (*false | bool) | 999, ((*false | bool) & bool) | 999, (*1 | 1.0) | 999]';
+  const official = reference(source);
+  assert.equal(official.status, 0, official.stderr);
+  assert.deepEqual(JSON.parse(load(source).exportJson()), JSON.parse(official.stdout));
+});
+
+test('equivalent composite alternatives lose inherited preference without ignoring shape constraints', () => {
+  for (const expression of [
+    '*{a: false && true} | {a: false}',
+    '*[false && true] | [false]',
+    '*{a: false, b?: int} | {a: false, b?: int}',
+    '*[false, ...bool] | [false, ...bool]',
+    '*{b: [1, 2], a: {n: 1.0}} | {a: {n: 1.00}, b: [1, 2]}',
+    '*close({x: false}) | close({x: false})',
+    '*{a: *false | bool} | {a: *false | bool}',
+  ]) {
+    const source = `x: (${expression}) | 999`;
+    const official = reference(source);
+    assert.notEqual(official.status, 0, source);
+    assert.match(official.stderr, /incomplete value/);
+    const result = load(source).evaluate();
+    assert.equal(result.ok, false, source);
+    assert.equal(result.error.code, 'incomplete', source);
+  }
+
+  for (const expression of [
+    '*{a: false, b?: int} | {a: false, b?: string}',
+    '*[false] | [false, ...bool]',
+    '*close({a: false}) | {a: false}',
+    '*{a: 1.0} | {a: 1}',
+    '*{a: *false | bool} | {a: false}',
+    '*{a: *false | bool} | {a: *true | bool}',
+  ]) {
+    const source = `x: (${expression}) | 999`;
+    const official = reference(source);
+    assert.equal(official.status, 0, source + '\n' + official.stderr);
+    assert.deepEqual(JSON.parse(load(source).exportJson()), JSON.parse(official.stdout), source);
+  }
+});
+
+test('equivalent declared shapes with distinct extensions reject uncertain nested defaults', () => {
+  for (const expression of [
+    '*[false, ...bool] | [false, ...int]',
+    '*{[string]: bool} | {[string]: int}',
+    '*{[string]: bool, a: true} | {a: true}',
+    '*[false][:] | [false]',
+    '*[false][:] | [false][:]',
+    '*{a: *false | bool} | {a: bool | *false}',
+    '*{a: *false | true} | {a: false | true}',
+    '*{a: (*false | bool) & false} | {a: false}',
+  ]) {
+    const source = `x: (${expression}) | 999`;
+    const official = reference(source);
+    assert.notEqual(official.status, 0, source);
+    assert.match(official.stderr, /incomplete value/);
+    assert.throws(() => load(source), (error) => error instanceof CueError && error.diagnostic.code === 'unsupported', source);
+
+    const outerDefault = `x: (${expression}) | *999`;
+    const marked = reference(outerDefault);
+    assert.equal(marked.status, 0, marked.stderr);
+    assert.deepEqual(JSON.parse(load(outerDefault).exportJson()), JSON.parse(marked.stdout), outerDefault);
+  }
+});

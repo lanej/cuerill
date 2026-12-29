@@ -63,6 +63,8 @@ export type Expr = Located &
         readonly left: Expr;
         readonly right: Expr;
       }
+    | { readonly kind: "not"; readonly value: Expr }
+    | { readonly kind: "logicalAnd" | "logicalOr"; readonly values: readonly Expr[] }
     | { readonly kind: "sign"; readonly op: "+" | "-"; readonly value: Expr }
     | { readonly kind: "regex"; readonly pattern: string | Expr }
     | { readonly kind: "and" | "or"; readonly values: readonly Expr[] }

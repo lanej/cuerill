@@ -27,7 +27,7 @@ interface Token {
 const identifier = /^[A-Za-z][A-Za-z_0-9]*$/;
 const definition = /^#[A-Za-z_][A-Za-z_0-9]*$/;
 const lexeme =
-  /[ \t\r\n]+|\/\/[^\r\n]*|_\|_|#[A-Za-z_][A-Za-z_0-9]*|[A-Za-z_][A-Za-z_0-9]*|(?:0(?:[xX][0-9a-fA-F_]*|[bo][\d_]*)|(?:\d[\d_]*(?:\.(?!\.)[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?[\d_]+|[KMGTP]i?)?)|\.\.\.|==|=~|!~|!=|>=|<=|<-|[{}[\]():,!?&|<>*+./-]/gy;
+  /[ \t\r\n]+|\/\/[^\r\n]*|_\|_|#[A-Za-z_][A-Za-z_0-9]*|[A-Za-z_][A-Za-z_0-9]*|(?:0(?:[xX][0-9a-fA-F_]*|[bo][\d_]*)|(?:\d[\d_]*(?:\.(?!\.)[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?[\d_]+|[KMGTP]i?)?)|\.\.\.|&&|\|\||==|=~|!~|!=|>=|<=|<-|[{}[\]():,!?&|<>*+./-]/gy;
 
 function tokenize(source: string, file: string): Token[] {
   let cursor = 0;
@@ -318,16 +318,20 @@ class Parser {
       fail("limit", "CUE syntax nesting limit exceeded", this.peek().span);
     }
 
-    const expression = this.sequence("or", "|", () => this.sequence("and", "&", () => this.comparison()));
+    const expression = this.sequence("or", "|", () =>
+      this.sequence("and", "&", () =>
+        this.sequence("logicalOr", "||", () => this.sequence("logicalAnd", "&&", () => this.comparison())),
+      ),
+    );
     this.depth--;
     return expression;
   }
 
-  private sequence<T extends Expr | LabelPattern>(
-    kind: "or" | "and",
+  private sequence<T extends Expr | LabelPattern, K extends "or" | "and" | "logicalOr" | "logicalAnd">(
+    kind: K,
     operator: string,
     read: () => T,
-  ): T | { readonly kind: "and" | "or"; readonly values: readonly T[]; readonly span: Span } {
+  ): T | { readonly kind: K; readonly values: readonly T[]; readonly span: Span } {
     const first = read();
     const values = [first];
     while (this.peek().span.line === this.tokens[this.index - 1]?.endLine && this.accept(operator)) {
@@ -382,7 +386,7 @@ class Parser {
 
   private unary(): Expr {
     const { text, span } = this.peek();
-    if (text !== "+" && text !== "-") {
+    if (text !== "+" && text !== "-" && text !== "!") {
       return this.primary();
     }
 
@@ -393,6 +397,10 @@ class Parser {
     this.take();
     const operand = this.unary();
     this.depth--;
+    if (text === "!") {
+      return { kind: "not", value: operand, span: this.span(span) };
+    }
+
     if (operand.kind === "literal" && typeof operand.value === "number") {
       if (text === "+" || operand.value === 0) {
         return { ...operand, span: this.span(span) };
@@ -546,6 +554,10 @@ class Parser {
         const value = this.expression();
         this.sameLine(")");
         this.expect(")");
+        if (value.kind === "default") {
+          fail("syntax", "Default markers must be immediate disjunction alternatives", value.span);
+        }
+
         return { ...value, span: this.span(span) };
       }
       case "div":

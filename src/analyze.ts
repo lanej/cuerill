@@ -2,7 +2,9 @@ import { arithmeticText, calculate, calculateInteger, exactNumber, negate, round
 import type { ExactNumber } from "./arithmetic.js";
 import { fail, limits, present } from "./ast.js";
 import type { CueFile, Declaration, Expr, FieldSelector, Selector, SliceSelector, Span } from "./ast.js";
-import { comparable, compare } from "./comparison.js";
+import { compare } from "./comparison.js";
+import { concreteOperand } from "./concrete.js";
+import { sameAlternative } from "./equivalence.js";
 import { evaluate } from "./evaluate.js";
 import { compileLabelPattern, labelPatternSource, labelSteps, literalLabels, testLabel } from "./label.js";
 import { compileRegex } from "./regex.js";
@@ -1283,6 +1285,75 @@ class Analyzer {
       : choice({ kind: "scalar", type: "string", literal: parts.join(""), sources });
   }
 
+  private inheritedDefaults(value: Choice, span: Span): readonly Atom[] | undefined {
+    if (!value.defaults || value.branches.length <= 1) {
+      return undefined;
+    }
+
+    const first = present(value.branches[0]);
+    if (value.branches.every((branch) => sameAlternative(first, branch, this.budget, span, "constraints"))) {
+      // When all alternatives collapse to one value, the choice has no preference to pass outward.
+      return undefined;
+    }
+
+    if (value.branches.every((branch) => sameAlternative(first, branch, this.budget, span, "declaredFields"))) {
+      fail(
+        "unsupported",
+        "Inheriting a CUE default from equivalent shapes with distinct constraints or provenance is unsupported",
+        span,
+      );
+    }
+
+    return value.defaults;
+  }
+
+  private negation(expr: Expr, scope: Scope): boolean | undefined {
+    const branches = operandBranches(this.operandValue(expr, scope));
+    let boolean: boolean | undefined;
+    let nonBoolean = false;
+    for (const branch of branches) {
+      this.budget.consume(expr.span);
+      if (branch.kind !== "scalar" || (branch.type !== "bool" && branch.type !== "any")) {
+        nonBoolean = true;
+        continue;
+      }
+
+      if (typeof branch.literal !== "boolean" || (boolean !== undefined && boolean !== branch.literal)) {
+        fail("unsupported", "CUE negation requires a single concrete boolean", expr.span);
+      }
+
+      boolean = branch.literal;
+    }
+
+    if (boolean !== undefined && nonBoolean) {
+      fail("unsupported", "CUE negation requires a single concrete boolean", expr.span);
+    }
+
+    return boolean === undefined ? undefined : !boolean;
+  }
+
+  private logical(expr: Expr & { kind: "logicalAnd" | "logicalOr" }, scope: Scope): boolean | undefined {
+    const first = present(expr.values[0]);
+    const operand = concreteOperand(this.operandValue(first, scope), this.budget, first.span);
+    let result = operand?.kind === "scalar" && typeof operand.literal === "boolean" ? operand.literal : undefined;
+    for (let index = 1; index < expr.values.length; index++) {
+      const item = present(expr.values[index]);
+      // The default evaluator in CUE v0.17 requires a concrete right operand even when its type is unused.
+      const right = concreteOperand(this.operandValue(item, scope), this.budget, item.span);
+      if (result === undefined || right === undefined) {
+        result = undefined;
+        continue;
+      }
+
+      const usesRight = expr.kind === "logicalAnd" ? result : !result;
+      if (usesRight) {
+        result = right.kind === "scalar" && typeof right.literal === "boolean" ? right.literal : undefined;
+      }
+    }
+
+    return result;
+  }
+
   private expr(expr: Expr, closed: boolean, scope: Scope, owner?: Binding, allowStructReference = false): Choice {
     this.budget.consume(expr.span);
     const sources = [expr.span];
@@ -1321,12 +1392,21 @@ class Analyzer {
 
         return typeof value === "number" ? choice(bound(expr.op, value, expr.span)) : { branches: [], sources };
       }
+      case "not":
+      case "logicalAnd":
+      case "logicalOr": {
+        const result = expr.kind === "not" ? this.negation(expr.value, scope) : this.logical(expr, scope);
+
+        return result === undefined
+          ? { branches: [], sources }
+          : choice({ kind: "scalar", type: "bool", literal: result, sources });
+      }
       case "comparison": {
-        let left = comparable(this.operandValue(expr.first, scope), this.budget, expr.first.span);
+        let left = concreteOperand(this.operandValue(expr.first, scope), this.budget, expr.first.span);
         let result: boolean | undefined;
         let leftLiteralBottom = expr.first.kind === "bottom";
         for (const { op, value, span } of expr.terms) {
-          const right = comparable(this.operandValue(value, scope), this.budget, value.span);
+          const right = concreteOperand(this.operandValue(value, scope), this.budget, value.span);
           result = compare(op, left, right, leftLiteralBottom || value.kind === "bottom", this.budget, span);
           left = result === undefined ? undefined : { kind: "scalar", type: "bool", literal: result, sources: [span] };
           leftLiteralBottom = false;
@@ -1429,7 +1509,7 @@ class Analyzer {
           const value = this.expr(marked ? operand.value : operand, closed, scope);
           const surviving = value.branches.filter((atom) => viable(atom, this.budget));
           branches.push(...surviving);
-          const inherited = value.branches.length > 1 ? value.defaults : undefined;
+          const inherited = marked || !hasMarks ? this.inheritedDefaults(value, operand.span) : undefined;
           unresolved ||= surviving.length > 0 && value.unresolvedDefaults === true;
           if (surviving.length > 0 && value.disjunctiveConjuncts) {
             conjunctCount = Math.max(conjunctCount, value.disjunctiveConjuncts.count);
