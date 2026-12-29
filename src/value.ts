@@ -2,7 +2,7 @@ import { isHiddenFieldKey, memberName } from "./field-name.js";
 import { CueBytes } from "./bytes.js";
 import type { InterpolationPart } from "./interpolation.js";
 import type { PredicatePlan } from "./predicate.js";
-import type { StringCallPlan } from "./stdlib-strings.js";
+import type { ScalarCallPlan } from "./scalar-call.js";
 import type { ArithmeticExpression, ArithmeticStep } from "./arithmetic-plan.js";
 import { fail, limits, present } from "./ast.js";
 import type { Bound, Presence, RegexOperator, Scalar, Span } from "./ast.js";
@@ -130,10 +130,10 @@ export interface InterpolationReference {
   readonly authored?: { readonly text: string; used: boolean };
 }
 
-export interface StringCallReference {
-  readonly operation: "stringCall";
+export interface ScalarCallReference {
+  readonly operation: "scalarCall";
   readonly span: Span;
-  readonly plan: StringCallPlan;
+  readonly plan: ScalarCallPlan;
 }
 
 export interface ListValidatorReference {
@@ -149,7 +149,7 @@ export type ComputationReference =
   | ArithmeticReference
   | InterpolationReference
   | PredicateReference
-  | StringCallReference
+  | ScalarCallReference
   | ListValidatorReference;
 export type FieldReference = DirectReference | ComputationReference;
 
@@ -158,7 +158,7 @@ export function isComputationReference(reference: FieldReference): reference is 
     reference.operation === "arithmetic" ||
     reference.operation === "interpolation" ||
     reference.operation === "predicate" ||
-    reference.operation === "stringCall" ||
+    reference.operation === "scalarCall" ||
     reference.operation === "listValidator"
   );
 }
@@ -1025,7 +1025,7 @@ export function missingHiddenRequirement(atom: Struct, budget: Budget): [string,
 
 function hasLiveStringValidator(field: FieldValue | undefined): boolean {
   return field?.references?.some((reference) =>
-    reference.operation === "stringCall" && reference.plan.validator !== undefined && reference.plan.fixed === undefined,
+    reference.operation === "scalarCall" && reference.plan.validator !== undefined && reference.plan.fixed === undefined,
   ) === true;
 }
 
@@ -1052,8 +1052,8 @@ function preserveFixedStringValidators(field: FieldValue | undefined, budget: Bu
   const tests = stringTests.filter((test) => "count" in test || "text" in test);
   const remaining = stringTests.filter((test) => !("count" in test) && !("text" in test));
   const shape = remaining.length === 0 ? original : { ...original, stringTests: remaining };
-  const reference: StringCallReference = {
-    operation: "stringCall",
+  const reference: ScalarCallReference = {
+    operation: "scalarCall",
     span,
     plan: {
       validator: present(tests[0]).kind,

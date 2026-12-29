@@ -15,7 +15,7 @@ export function readIntegerArgument(atom: Atom | undefined): number | undefined 
   return typeof atom.literal === "number" ? atom.literal : undefined;
 }
 
-export type CallArgumentKind = "string" | "int";
+export type CallArgumentKind = "string" | "int" | "exactInt";
 
 export const invalidCallArgument = Symbol("invalid CUE call argument kind");
 export const pendingCallArgument = Symbol("incomplete CUE call argument");
@@ -24,6 +24,7 @@ export const unresolvedCallArgument = Symbol("unresolved CUE call argument expre
 type CallArgumentState =
   | string
   | number
+  | bigint
   | typeof invalidCallArgument
   | typeof pendingCallArgument
   | typeof unresolvedCallArgument
@@ -31,15 +32,27 @@ type CallArgumentState =
 
 export type CallArgument = CallArgumentState | OperandReference;
 
-export function readCallArgument(kind: CallArgumentKind, argument: Atom | undefined): number | string | undefined {
-  return kind === "string" ? readTextArgument(argument) : readIntegerArgument(argument);
+export function readCallArgument(
+  kind: CallArgumentKind,
+  argument: Atom | undefined,
+): number | bigint | string | undefined {
+  if (kind === "string") return readTextArgument(argument);
+
+  if (kind === "int") return readIntegerArgument(argument);
+
+  if (argument?.kind !== "scalar" || argument.type !== "int") return undefined;
+
+  const literal = argument.literal;
+  return typeof literal === "bigint" || typeof literal === "number" ? literal : undefined;
 }
 
 export function classifyCallArgument(kind: CallArgumentKind, argument: Atom): CallArgumentState {
   if (argument.kind !== "scalar") return invalidCallArgument;
 
   if (argument.literal === undefined) {
-    return argument.type === "any" || argument.type === kind || (kind === "int" && argument.type === "number")
+    const type = kind === "exactInt" ? "int" : kind;
+
+    return argument.type === "any" || argument.type === type || (type === "int" && argument.type === "number")
       ? pendingCallArgument
       : invalidCallArgument;
   }

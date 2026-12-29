@@ -12470,3 +12470,116 @@ test('live list membership preserves CUE numeric kinds and validation diagnostic
   assert.equal(validator.validate(large).error.code, 'limit');
   assert.equal(program.complete('#Rule', large).error.code, 'limit');
 });
+
+test('live duration conversions derive configuration values from fields and selectors', () => {
+  const cases = [
+    ['timeout!:string,nanos:clock.ParseDuration(timeout),formatted:clock.FormatDuration(nanos)', [
+      {timeout: '250ms'}, {timeout: '-1.000000001s'}, {timeout: '+0'}, {timeout: '1d'}, {},
+      {timeout: '250ms', nanos: 1}, {timeout: '250ms', nanos: 250000000, formatted: '0.25s'},
+    ]],
+    ['settings!:{timeout!:string},node:{let Nanoseconds = clock.ParseDuration(settings.timeout),nanos:Nanoseconds}', [
+      {settings: {timeout: '.25us'}}, {settings: {timeout: 'invalid'}}, {settings: {timeout: '1s'}, node: {nanos: 1}},
+    ]],
+    ['key!:string, catalog!:{[string]:int},formatted:clock["FormatDuration"](catalog[key])', [
+      {key: 'fast', catalog: {fast: 1001}}, {key: 'fast', catalog: {slow: 1}},
+      {key: 'fast', catalog: {fast: 1001}, formatted: '1001ns'},
+    ]],
+    ['timeout: *"500ms"|string,nanos:clock.ParseDuration(timeout)', [
+      {}, {timeout: '1m'}, {timeout: '9223372036854775808ns'},
+    ]],
+    ['items!:[...string],formatted:clock.FormatDuration(len(items))', [
+      {items: []}, {items: ['x', 'y']}, {items: ['x', 'y'], formatted: '3ns'},
+    ]],
+  ];
+  for (const [fields, inputs] of cases) {
+    const schema = 'import clock "time"\n#Rule: {' + fields + '}';
+    const model = load(schema);
+    const validator = model.compile('#Rule');
+    assert.ok(model.types('#Rule').runtimeOnly.includes('computed field equality'));
+    assert.throws(() => model.jsonSchema('#Rule'), error => error.diagnostic?.code === 'unsupported');
+    for (const input of inputs) {
+      const source = schema + '\nx:#Rule & ' + JSON.stringify(input);
+      const oracle = reference(source, ['export', '-e', 'x', '-']);
+      const valid = oracle.status === 0;
+      const evaluated = load(source).evaluate('x');
+      const completed = model.complete('#Rule', input);
+      assert.equal(evaluated.ok, valid, source + '\n' + oracle.stderr);
+      assert.equal(completed.ok, valid, source + '\n' + JSON.stringify(completed) + '\n' + oracle.stderr);
+      const concrete = valid ? JSON.parse(oracle.stdout) : input;
+      if (valid) {
+        assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), concrete, source);
+        assert.deepEqual(JSON.parse(JSON.stringify(evaluated.value)), concrete, source);
+      }
+      assert.equal(validator.check(concrete), valid, source);
+      assert.equal(validator.validate(concrete).ok, valid, source);
+    }
+  }
+});
+
+test('live duration conversions retain exact authored numbers and CUE Final argument kinds', () => {
+  const cases = [
+    ['n!:int,out:time.FormatDuration(n)', 'n:9223372036854775808'],
+    ['n!:int,out:time.FormatDuration(n)', 'n:-9223372036854775809'],
+    ['n!:int,out:time.FormatDuration(n)', 'n:18446744073709551616'],
+    ['n!:number,out:time.FormatDuration(n)', 'n:1000.0'],
+    ['text!:string,n:time.ParseDuration(text),out:time.FormatDuration(n)', 'text:"-9223372036854775808ns"'],
+  ];
+  for (const [schema, data] of cases) {
+    const source = 'import "time"\n#Rule:{' + schema + '}\nx:#Rule & {' + data + '}';
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    if (oracle.status === 0) {
+      const actual = load(source).exportJson('x');
+      const officialFields = oracle.stdout.trim().slice(1, -1).split(',').map(field => field.replaceAll(/\s/g, '')).sort();
+      assert.deepEqual(actual.slice(1, -1).split(','), officialFields, source);
+    } else {
+      assert.equal(load(source).evaluate('x').ok, false, source);
+    }
+  }
+
+  const inputs = [
+    ['text:string,n:time.ParseDuration(text)', [
+      '{}', '{"n":42}', '{"n":"42"}', '{"text":"1ns","n":1}', '{"text":"1ns","n":1.0}', '{"text":"bad"}',
+      '{"text":"9223372036854775807ns","n":9223372036854775807}',
+    ]],
+    ['text?:string,n:time.ParseDuration(text)', ['{}', '{"n":42}', '{"text":"1ns","n":1}']],
+    ['n:number,text:time.FormatDuration(n)', ['{}', '{"n":1000,"text":"1µs"}', '{"n":1000.0}', '{"n":-9223372036854775808,"text":"-2562047h47m16.854775808s"}']],
+    ['n:string,text:time.FormatDuration(n)', ['{}', '{"n":"1","text":"1ns"}']],
+  ];
+  for (const [fields, values] of inputs) {
+    for (const json of values) {
+      const source = 'import ("time"\n"encoding/json")\n#Rule:{' + fields + '}\nx:json.Validate(' + JSON.stringify(json) + ',#Rule)';
+      const oracle = reference(source, ['export', '-e', 'x', '-']);
+      const actual = load(source).evaluate('x');
+      assert.equal(actual.ok, oracle.status === 0, source + '\n' + JSON.stringify(actual) + '\n' + oracle.stderr);
+    }
+  }
+});
+
+test('live duration conversion diagnostics agree with the compiled work budget', () => {
+  const schema = 'import "time"\n#Rule:{text!:string,n:time.ParseDuration(text)}';
+  const program = load(schema);
+  const validator = program.compile('#Rule');
+  const conflict = validator.validate({text: '1ms', n: 1});
+  assert.equal(conflict.error.code, 'conflict');
+  assert.deepEqual(conflict.error.path, ['n']);
+  assert.ok(conflict.error.sources.some(span => schema.slice(span.start, span.end) === 'time.ParseDuration(text)'));
+
+  const large = {text: '0.' + '0'.repeat(250000) + '1s', n: 0};
+  assert.equal(validator.check(large), false);
+  assert.equal(validator.validate(large).error.code, 'limit');
+  assert.equal(program.complete('#Rule', {text: large.text}).error.code, 'limit');
+
+  const exact = '9223372036854775807ns';
+  assert.equal(validator.check({text: exact, n: Number.MAX_SAFE_INTEGER}), false);
+  assert.equal(program.complete('#Rule', {text: exact}).error.code, 'unsupported');
+});
+
+test('JSON Final reports unsupported for fixed validators on a live duration conversion field', () => {
+  for (const named of [false, true]) {
+    const schema = '{n:int,out:time.FormatDuration(n)&time.Duration}';
+    const preamble = 'import ("time"\n"encoding/json")\n' + (named ? '#Rule:' + schema + '\n' : '');
+    const source = preamble + 'x:json.Validate("{\\"out\\":\\"bad\\"}",' + (named ? '#Rule' : schema) + ')';
+    assert.equal(reference(source, ['export', '-e', 'x', '-']).status, 0, source);
+    assert.throws(() => load(source).evaluate('x'), error => error.diagnostic?.code === 'unsupported', source);
+  }
+});

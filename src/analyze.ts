@@ -57,7 +57,7 @@ import { callJson, jsonMember, validateJson } from "./stdlib-json.js";
 import { callList, callMatchN } from "./stdlib-list.js";
 import { callStrings, scalarStringCall } from "./stdlib-strings.js";
 import { classifyCallArgument, unresolvedCallArgument } from "./call-argument.js";
-import { callTime, timeMember } from "./stdlib-time.js";
+import { callTime, durationConversion, timeMember } from "./stdlib-time.js";
 import { authoredUniqueness, keyStability } from "./list-equality.js";
 import {
   activateConditionalDefaults,
@@ -98,7 +98,7 @@ import type {
   NestedDefinitions,
   AliasReference,
   FieldReference,
-  StringCallReference,
+  ScalarCallReference,
   LengthReference,
   IndexedStep,
   OperandReference,
@@ -1235,8 +1235,8 @@ class Analyzer {
       }
 
       if (
-        references.every((reference): reference is StringCallReference =>
-          reference.operation === "stringCall" && reference.plan.fixed !== undefined)
+        references.every((reference): reference is ScalarCallReference =>
+          reference.operation === "scalarCall" && reference.plan.fixed !== undefined)
       ) {
         for (const { plan } of references) value = this.meet(value, present(plan.fixed));
 
@@ -1428,7 +1428,7 @@ class Analyzer {
       this.fieldArithmetic(value, scope, references) ??
       this.fieldPredicate(value, scope, references) ??
       this.fieldInterpolation(value, scope, references) ??
-      this.fieldStringCall(value, scope, owner, references) ??
+      this.fieldScalarCall(value, scope, owner, references) ??
       this.fieldListValidator(value, scope, references) ??
       this.fieldLength(value, scope, references) ??
       this.fieldAlias(value, scope, references, allowPackageReceiver);
@@ -1627,7 +1627,7 @@ class Analyzer {
     return choice({ kind: "scalar", type: "any", sources: [expr.span] });
   }
 
-  private standardMember(callee: Expr, scope: Scope, module: "list" | "strings") {
+  private standardMember(callee: Expr, scope: Scope, module: "list" | "strings" | "time") {
     if (
       callee.kind !== "reference" ||
       callee.selectors?.length !== 1 ||
@@ -1643,10 +1643,13 @@ class Analyzer {
     return member?.name;
   }
 
-  private stringFunction(expr: Extract<Expr, { kind: "call" }>, scope: Scope) {
+  private scalarFunction(expr: Extract<Expr, { kind: "call" }>, scope: Scope) {
     const name = this.standardMember(expr.callee, scope, "strings");
 
-    return name === undefined ? undefined : scalarStringCall(name);
+    if (name !== undefined) return scalarStringCall(name);
+
+    const time = this.standardMember(expr.callee, scope, "time");
+    return time === undefined ? undefined : durationConversion(time);
   }
 
   private listValidatorOperator(expr: Extract<Expr, { kind: "call" }>, scope: Scope) {
@@ -1703,10 +1706,10 @@ class Analyzer {
     return choice({ kind: "scalar", type: "any", sources: [expr.span] });
   }
 
-  private fieldStringCall(expr: Expr, scope: Scope, owner: Binding, references: FieldReference[]): Choice | undefined {
+  private fieldScalarCall(expr: Expr, scope: Scope, owner: Binding, references: FieldReference[]): Choice | undefined {
     if (expr.kind !== "call" || scope.parent === undefined) return undefined;
 
-    const call = this.stringFunction(expr, scope);
+    const call = this.scalarFunction(expr, scope);
     if (call === undefined) return undefined;
 
     const validator = expr.arguments.length === 1 ? call.test : undefined;
@@ -1743,7 +1746,7 @@ class Analyzer {
     if (fixed === undefined) this.deferred = true;
 
     references.push({
-      operation: "stringCall",
+      operation: "scalarCall",
       plan: fixed === undefined
         ? { call, arguments: args, ...(validator === undefined ? {} : { validator }) }
         : { validator: present(validator), fixed, arguments: [] },
@@ -2850,7 +2853,7 @@ class Analyzer {
       value.kind === "logicalOr" ||
       value.kind === "interpolation" ||
       (value.kind === "call" &&
-        (this.stringFunction(value, lexical) !== undefined || this.listValidatorOperator(value, lexical) !== undefined)) ||
+        (this.scalarFunction(value, lexical) !== undefined || this.listValidatorOperator(value, lexical) !== undefined)) ||
       (value.kind === "builtin" && value.name === "len");
     if (!canLower) return undefined;
 
@@ -5224,7 +5227,7 @@ class Analyzer {
         for (const key of rejectedValidatorFields) {
           this.budget.consume(present(value.sources[0]));
           if (next.fields.get(key)?.references?.some(
-            (reference) => reference.operation === "stringCall" && reference.plan.validator !== undefined,
+            (reference) => reference.operation === "scalarCall" && reference.plan.validator !== undefined,
           ) === true) {
             fail("unsupported", "A later CUE string validator needs to revisit a rejected struct conjunct", present(value.sources[0]));
           }
