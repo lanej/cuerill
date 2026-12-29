@@ -1494,6 +1494,19 @@ test('compiled arithmetic comparisons charge repeated concatenation to the share
   assert.equal(result.error.path.at(-1), 'matches');
 });
 
+test('untagged deferred branches spend one shared validation budget', () => {
+  const expression = Array(12).fill('text').join(' + ');
+  const schema = '#D: [...({text!: string, matches: ' + expression + ' < "a"} | {text!: string, matches: true})]';
+  const validator = load(schema).compile('#D');
+  const row = {text:'x'.repeat(15_000), matches:true};
+  assert.equal(validator.check([row]), true);
+  assert.equal(validator.validate([row]).ok, true);
+
+  const data = Array(12).fill(row);
+  assert.equal(validator.check(data), false);
+  assert.equal(validator.validate(data).error.code, 'limit');
+});
+
 test('live interpolation has required source diagnostics and type projection', () => {
   const source = String.raw`#D: {name?: string, display?: "hello \(name)"}`;
   const program = load([{file:'interpolation.cue',text:source}]);
