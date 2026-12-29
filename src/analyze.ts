@@ -551,7 +551,7 @@ class Analyzer {
   }
 
   private mapEmbeddingBranches(value: Choice, transform: (atom: Atom) => Atom | undefined): Choice {
-    const { structuralProductHistory, ...base } = value;
+    const { structuralProductHistory, structuralAlternativePlan, ...base } = value;
     const replacements = new Map<Atom, Atom>();
     for (const branch of value.branches) {
       this.budget.consume(present(branch.sources[0]));
@@ -560,9 +560,20 @@ class Analyzer {
     }
 
     const result = replaceBranches(base, [...replacements.values()], replacements, this.budget);
-    if (structuralProductHistory === undefined) return result;
 
-    return { ...result, structuralProductHistory: this.mapEmbeddingBranches(structuralProductHistory, transform) };
+    return {
+      ...result,
+      ...(structuralProductHistory === undefined ? {} :
+        { structuralProductHistory: this.mapEmbeddingBranches(structuralProductHistory, transform) }),
+      ...(structuralAlternativePlan === undefined ? {} : {
+        structuralAlternativePlan: {
+          ...structuralAlternativePlan,
+          alternatives: structuralAlternativePlan.alternatives.map((alternative) => ({
+            ...alternative, value: this.mapEmbeddingBranches(alternative.value, transform),
+          })),
+        },
+      }),
+    };
   }
 
   private checkResidualEmbeddingOverlap(root: Struct, values: readonly Choice[]): void {
@@ -5689,13 +5700,21 @@ class Analyzer {
       mapped.set(atom, closed);
       inheritedClosure ||= atom !== closed;
     }
-    const { importClosure, structuralProductHistory, ...base } = value;
+    const { importClosure, structuralProductHistory, structuralAlternativePlan, ...base } = value;
     const result: Choice = {
       ...replaceBranches(base, [...mapped.values()], mapped, this.budget),
       ...(importClosure !== undefined && importClosure !== "shallow" ? { importClosure } : {}),
       ...(structuralProductHistory === undefined
         ? {}
         : { structuralProductHistory: this.close(structuralProductHistory, depth) }),
+      ...(structuralAlternativePlan === undefined ? {} : {
+        structuralAlternativePlan: {
+          ...structuralAlternativePlan,
+          alternatives: structuralAlternativePlan.alternatives.map((alternative) => ({
+            ...alternative, value: this.close(alternative.value, depth),
+          })),
+        },
+      }),
     };
     if (this.context.closedConjunctions.has(value)) {
       this.context.closedConjunctions.add(result);

@@ -3490,6 +3490,99 @@ test('equivalent composite alternatives lose inherited preference without ignori
   }
 });
 
+test('crossed structural defaults preserve the first equivalent product through later schema layers', () => {
+  const cases = [
+    ['*1|2','*2|1','(#A | *#B) & ({f:<=3} | {f:9})',[{}, {f:2}, {f:3}]],
+    ['*1|2','*2|1','({f:<=3} | {f:9}) & (#A | *#B)',[{}, {f:1}, {f:3}]],
+    ['*(*3|1)|*2|4','*(*3|1)|2|*4','((#A | *#B) & {f:>=1}) & ({f:<=3} | {f:9})',[{}, {f:1}, {f:4}]],
+    ['*(*3|1)|*2|4','*(*3|1)|2|*4','((#B | *#A) & {f:>=1}) & ({f:<=3} | {f:9})',[{}, {f:2}, {f:4}]],
+    ['*1|2','*2|1','((#A | *#B) & (*{f:<=3} | {f:2})) | {f:99}',[{}, {f:2}, {f:4}, {f:99}]],
+  ];
+  for (const [a,b,body,inputs] of cases) {
+    const schema = '#A:{f:'+a+'}\n#B:{f:'+b+'}\n#Rule:'+body;
+    const program = load(schema);
+    const compiled = program.compile('#Rule');
+    for (const input of inputs) {
+      const document = JSON.stringify(input);
+      const source = schema+'\nout:#Rule & '+document;
+      const official = reference(source,['export','-e','out','-']);
+      const valid = official.status === 0;
+      const authored = load(source).evaluate('out');
+      const completed = program.complete('#Rule',input);
+      assert.equal(authored.ok,valid,source);
+      assert.equal(completed.ok,valid,source);
+      if (valid) {
+        const output = JSON.parse(official.stdout);
+        assert.deepEqual(JSON.parse(JSON.stringify(authored.value)),output,source);
+        assert.deepEqual(JSON.parse(JSON.stringify(completed.value)),output,source);
+        assert.equal(compiled.check(output),true,source);
+        assert.equal(compiled.validate(output).ok,true,source);
+      } else if (Object.hasOwn(input,'f')) {
+        assert.equal(compiled.check(input),false,source);
+        assert.equal(compiled.validate(input).ok,false,source);
+      }
+    }
+  }
+
+  const schema = '#A:{f:*1|2}\n#B:{f:*2|1}\n#Rule:((#A | *#B) & (*{f:<=3} | {f:2})) | {f:99}';
+  for (const [constraint, expected] of [['{f:int}',{f:1}], ['{f:>=2}',undefined]]) {
+    for (const terms of [['#Rule',constraint], [constraint,'#Rule']]) {
+      const source = schema+'\nout:'+terms.join(' & ');
+      const official = reference(source,['export','-e','out','-']);
+      const result = load(source).evaluate('out');
+      assert.equal(result.ok,official.status === 0,source);
+      if (expected === undefined) {
+        assert.equal(result.error.code,'incomplete',source);
+      } else {
+        assert.deepEqual(JSON.parse(JSON.stringify(result.value)),expected,source);
+        assert.deepEqual(JSON.parse(official.stdout),expected,source);
+      }
+    }
+  }
+
+  const different = '#A:{f:*1|2|4}\n#B:{f:*2|3|5}\n#Rule:(#A | *#B) & ({f:<=3} | {f:9})';
+  const program = load(different);
+  const validator = program.compile('#Rule');
+  for (const [input, expected] of [[{}, {f:1}], [{f:2},{f:2}], [{f:3},undefined]]) {
+    const authored = different+'\nout:#Rule & '+JSON.stringify(input);
+    const oracle = reference(authored,['export','-e','out','-']);
+    const result = load(authored).evaluate('out');
+    const completed = program.complete('#Rule',input);
+    assert.equal(oracle.status === 0,expected !== undefined,authored);
+    assert.equal(result.ok,expected !== undefined,authored);
+    assert.equal(completed.ok,expected !== undefined,authored);
+    if (expected === undefined) {
+      assert.equal(validator.check(input),false,authored);
+      assert.equal(validator.validate(input).ok,false,authored);
+    } else {
+      assert.deepEqual(JSON.parse(oracle.stdout),expected,authored);
+      assert.deepEqual(JSON.parse(JSON.stringify(result.value)),expected,authored);
+      assert.deepEqual(JSON.parse(JSON.stringify(completed.value)),expected,authored);
+      assert.equal(validator.check(expected),true,authored);
+      assert.equal(validator.validate(expected).ok,true,authored);
+    }
+  }
+
+  const nested = '#A:{cfg:{f:*1|2}}\n#B:{cfg:{f:*2|1}}\n#Rule:((#A|*#B)&(*{cfg:{f:<=3}}|{cfg:{f:2}})) | {cfg:{f:99}}';
+  const named = load(nested);
+  for (const input of [{},{cfg:{f:2}},{cfg:{f:2,extra:1}},{cfg:{f:99}}]) {
+    const source = nested+'\nout:#Rule & '+JSON.stringify(input);
+    const official = reference(source,['export','-e','out','-']);
+    const result = named.complete('#Rule',input);
+    assert.equal(result.ok,official.status === 0,source);
+    if (result.ok) assert.deepEqual(JSON.parse(JSON.stringify(result.value)),JSON.parse(official.stdout),source);
+  }
+
+  const unproved = '#A:{f:*2|int}\n#B:{f:*1|int}\n#Rule:(#A | *#B) & ({f:>=1} | *{f:<=2})';
+  const oracle = reference(unproved+'\nout:#Rule',['export','-e','out','-']);
+  assert.equal(oracle.status,0,oracle.stderr);
+  assert.deepEqual(JSON.parse(oracle.stdout),{f:2});
+  const unknown = load(unproved);
+  assert.equal(unknown.complete('#Rule',{}).error.code,'unsupported');
+  assert.equal(unknown.complete('#Rule',{f:2}).ok,true);
+  assert.equal(unknown.compile('#Rule').check({f:2}),true);
+});
+
 test('equivalent declared shapes with distinct extensions reject uncertain nested defaults', () => {
   for (const expression of [
     '*[false, ...bool] | [false, ...int]',
@@ -9179,22 +9272,27 @@ test('a later refinement can distinguish previously equivalent struct products',
   }
 });
 
-test('interacting structural disjunctions require explicit values when preference replay is unproven', () => {
+test('interacting structural disjunctions replay only proved preferences', () => {
   const sources = [
     ['#A:{f:2|3|*4|1}\n#B:{f:*4|*3|2|1}\n' +
-      '#L:(#A|*#B)&{f:>=1}\n#R:(#B|*#A)&{f:>=1}\n#Rule:#L & #R & {f:<=3}', undefined],
+      '#L:(#A|*#B)&{f:>=1}\n#R:(#B|*#A)&{f:>=1}\n#Rule:#L & #R & {f:<=3}', undefined, 'unsupported'],
     ['#A:{f:*(*3|1)|*2|4}\n#B:{f:*3|*4|*2|1}\n' +
-      '#Rule:((#A|*#B)&{f:>=1}) & ({f:<=3}|*{f:<=2})', undefined],
+      '#Rule:((#A|*#B)&{f:>=1}) & ({f:<=3}|*{f:<=2})', undefined, 'incomplete'],
     ['#A:{f:*(*3|1)|*2|4}\n#B:{f:*3|*4|*2|1}\n' +
       '#Rule:((#B|*#A)&{f:>=1}) & ({f:<=3}|*{f:<=2})', {f:2}],
   ];
-  for (const [source, expected] of sources) {
+  for (const [source, expected, unresolved] of sources) {
     const oracle = reference(source + '\nout:#Rule', ['export','-e','out','-']);
     assert.equal(oracle.status === 0, expected !== undefined, source + '\n' + oracle.stderr);
     if (expected !== undefined) assert.deepEqual(JSON.parse(oracle.stdout), expected, source);
 
     const program = load(source);
-    assert.equal(program.complete('#Rule', {}).error.code, 'unsupported', source);
+    const completed = program.complete('#Rule', {});
+    if (expected === undefined) {
+      assert.equal(completed.error.code, unresolved, source);
+    } else {
+      assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected, source);
+    }
     const validator = program.compile('#Rule');
     for (const f of [1,2,3,4]) {
       const input = {f};

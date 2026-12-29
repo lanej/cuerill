@@ -1,6 +1,6 @@
 import { combineAlternatives } from "./disjunction.js";
-import { sameAlternative } from "./equivalence.js";
-import type { Alternative, ScalarAlternativePlan } from "./disjunction.js";
+import { finiteStructProduct, sameAlternative } from "./equivalence.js";
+import type { Alternative, ScalarAlternativePlan, StructuralAlternativePlan } from "./disjunction.js";
 import type { ListTransform } from "./stdlib-list.js";
 import type { NumericReducer } from "./stdlib-list-numeric.js";
 import { isHiddenFieldKey, memberName } from "./field-name.js";
@@ -56,6 +56,10 @@ export interface Choice extends Located {
   readonly separatedScalarDefaults?: true;
   /** Products before equivalent default choices were collapsed for presentation. */
   readonly structuralProductHistory?: Choice;
+  /** Partially evaluated struct products with identical finite field values have coalesced. */
+  readonly crossedProducts?: true;
+  /** Preserve the enclosing defaults until a later hard struct constraint has filtered their members. */
+  readonly structuralAlternativePlan?: StructuralAlternativePlan;
   /** A default has already interacted with constraints or other preferences. */
   readonly conjoinedDefaults?: "filtered" | "competing";
   /** Reviving these branches can change default inheritance in an enclosing disjunction. */
@@ -529,11 +533,16 @@ export function replaceBranches(
       ? { conjunctDefaultGroups: value.conjunctDefaultGroups.map((group) => new Set(remap(group))) }
       : {}),
   };
-  if (result.scalarAlternativePlan !== undefined || result.structuralProductHistory !== undefined) {
+  if (
+    result.scalarAlternativePlan !== undefined ||
+    result.structuralProductHistory !== undefined ||
+    result.structuralAlternativePlan !== undefined
+  ) {
     budget.consume(span, branches.length);
     if (branches.length !== value.branches.length || branches.some((branch, index) => branch !== value.branches[index])) {
       delete result.scalarAlternativePlan;
       delete result.structuralProductHistory;
+      delete result.structuralAlternativePlan;
     }
   }
 
@@ -1739,6 +1748,46 @@ function replayScalarAlternatives(
   return { ...narrowed, scalarAlternativePlan };
 }
 
+function hardStructFilter(atom: Atom | undefined, budget: Budget, depth: number): boolean {
+  if (atom?.kind !== "struct" || atom.conditionalGuards !== undefined || atom.definitions !== undefined ||
+    atom.pattern !== undefined || atom.labelRules !== undefined || atom.labelClosures !== undefined ||
+    atom.hiddenConstraints !== undefined || atom.lexicalScopes !== undefined) return false;
+
+  const span = present(atom.sources[0]);
+  if (depth > limits.depth) fail("limit", "CUE struct refinement exceeds the nesting limit", span);
+
+  for (const field of atom.fields.values()) {
+    budget.consume(span);
+    if (field.references !== undefined || !hardProductFilter(field.value, budget, depth + 1)) return false;
+  }
+
+  return true;
+}
+
+function hardProductFilter(value: Choice, budget: Budget, depth: number): boolean {
+  if (hardScalarFilter(value)) return true;
+
+  return value.branches.length === 1 && value.structuralAlternativePlan === undefined && value.defaults === undefined &&
+    value.unresolvedDefaults !== true && hardStructFilter(value.branches[0], budget, depth);
+}
+
+function replayStructuralAlternatives(
+  plan: StructuralAlternativePlan,
+  filter: Choice,
+  sources: readonly Span[],
+  budget: Budget,
+  depth: number,
+): Choice {
+  function* alternatives(): Generator<Alternative> {
+    for (const alternative of plan.alternatives) {
+      budget.consume(alternative.span);
+      yield { ...alternative, value: meet(alternative.value, filter, budget, depth + 1) };
+    }
+  }
+
+  return combineAlternatives(alternatives(), plan.hasMarks, sources, budget);
+}
+
 interface AlternativeProduct {
   readonly left: Atom;
   readonly right: Atom;
@@ -1752,8 +1801,12 @@ function compareReplayedProducts(
   depth: number,
   replayed: boolean,
   recovering: boolean,
-): { substitutions: ReadonlyMap<Atom, Atom>; separated: boolean } {
+  crossing: boolean,
+  crossedFilter: "left" | "right" | undefined,
+  unprovedCrossing: boolean,
+): { substitutions: ReadonlyMap<Atom, Atom>; crossed: ReadonlyMap<Atom, Atom>; separated: boolean } {
   const substitutions = new Map<Atom, Atom>();
+  const crossed = new Map<Atom, Atom>();
   let separated = false;
   for (const [index, first] of products.entries()) {
     for (let next = index + 1; next < products.length; next++) {
@@ -1764,9 +1817,21 @@ function compareReplayedProducts(
       if (!sameLeft && !sameRight) continue;
 
       const sameConstraints = sameAlternative(first.result, other.result, budget, span, "constraints", depth);
-      if (sameConstraints && !recovering) continue;
+      if (sameConstraints && !recovering && crossedFilter === undefined) continue;
+
+      if (unprovedCrossing && sameRight && !sameConstraints && first.result.kind === "struct" &&
+        other.result.kind === "struct" && sameAlternative(first.result, other.result, budget, span, "partialProducts", depth)) {
+        separated = true;
+        continue;
+      }
 
       if (
+        ((sameRight && (crossing || crossedFilter === "right")) || (sameLeft && crossedFilter === "left")) &&
+        first.result.kind === "struct" && other.result.kind === "struct" &&
+        sameAlternative(first.result, other.result, budget, span, "crossedProducts", depth)
+      ) {
+        if (!crossed.has(other.result)) crossed.set(other.result, crossed.get(first.result) ?? first.result);
+      } else if (
         first.result.kind === "struct" && other.result.kind === "struct" &&
         sameAlternative(first.result, other.result, budget, span, "orderedProducts", depth)
       ) {
@@ -1783,13 +1848,14 @@ function compareReplayedProducts(
     }
   }
 
-  return { substitutions, separated };
+  return { substitutions, crossed, separated };
 }
 
 function collapseEquivalentProducts(
   value: Choice,
   substitutions: ReadonlyMap<Atom, Atom> | undefined,
   budget: Budget,
+  retainHistory = true,
 ): Choice {
   if (substitutions === undefined || substitutions.size === 0) return value;
 
@@ -1817,10 +1883,28 @@ function collapseEquivalentProducts(
 
   return {
     ...normalized,
-    structuralProductHistory: value,
+    ...(retainHistory ? { structuralProductHistory: value } : { crossedProducts: true }),
     ...(normalized.defaults === undefined ? {} : { defaults: [...new Set(normalized.defaults)] }),
     ...(normalized.lastMarked === undefined ? {} : { lastMarked: [...new Set(normalized.lastMarked)] }),
   };
+}
+
+function collapsePartialStructs(value: Choice, budget: Budget, depth: number): Choice {
+  const span = present(value.sources[0]);
+  const substitutions = new Map<Atom, Atom>();
+  for (const [index, branch] of value.branches.entries()) {
+    if (substitutions.has(branch)) continue;
+
+    for (let next = index + 1; next < value.branches.length; next++) {
+      const other = present(value.branches[next]);
+      budget.consume(span);
+      if (!substitutions.has(other) && sameAlternative(branch, other, budget, span, "partialProducts", depth)) {
+        substitutions.set(other, branch);
+      }
+    }
+  }
+
+  return collapseEquivalentProducts(value, substitutions, budget, false);
 }
 
 export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPattern = false): Choice {
@@ -1844,8 +1928,26 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPatter
     fail("limit", "CUE disjunction product exceeds the alternative limit", span);
   }
 
-  const hasAlternatives = a.branches.length > 1 || b.branches.length > 1;
   const patternContext = fromPattern || a.patternDefaults !== undefined || b.patternDefaults !== undefined;
+  const crossingFilters = !patternContext && a.branches.length > 1 && b.branches.length > 1 &&
+    b.branches.every((branch) => hardStructFilter(branch, budget, depth));
+  const crossing = crossingFilters &&
+    a.branches.every((branch) => branch.kind === "struct" && finiteStructProduct(branch, budget, depth));
+  // CUE compares the left alternatives while their finite field disjunctions are pending.
+  // Keep the first partial struct and transfer marks before applying the right filters.
+  if (crossing) a = collapsePartialStructs(a, budget, depth);
+
+  const hasAlternatives = a.branches.length > 1 || b.branches.length > 1;
+  if (!patternContext) {
+    if (a.structuralAlternativePlan !== undefined && hardProductFilter(b, budget, depth)) {
+      return replayStructuralAlternatives(a.structuralAlternativePlan, b, sources, budget, depth);
+    }
+
+    if (b.structuralAlternativePlan !== undefined && hardProductFilter(a, budget, depth)) {
+      return replayStructuralAlternatives(b.structuralAlternativePlan, a, sources, budget, depth);
+    }
+  }
+
   const hasScalarPlan = a.scalarAlternativePlan !== undefined || b.scalarAlternativePlan !== undefined;
   if (hasScalarPlan && !patternContext) {
     if (a.scalarAlternativePlan !== undefined && hardScalarFilter(b)) {
@@ -1938,20 +2040,33 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPatter
     (budget.retainScalarDefaultGroups || a.scalarAlternativePlan?.filter !== undefined || b.scalarAlternativePlan?.filter !== undefined) &&
     branches.every((atom) => atom.kind === "scalar");
   const recovering = a.separatedScalarDefaults === true || b.separatedScalarDefaults === true;
+  let crossedFilter: "left" | "right" | undefined;
+  if (a.crossedProducts === true && hardProductFilter(b, budget, depth)) crossedFilter = "right";
+
+  if (b.crossedProducts === true && hardProductFilter(a, budget, depth)) crossedFilter = "left";
+
   const comparison = products !== undefined
-    ? compareReplayedProducts(products, budget, span, depth, replaysBefore !== budget.scalarDefaultReplays, recovering)
+    ? compareReplayedProducts(
+      products, budget, span, depth, replaysBefore !== budget.scalarDefaultReplays, recovering, crossing, crossedFilter,
+      crossingFilters && !crossing,
+    )
     : undefined;
   // Products sharing a single opposing conjunct can be compared in order.
   // Crossing two disjunctions has additional preference groups to resolve.
   const crossingProducts = a.branches.length > 1 && b.branches.length > 1 &&
     (replayedProducts || (comparison?.substitutions.size ?? 0) > 0);
   const first = branches[0];
-  const stillSeparated = (crossingProducts || recovering) &&
+  const recoverable = recovering && first !== undefined &&
+    branches.every((branch) => branch === first || comparison?.substitutions.get(branch) === first);
+  const stillSeparated = (crossingProducts || recovering) && !recoverable &&
     first !== undefined && branches.some((branch) =>
       !sameAlternative(first, branch, budget, span, "constraints", depth),
     );
   const separatesStructuralAlternatives = stillSeparated || comparison?.separated === true;
-  const substitutions = stillSeparated ? undefined : comparison?.substitutions;
+  const crossed = comparison?.crossed;
+  const hasCrossed = crossed !== undefined && crossed.size > 0;
+  const ordered = stillSeparated ? undefined : comparison?.substitutions;
+  const substitutions = hasCrossed ? crossed : ordered;
   const unresolved =
     needsScalarReplay ||
     (a.unresolvedDefaults === true && a.separatedScalarDefaults !== true) ||
@@ -2032,6 +2147,7 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPatter
     sources,
     branches,
     ...(a.foldMayDefer || b.foldMayDefer ? { foldMayDefer: true } : {}),
+    ...(a.crossedProducts || b.crossedProducts ? { crossedProducts: true } : {}),
     ...(importClosure !== undefined && branches.some((atom) => atom.kind !== "scalar") ? { importClosure } : {}),
     ...(unresolved || separatesStructuralAlternatives ? { unresolvedDefaults: true } : {}),
     ...(separatesStructuralAlternatives && !unresolved ? { separatedScalarDefaults: true } : {}),
@@ -2072,12 +2188,12 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPatter
   // The most recent disjunction can keep a marked branch alive even when the
   // accumulated conjunction has no default for that branch.
   if (!leftSurvives && !rightSurvives) {
-    return collapseEquivalentProducts(combined, substitutions, budget);
+    return collapseEquivalentProducts(combined, substitutions, budget, !hasCrossed);
   }
 
   const defaults = preferences
     .filter(({ left, right }) => (!leftSurvives || left) && (!rightSurvives || right))
     .map(({ result }) => result);
   const lastMarked = preferences.filter(({ right }) => right).map(({ result }) => result);
-  return collapseEquivalentProducts({ ...combined, defaults, lastMarked }, substitutions, budget);
+  return collapseEquivalentProducts({ ...combined, defaults, lastMarked }, substitutions, budget, !hasCrossed);
 }
