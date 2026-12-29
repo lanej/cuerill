@@ -1,3 +1,4 @@
+import { checkLabelBinding } from "./label-binding.js";
 import {
   arithmeticText,
   calculate,
@@ -111,6 +112,8 @@ interface Scope {
   readonly definitions: Map<string, Choice>;
   readonly definitionReads: Set<string>;
   readonly locals?: ReadonlyMap<string, () => Choice>;
+  readonly hasLabelBinding?: true;
+  readonly labelBinding?: { readonly name: string; readonly token: symbol; used: boolean };
   readonly comprehensions?: {
     readonly declarations: readonly Comprehension[];
     fields: ReadonlyMap<string, readonly FieldValue[]> | undefined;
@@ -193,6 +196,7 @@ function fieldScope(declarations: readonly Declaration[], closed: boolean, paren
 
   return {
     token: Symbol(),
+    ...(parent?.hasLabelBinding === true ? { hasLabelBinding: true } : {}),
     parent,
     owner,
     closed,
@@ -246,6 +250,7 @@ class Analyzer {
   private readonly listItems = new WeakMap<Scope, WeakMap<Expr, Choice>>();
   private readonly scopes = new WeakMap<Scope, WeakMap<StructExpr, Scope>>();
   private readonly checkedComprehensions = new WeakSet<Expr>();
+  private readonly labelValues = new WeakSet<Reference>();
   private readonly patterns = new WeakMap<Scope, Patterns>();
   private readonly root: Scope;
   private readonly importScope = fieldScope([], false);
@@ -457,7 +462,15 @@ class Analyzer {
       const labelRules: LabelRule[] = [];
       for (const declaration of scope.patterns) {
         const { label } = declaration;
-        const value = this.expr(declaration.value, scope.closed, scope);
+        const binding = declaration.binding;
+        const labelBinding = binding === undefined ? undefined : { name: binding.name, token: Symbol(), used: false };
+        if (labelBinding) this.markLabelValues(declaration.value);
+
+        const value = this.expr(
+          declaration.value,
+          scope.closed,
+          labelBinding ? { ...fieldScope([], scope.closed, scope), hasLabelBinding: true, labelBinding } : scope,
+        );
         const matcher = compileLabelPattern(label, (span, units) => {
           this.budget.consume(span, units);
         });
@@ -465,10 +478,13 @@ class Analyzer {
           fail("unsupported", "A label pattern that evaluates to bottom is unsupported", label.span);
         }
 
-        if (matcher.kind === "all") {
+        const bindings = labelBinding?.used === true ? new Set([labelBinding.token]) : undefined;
+        if (matcher.kind === "all" && bindings === undefined) {
           pattern = pattern ? this.meet(pattern, value, true) : value;
         } else {
-          labelRules.push({ matcher, value });
+          if (bindings !== undefined) checkLabelBinding(value, bindings, this.budget);
+
+          labelRules.push({ matcher, value, ...(bindings === undefined ? {} : { bindings }) });
         }
       }
 
@@ -477,6 +493,24 @@ class Analyzer {
 
       return result;
     });
+  }
+
+  private markLabelValues(expr: Expr): void {
+    this.budget.consume(expr.span);
+    if (expr.kind === "reference" && expr.selectors === undefined) {
+      this.labelValues.add(expr);
+    } else if (expr.kind === "struct") {
+      for (const declaration of expr.declarations) {
+        this.budget.consume(declaration.span);
+        if (declaration.kind === "field" || declaration.kind === "pattern") this.markLabelValues(declaration.value);
+      }
+    } else if (expr.kind === "list") {
+      for (const item of expr.prefix) this.markLabelValues(item);
+
+      if (expr.rest) this.markLabelValues(expr.rest);
+    } else if (expr.kind === "and") {
+      for (const operand of expr.values) this.markLabelValues(operand);
+    }
   }
 
   private fieldPattern(name: string, patterns: Patterns | undefined): Choice | undefined {
@@ -1009,7 +1043,7 @@ class Analyzer {
       return undefined;
     }
 
-    if (!("literal" in first)) {
+    if (!("literal" in first) || first.labelKeys !== undefined) {
       fail("unsupported", `A CUE ${role} must resolve to a single concrete value`, expr.span);
     }
 
@@ -1102,6 +1136,16 @@ class Analyzer {
     }
 
     const scope = fieldScope(expr.declarations, closed, parent, owner);
+    if (scope.hasLabelBinding === true) {
+      for (let enclosing: Scope | undefined = parent; enclosing; enclosing = enclosing.parent) {
+        this.budget.consume(expr.span);
+        const binding = enclosing.labelBinding;
+        if (binding && scope.names.has(binding.name)) {
+          fail("reference", `A CUE field conflicts with label binding ${binding.name}`, expr.span);
+        }
+      }
+    }
+
     scopes.set(expr, scope);
     return scope;
   }
@@ -1113,7 +1157,12 @@ class Analyzer {
         return this.importScope;
       }
 
-      if (scope.names.has(name) || scope.definitionGroups.has(name) || scope.locals?.has(name) === true) {
+      if (
+        scope.names.has(name) ||
+        scope.definitionGroups.has(name) ||
+        scope.locals?.has(name) === true ||
+        scope.labelBinding?.name === name
+      ) {
         return scope;
       }
     }
@@ -1633,6 +1682,16 @@ class Analyzer {
         return this.importedValue(expr, selectors ?? [], binding.model);
       }
 
+      const binding = origin.labelBinding;
+      if (binding?.name === name) {
+        if (!this.labelValues.has(expr)) {
+          fail("unsupported", "A CUE label binding must be used as a direct value constraint", span);
+        }
+
+        binding.used = true;
+        return choice({ kind: "scalar", type: "string", labelKeys: [binding.token], sources: [span] });
+      }
+
       const local = origin.locals?.get(name);
       if (local) {
         const selected = this.select({ presence: "regular", value: local() }, selectors ?? [], 0);
@@ -1663,7 +1722,7 @@ class Analyzer {
     }
 
     const atom = field.value.branches[0];
-    const concreteScalar = atom?.kind === "scalar" && "literal" in atom;
+    const concreteScalar = atom?.kind === "scalar" && atom.labelKeys === undefined && "literal" in atom;
     const singleStruct = allowStruct && selectors === undefined && atom?.kind === "struct";
     const indexed = selectors?.some((selector) => !("name" in selector)) === true;
     const last = selectors?.at(-1);
@@ -2243,18 +2302,40 @@ class Analyzer {
     return result;
   }
 
-  private closeLabelRules(atom: Struct, depth: number): readonly LabelRule[] | undefined {
+  private closePatterns(atom: Struct, depth: number): Patterns {
+    const pattern = atom.pattern;
     if (!atom.labelRules) {
-      return undefined;
+      return { pattern: pattern && this.close(pattern, depth + 1) };
     }
 
     const span = present(atom.sources[0]);
     const byMatcher = new Map<string, LabelRule>();
+    const universal = pattern !== undefined && atom.labelRules.some((rule) => rule.matcher.kind === "all");
+    if (universal) {
+      const matcher = { kind: "all" } as const;
+      byMatcher.set(labelPatternSource(matcher), { matcher, value: pattern });
+    }
+
+    const remaining = universal ? undefined : pattern;
     for (const rule of atom.labelRules) {
       this.budget.consume(span);
       const source = labelPatternSource(rule.matcher);
       const previous = byMatcher.get(source);
-      byMatcher.set(source, previous ? { ...previous, value: this.meet(previous.value, rule.value, true) } : rule);
+      if (previous === undefined) {
+        byMatcher.set(source, rule);
+      } else {
+        this.budget.consume(span, (previous.bindings?.size ?? 0) + (rule.bindings?.size ?? 0));
+        const bindings =
+          previous.bindings && rule.bindings
+            ? new Set([...previous.bindings, ...rule.bindings])
+            : (previous.bindings ?? rule.bindings);
+
+        byMatcher.set(source, {
+          ...previous,
+          value: this.meet(previous.value, rule.value, true),
+          ...(bindings === undefined ? {} : { bindings }),
+        });
+      }
     }
 
     // CUE combines overlapping structural rules before applying their shared
@@ -2267,7 +2348,7 @@ class Analyzer {
         continue;
       }
 
-      let overlaps = atom.pattern !== undefined && structural(atom.pattern);
+      let overlaps = remaining !== undefined && structural(remaining);
       for (const previous of composite) {
         this.budget.consume(span);
         const domain = literalLabels(rule.matcher) ?? literalLabels(previous.matcher);
@@ -2295,7 +2376,10 @@ class Analyzer {
       composite.push(rule);
     }
 
-    return [...byMatcher.values()].map((rule) => ({ ...rule, value: this.close(rule.value, depth + 1) }));
+    return {
+      pattern: remaining && this.close(remaining, depth + 1),
+      labelRules: [...byMatcher.values()].map((rule) => ({ ...rule, value: this.close(rule.value, depth + 1) })),
+    };
   }
 
   private uniquenessNeedsSharedClosure(value: Choice, depth: number): boolean {
@@ -2412,17 +2496,15 @@ class Analyzer {
     for (const [name, field] of atom.fields) {
       fields.set(name, { ...field, value: this.close(field.value, depth + 1) });
     }
-    const labelRules = this.closeLabelRules(atom, depth);
-    const pattern = atom.pattern && this.close(atom.pattern, depth + 1);
+    const patterns = this.closePatterns(atom, depth);
     const definitions = atom.definitions;
     if (definitions) this.budget.consume(present(atom.sources[0]), definitions.size);
 
     const result = closeLabels({
       ...atom,
       fields,
-      pattern,
+      ...patterns,
       ...(definitions ? { recursivelyScopedDefinitions: new Set(definitions.keys()) } : {}),
-      ...(labelRules ? { labelRules } : {}),
     });
     this.context.recursiveClosure.add(result);
     if (this.context.composedPatternClosure.has(atom)) {

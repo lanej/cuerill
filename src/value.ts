@@ -1,6 +1,7 @@
 import { fail, limits, present } from "./ast.js";
 import type { Bound, Presence, Scalar, Span } from "./ast.js";
 import { labelRegexWork, labelSteps, testLabel } from "./label.js";
+import { bindLabel } from "./label-binding.js";
 import type { LabelMatcher } from "./label.js";
 import { joinLiteralDefaultClauses, resolveLiteralDefaults } from "./literal-defaults.js";
 import type { LiteralDefaultClause } from "./literal-defaults.js";
@@ -54,6 +55,7 @@ export interface Constraint extends Located {
   readonly type: Kind;
   readonly literal?: Scalar;
   readonly numberText?: string | null;
+  readonly labelKeys?: readonly symbol[];
   readonly lower?: Limit;
   readonly upper?: Limit;
   readonly stringLower?: StringLimit;
@@ -103,6 +105,7 @@ export interface FieldValue {
 
 export interface LabelRule {
   readonly matcher: LabelMatcher;
+  readonly bindings?: ReadonlySet<symbol>;
   readonly value: Choice;
 }
 
@@ -394,11 +397,18 @@ function scalarMeet(a: Constraint, b: Constraint, sources: readonly Span[], budg
     stringTests = [...new Set([...a.stringTests, ...b.stringTests])];
   }
 
+  if (a.labelKeys && b.labelKeys) {
+    budget.consume(present(sources[0]), a.labelKeys.length + b.labelKeys.length);
+  }
+
+  const labelKeys =
+    a.labelKeys && b.labelKeys ? [...new Set([...a.labelKeys, ...b.labelKeys])] : (a.labelKeys ?? b.labelKeys);
   const result: Constraint = {
     kind: "scalar",
     type,
     sources,
     ...literalOf(a, b),
+    ...(labelKeys ? { labelKeys } : {}),
     ...(lower ? { lower } : {}),
     ...(upper ? { upper } : {}),
     ...(stringLower ? { stringLower } : {}),
@@ -453,7 +463,9 @@ export function labelConstraint(
   let value = pattern;
   for (const rule of rules) {
     if (matchesLabel(rule.matcher, key, budget, present(rule.value.sources[0]))) {
-      value = value ? meet(value, rule.value, budget, depth, true) : rule.value;
+      const selected =
+        rule.bindings === undefined ? rule.value : bindLabel(rule.value, rule.bindings, key, budget, depth);
+      value = value ? meet(value, selected, budget, depth, true) : selected;
     }
   }
 

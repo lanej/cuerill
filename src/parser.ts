@@ -30,6 +30,26 @@ interface Token {
 
 const builtinAliases = { __len: "len", __and: "and", __or: "or" } as const;
 const identifier = /^[A-Za-z][A-Za-z_0-9]*$/;
+const specialBindingNames = new Set([
+  "int",
+  "float",
+  "number",
+  "string",
+  "bool",
+  "null",
+  "true",
+  "false",
+  "div",
+  "mod",
+  "quo",
+  "rem",
+  "for",
+  "if",
+  "in",
+  "let",
+  "package",
+  "import",
+]);
 const definition = /^#[A-Za-z_][A-Za-z_0-9]*$/;
 const lexeme =
   /[ \t\r\n]+|\/\/[^\r\n]*|_\|_|#[A-Za-z_][A-Za-z_0-9]*|[A-Za-z_][A-Za-z_0-9]*|(?:0(?:[xX][0-9a-fA-F_]*|[bo][\d_]*)|(?:\d[\d_]*(?:\.(?!\.)[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?[\d_]+|[KMGTP]i?)?)|\.\.\.|&&|\|\||==|=~|!~|!=|>=|<=|<-|[{}[\]():,!?&|<>=*+./-]/gy;
@@ -281,6 +301,16 @@ class Parser {
     const token = this.take();
     const { text, span } = token;
     if (text === "[") {
+      const name = this.peek();
+      const binding = this.peek(1).text === "=" ? { name: this.take().text, span: name.span } : undefined;
+      if (binding !== undefined) {
+        if (name.value !== undefined || !identifier.test(binding.name) || specialBindingNames.has(binding.name)) {
+          fail("unsupported", "Expected an ordinary CUE label binding identifier", name.span);
+        }
+
+        this.expect("=");
+      }
+
       const label = this.labelExpression();
       if (this.peek().text !== "]") {
         fail("unsupported", "Unsupported CUE label pattern or binding", this.peek().span);
@@ -290,7 +320,7 @@ class Parser {
       this.sameLine(":");
       this.expect(":");
       const value = this.expression();
-      return { kind: "pattern", label, value, span: this.span(span) };
+      return { kind: "pattern", label, ...(binding === undefined ? {} : { binding }), value, span: this.span(span) };
     }
 
     if (text === "(") {

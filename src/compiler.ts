@@ -20,6 +20,13 @@ interface Fuel {
   text: number;
   tryingAlternatives: boolean;
   scope?: LexicalFrame | undefined;
+  label?: LabelFrame | undefined;
+}
+
+interface LabelFrame {
+  readonly bindings: ReadonlySet<symbol>;
+  readonly key: string;
+  readonly parent: LabelFrame | undefined;
 }
 
 interface LexicalFrame {
@@ -99,6 +106,40 @@ function admitsLabel(atom: Struct, key: string, fuel: Fuel, level: number): bool
     }
   }
 
+  return true;
+}
+
+function withLabel<T>(fuel: Fuel, bindings: ReadonlySet<symbol>, key: string, check: () => T): T {
+  const parent = fuel.label;
+  fuel.label = { bindings, key, parent };
+  try {
+    return check();
+  } finally {
+    fuel.label = parent;
+  }
+}
+
+function matchLabelKeys(keys: readonly symbol[], input: unknown, fuel: Fuel, depth: number): boolean {
+  if (typeof input !== "string") return false;
+
+  let compared: LabelFrame | undefined;
+  for (const binding of keys) {
+    let frame = fuel.label;
+    while (frame && !frame.bindings.has(binding)) {
+      if (!spend(fuel, depth)) return false;
+
+      frame = frame.parent;
+    }
+
+    if (!spend(fuel, depth) || !frame) return false;
+
+    if (frame === compared) continue;
+
+    fuel.remaining -= Math.ceil(Math.min(input.length, frame.key.length) / 32);
+    if (fuel.remaining < 0 || input !== frame.key) return false;
+
+    compared = frame;
+  }
   return true;
 }
 
@@ -449,7 +490,12 @@ class Compiler {
     ): Diagnostic => ({ code, message, path, sources: atom.sources });
     switch (atom.kind) {
       case "scalar": {
-        const matches = matchScalar(atom);
+        const scalar = matchScalar(atom);
+        const keys = atom.labelKeys;
+        const matches: Check =
+          keys === undefined
+            ? scalar
+            : (input, fuel, level) => scalar(input, fuel, level) && matchLabelKeys(keys, input, fuel, level);
 
         return {
           check: (input, fuel, level) => spend(fuel, level) && matches(input, fuel, level),
@@ -649,8 +695,9 @@ class Compiler {
         }
 
         const pattern = atom.pattern && this.choice(atom.pattern, depth + 1);
-        const rules = atom.labelRules?.map(({ matcher, value }) => ({
+        const rules = atom.labelRules?.map(({ matcher, bindings, value }) => ({
           matcher,
+          bindings,
           shape: this.choice(value, depth + 1),
         }));
         const shape: Compiled = {
@@ -691,13 +738,19 @@ class Compiler {
 
                 const value = input[key];
                 let constrained = pattern !== undefined;
-                for (const { matcher, shape } of rules) {
+                for (const { matcher, bindings, shape } of rules) {
                   const matched = labelMatch(matcher, key, fuel, level + 1);
-                  if (matched === undefined || (matched && !shape.check(value, fuel, level + 1))) {
-                    return false;
-                  }
+                  if (matched === undefined) return false;
 
-                  constrained ||= matched;
+                  if (matched) {
+                    const accepted =
+                      bindings === undefined
+                        ? shape.check(value, fuel, level + 1)
+                        : withLabel(fuel, bindings, key, () => shape.check(value, fuel, level + 1));
+                    if (!accepted) return false;
+
+                    constrained = true;
+                  }
                 }
                 if (field ? !field.check(value, fuel, level + 1) : !constrained && !json(value, fuel, level + 1)) {
                   return false;
@@ -753,14 +806,17 @@ class Compiler {
 
                 const value = input[key];
                 let constrained = pattern !== undefined;
-                for (const { matcher, shape } of rules) {
+                for (const { matcher, bindings, shape } of rules) {
                   const matched = labelMatch(matcher, key, fuel, at.length);
                   if (matched === undefined) {
                     return failure(at, "limit", "Validation work limit exceeded");
                   }
 
                   if (matched) {
-                    const error = shape.explain(value, fuel, at);
+                    const error =
+                      bindings === undefined
+                        ? shape.explain(value, fuel, at)
+                        : withLabel(fuel, bindings, key, () => shape.explain(value, fuel, at));
                     if (error) {
                       return error;
                     }

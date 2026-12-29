@@ -5257,3 +5257,88 @@ test('qualified bounds honor local fallbacks and protect incomplete descendant a
   assert.notEqual(oracle.status, 0);
   assert.throws(() => load(self), error => error instanceof CueError && error.diagnostic.code === 'unsupported');
 });
+
+test('label bindings fill values and validate exact keys against official CUE', () => {
+  const schemas = [
+    ['{[K=string]: K}', [
+      {oak: 'oak', pine: 'pine'}, {oak: 'pine'}, {'': '', '北': '北'},
+      JSON.parse('{"__proto__":"__proto__","constructor":"constructor"}'),
+    ]],
+    ['{[K=string]: {name: K, pair: [K, int], note?: K}}', [
+      {oak: {pair: ['oak', 3]}, pine: {name:'pine', pair: ['pine', 4], note: 'pine'}},
+      {oak: {name: 'pine', pair: ['oak', 3]}}, {oak: {pair: ['pine', 3]}},
+      {oak: {pair: ['oak', 3], note: 'pine'}}, {oak: {pair: ['oak', 3], extra: true}},
+    ]],
+    ['{[K=string]: {name!: K}}', [{oak: {}}, {oak: {name: 'oak'}}, {oak: {name: 'pine'}}]],
+    ['{[K=string]: K & "oak"}', [{oak: 'oak'}, {pine: 'oak'}, {pine: 'pine'}]],
+    ['{[K=string]: {name: K}, oak: {}}', [{}, {oak: {}}, {oak: {name: 'pine'}}]],
+    ['{[K= =~"^x"]: {name: K}, other?: string}', [
+      {xyz: {}, other: 'ok'}, {xyz: {name: 'xyz'}}, {xyz: {name: 'bad'}}, {other: 'ok'}, {absent: {}},
+    ]],
+    ['{[K=string]: {name: K}} & {[N=string]: {other: N}}', [
+      {oak: {}}, {oak: {name: 'oak', other: 'oak'}}, {oak: {name: 'oak', other: 'pine'}},
+    ]],
+    ['{[K=string]: {name: K}, [string]: {active: *true | bool}}', [
+      {oak: {}}, {oak: {name: 'oak', active: false}}, {oak: {name: 'pine', active: false}},
+    ]],
+    ['{[K=string]: {[N=string]: {parent: K, key: N}}}', [
+      {oak: {branch: {}}, pine: {branch: {}}}, {oak: {branch: {parent: 'pine', key: 'branch'}}},
+    ]],
+    ['{[K=string]: {[K=string]: {key: K}}}', [{oak: {branch: {}}}, {oak: {branch: {key: 'oak'}}}]],
+    ['{[K=string]: {"K": "field", value: K}}', [{oak: {}}, {oak: {K: 'field', value: 'oak'}}]],
+  ];
+
+  for (const [shape, inputs] of schemas) {
+    const source = '#D: ' + shape;
+    const program = load(source);
+    const validator = program.compile('#D');
+    for (const input of inputs) {
+      const text = JSON.stringify(input);
+      const unified = source + '\nout: #D & ' + text;
+      const official = reference(unified, ['export', '-e', 'out', '-']);
+      const completed = program.complete('#D', input);
+      const authored = load(unified).evaluate('out');
+      assert.equal(completed.ok, official.status === 0, unified + '\n' + official.stderr);
+      assert.equal(authored.ok, completed.ok, unified);
+      const actual = validator.validate(input);
+      assert.equal(validator.check(input), actual.ok, unified);
+      if (official.status === 0) {
+        const expected = JSON.parse(official.stdout);
+        assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected, unified);
+        assert.deepEqual(JSON.parse(JSON.stringify(authored.value)), expected, unified);
+        assert.equal(validator.check(completed.value), true, unified);
+        if (actual.ok) {
+          assert.deepEqual(input, expected, unified);
+        } else {
+          assert.notDeepEqual(input, expected, unified);
+        }
+      } else {
+        assert.equal(actual.ok, false, unified);
+      }
+    }
+  }
+});
+
+test('computed label binding uses fail explicitly and conflicting declarations match CUE', () => {
+  for (const value of ['K + "-suffix"', 'K | "alt"', '\\(K)', 'K[0]']) {
+    const source = '#D: {[K=string]: {value: ' + (value === '\\(K)' ? '"\\(K)"' : value) + '}}';
+    assert.throws(() => load(source), error => error.diagnostic?.code === 'unsupported', source);
+  }
+  const conflict = '#D: {[K=string]: {K: "field", value: K}}';
+  assert.notEqual(reference(conflict, ['eval', '-']).status, 0);
+  assert.throws(() => load(conflict), error => error.diagnostic?.code === 'reference');
+});
+
+test('label bindings that shadow predeclared names report unsupported', () => {
+  for (const name of ['int', 'number', 'float', 'bool']) {
+    const source = '#D: {[' + name + '=string]: ' + name + '}';
+    const official = reference(source + '\nout: #D & {oak: "oak"}', ['export', '-e', 'out', '-']);
+    assert.equal(official.status, 0, official.stderr);
+    assert.throws(() => load(source), error => error.diagnostic?.code === 'unsupported', source);
+  }
+  for (const name of ['string', 'true', 'false', 'null']) {
+    const source = '#D: {[' + name + '=string]: ' + name + '}';
+    assert.notEqual(reference(source, ['eval', '-']).status, 0);
+    assert.throws(() => load(source), error => error.diagnostic?.code === 'unsupported', source);
+  }
+});

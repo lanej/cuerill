@@ -186,6 +186,10 @@ export function generateSchema(value: Choice): { [key: string]: Json } {
     spend(64, depth);
     switch (input.kind) {
       case "scalar": {
+        if (input.labelKeys !== undefined) {
+          fail("unsupported", "JSON Schema cannot express a live CUE label binding", present(input.sources[0]));
+        }
+
         if (input.type === "any") return jsonValue;
 
         let type: string = input.type;

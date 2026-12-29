@@ -153,6 +153,8 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
 
         for (const rule of atom.labelRules ?? []) notePatternBounds(rule.value, depth + 1);
       } else if (atom.kind === "scalar") {
+        if (atom.labelKeys !== undefined) runtimeOnly.add("field label equality");
+
         if (atom.stringLower || atom.stringUpper) runtimeOnly.add("string ordering bounds");
 
         for (const test of atom.stringTests ?? []) {
@@ -195,6 +197,8 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
     const types = choice.branches.map((atom) => {
       switch (atom.kind) {
         case "scalar":
+          if (atom.labelKeys !== undefined) runtimeOnly.add("field label equality");
+
           if (atom.type === "float") {
             runtimeOnly.add("CUE float kind");
           }
@@ -276,14 +280,21 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
             const type = render(field.value, depth + 1);
             parts.push(`${JSON.stringify(key)}${field.presence === "optional" ? "?" : ""}: ${type}`);
           }
-          if (atom.labelRules) {
-            runtimeOnly.add("selective field patterns");
-            for (const rule of atom.labelRules) notePatternBounds(rule.value, depth + 1);
+          const indexes = atom.pattern ? [atom.pattern] : [];
+          for (const rule of atom.labelRules ?? []) {
+            if (rule.matcher.kind === "all") {
+              indexes.push(rule.value);
+            } else {
+              runtimeOnly.add("selective field patterns");
+              notePatternBounds(rule.value, depth + 1);
+            }
           }
 
-          if (atom.pattern) {
-            const index = `{ [key: string]: ${render(atom.pattern, depth + 1)} }`;
-            return parts.length > 0 ? `{ ${parts.join("; ")} } & ${index}` : index;
+          if (indexes.length > 0) {
+            const types = indexes.map((index) => `{ [key: string]: ${render(index, depth + 1)} }`);
+            if (parts.length > 0) types.unshift(`{ ${parts.join("; ")} }`);
+
+            return types.join(" & ");
           }
 
           if (!atom.closed || atom.labelRules) {

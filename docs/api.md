@@ -146,7 +146,13 @@ Hash delimiters keep ordinary backslashes literal. For example, `#"C:\logs\app"#
 
 A `[string]: constraint` declaration applies to every ordinary field in its struct, including named declarations. For example, `{ [string]: int, count!: >=0 }` requires a nonnegative integer `count` and allows other integer-valued fields. Multiple `[string]` declarations combine by unification. An optional field whose constraints conflict may still be omitted.
 
-Patterns admit matching fields within a closed struct. When several patterns narrow a named field to flat literal alternatives, export and completion can select a surviving default when the result is independent of the order in which those constraints are applied. Competing preferences with no surviving default can leave the value incomplete. Export reports `unsupported` when the bounded analysis cannot establish how layered defaults interact, including cases that require evaluating nested alternatives or depend on constraint application order. Label bindings and recursive pattern evaluation remain unsupported.
+Patterns admit matching fields within a closed struct. When several patterns narrow a named field to flat literal alternatives, export and completion can select a surviving default when the result is independent of the order in which those constraints are applied. Competing preferences with no surviving default can leave the value incomplete. Export reports `unsupported` when the bounded analysis cannot establish how layered defaults interact, including cases that require evaluating nested alternatives or depend on constraint application order. Recursive pattern evaluation remains unsupported.
+
+## Field label bindings
+
+Use `[ID=string]: {name: ID}` to bind the matching key to `ID`. With `#Catalog: {[ID=string]: {name: ID}}`, calling `program.complete("#Catalog", {oak: {}})` fills `{oak: {name: "oak"}}`. The compiled validator requires that completed shape and reports a mismatched name at its input path. Use `name!: ID` to require callers to supply the field during completion as well.
+
+Bindings work with supported label predicates and as direct string constraints in nested structs and lists. TypeScript describes the string-valued shape and lists field label equality in `runtimeOnly`. JSON Schema export reports `unsupported` for a live field label binding. Computations, dynamic field names, and disjunction arms that read the binding require deferred evaluation and report `unsupported`. Binding names that shadow predeclared types also report `unsupported`.
 
 ## Explicit bottom
 
