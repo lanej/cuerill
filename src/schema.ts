@@ -261,7 +261,7 @@ export function generateSchema(value: Choice, prepare: (value: Choice) => Choice
           result["const"] = literal;
         }
 
-        const patterns: { pattern: string }[] = [];
+        const patterns: ({ pattern: string } | { not: { pattern: string } })[] = [];
         for (const regex of input.regex ?? []) {
           if (regex.expression.portable === false) {
             fail(
@@ -272,7 +272,8 @@ export function generateSchema(value: Choice, prepare: (value: Choice) => Choice
           }
 
           spend(regex.expression.source.length, depth);
-          patterns.push({ pattern: regex.expression.source });
+          const pattern = { pattern: regex.expression.source };
+          patterns.push(regex.negated === true ? { not: pattern } : pattern);
         }
 
         let minimum = 0;

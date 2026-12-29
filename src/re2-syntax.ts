@@ -1,8 +1,10 @@
-import { fail, present } from "./ast.js";
+import { CueError, fail, present } from "./ast.js";
 import type { Span } from "./ast.js";
 
 import { addCaseFold, unicodeProperty } from "./re2-unicode.js";
 import type { Range } from "./re2-unicode.js";
+
+export class RegexCompileError extends CueError {}
 
 export type Anchor = "start" | "end" | "lineStart" | "lineEnd" | "word" | "notWord";
 
@@ -147,7 +149,12 @@ class Parser {
   }
 
   private invalid(): never {
-    return fail("unsupported", "Invalid or unsupported RE2 expression", this.span);
+    throw new RegexCompileError({
+      code: "unsupported",
+      message: "Invalid or unsupported RE2 expression",
+      sources: [this.span],
+      path: [],
+    });
   }
 
   private current(): string | undefined {
