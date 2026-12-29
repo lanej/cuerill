@@ -69,7 +69,7 @@ export function sameAlternative(
   right: Atom,
   budget: Budget,
   span: Span,
-  mode: "constraints" | "declaredFields" | "final" | "orderedProducts",
+  mode: "constraints" | "declaredFields" | "final" | "orderedProducts" | "crossedProducts" | "partialProducts",
   depth = 0,
 ): boolean {
   budget.consume(span);
@@ -100,7 +100,7 @@ export function sameAlternative(
     }
 
     if ("literal" in left || "literal" in right) {
-      if (mode === "orderedProducts" && (
+      if ((mode === "orderedProducts" || mode === "crossedProducts" || mode === "partialProducts") && (
         left.numberText !== right.numberText || left.derivedNumberSpelling !== right.derivedNumberSpelling
       )) {
         return false;
@@ -146,12 +146,26 @@ export function sameAlternative(
       return false;
     }
 
-    if (mode === "orderedProducts") {
+    if (mode === "orderedProducts" || mode === "crossedProducts" || mode === "partialProducts") {
+      if (mode === "partialProducts" && a.branches.length > 1 && b.branches.length > 1) {
+        budget.consume(span, a.branches.length + b.branches.length);
+        const scalar = (atom: Atom) => atom.kind === "scalar" && atom.labelTerms === undefined;
+        return a.branches.every(scalar) && b.branches.every(scalar);
+      }
+
       const first = orderedLiteralProducts(a, budget, span, depth + 1);
       const second = orderedLiteralProducts(b, budget, span, depth + 1);
+      if (first === undefined || second === undefined) return false;
 
-      return first !== undefined && second !== undefined && first.length === second.length &&
-        first.every((item, index) => sameAlternative(item, present(second[index]), budget, span, mode, depth + 1));
+      if (first.length !== second.length) return false;
+
+      if (mode === "crossedProducts" || mode === "partialProducts") {
+        return first.every((item) =>
+          second.some((other) => sameAlternative(item, other, budget, span, mode, depth + 1)),
+        );
+      }
+
+      return first.every((item, index) => sameAlternative(item, present(second[index]), budget, span, mode, depth + 1));
     }
 
     if (mode === "declaredFields") {
@@ -238,7 +252,7 @@ export function sameAlternative(
   };
 
   if (left.kind === "list" && right.kind === "list") {
-    if (mode === "orderedProducts" && (
+    if ((mode === "orderedProducts" || mode === "crossedProducts" || mode === "partialProducts") && (
       left.lengthBounds !== undefined || right.lengthBounds !== undefined ||
       left.uniqueItems === true || right.uniqueItems === true ||
       left.sortedStrings === true || right.sortedStrings === true ||
@@ -281,7 +295,7 @@ export function sameAlternative(
     return false;
   }
 
-  if (mode === "orderedProducts" && (!ordinaryProduct(left) || !ordinaryProduct(right) ||
+  if ((mode === "orderedProducts" || mode === "crossedProducts" || mode === "partialProducts") && (!ordinaryProduct(left) || !ordinaryProduct(right) ||
     left.recursivelyClosed !== right.recursivelyClosed)) {
     return false;
   }
@@ -314,6 +328,33 @@ export function sameAlternative(
   }
 
   return true;
+}
+
+export function finiteStructProduct(atom: Atom, budget: Budget, depth: number): boolean {
+  const span = present(atom.sources[0]);
+  budget.consume(span);
+  if (depth > limits.depth) fail("limit", "CUE alternative equivalence exceeds the nesting limit", span);
+
+  if (atom.kind === "scalar") return true;
+
+  const finite = (value: Choice) => {
+    if (value.branches.length === 1) return finiteStructProduct(present(value.branches[0]), budget, depth + 1);
+
+    budget.consume(span, value.branches.length);
+    return value.branches.every((item) => item.kind === "scalar" && "literal" in item && item.labelTerms === undefined);
+  };
+
+  if (atom.kind === "struct") {
+    if (!ordinaryProduct(atom)) return false;
+
+    for (const field of atom.fields.values()) {
+      if (field.references !== undefined || !finite(field.value)) return false;
+    }
+
+    return true;
+  }
+
+  return atom.kind === "list" && atom.prefix.every(finite) && (atom.rest === undefined || finite(atom.rest));
 }
 
 function ordinaryProduct(atom: Struct): boolean {

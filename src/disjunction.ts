@@ -5,9 +5,12 @@ import { conflictsAtPresentListConstraints } from "./list-constraints.js";
 import { viable } from "./value.js";
 import type { Atom, Budget, Choice } from "./value.js";
 
-export interface ScalarAlternativePlan {
+export interface StructuralAlternativePlan {
   readonly alternatives: readonly Alternative[];
   readonly hasMarks: boolean;
+}
+
+export interface ScalarAlternativePlan extends StructuralAlternativePlan {
   readonly filter?: Choice;
 }
 
@@ -86,6 +89,7 @@ function collectAlternatives(
   let importClosure: Choice["importClosure"];
   const retained: Alternative[] = [];
   let retainsProducts = false;
+  let crossedProducts = false;
   for (const alternative of alternatives) {
     const { value: original, marked, span } = alternative;
     budget.consume(span);
@@ -94,6 +98,7 @@ function collectAlternatives(
     if (!replay && original.branches.length > 0) {
       retained.push(alternative);
       retainsProducts ||= history !== undefined;
+      crossedProducts ||= original.crossedProducts === true || original.structuralAlternativePlan !== undefined;
     }
 
     groupedDefaultMarks ||= value.defaults !== undefined || value.groupedDefaultMarks === true;
@@ -181,6 +186,9 @@ function collectAlternatives(
       ? {
           scalarAlternativePlan: { alternatives: scalarAlternatives, hasMarks },
         }
+      : {}),
+    ...(crossedProducts && branches.every((atom) => atom.kind === "struct")
+      ? { structuralAlternativePlan: { alternatives: retained, hasMarks } }
       : {}),
     ...(unresolved || separated ? { unresolvedDefaults: true } : {}),
     ...(separated && !unresolved ? { separatedScalarDefaults: true } : {}),
