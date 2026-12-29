@@ -806,6 +806,15 @@ class DeferredFields {
       : presentOperandBranches(source.value, (units) => {
           this.budget.consume(span, units);
         });
+    if (
+      this.requireConcrete &&
+      part.indexPath !== undefined &&
+      source.mayBeAbsent &&
+      candidates.some((atom) => atom.kind !== "scalar" || (atom.type !== "string" && atom.type !== "bool" && atom.type !== "null"))
+    ) {
+      return reject("unsupported", "A compiled CUE lookup in interpolation needs stable scalar spelling", path, [span]);
+    }
+
     let fixed: string | undefined;
     for (const candidate of candidates) {
       this.budget.consume(span);
@@ -1344,14 +1353,15 @@ class DeferredFields {
     return replacements ? replaceBranches(source, [...replacements.values()], replacements, this.budget) : source;
   }
 
-  private indexedAlias(
+  private indexedAlias<T extends PathReference>(
     frame: StructFrame,
-    reference: AliasReference,
+    reference: T,
     path: Path,
-  ): AliasReference | PendingIndex | undefined {
+  ): Omit<T, "indexPath"> | PendingIndex | undefined {
+    const { indexPath, ...base } = reference;
     const prefix = [...(reference.selectors ?? [])];
     let tail: IndexedStep[] | undefined;
-    for (const step of present(reference.indexPath)) {
+    for (const step of present(indexPath)) {
       const key = typeof step === "object" ? this.indexKey(frame, step, path) : step;
       if (key === undefined) return undefined;
 
@@ -1364,10 +1374,12 @@ class DeferredFields {
       }
     }
 
-    const selected = { ...reference, selectors: prefix };
+    const selected = { ...base, selectors: prefix };
     if (tail === undefined) return selected;
 
-    const receiver = this.source(frame, selected, path, "indexReceiver");
+    const { name, span, scope } = reference;
+    const container = { name, span, selectors: prefix, ...(scope === undefined ? {} : { scope }) };
+    const receiver = this.source(frame, container, path, "indexReceiver");
     if (receiver.projected !== true) this.checkIndexedReceivers(receiver.value, path, reference.span);
 
     if (receiver.value.branches.length === 0) return undefined;
@@ -1472,21 +1484,38 @@ class DeferredFields {
   }
 
   private uniformIndexedChoice(values: readonly (Choice | undefined)[], span: Span): Choice | undefined {
-    const first = values[0];
-    const atom = first?.branches[0];
-    if (first?.branches.length !== 1 || atom === undefined) return undefined;
-
+    let result = values[0];
     for (const value of values.slice(1)) {
       this.budget.consume(span);
-      if (
-        value?.branches.length !== 1 ||
-        !sameAlternative(atom, present(value.branches[0]), this.budget, span, "constraints")
-      ) {
-        return undefined;
-      }
+      result = this.joinIndexedResults(result, value, span);
+      if (result === undefined) return undefined;
     }
 
-    return first;
+    return result?.branches.length === 1 ? result : undefined;
+  }
+
+  private joinIndexedResults(left: Choice | undefined, right: Choice | undefined, span: Span): Choice | undefined {
+    const a = left?.branches[0];
+    const b = right?.branches[0];
+    if (left?.branches.length !== 1 || right?.branches.length !== 1 || a === undefined || b === undefined) {
+      return undefined;
+    }
+
+    if (sameAlternative(a, b, this.budget, span, "constraints")) return left;
+
+    // Different scalar contracts can still establish the kind of an operand.
+    if (a.kind !== "scalar" || b.kind !== "scalar" || a.labelKeys !== undefined || b.labelKeys !== undefined) {
+      return undefined;
+    }
+
+    let type = a.type;
+    if (a.type !== b.type) {
+      if (boundType(a) !== "number" || boundType(b) !== "number") return undefined;
+
+      type = "number";
+    }
+
+    return choice({ kind: "scalar", type, sources: [span] });
   }
 
   private inspectIndexedReceiver(
@@ -1549,12 +1578,13 @@ class DeferredFields {
       if (!uniform) return;
 
       const atom = selected?.branches[0];
-      if (selected?.branches.length !== 1 || atom === undefined || atom.kind === "scalar") {
+      if (selected?.branches.length !== 1 || atom === undefined) {
         uniform = false;
       } else if (representative === undefined) {
         representative = selected;
-      } else if (!sameAlternative(present(representative.branches[0]), atom, this.budget, span, "constraints")) {
-        uniform = false;
+      } else {
+        representative = this.joinIndexedResults(representative, selected, span);
+        uniform = representative !== undefined;
       }
     };
 
@@ -1704,6 +1734,20 @@ class DeferredFields {
     destination: Path,
     preparePath?: "alias" | "arithmetic" | "indexReceiver" | "interpolation" | "length" | "predicate",
   ): Source {
+    if (reference.indexPath !== undefined) {
+      const selected = this.indexedAlias(frame, reference, destination);
+      if (selected === undefined || "pending" in selected) {
+        const sources = [reference.span];
+        const value = selected === undefined
+          ? { branches: [], sources }
+          : selected.value ?? choice({ kind: "scalar", type: "any", sources });
+
+        return { value, path: destination, parent: frame, mayBeAbsent: true };
+      }
+
+      return this.source(frame, selected, destination, preparePath);
+    }
+
     const { scope, span, name } = reference;
     let owner = frame;
     while (scope !== undefined && owner.atom.lexicalScopes?.has(scope) !== true) {

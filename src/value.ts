@@ -84,6 +84,7 @@ export interface PathReference {
   readonly span: Span;
   readonly scope?: symbol;
   readonly selectors?: readonly (string | number)[];
+  readonly indexPath?: readonly IndexedStep[];
 }
 
 export type IndexKey = PathReference | { readonly plan: readonly ArithmeticStep[]; readonly span: Span };
@@ -92,7 +93,6 @@ export type IndexedStep = string | number | IndexKey;
 export type AliasReference = PathReference & {
   readonly operation?: undefined;
   readonly packageReceiver?: true;
-  readonly indexPath?: readonly IndexedStep[];
   readonly copiesStruct?: true;
   readonly checkStructCopy?: true;
   readonly closedDestination?: true;
@@ -147,12 +147,12 @@ export function fieldReferenceSteps(reference: FieldReference): number {
   if (isComputationReference(reference)) return 1;
 
   const steps = 1 + (reference.selectors?.length ?? 0);
-  if (reference.operation !== undefined || reference.indexPath === undefined) return steps;
+  if (reference.indexPath === undefined) return steps;
 
   return reference.indexPath.reduce<number>((count, step) => {
     if (typeof step !== "object") return count + 1;
 
-    return count + 1 + ("plan" in step ? step.plan.length : (step.selectors?.length ?? 0));
+    return count + ("plan" in step ? step.plan.length + 1 : fieldReferenceSteps(step));
   }, steps);
 }
 
@@ -171,7 +171,7 @@ export function sameFieldReference(left: FieldReference, right: FieldReference):
     samePathReference(left, right) &&
     (left.operation !== undefined ||
       right.operation !== undefined ||
-      (left.packageReceiver === right.packageReceiver && sameIndexPath(left.indexPath, right.indexPath)))
+      left.packageReceiver === right.packageReceiver)
   );
 }
 
@@ -180,6 +180,7 @@ function samePathReference(left: PathReference, right: PathReference): boolean {
     left.name === right.name &&
     left.scope === right.scope &&
     left.selectors?.length === right.selectors?.length &&
+    sameIndexPath(left.indexPath, right.indexPath) &&
     (left.selectors?.every((part, index) => part === right.selectors?.[index]) ?? true)
   );
 }

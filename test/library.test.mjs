@@ -1547,12 +1547,13 @@ test('live indexed aliases project runtime equality and diagnose missing and inv
 
 test('live indexed aliases share work across repeated key lookups', () => {
   const names = Array.from({length: 150}, (_, index) => 'value' + index);
-  const destinations = Object.fromEntries(names.map(name => [name, 1]));
-  for (const [expression, optionType, entry] of [
-    ['options[key]', 'int', 1],
-    ['options[key + suffix]', 'int', 1],
-    ['options[key][suffix]', '{[string]:int}', {'':1}],
+  for (const [expression, optionType, entry, expected] of [
+    ['options[key]', 'int', 1, 1],
+    ['options[key + suffix]', 'int', 1, 1],
+    ['options[key][suffix]', '{[string]:int}', {'':1}, 1],
+    ['options[key][suffix] + 1', '{[string]:int}', {'':1}, 2],
   ]) {
+    const destinations = Object.fromEntries(names.map(name => [name, expected]));
     const loads = names.map(name => name + ': ' + expression).join(',');
     const validator = load('#D: {key!: string, suffix!:string, options!: {[string]: ' + optionType + '}, ' + loads + '}').compile('#D');
     assert.equal(validator.check({key:'a',suffix:'',options:{a:entry},...destinations}), true);

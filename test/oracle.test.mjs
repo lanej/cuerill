@@ -8416,6 +8416,85 @@ test('live interpolation explicitly rejects numeric spelling lost through eager 
   }
 });
 
+test('live lookups supply operands to arithmetic, predicates, length, and interpolation', () => {
+  const cases = [
+    ['{sku!:string,prices!:{[string]:int},count!:int,total:prices[sku]*count}', [
+      {sku:'x',prices:{x:3},count:2}, {sku:'x',prices:{x:3},count:2,total:5},
+      {sku:'missing',prices:{x:3},count:2,total:6},
+    ]],
+    ['{sku!:string,prices:{single:2,bulk:1},count!:int,total:prices[sku]*count}', [
+      {sku:'bulk',count:2}, {sku:'single',count:3},
+    ]],
+    ['{row!:int,col!:int,grid!:[...[...int]],total:grid[row][col]+1}', [
+      {row:1,col:0,grid:[[1],[2,3]]}, {row:1,col:3,grid:[[1],[2]],total:3},
+    ]],
+    ['{key!:string,flags!:{[string]:bool},threshold!:int,values!:{[string]:int},done:flags[key]&&(values[key]+1>threshold)}', [
+      {key:'r',flags:{r:true},threshold:2,values:{r:4}},
+      {key:'r',flags:{r:false},threshold:2,values:{r:4}},
+      {key:'r',flags:{r:true},threshold:2,values:{r:1},done:true},
+    ]],
+    ['{key!:string,groups!:{[string]:[...int]},v:len(groups[key])+1}', [
+      {key:'g',groups:{g:[1,2]}}, {key:'g',groups:{g:[]}}, {key:'g',groups:{},v:1},
+    ]],
+    ['{key!:string,groups!:{[string]:[...int]},size:len(groups[key])}', [
+      {key:'g',groups:{g:[1,2]}}, {key:'g',groups:{g:[1,2]},size:1},
+    ]],
+    ['{zone!:string,choices!:{[string]:string},counts!:{[string]:int},doubled:counts[choices[zone]+"-x"]*2}', [
+      {zone:'east',choices:{east:'one'},counts:{'one-x':5}},
+      {zone:'east',choices:{east:'one'},counts:{'two-x':5},doubled:10},
+    ]],
+    ['{selection!:string,rates!:{[string]:int},jobs!:[...{units!:int,cost:rates[selection]*units}]}', [
+      {selection:'x',rates:{x:2},jobs:[{units:1},{units:3}]},
+      {selection:'x',rates:{x:2},jobs:[{units:1},{units:3,cost:2}]},
+    ]],
+    [String.raw`{sku!:string,names!:{[string]:string},label:"item=\(names[sku])"}`, [
+      {sku:'x',names:{x:'desk'}}, {sku:'x',names:{x:'chair'},label:'item=desk'},
+    ]],
+    [String.raw`{sku!:string,flags!:{[string]:bool},label:"item=\(flags[sku])"}`, [
+      {sku:'x',flags:{x:true}}, {sku:'x',flags:{x:false}},
+    ]],
+  ];
+  for (const [shape, inputs] of cases) {
+    const schema = '#D:' + shape;
+    const model = load(schema);
+    const validator = model.compile('#D');
+    for (const input of inputs) {
+      const source = schema + '\n' + 'x:#D & ' + JSON.stringify(input);
+      const official = reference(source, ['export','-e','x','-']);
+      const completed = model.complete('#D', input);
+      const valid = official.status === 0;
+      assert.equal(completed.ok, valid, source + '\n' + official.stderr);
+      if (completed.ok) {
+        const expected = JSON.parse(official.stdout);
+        assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected, source);
+        assert.deepEqual(JSON.parse(load(source).exportJson('x')), expected, source);
+        assert.equal(validator.check(expected), true, source);
+        assert.equal(validator.validate(expected).ok, true, source);
+      } else {
+        assert.equal(validator.check(input), false, source);
+        assert.equal(validator.validate(input).ok, false, source);
+      }
+    }
+  }
+});
+
+test('lookup operands preserve source diagnostics and declare remaining runtime constraints', () => {
+  const expression = '#D:{key!:string,table!:{[string]:int},total:table[key]*2}';
+  const model = load([{file:'operands.cue',text:expression}]);
+  const validator = model.compile('#D');
+  const missing = validator.validate({key:'missing',table:{x:3},total:6}).error;
+  assert.equal(missing.code, 'required');
+  assert.deepEqual(missing.path, ['total']);
+  assert.equal(missing.sources[0].file, 'operands.cue');
+  assert.equal(validator.check({key:'x',table:{x:3},total:6}), true);
+  assert.ok(model.types('#D').runtimeOnly.includes('computed field equality'));
+  assert.throws(() => model.jsonSchema('#D'), error => error.diagnostic?.code === 'unsupported');
+
+  const numeric = load(String.raw`#D:{key!:string,table!:{[string]:number},text:"\(table[key])"}`);
+  assert.equal(numeric.complete('#D',{key:'x',table:{x:2}}).value.text, '2');
+  assert.throws(() => numeric.compile('#D'), error => error.diagnostic?.code === 'unsupported');
+});
+
 test('chained live selectors agree with CUE across lists, maps, and tagged receivers', () => {
   const cases = [
     ['{row!:int,col!:int,grid!:[...[...string]],value:grid[row][col]}', [

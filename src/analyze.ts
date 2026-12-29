@@ -1314,7 +1314,10 @@ class Analyzer {
     if (operand?.kind !== "reference") return undefined;
 
     const sibling = operand.selectors === undefined ? this.sibling(operand, scope) : undefined;
-    const source = sibling ?? this.scopedReference(operand, scope, false);
+    const indexed = this.indexedReference(operand, scope);
+    const source = indexed && !("kind" in indexed)
+      ? indexed
+      : sibling ?? this.scopedReference(indexed ?? operand, scope, false);
 
     return source && { ...source, operation: "length", span: expr.span };
   }
@@ -1503,6 +1506,17 @@ class Analyzer {
     references: FieldReference[],
     allowPackageReceiver: boolean,
   ): Choice | undefined {
+    const indexed = this.indexedReference(expr, scope);
+    if (indexed === undefined) return undefined;
+
+    if ("kind" in indexed) return this.fieldAlias(indexed, scope, references, allowPackageReceiver);
+
+    this.deferred = true;
+    references.push(indexed);
+    return choice({ kind: "scalar", type: "any", sources: [expr.span] });
+  }
+
+  private indexedReference(expr: Reference, scope: Scope): Reference | AliasReference | undefined {
     const indexes = new Map<IndexSelector, IndexedStep>();
     const reads: OperandReference[] = [];
     for (const selector of expr.selectors ?? []) {
@@ -1547,7 +1561,7 @@ class Analyzer {
       });
       if (!selectors) return undefined;
 
-      return this.fieldAlias({ ...expr, selectors }, scope, references, allowPackageReceiver);
+      return { ...expr, selectors };
     }
 
     const source = this.scopedReference(expr, scope, false, indexes);
@@ -1555,9 +1569,7 @@ class Analyzer {
 
     this.referencedScopes.add(source.scope);
     this.registerArithmeticScopes(reads);
-    this.deferred = true;
-    references.push(source);
-    return choice({ kind: "scalar", type: "any", sources: [expr.span] });
+    return source;
   }
 
   private deferredOperand(
@@ -1573,6 +1585,8 @@ class Analyzer {
       const source = this.lengthSource(expr, scope);
       const argument = expr.arguments[0];
       if (!source || argument?.kind !== "reference") return undefined;
+
+      if (source.indexPath !== undefined) return source;
 
       // Check whether the source resolves without measuring its length twice.
       try {
@@ -1598,21 +1612,25 @@ class Analyzer {
 
     if (expr.kind !== "reference") return undefined;
 
-    const direct = expr.selectors === undefined && scope.names.has(expr.name);
+    const indexed = this.indexedReference(expr, scope);
+    if (indexed && !("kind" in indexed)) return indexed;
+
+    const operand = indexed ?? expr;
+    const direct = operand.selectors === undefined && scope.names.has(expr.name);
     const source: AliasReference | undefined = direct
       ? { name: expr.name, span: expr.span }
-      : this.scopedReference(expr, scope, false);
+      : this.scopedReference(operand, scope, false);
     if (source === undefined) return undefined;
 
     const placeholder = choice({ kind: "scalar", type: "any", sources: [expr.span] });
-    const selected = this.reference(expr, scope, false, { presence: "regular", value: placeholder });
+    const selected = this.reference(operand, scope, false, { presence: "regular", value: placeholder });
 
     if (selected === placeholder) return source;
 
     const atom = selected.branches[0];
     if (interpolation && atom?.kind === "scalar" && atom.type === "float" && typeof atom.numberText === "string") {
-      const indexed = source.selectors?.some((key) => typeof key === "number") === true;
-      if (atom.derivedNumberSpelling !== true && !indexed) {
+      const listIndex = source.selectors?.some((key) => typeof key === "number") === true;
+      if (atom.derivedNumberSpelling !== true && !listIndex) {
         interpolation.preserveSpelling(source, atom.numberText);
         return source;
       }

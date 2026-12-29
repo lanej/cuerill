@@ -24,7 +24,6 @@ import { matchesList } from "./list-match.js";
 import {
   acceptsScalar,
   Budget,
-  fieldReferenceSteps,
   invalidDefinition,
   isBoundReference,
   isComputationReference,
@@ -343,7 +342,7 @@ function readFieldSelectors(
 
 function readIndexedAlias(
   input: Record<string, unknown>,
-  reference: AliasReference,
+  reference: PathReference,
   fuel: Fuel,
   level: number,
   limit: string,
@@ -363,7 +362,9 @@ function readIndexedAlias(
         const read = fieldOperandReader(input, fuel, level, "index", limit);
         key = arithmeticIndexKey(runArithmetic(step.plan, (source) => scalarArithmeticOperand(read(source)), budget));
       } else {
-        key = readFieldSource(input, step, fuel, depth);
+        key = step.indexPath === undefined
+          ? readFieldSource(input, step, fuel, depth)
+          : readIndexedAlias(input, step, fuel, level, limit);
       }
     }
 
@@ -447,7 +448,11 @@ function fieldOperandReader(
   limit: string,
 ): (source: OperandReference) => Scalar {
   return (source: OperandReference): Scalar => {
-    const value = readFieldSource(input, source, fuel, level + 1);
+    const value = source.indexPath === undefined
+      ? readFieldSource(input, source, fuel, level + 1)
+      : readIndexedAlias(input, source, fuel, level, limit);
+    if (value === invalidFieldIndex) fail("type", "A CUE index needs a string or a nonnegative integer", source.span);
+
     if (value === fieldWorkLimit) fail("limit", limit, source.span);
 
     if (value === missingFieldSource) {
@@ -635,7 +640,7 @@ function withFieldRules(
 
       let boundary: unknown;
       try {
-        boundary = reference.operation === undefined && reference.indexPath !== undefined
+        boundary = reference.indexPath !== undefined
           ? readIndexedAlias(input, reference, fuel, level, limit)
           : readFieldSource(input, reference, fuel, level + 1);
       } catch (error) {
@@ -806,7 +811,23 @@ class Compiler {
     for (const step of plan) {
       if (--this.remaining < 0) fail("limit", "CUE compiler work limit exceeded", step.span);
 
-      if (step.kind === "read" && step.reference.scope !== undefined) this.liveScopes.add(step.reference.scope);
+      if (step.kind === "read") this.registerReferenceScopes(step.reference);
+    }
+  }
+
+  private registerReferenceScopes(reference: PathReference): void {
+    this.remaining -= reference.selectors?.length ?? 0;
+    if (this.remaining < 0) fail("limit", "CUE compiler work limit exceeded", reference.span);
+
+    if (reference.scope !== undefined) this.liveScopes.add(reference.scope);
+
+    for (const step of reference.indexPath ?? []) {
+      if (--this.remaining < 0) fail("limit", "CUE compiler work limit exceeded", reference.span);
+
+      if (typeof step !== "object") continue;
+
+      if ("plan" in step) this.registerArithmeticScopes(step.plan);
+      else this.registerReferenceScopes(step);
     }
   }
 
@@ -1137,7 +1158,7 @@ class Compiler {
               for (const part of reference.plan) {
                 if (--this.remaining < 0) fail("limit", "CUE compiler work limit exceeded", reference.span);
 
-                if (typeof part === "object" && part.scope !== undefined) this.liveScopes.add(part.scope);
+                if (typeof part === "object") this.registerReferenceScopes(part);
               }
             } else if (reference.operation === "predicate") {
               mapPredicateOperands(
@@ -1145,8 +1166,8 @@ class Compiler {
                 (operand) => {
                   if (arithmeticSource(operand)) {
                     this.registerArithmeticScopes(operand.steps);
-                  } else if (scalarSource(operand) && operand.scope !== undefined) {
-                    this.liveScopes.add(operand.scope);
+                  } else if (scalarSource(operand)) {
+                    this.registerReferenceScopes(operand);
                   }
 
                   return operand;
@@ -1158,19 +1179,8 @@ class Compiler {
               );
             } else if (isBoundReference(reference) && reference.valueType === undefined) {
               fail("unsupported", "A compiled CUE bound needs an ordered source field", reference.span);
-            } else if (reference.scope !== undefined) {
-              this.liveScopes.add(reference.scope);
-            }
-
-            if (reference.operation === undefined && reference.indexPath !== undefined) {
-              for (const step of reference.indexPath) {
-                if (typeof step !== "object") continue;
-
-                if ("plan" in step) this.registerArithmeticScopes(step.plan);
-                else if (step.scope !== undefined) this.liveScopes.add(step.scope);
-              }
-
-              this.remaining -= fieldReferenceSteps(reference) - 1;
+            } else {
+              this.registerReferenceScopes(reference);
             }
 
             if (--this.remaining < 0) fail("limit", "CUE compiler work limit exceeded", reference.span);
