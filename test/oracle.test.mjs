@@ -6110,3 +6110,109 @@ test('live interpolation explicitly rejects numeric spelling lost through eager 
     assert.match(diagnostic.message, /numeric spelling/, authored);
   }
 });
+
+test('data-dependent indexes agree with CUE during completion and compiled validation', () => {
+  const cases = [
+    ['{key!: string, routes!: {[string]: {target!: string}}, target: routes[key].target}', [
+      {key:'prod',routes:{prod:{target:'web'}}},
+      {key:'prod',routes:{prod:{target:'web'}},target:'web'},
+      {key:'prod',routes:{prod:{target:'web'}},target:'worker'},
+      {key:'staging',routes:{prod:{target:'web'}},target:'web'},
+      {key:'constructor',routes:{},target:'web'},
+      JSON.parse('{"key":"__proto__","routes":{"__proto__":{"target":"own"}},"target":"own"}'),
+    ]],
+    ['{position!: int, available!: [...string], selected?: available[position]}', [
+      {position:1,available:['red','blue']}, {position:1,available:['red','blue'],selected:'blue'},
+      {position:1,available:['red','blue'],selected:'red'}, {position:-1,available:['red']},
+      {position:-1,available:['red'],selected:'red'}, {position:2,available:['red'],selected:'red'},
+      {position:1.5,available:['red','blue'],selected:'blue'},
+    ]],
+    ['{key?: "blue", colors!: {[string]: string}, selected?: colors[key]}', [
+      {colors:{blue:'sky'}}, {colors:{blue:'sky'},selected:'sky'}, {key:'blue',colors:{blue:'sky'},selected:'sky'},
+    ]],
+    ['{key: "blue" | "blue", colors!: {[string]: string}, selected: colors[key]}', [
+      {colors:{blue:'sky'}}, {key:'blue',colors:{blue:'sky'},selected:'sky'},
+    ]],
+    ['{index: *0 | *0, colors!: [...string], selected: colors[index]}', [
+      {colors:['sky']}, {index:0,colors:['sky'],selected:'sky'},
+    ]],
+    ['{key: *"blue" | string, colors!: {[string]: string}, selected: colors[key]}', [
+      {colors:{blue:'sky'}}, {key:'green',colors:{green:'forest'}}, {key:'green',colors:{green:'forest'},selected:'forest'},
+      {key:'green',colors:{green:'forest'},selected:'sky'},
+    ]],
+    ['{key: "blue", colors!: {[string]: string}, selected: colors[key]}', [
+      {colors:{blue:'sky'}}, {key:'blue',colors:{blue:'sky'},selected:'sky'},
+      {key:'blue',colors:{},selected:'sky'}, {key:'blue',colors:{blue:'sky'},selected:'ocean'},
+    ]],
+    ['{selection!: {index!: int}, entries!: [...{local!: int, values!: [...int], selected: values[selection.index]}]}', [
+      {selection:{index:1},entries:[{local:0,values:[1,2]},{local:0,values:[3,4]}]},
+      {selection:{index:1},entries:[{local:0,values:[1,2],selected:2},{local:0,values:[3,4],selected:4}]},
+      {selection:{index:1},entries:[{local:0,values:[1,2],selected:1}]},
+    ]],
+    ['{key!: string, config!: {entries!: {[string]: [string, ...string]}}, pick!: config.entries[key][0]}', [
+      {key:'é',config:{entries:{é:['éclair','other']}},pick:'éclair'},
+      {key:'é',config:{entries:{é:['éclair','other']}},pick:'other'},
+      {key:'é',config:{entries:{é:['éclair','other']}}},
+    ]],
+    ['{key!: string | int | bool, inputs!: {[string]: int}, result?: inputs[key]}', [
+      {key:'0',inputs:{'0':7},result:7}, {key:0,inputs:{'0':7},result:7},
+      {key:true,inputs:{'true':7},result:7}, {key:0,inputs:{'0':7}},
+    ]],
+  ];
+  for (const [shape, inputs] of cases) {
+    const source = '#D: ' + shape;
+    const program = load(source);
+    const validator = program.compile('#D');
+    for (const input of inputs) {
+      const unified = source + '\nout: #D & ' + JSON.stringify(input);
+      const expected = reference(unified, ['export', '-e', 'out', '-']);
+      const completed = program.complete('#D', input);
+      const evaluated = load(unified).evaluate('out');
+      const validated = validator.validate(input);
+      assert.equal(completed.ok, expected.status === 0, unified + '\n' + expected.stderr);
+      assert.equal(evaluated.ok, completed.ok, unified);
+      assert.equal(validator.check(input), validated.ok, unified);
+      if (!completed.ok) {
+        assert.equal(validated.ok, false, unified);
+        continue;
+      }
+
+      const concrete = JSON.parse(expected.stdout);
+      assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), concrete, unified);
+      assert.deepEqual(JSON.parse(JSON.stringify(evaluated.value)), concrete, unified);
+      assert.equal(validator.check(completed.value), true, unified);
+      if (validated.ok) assert.deepEqual(input, concrete, unified);
+      else assert.notDeepEqual(input, concrete, unified);
+    }
+  }
+});
+
+test('live indexed aliases reject unresolved receiver alternatives and composite results', () => {
+  const union = '#D: {key!: int, values!: [1] | [...int], selected: values[key]}';
+  assert.throws(() => load(union).compile('#D'), error =>
+    error.diagnostic?.code === 'unsupported' && /unambiguous receiver/.test(error.message));
+
+  for (const [schema, data] of [
+    ['#D: {key!: string, values!: {[string]: *{x!:1,y!:1} | {x!:1}}, selected: values[key].x}',
+      {key:'a', values:{a:{x:1}}, selected:1}],
+    ['#D: {key!: int, values!: [...(*{x!:1,y!:1} | {x!:1})], selected: values[key].x}',
+      {key:0, values:[{x:1}], selected:1}],
+    ['#D: {key!: int, values!: [...{box!: *{x!:1,y!:1} | {x!:1}}], selected: values[key].box.x}',
+      {key:0, values:[{box:{x:1}}], selected:1}],
+  ]) {
+    const official = reference(schema + '\nout: #D & ' + JSON.stringify(data), ['export', '-e', 'out', '-']);
+    assert.notEqual(official.status, 0, schema);
+    assert.throws(() => load(schema).compile('#D'), error =>
+      error.diagnostic?.code === 'unsupported' && /unambiguous receiver along its suffix/.test(error.message), schema);
+  }
+
+  const shape = '#D: {key!: int, values!: [...{id!: int}], selected: values[key]}';
+  const input = {key:0, values:[{id:1}], selected:{id:1}};
+  const expected = reference(shape + '\nout: #D & ' + JSON.stringify(input), ['export', '-e', 'out', '-']);
+  assert.equal(expected.status, 0, expected.stderr);
+  const program = load(shape);
+  assert.equal(program.complete('#D', input).error.code, 'unsupported');
+  const validator = program.compile('#D');
+  assert.equal(validator.check(input), false);
+  assert.equal(validator.validate(input).error.code, 'unsupported');
+});

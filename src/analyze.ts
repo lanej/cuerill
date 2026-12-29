@@ -13,6 +13,7 @@ import type {
   Expr,
   FieldSelector,
   ImportDeclaration,
+  IndexSelector,
   Selector,
   SliceSelector,
   Span,
@@ -45,6 +46,7 @@ import { authoredUniqueness, keyStability } from "./list-equality.js";
 import {
   bound,
   Budget,
+  fieldReferenceSteps,
   choice,
   closeLabels,
   combineDefinitions,
@@ -69,6 +71,7 @@ import type {
   FieldReference,
   LengthReference,
   OperandReference,
+  PathReference,
   Struct,
 } from "./value.js";
 
@@ -677,7 +680,7 @@ class Analyzer {
             (reference.operation === undefined && reference.packageReceiver === true) ||
             isBoundReference(reference)
           ) {
-            const steps = isComputationReference(reference) ? 1 : 1 + (reference.selectors?.length ?? 0);
+            const steps = fieldReferenceSteps(reference);
             this.budget.consume(reference.span, references.length * steps);
             if (!references.some((existing) => sameFieldReference(existing, reference))) references.push(reference);
           } else {
@@ -1017,6 +1020,9 @@ class Analyzer {
       expr.selectors !== undefined && this.findLexicalScope(scope, expr.name, expr.span) === this.root;
     if (packageReceiver && !allowPackageReceiver) return undefined;
 
+    const indexed = this.fieldIndexedAlias(expr, scope, references, allowPackageReceiver);
+    if (indexed !== undefined) return indexed;
+
     const target = this.sibling(expr, scope);
     if (target) {
       const known = scope.groups.has(target.name) ? this.field(scope, target.name, target.span) : undefined;
@@ -1051,6 +1057,44 @@ class Analyzer {
     }
 
     return value;
+  }
+
+  private fieldIndexedAlias(
+    expr: Reference,
+    scope: Scope,
+    references: FieldReference[],
+    allowPackageReceiver: boolean,
+  ): Choice | undefined {
+    const indexes = expr.selectors?.filter(
+      (selector): selector is IndexSelector => "index" in selector && selector.index.kind === "reference",
+    );
+    if (indexes?.length !== 1) return undefined;
+
+    const selector = present(indexes[0]);
+    const key = this.deferredOperand(selector.index, scope);
+    if (key === undefined) {
+      const resolved = this.resolveSelector(selector, scope);
+      if (!("key" in resolved) || resolved.key === undefined) return undefined;
+
+      const value = resolved.key;
+      const selectors = expr.selectors?.map(
+        (part): Selector =>
+          part === selector ? { span: part.span, index: { kind: "literal", value, span: selector.index.span } } : part,
+      );
+      if (!selectors) return undefined;
+
+      return this.fieldAlias({ ...expr, selectors }, scope, references, allowPackageReceiver);
+    }
+
+    const source = this.scopedReference(expr, scope, false, { selector, key });
+    if (source === undefined) return undefined;
+
+    this.referencedScopes.add(source.scope);
+    if (key.scope !== undefined) this.referencedScopes.add(key.scope);
+
+    this.deferred = true;
+    references.push(source);
+    return choice({ kind: "scalar", type: "any", sources: [expr.span] });
   }
 
   private deferredOperand(
@@ -1357,6 +1401,7 @@ class Analyzer {
     expr: Reference,
     destination: Scope,
     allowPackageSelf = true,
+    indexed?: { readonly selector: IndexSelector; readonly key: PathReference },
   ): (AliasReference & { readonly scope: symbol }) | undefined {
     if (expr.name.startsWith("#")) return undefined;
 
@@ -1381,9 +1426,14 @@ class Analyzer {
     // References to independent package values keep their original meaning.
     if (anchor === this.root) return undefined;
 
+    let split: number | undefined;
     for (const selector of expr.selectors ?? []) {
       this.budget.consume(selector.span);
-      if ("name" in selector && !selector.definition) {
+      if (indexed?.selector === selector) {
+        if (parts.length === 0) return undefined;
+
+        split = parts.length;
+      } else if ("name" in selector && !selector.definition) {
         parts.push(selector.name);
       } else if ("index" in selector && selector.index.kind === "literal") {
         const { value, decimal } = selector.index;
@@ -1403,7 +1453,13 @@ class Analyzer {
     const name = parts[0];
 
     return typeof name === "string"
-      ? { name, span: expr.span, scope: anchor.token, selectors: parts.slice(1) }
+      ? {
+          name,
+          span: expr.span,
+          scope: anchor.token,
+          selectors: parts.slice(1, split),
+          ...(indexed && split !== undefined ? { index: { key: indexed.key, suffix: parts.slice(split) } } : {}),
+        }
       : undefined;
   }
 

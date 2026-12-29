@@ -22,6 +22,7 @@ import { matchesList } from "./list-match.js";
 import {
   acceptsScalar,
   Budget,
+  fieldReferenceSteps,
   invalidDefinition,
   isBoundReference,
   isComputationReference,
@@ -264,6 +265,7 @@ function json(input: unknown, fuel: Fuel, depth: number): boolean {
 
 const missingFieldSource = Symbol("missing CUE field source");
 const fieldWorkLimit = Symbol("CUE field work limit");
+const invalidFieldIndex = Symbol("invalid CUE field index");
 
 function readFieldSource(input: Record<string, unknown>, reference: PathReference, fuel: Fuel, level: number): unknown {
   const { scope, name, selectors } = reference;
@@ -284,24 +286,63 @@ function readFieldSource(input: Record<string, unknown>, reference: PathReferenc
 
   if (!Object.prototype.propertyIsEnumerable.call(receiver, name)) return missingFieldSource;
 
-  let selected = receiver[name];
-  if (!selectors) return selected;
+  const selected = receiver[name];
+  return selectors === undefined ? selected : readFieldSelectors(selected, selectors, fuel, level);
+}
 
+function readFieldKey(receiver: unknown, key: string | number): unknown {
+  if (typeof key === "number") {
+    return Array.isArray(receiver) && Object.hasOwn(receiver, key) ? receiver[key] : missingFieldSource;
+  }
+
+  return record(receiver) && Object.prototype.propertyIsEnumerable.call(receiver, key)
+    ? receiver[key]
+    : missingFieldSource;
+}
+
+function readFieldSelectors(
+  receiver: unknown,
+  selectors: readonly (string | number)[],
+  fuel: Fuel,
+  level: number,
+): unknown {
+  let selected = receiver;
   for (const key of selectors) {
     if (!spend(fuel, level)) return fieldWorkLimit;
 
-    if (typeof key === "number") {
-      if (!Array.isArray(selected) || !Object.hasOwn(selected, key)) return missingFieldSource;
-
-      selected = selected[key];
-    } else {
-      if (!record(selected) || !Object.prototype.propertyIsEnumerable.call(selected, key)) return missingFieldSource;
-
-      selected = selected[key];
-    }
+    selected = readFieldKey(selected, key);
+    if (selected === missingFieldSource) return selected;
   }
 
   return selected;
+}
+
+function readIndexedAlias(
+  input: Record<string, unknown>,
+  reference: AliasReference,
+  fuel: Fuel,
+  level: number,
+): unknown {
+  const index = present(reference.index);
+  const key = readFieldSource(input, index.key, fuel, level);
+  if (key === fieldWorkLimit || key === missingFieldSource) return key;
+
+  if (typeof key !== "string" && (typeof key !== "number" || !Number.isSafeInteger(key) || key < 0)) {
+    return invalidFieldIndex;
+  }
+
+  if (typeof key === "string") {
+    fuel.remaining -= Math.ceil(key.length / 32);
+    if (!string(key, fuel)) return fuel.text < 0 ? fieldWorkLimit : invalidFieldIndex;
+  }
+
+  if (!spend(fuel, level)) return fieldWorkLimit;
+
+  const container = readFieldSource(input, reference, fuel, level);
+  if (container === fieldWorkLimit || container === missingFieldSource) return container;
+
+  const selected = readFieldKey(container, key);
+  return selected === missingFieldSource ? selected : readFieldSelectors(selected, index.suffix, fuel, level);
 }
 
 function withLexicalScopes(shape: Compiled, scopes: ReadonlySet<symbol>): Compiled {
@@ -460,7 +501,20 @@ function withFieldRules(
         continue;
       }
 
-      const boundary = readFieldSource(input, reference, fuel, level + 1);
+      const boundary =
+        reference.operation === undefined && reference.index !== undefined
+          ? readIndexedAlias(input, reference, fuel, level + 1)
+          : readFieldSource(input, reference, fuel, level + 1);
+
+      if (boundary === invalidFieldIndex) {
+        return {
+          key,
+          reference,
+          code: "type",
+          message: "A CUE index needs a string or a nonnegative integer",
+        } as const;
+      }
+
       if (boundary === fieldWorkLimit) return { key, reference, code: "limit", message: limit } as const;
 
       if (boundary === missingFieldSource) {
@@ -907,6 +961,13 @@ class Compiler {
               fail("unsupported", "A compiled CUE bound needs an ordered source field", reference.span);
             } else if (reference.scope !== undefined) {
               this.liveScopes.add(reference.scope);
+            }
+
+            if (reference.operation === undefined && reference.index !== undefined) {
+              const { key: indexKey } = reference.index;
+              if (indexKey.scope !== undefined) this.liveScopes.add(indexKey.scope);
+
+              this.remaining -= fieldReferenceSteps(reference) - 1;
             }
 
             if (--this.remaining < 0) fail("limit", "CUE compiler work limit exceeded", reference.span);
