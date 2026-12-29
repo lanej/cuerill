@@ -1592,7 +1592,8 @@ class Analyzer {
       if (operand.kind === "arithmetic" || operand.kind === "integerArithmetic" || operand.kind === "sign") {
         const arithmetic = this.arithmeticPlan(operand, scope, (node) =>
           this.deferredOperand(node, scope, {
-            derivedSpelling: () => derivedSpelling.push(node.span),
+            definitions: true,
+            interpolation: { derivedSpelling: () => derivedSpelling.push(node.span) },
           }),
           (node, depth) => this.arithmeticCallOperand(node, scope, depth),
         );
@@ -1619,13 +1620,16 @@ class Analyzer {
       if (part.kind !== "reference" && part.kind !== "builtin") continue;
 
       const source = this.deferredOperand(part, scope, {
-        resolved: (value) => {
-          resolved.set(part, value);
+        definitions: true,
+        interpolation: {
+          resolved: (value) => {
+            resolved.set(part, value);
+          },
+          preserveSpelling: (binding, text) => {
+            authored.set(binding, text);
+          },
+          derivedSpelling: () => derivedSpelling.push(part.span),
         },
-        preserveSpelling: (binding, text) => {
-          authored.set(binding, text);
-        },
-        derivedSpelling: () => derivedSpelling.push(part.span),
       });
       if (source !== undefined) sources.set(part, source);
     }
@@ -1764,7 +1768,7 @@ class Analyzer {
     const argument = present(expr.arguments[0]);
     const expression = this.liveLetExpression(argument, scope) ?? argument;
     let operand: OperandReference | ArithmeticExpression | undefined = this.deferredOperand(
-      expression, scope, undefined, operator === "Contains",
+      expression, scope, { structural: operator === "Contains" },
     );
     if (operand !== undefined) {
       this.registerArithmeticScopes([operand]);
@@ -1789,7 +1793,7 @@ class Analyzer {
     const indexed = candidate.kind === "reference" ? this.indexedReference(candidate, scope, true) : undefined;
     const source = indexed !== undefined && !("kind" in indexed)
       ? indexed
-      : this.deferredOperand(indexed ?? candidate, scope, undefined, true);
+      : this.deferredOperand(indexed ?? candidate, scope, { structural: true });
     if (source === undefined || source.operation !== undefined) return undefined;
 
     this.registerArithmeticScopes([source]);
@@ -1964,7 +1968,7 @@ class Analyzer {
     const end = slice.end === undefined ? undefined : this.liveSliceBound(slice.end, scope);
     if (start === undefined || (slice.end !== undefined && end === undefined)) return undefined;
 
-    if (typeof start === "number" && typeof end !== "object" && this.deferredOperand(receiver, scope, undefined, true) === undefined) {
+    if (typeof start === "number" && typeof end !== "object" && this.deferredOperand(receiver, scope, { structural: true }) === undefined) {
       return undefined;
     }
 
@@ -2004,7 +2008,7 @@ class Analyzer {
     if (name !== "Marshal" && name !== "MarshalStream") return undefined;
 
     const argument = present(expr.arguments[0]);
-    const operand = this.deferredOperand(this.liveLetExpression(argument, scope) ?? argument, scope, undefined, true);
+    const operand = this.deferredOperand(this.liveLetExpression(argument, scope) ?? argument, scope, { structural: true });
     if (operand === undefined || operand.operation !== undefined) return undefined;
 
     this.registerArithmeticScopes([operand]);
@@ -2072,7 +2076,7 @@ class Analyzer {
   }
 
   private liveStringJoinInput(expr: Expr, scope: Scope): StringJoinInput | undefined {
-    const source = this.deferredOperand(expr, scope, undefined, true);
+    const source = this.deferredOperand(expr, scope, { structural: true });
     if (source !== undefined && source.operation === undefined) {
       this.registerArithmeticScopes([source]);
       return { kind: "field", source };
@@ -2578,13 +2582,17 @@ class Analyzer {
   private deferredOperand(
     expr: Expr,
     scope: Scope,
-    interpolation?: {
-      readonly resolved?: (value: Choice) => void;
-      readonly preserveSpelling?: (source: OperandReference, text: string) => void;
-      readonly derivedSpelling: () => void;
-    },
-    structural = false,
+    options: {
+      readonly structural?: boolean;
+      readonly definitions?: true;
+      readonly interpolation?: {
+        readonly resolved?: (value: Choice) => void;
+        readonly preserveSpelling?: (source: OperandReference, text: string) => void;
+        readonly derivedSpelling: () => void;
+      };
+    } = {},
   ): OperandReference | undefined {
+    const { definitions, interpolation, structural = false } = options;
     if (expr.kind === "builtin") {
       const source = this.lengthSource(expr, scope);
       const original = expr.arguments[0];
@@ -2621,6 +2629,11 @@ class Analyzer {
     if (initializer?.kind === "reference") expr = initializer;
 
     if (expr.kind !== "reference") return undefined;
+
+    if (definitions === true) {
+      const definition = this.definitionOperand(expr, scope);
+      if (definition !== undefined) return definition;
+    }
 
     const indexed = this.indexedReference(expr, scope);
     if (indexed && !("kind" in indexed)) return indexed;
@@ -2696,7 +2709,7 @@ class Analyzer {
           live = true;
         }
       } else {
-        const source = this.deferredOperand(node, scope, undefined, structural);
+        const source = this.deferredOperand(node, scope, { structural, definitions: true });
         if (source !== undefined) {
           sources.set(node, source);
           live = true;
@@ -2794,7 +2807,7 @@ class Analyzer {
   private fieldRegex(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
     if (scope.parent === undefined || expr.kind !== "regex" || typeof expr.pattern === "string") return undefined;
 
-    const arithmetic = this.arithmeticPlan(expr.pattern, scope, (node) => this.deferredOperand(node, scope));
+    const arithmetic = this.arithmeticPlan(expr.pattern, scope, (node) => this.deferredOperand(node, scope, { definitions: true }));
     if (!arithmetic || arithmetic.reads.length === 0) return undefined;
 
     this.registerArithmeticScopes(arithmetic.reads);
@@ -2825,7 +2838,7 @@ class Analyzer {
       return undefined;
     }
 
-    const arithmetic = this.arithmeticPlan(expr, scope, (node) => this.deferredOperand(node, scope),
+    const arithmetic = this.arithmeticPlan(expr, scope, (node) => this.deferredOperand(node, scope, { definitions: true }),
       (node, depth) => this.arithmeticCallOperand(node, scope, depth),
     );
     if (!arithmetic) return undefined;
@@ -2940,6 +2953,19 @@ class Analyzer {
     }
 
     const placeholder = choice({ kind: "scalar", type: "any", sources: [expr.span] });
+    const definition = this.definitionOperand(argument, scope);
+    if (definition !== undefined) {
+      this.registerArithmeticScopes([definition]);
+      this.deferred = true;
+      references.push({
+        operation: "arithmetic",
+        bound: expr.op,
+        span: expr.span,
+        plan: [{ kind: "read", reference: definition, span: argument.span }],
+      });
+      return placeholder;
+    }
+
     const indexed = this.indexedReference(argument, scope);
     if (indexed && !("kind" in indexed)) {
       this.deferred = true;
@@ -3003,9 +3029,19 @@ class Analyzer {
       !liveNestedDefinitions.has(value);
   }
 
+  private definitionOperand(expr: Reference, scope: Scope): AliasReference | undefined {
+    const last = expr.selectors?.at(-1);
+    if (last === undefined ? !isDefinitionName(expr.name) : (!("name" in last) || last.definition !== true)) {
+      return undefined;
+    }
+
+    const source = this.scopedReference(expr, scope, false, undefined, "public");
+    return source !== undefined && this.scalarDefinitionPath(source, scope) ? source : undefined;
+  }
+
   private scalarDefinitionPath(reference: AliasReference, destination: Scope): boolean {
     const { name, span, selectors = [], definitionSteps } = reference;
-    if (definitionSteps?.at(-1) !== selectors.length || definitionSteps[0] === 0) return false;
+    if (definitionSteps?.at(-1) !== selectors.length) return false;
 
     let scope: Scope | undefined = destination;
     while (scope !== undefined && scope.token !== reference.scope) {
@@ -3013,8 +3049,10 @@ class Analyzer {
       scope = scope.parent;
     }
 
-    const group = scope?.groups.get(name);
-    if (scope === undefined || group === undefined || this.active.has(group)) return false;
+    const rootDefinition = definitionSteps[0] === 0;
+    const group = rootDefinition ? scope?.definitionGroups.get(name) : scope?.groups.get(name);
+    if (scope === undefined || group === undefined || this.active.has(group) ||
+      (rootDefinition && this.recursiveDefinitions?.has(group) === true)) return false;
 
     const check = (field: FieldValue, index: number): boolean => {
       const { value } = field;
@@ -3048,7 +3086,10 @@ class Analyzer {
       });
     };
 
-    return check(this.field(scope, name, span), 0);
+    const initial = rootDefinition ? { presence: "regular" as const, value: this.definition(scope, name, span) }
+      : this.field(scope, name, span);
+
+    return check(initial, 0);
   }
 
   private scopedReference(

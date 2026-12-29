@@ -1205,7 +1205,7 @@ class DeferredFields {
         const result = this.finalValidation
           ? runFinalArithmetic(
               reference.plan,
-              (source) => this.finalArithmeticInput(frame, source, path),
+              (source) => this.finalArithmeticInput(frame, source, path, false, computedBound && reference.plan.length === 1),
               this.budget,
               (call) => this.finalArithmeticCall(frame, call, path),
             )
@@ -2427,6 +2427,7 @@ class DeferredFields {
 
     const source = this.source(frame, part, path, "interpolation");
     const indexed = part.selectors?.some((key) => typeof key === "number") === true;
+    const definition = part.definitionSteps !== undefined;
     const candidates = this.requireConcrete
       ? source.value.branches
       : presentOperandBranches(source.value, (units) => {
@@ -2451,7 +2452,7 @@ class DeferredFields {
       const { literal } = candidate;
       if (literal === undefined) continue;
 
-      if (candidate.derivedNumberSpelling === true || (indexed && candidate.numberText !== undefined)) {
+      if (candidate.derivedNumberSpelling === true || (!definition && indexed && candidate.numberText !== undefined)) {
         return reject(
           "unsupported",
           "Deferred CUE interpolation cannot track numeric spelling through an eager expression",
@@ -2461,7 +2462,7 @@ class DeferredFields {
       }
 
       const text = literalInterpolation(candidate, span, candidate.sources.includes(inputSpan));
-      if (this.requireConcrete && typeof literal === "number" && text !== interpolationScalar(literal, span)) {
+      if (this.requireConcrete && !definition && typeof literal === "number" && text !== interpolationScalar(literal, span)) {
         return reject("unsupported", "A compiled CUE interpolation needs stable numeric spelling", path, [span]);
       }
 
@@ -2643,6 +2644,7 @@ class DeferredFields {
     reference: OperandReference,
     path: Path,
     preserveSpelling = false,
+    directBound = false,
   ): FinalArithmeticInput | undefined {
     try {
       if (reference.operation === "length") {
@@ -2660,6 +2662,10 @@ class DeferredFields {
       if (operands.length === 0) return undefined;
 
       if (source.mayBeAbsent) return incompleteArithmetic;
+
+      // Final can defer an unknown threshold, but a boolean definition cannot form a bound.
+      if (directBound && reference.definitionSteps !== undefined &&
+        operands.every((atom) => atom.kind === "scalar" && atom.type === "bool")) return invalidArithmeticOperand;
 
       const concrete = concreteArithmeticOperand(
         operands,
@@ -2711,7 +2717,8 @@ class DeferredFields {
     const first = candidates[0];
     if (first === undefined) return undefined;
 
-    if (preserveSpelling && this.requireConcrete && candidates.every((atom) => boundType(atom) === "number")) {
+    if (preserveSpelling && this.requireConcrete && reference.definitionSteps === undefined &&
+      candidates.every((atom) => boundType(atom) === "number")) {
       return { input: "number" };
     }
 
@@ -3847,6 +3854,8 @@ class DeferredFields {
     const sourcePath = [...owner.path, name];
     const hidden = reference.operation === undefined ? reference.hidden : undefined;
     const definitionSteps = reference.operation === undefined ? reference.definitionSteps : undefined;
+    const definitionOperand = definitionSteps !== undefined &&
+      (preparePath === "arithmetic" || preparePath === "bound" || preparePath === "predicate" || preparePath === "interpolation");
     const readMember = (atom: Struct, key: string, privateMember: boolean): FieldValue => {
       const value = atom.definitions?.get(key);
       const member = privateMember ? "hidden member" : "definition";
@@ -3968,6 +3977,10 @@ class DeferredFields {
         }
 
         if (choices.length > 1) {
+          if (this.finalValidation && definitionOperand) {
+            return unavailable("A CUE definition operand needs a resolved receiver");
+          }
+
           if (
             !this.requireConcrete ||
             !this.identifiesAlternatives(choices, span)
@@ -4088,6 +4101,15 @@ class DeferredFields {
 
       if (projecting && preparePath === "indexReceiver") {
         this.checkIndexedReceivers(value, destination, span);
+      }
+
+      if (this.requireConcrete && definitionOperand) {
+        const concrete = builtinOperand(value, this.budget, span, true);
+        if (mayBeAbsent || concrete?.kind !== "scalar" || concrete.literal === undefined || concrete.labelTerms !== undefined) {
+          return reject("unsupported", "A compiled CUE expression needs a concrete scalar definition", destination, [span]);
+        }
+
+        value = choice(concrete);
       }
 
       return {

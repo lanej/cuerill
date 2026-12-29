@@ -2,11 +2,11 @@ import { compareByteInput, CueBytes, isByteInput } from "./bytes.js";
 // See NOTICE for attribution.
 import { authoredNumber, chargeArithmetic, exactNumber, roundTrip } from "./arithmetic.js";
 import { compareNumeric, sameScalar } from "./numeric.js";
-import { arithmeticIndexKey, arithmeticResult, arithmeticSource, integerArithmeticCount, runArithmetic, scalarArithmeticOperand } from "./arithmetic-plan.js";
+import { arithmeticIndexKey, arithmeticOperand, arithmeticResult, arithmeticSource, integerArithmeticCount, runArithmetic, scalarArithmeticOperand } from "./arithmetic-plan.js";
 import type { ArithmeticStep } from "./arithmetic-plan.js";
 import { CueError, fail, limits, wellFormed, present } from "./ast.js";
 import type { Diagnostic, Path, Scalar, Span } from "./ast.js";
-import { interpolateArithmetic, interpolationScalar, renderInterpolation } from "./interpolation.js";
+import { interpolateArithmetic, interpolationScalar, literalInterpolation, renderInterpolation } from "./interpolation.js";
 import { matchOperator, scalarSource } from "./comparison.js";
 import { concreteOperand } from "./concrete.js";
 import { builtinOperand, utf8ByteCount } from "./builtins.js";
@@ -619,9 +619,45 @@ function fieldOperandReader(
   level: number,
   operation: string,
   limit: string,
+  budget?: Budget,
 ): (source: OperandReference) => Scalar {
-  return (source) =>
-    scalarFieldOperand(fieldOperandValue(input, source, fuel, level, operation, limit), source.span, fuel, operation, limit);
+  return (source) => {
+    if (source.operation === undefined && source.definitionSteps !== undefined && budget !== undefined) {
+      return compiledDefinitionOperand(source, fuel, budget).literal;
+    }
+
+    return scalarFieldOperand(fieldOperandValue(input, source, fuel, level, operation, limit), source.span, fuel, operation, limit);
+  };
+}
+
+function compiledDefinitionOperand(
+  source: AliasReference,
+  fuel: Fuel,
+  budget: Budget,
+): Constraint & { readonly literal: Scalar } {
+  const value = readDefinitionProjection(source, fuel, budget);
+  const atom = builtinOperand(value, budget, source.span, true);
+  if (atom?.kind !== "scalar" || atom.literal === undefined || atom.labelTerms !== undefined) {
+    return fail("incomplete", "A CUE definition operand needs a concrete scalar", source.span);
+  }
+
+  return { ...atom, literal: atom.literal };
+}
+
+function readCompiledArithmetic(
+  source: OperandReference,
+  read: (source: OperandReference) => Scalar,
+  fuel: Fuel,
+  budget: Budget,
+  preserveSpelling = false,
+) {
+  if (source.operation === undefined && source.definitionSteps !== undefined) {
+    return arithmeticOperand(compiledDefinitionOperand(source, fuel, budget));
+  }
+
+  const value = read(source);
+  const spelling = preserveSpelling && typeof value === "number" ? interpolationScalar(value, source.span) : undefined;
+  return scalarArithmeticOperand(value, spelling);
 }
 
 function scalarCallValue(value: Scalar): string | number | bigint | undefined {
@@ -714,12 +750,12 @@ function checkFieldComputation(
     if (fuel.remaining < 0) fail("limit", limit, reference.span);
   });
   try {
-    const read = fieldOperandReader(input, fuel, level, operation, limit);
+    const read = fieldOperandReader(input, fuel, level, operation, limit, budget);
     if (reference.operation === "predicate") {
       let reader: DataReader | undefined;
       let readers: ScalarArgumentReaders | undefined;
       const expected = runPredicate(reference.plan, (source, structural) => {
-        if (structural !== true) return read(source);
+        if (structural !== true || (source.operation === undefined && source.definitionSteps !== undefined)) return read(source);
 
         const value = fieldOperandValue(input, source, fuel, level, operation, limit);
         if (value === null || typeof value !== "object" || isByteInput(value)) {
@@ -735,7 +771,7 @@ function checkFieldComputation(
       }, budget, reference.hasScalarCalls === true ? (call) => {
         readers ??= compiledScalarArguments(read, budget);
         return compiledScalarCall(call, budget, readers);
-      } : undefined);
+      } : undefined, (source) => readCompiledArithmetic(source, read, fuel, budget));
       if (expected !== undefined && expected === actual) return undefined;
     } else if (reference.operation === "interpolation") {
       let readers: ScalarArgumentReaders | undefined;
@@ -747,12 +783,11 @@ function checkFieldComputation(
         reference.plan,
         (part) => {
           if (arithmeticSource(part)) {
-            const result = runArithmetic(part.steps, (source) => {
-              const value = read(source);
-              const spelling = typeof value === "number" ? interpolationScalar(value, source.span) : undefined;
-
-              return scalarArithmeticOperand(value, spelling);
-            }, budget, readCall === undefined ? undefined : (call) => scalarArithmeticOperand(readCall(call)));
+            const result = runArithmetic(part.steps,
+              (source) => readCompiledArithmetic(source, read, fuel, budget, true),
+              budget,
+              readCall === undefined ? undefined : (call) => scalarArithmeticOperand(readCall(call)),
+            );
             if (typeof result === "object" && "input" in result) return undefined;
 
             return interpolateArithmetic(result, part.span);
@@ -760,7 +795,11 @@ function checkFieldComputation(
 
           if (isNestedScalarCall(part)) return interpolationScalar(readCall?.(part), part.span);
 
-          if (typeof part === "object") return interpolationScalar(read(part), part.span);
+          if (typeof part === "object") {
+            return part.operation === undefined && part.definitionSteps !== undefined
+              ? literalInterpolation(compiledDefinitionOperand(part, fuel, budget), part.span)
+              : interpolationScalar(read(part), part.span);
+          }
 
           return typeof part === "string" ? part : undefined;
         },
@@ -1057,7 +1096,7 @@ function checkFieldComputation(
       const result = runArithmetic(
         reference.plan,
         (source) => {
-          const value = scalarArithmeticOperand(read(source));
+          const value = readCompiledArithmetic(source, read, fuel, budget);
           if (value !== undefined) return value;
 
           return fail("type", "Invalid source value for CUE arithmetic", source.span);
@@ -1202,6 +1241,17 @@ function matchesAliasedValue(
   return source === actual;
 }
 
+function readDefinitionProjection(reference: AliasReference, fuel: Fuel, budget: Budget): Choice {
+  const { span } = reference;
+  if (fuel.scope === undefined) fail("unsupported", "Compiled CUE definition projection needs its lexical receiver", span);
+
+  const reader = new DataReader(budget, 0, (size) => {
+    fuel.text -= size;
+    return fuel.text >= 0;
+  });
+  return resolveCompiledProjection(reference, fuel.scope, reader, budget);
+}
+
 function checkDefinitionProjection(
   input: unknown,
   reference: AliasReference,
@@ -1217,9 +1267,7 @@ function checkDefinitionProjection(
     fuel.text -= size;
     return fuel.text >= 0;
   };
-  if (fuel.scope === undefined) fail("unsupported", "Compiled CUE definition projection needs its lexical receiver", span);
-
-  const expected = resolveCompiledProjection(reference, fuel.scope, new DataReader(budget, 0, shareText), budget);
+  const expected = readDefinitionProjection(reference, fuel, budget);
   const actual = new DataReader(budget, level + 1, shareText).read(input, []);
 
   return meet(expected, actual, budget, level + 1).branches.length > 0

@@ -8029,6 +8029,200 @@ test('missing or indistinguishable definition receivers remain explicit', () => 
   }
 });
 
+test('compound scalar definition operands follow refined definitions across layer permutations', () => {
+  const base = String.raw`{
+    a: {#V:*1|number, #Text:*"p"|string}
+    #Local: *8|int
+    computed: a.#V * 2
+    ready: a.#V + 1 > 2
+    title: "\(a.#Text)-\(a.#V)-\(#Local)"
+    bounded!: >=a.#V
+    prefix!: =~a.#Text
+  }`;
+  const lower = '{a:{#V:>=1.5}}';
+  const final = '{a:{#V:1.75,#Text:"^ok"}, #Local:9}';
+  for (const layers of [
+    [base, lower, final], [base, final, lower], [lower, base, final],
+    [lower, final, base], [final, base, lower], [final, lower, base],
+  ]) {
+    const schema = '#Rule:' + layers.join(' & ');
+    const model = load(schema);
+    const validator = model.compile('#Rule');
+    const validData = {bounded:2,prefix:'okay'};
+    for (const [input, valid] of [
+      [validData, true],
+      [{...validData,computed:4}, false],
+      [{...validData,ready:false}, false],
+      [{...validData,title:'old'}, false],
+      [{...validData,bounded:1}, false],
+      [{...validData,prefix:'bad'}, false],
+      [{prefix:'okay'}, false],
+    ]) {
+      const source = schema + '\nx:#Rule & ' + JSON.stringify(input);
+      const official = reference(source, ['export','-e','x','-']);
+      const authored = load(source).evaluate('x');
+      const completed = model.complete('#Rule', input);
+      assert.equal(official.status === 0, valid, source + '\n' + official.stderr);
+      assert.equal(authored.ok, valid, source);
+      assert.equal(completed.ok, valid, source);
+      if (valid) {
+        const expected = JSON.parse(official.stdout);
+        assert.deepEqual(expected, {a:{},computed:3.5,ready:true,title:'^ok-1.75-9',...validData});
+        assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected);
+        assert.deepEqual(JSON.parse(JSON.stringify(authored.value)), expected);
+        assert.equal(validator.check(expected), true);
+        assert.equal(validator.validate(expected).ok, true);
+      } else {
+        assert.equal(validator.check(input), false);
+        assert.equal(validator.validate(input).ok, false);
+      }
+    }
+  }
+});
+
+test('compiled compound definition operands preserve numeric kinds and authored spelling across tagged choices', () => {
+  const schema = String.raw`#Rule: {
+    a!: {tag:"first", #V:*2|int, #Text:"one"} | {tag:"second", #V:*3.0|number, #Text:"two"}
+    num: a.#V / 4
+    greater: a.#V + 1 > 3
+    equalTo: a.#V == 3
+    label: "\(a.#Text)-\(a.#V)"
+    calculated: "\(a.#V + 0.5)"
+    limit!: >=a.#V
+  }`;
+  const model = load([{file:'compound.cue',text:schema}]);
+  const validator = model.compile('#Rule');
+  for (const [tag, limit, completeOutput] of [
+    ['first', 2, {num:0.5,greater:false,equalTo:false,label:'one-2',calculated:'2.5'}],
+    ['second', 3, {num:0.75,greater:true,equalTo:true,label:'two-3.0',calculated:'3.5'}],
+  ]) {
+    const data = {a:{tag},limit};
+    const expected = {...data,...completeOutput};
+    for (const [input, valid] of [
+      [data, true],
+      [expected, true],
+      [{...expected,limit:limit-1}, false],
+      [{...expected,num:9}, false],
+      [{...expected,greater:!expected.greater}, false],
+      [{...expected,equalTo:!expected.equalTo}, false],
+      [{...expected,label:'bad'}, false],
+      [{...expected,calculated:'bad'}, false],
+    ]) {
+      const source = schema + '\nx:#Rule & ' + JSON.stringify(input);
+      const official = reference(source, ['export','-e','x','-']);
+      const completed = model.complete('#Rule', input);
+      assert.equal(official.status === 0, valid, source + '\n' + official.stderr);
+      assert.equal(completed.ok, valid, source);
+      if (valid) {
+        assert.deepEqual(JSON.parse(official.stdout), expected, source);
+        assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected, source);
+        assert.deepEqual(JSON.parse(load(source).exportJson('x')), expected, source);
+      }
+      const output = valid ? expected : input;
+      assert.equal(validator.check(output), valid, source);
+      assert.equal(validator.validate(output).ok, valid, source);
+    }
+  }
+
+  const kindSchema = '#Kind:{a!: {tag:"int",#V:2}|{tag:"float",#V:2.0}, ok:div(a.#V,2)==1}';
+  const kindModel = load(kindSchema);
+  const kindValidator = kindModel.compile('#Kind');
+  for (const [tag, valid] of [['int', true], ['float', false]]) {
+    const data = {a:{tag},ok:true};
+    const official = reference(kindSchema + '\nx:#Kind & ' + JSON.stringify(data), ['export','-e','x','-']);
+    assert.equal(official.status === 0, valid, official.stderr);
+    assert.equal(kindModel.complete('#Kind', data).ok, valid);
+    assert.equal(kindValidator.check(data), valid);
+    assert.equal(kindValidator.validate(data).ok, valid);
+  }
+});
+
+test('JSON Final postpones compound definition reads until a receiver is selected', () => {
+  const body = String.raw`{
+    a!: {tag:"x",#V:2.0} | {tag:"y",#V:3}
+    value: a.#V + 0.5
+    label: "\(a.#V)"
+    ready: a.#V > 2
+  }`;
+  for (const named of [true, false]) {
+    const schema = 'import "encoding/json"\n' +
+      (named ? '#Item:' + body + '\n' : '') +
+      '#Rule:{doc!:json.Validate(' + (named ? '#Item' : body) + ')}';
+    const model = load(schema);
+    const validator = model.compile('#Rule');
+    for (const [json, valid] of [
+      [{}, false],
+      [{a:{},value:'pending'}, true],
+      [{a:{tag:'x'},value:2.5,label:'2.0',ready:false}, true],
+      [{a:{tag:'x'},label:'2'}, false],
+      [{a:{tag:'y'},value:3.5,label:'3',ready:true}, true],
+      [{a:{tag:'y'},ready:false}, false],
+      [{a:{tag:'unknown'},value:3.5}, false],
+    ]) {
+      const input = {doc:JSON.stringify(json)};
+      const source = schema + '\nx:#Rule & ' + JSON.stringify(input);
+      const official = reference(source, ['export','-e','x','-']);
+      assert.equal(official.status === 0, valid, source + '\n' + official.stderr);
+      assert.equal(model.complete('#Rule', input).ok, valid, source);
+      assert.equal(validator.check(input), valid, source);
+      assert.equal(validator.validate(input).ok, valid, source);
+    }
+  }
+});
+
+test('JSON Final rejects boolean definition bounds while compatible kinds can remain incomplete', () => {
+  for (const op of ['>=', '<=', '=~', '!~']) {
+    for (const [kind, valid] of [['bool', false], ['string', true], ['int', true], ['int|bool', true]]) {
+      const body = '{receiver:{#V:' + kind + '},value:' + op + 'receiver.#V}';
+      for (const named of [true, false]) {
+        const schema = 'import "encoding/json"\n' +
+          (named ? '#Item:' + body + '\n' : '') +
+          '#Rule:{doc!:json.Validate(' + (named ? '#Item' : body) + ')}';
+        const model = load(schema);
+        const validator = model.compile('#Rule');
+        for (const json of [{}, {receiver:{},value:'present'}]) {
+          const input = {doc:JSON.stringify(json)};
+          const source = schema + '\nx:#Rule & ' + JSON.stringify(input);
+          const official = reference(source, ['export','-e','x','-']);
+          assert.equal(official.status === 0, valid, source + '\n' + official.stderr);
+          assert.equal(model.complete('#Rule', input).ok, valid, source);
+          assert.equal(validator.check(input), valid, source);
+          assert.equal(validator.validate(input).ok, valid, source);
+        }
+      }
+    }
+  }
+});
+
+test('ambiguous, nonconcrete and cyclic compound definition operands remain explicit', () => {
+  const cases = [
+    ['{a:{#V:int},v:a.#V+1}', 'incomplete'],
+    ['{a:{#V:1|2},v:a.#V+1}', 'incomplete'],
+    ['{a:({#V:1}|{#V:2}),v:a.#V+1}', 'unsupported'],
+  ];
+  for (const [body, code] of cases) {
+    const schema = '#Rule:' + body;
+    const official = reference(schema + '\nx:#Rule', ['export','-e','x','-']);
+    assert.notEqual(official.status, 0, schema);
+    const model = load(schema);
+    assert.equal(model.complete('#Rule', {}).error.code, code, schema);
+    assert.throws(() => model.compile('#Rule'), (error) => error.diagnostic?.code === 'unsupported', schema);
+  }
+
+  const cycle = 'x:{a:{#V:v},v:a.#V+1}';
+  assert.notEqual(reference(cycle, ['export','-e','x','-']).status, 0);
+  assert.throws(() => load(cycle), (error) => error.diagnostic?.code === 'cycle');
+
+  const schema = '#Rule:{a!: {tag:"int",#V:2},v:a.#V/2}';
+  const integer = schema + '\nx:#Rule & {a:{tag:"int"},v:1}';
+  const float = schema + '\nx:#Rule & {a:{tag:"int"},v:1.0}';
+  assert.notEqual(reference(integer, ['export','-e','x','-']).status, 0);
+  assert.equal(reference(float, ['export','-e','x','-']).status, 0);
+  const model = load(schema);
+  assert.equal(model.compile('#Rule').check({a:{tag:'int'},v:1}), false);
+  assert.equal(JSON.parse(load(float).exportJson('x')).v, 1);
+});
+
 test('nested schema reevaluation and definition equality limits fail explicitly', () => {
   const cases = [
     'r: {a:{#A:*"one"|string}, (a.#A):3} & {a:{#A:"two"}}',
