@@ -69,6 +69,7 @@ import {
   liveNestedDefinitions,
   presentOperandBranches,
   requireResolvedConditionalFields,
+  replaceBranches,
   sameFieldReference,
   viable,
   withPresence,
@@ -3958,14 +3959,8 @@ class Analyzer {
     }
     const { importClosure, ...base } = value;
     const result: Choice = {
-      ...base,
+      ...replaceBranches(base, [...mapped.values()], mapped, this.budget),
       ...(importClosure !== undefined && importClosure !== "shallow" ? { importClosure } : {}),
-      branches: [...mapped.values()],
-      ...(value.defaults ? { defaults: value.defaults.map((atom) => present(mapped.get(atom))) } : {}),
-      ...(value.lastMarked ? { lastMarked: value.lastMarked.map((atom) => present(mapped.get(atom))) } : {}),
-      ...(value.pendingListDefaults
-        ? { pendingListDefaults: value.pendingListDefaults.map((atom) => present(mapped.get(atom))) }
-        : {}),
     };
     if (this.context.closedConjunctions.has(value)) {
       this.context.closedConjunctions.add(result);

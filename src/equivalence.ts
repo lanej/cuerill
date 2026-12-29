@@ -166,6 +166,7 @@ export function sameAlternative(
       a.nestedDefaults !== b.nestedDefaults ||
       a.groupedDefaultMarks !== b.groupedDefaultMarks ||
       a.unresolvedListDefaults !== b.unresolvedListDefaults ||
+      a.conjunctDefaultGroups?.length !== b.conjunctDefaultGroups?.length ||
       a.disjunctiveConjuncts?.count !== b.disjunctiveConjuncts?.count ||
       a.disjunctiveConjuncts?.marked !== b.disjunctiveConjuncts?.marked
     ) {
@@ -208,6 +209,7 @@ export function sameAlternative(
         defaultA.has(branch) === defaultB.has(other) &&
         lastA.has(branch) === lastB.has(other) &&
         pendingA.has(branch) === pendingB.has(other) &&
+        (a.conjunctDefaultGroups?.every((group, index) => group.has(branch) === b.conjunctDefaultGroups?.[index]?.has(other)) ?? true) &&
         sameAlternative(branch, other, budget, span, mode, depth + 1)
       );
     });

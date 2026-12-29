@@ -6760,20 +6760,84 @@ test('bound-driven completion preserves CUE disjunction preferences and survivin
   }
 });
 
-test('a late bound does not guess a default across composed CUE disjunctions', () => {
-  const schema = '#Window: (*{a!:int, b!:>=a, tag:"x"} | {a!:int, b!:<=a, tag:"y"} | {a!:int, b!:<a, tag:"z"})' +
-    ' & (*{a!:int, b!:int, tag:"x"} | *{a!:int, b!:int, tag:"y"} | {a!:int, b!:int, tag:"z"})';
-  const input = {a: 2, b: 1};
-  const oracle = reference(schema + '\nx: #Window & ' + JSON.stringify(input), ['export', '-e', 'x', '-']);
-  assert.equal(oracle.status, 0, oracle.stderr);
-  assert.deepEqual(JSON.parse(oracle.stdout), {...input, tag: 'y'});
-  const model = load(schema);
-  const result = model.complete('#Window', input);
-  assert.equal(result.ok, false);
-  assert.equal(result.error.code, 'unsupported');
-  for (const [tag, accepted] of [['x', false], ['y', true], ['z', true]]) {
-    assert.equal(model.compile('#Window').check({...input, tag}), accepted);
+test('deferred conflicts recompute defaults across flat struct disjunctions', () => {
+  const relation = '(*{a!:int, b!:>=a, tag:"x"} | {a!:int, b!:<=a, tag:"y"} | {a!:int, b!:<a, tag:"z"})';
+  const policies = [
+    '(*{a!:int, b!:int, tag:"x"} | *{a!:int, b!:int, tag:"y"} | {a!:int, b!:int, tag:"z"})',
+    '({tag:"x"} | *{tag:"z"} | {tag:"y"})',
+    '({tag:"x"} | {tag:"y"} | {tag:"z"})',
+  ];
+  for (const policy of policies) {
+    for (const conjuncts of [[relation, policy], [policy, relation]]) {
+      const schema = '#Window: ' + conjuncts.join(' & ');
+      const model = load(schema);
+      const validator = model.compile('#Window');
+      for (const input of [{a:2,b:1}, {a:2,b:2}, {a:2,b:3}, {a:2,b:1,tag:'z'}, {a:2,b:1,tag:'x'}]) {
+        const source = schema + '\nx: #Window & ' + JSON.stringify(input);
+        const official = reference(source, ['export', '-e', 'x', '-']);
+        const completed = model.complete('#Window', input);
+        assert.equal(completed.ok, official.status === 0, source + '\n' + official.stderr);
+        if (completed.ok) {
+          const expected = JSON.parse(official.stdout);
+          assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected, source);
+          assert.deepEqual(JSON.parse(load(source).exportJson('x')), expected, source);
+          assert.equal(validator.check(expected), true, source);
+        }
+      }
+
+      for (const [tag, accepted] of [['x', false], ['y', true], ['z', true]]) {
+        const input = {a:2,b:1,tag};
+        assert.equal(validator.check(input), accepted, schema);
+        assert.equal(validator.validate(input).ok, accepted, schema);
+      }
+    }
   }
+
+  const nested = '#Window: ' + relation + ' & ' + policies[0] + '\n#Batch: {items!: [...#Window]}';
+  const input = {items: [{a:2,b:1}, {a:2,b:3}, {a:2,b:1,tag:'z'}]};
+  const source = nested + '\nx: #Batch & ' + JSON.stringify(input);
+  const official = reference(source, ['export', '-e', 'x', '-']);
+  assert.equal(official.status, 0, official.stderr);
+  assert.deepEqual(JSON.parse(official.stdout), {items: [{a:2,b:1,tag:'y'}, {a:2,b:3,tag:'x'}, {a:2,b:1,tag:'z'}]});
+  const completed = load(nested).complete('#Batch', input);
+  assert.equal(completed.ok, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), JSON.parse(official.stdout));
+});
+
+test('composed defaults preserve branch-pair ancestry across cross-products', () => {
+  const cases = [
+    ['(*{a!:int, b!:>=a, tier:"high"} | {a!:int, b!:<=a, tier:"low"}) & (*{note:"preferred"} | {note:"fallback"})',
+      [{a:2,b:1}, {a:2,b:2}, {a:2,b:3}, {a:2,b:1,note:'fallback'}]],
+    ['(*{a:int, result:a+1} | {a:int, result:a+2}) & ({result:3, note:"three"} | *{result:4, note:"four"} | {result:5, note:"five"})',
+      [{a:1}, {a:2}, {a:3}, {a:4}, {a:2,result:4}]],
+  ];
+  for (const [shape, inputs] of cases) {
+    const schema = '#D: ' + shape;
+    const model = load(schema);
+    for (const input of inputs) {
+      const source = schema + '\nx: ' + JSON.stringify(input) + ' & #D';
+      const official = reference(source, ['export', '-e', 'x', '-']);
+      const result = model.complete('#D', input);
+      assert.equal(result.ok, official.status === 0, source + '\n' + official.stderr);
+      if (result.ok) {
+        assert.deepEqual(JSON.parse(JSON.stringify(result.value)), JSON.parse(official.stdout), source);
+        assert.deepEqual(JSON.parse(load(source).exportJson('x')), JSON.parse(official.stdout), source);
+      }
+    }
+  }
+});
+
+test('larger marked conjunctions keep deferred default ambiguity explicit', () => {
+  const schema = '#D: (*{a!:int, b!:>=a, tag:"x"} | {a!:int, b!:<=a, tag:"y"} | {a!:int, b!:<a, tag:"z"})' +
+    ' & (*{tag:"y"} | {tag:"x"} | {tag:"z"}) & (*{note:"first"} | {note:"second"})';
+  const model = load(schema);
+  const result = model.complete('#D', {a:2,b:1});
+  assert.equal(result.error.code, 'unsupported');
+  assert.match(result.error.message, /defaults across disjunctive CUE conjuncts/);
+  const validator = model.compile('#D');
+  assert.equal(validator.check({a:2,b:1,tag:'y',note:'first'}), true);
+  assert.equal(validator.check({a:2,b:1,tag:'z',note:'second'}), true);
+  assert.equal(validator.check({a:2,b:1,tag:'x',note:'first'}), false);
 });
 
 test('nested sibling bounds need an identified arm or a common required source', () => {
