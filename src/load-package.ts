@@ -47,9 +47,20 @@ export interface ModulePackage extends ResolvedPackage {
   readonly identity: string;
 }
 
+export interface ModuleResolution {
+  readonly instance: ModulePackage;
+  readonly request: ImportRequest;
+}
+
 export interface ModulePackages {
   readonly root: ModulePackage;
-  readonly resolve: (request: ImportRequest, from: ModulePackage, span: Span) => ModulePackage | undefined;
+  readonly resolve: (request: ImportRequest, from: ModulePackage, span: Span) => ModuleResolution | undefined;
+  readonly canonicalize?: (
+    request: ImportRequest,
+    from: ModulePackage,
+    span: Span,
+    phase: "discover" | "link",
+  ) => ImportRequest;
 }
 
 function supportedVersion(version: string, span: Span): CueLanguageVersion {
@@ -124,6 +135,14 @@ export function loadModulePackages(packages: ModulePackages): LoadedProgram {
   return loadPackages(packages.root.sources, {}, packages);
 }
 
+function standardPackage(path: string): Extract<ImportBinding, { readonly standard: string }>["standard"] | undefined {
+  return path === "strings" || path === "list" || path === "time" || path === "encoding/json" ? path : undefined;
+}
+
+function requestKey({ location, packageName }: ImportRequest): string {
+  return `${location}:${packageName}`;
+}
+
 function loadPackages(sources: readonly Source[], options: LoadOptions, modules?: ModulePackages): LoadedProgram {
   const context = new AnalysisContext();
   const active = new Set<string>();
@@ -131,13 +150,16 @@ function loadPackages(sources: readonly Source[], options: LoadOptions, modules?
   const fallbackVersion = options.languageVersion ?? defaultLanguageVersion;
   let fileCount = 0;
   let textLength = 0;
+  const prepared = new Map<string, { files: readonly CueFile[]; languageVersion: CueLanguageVersion }>();
+  const discovered = new Map<string, Map<string, ModulePackage>>();
+  const reverseRoutes = new Map<string, Map<string, ImportRequest>>();
+  const contextualRoutes = new Map<string, Map<string, ImportRequest>>();
 
-  const loadSources = (
+  const prepare = (
     inputs: readonly Source[],
     moduleVersion: ModuleLanguageVersion | undefined,
     origin?: { name: string; span: Span },
-    instance?: ModulePackage,
-  ): LoadedProgram => {
+  ) => {
     if (inputs.length === 0) {
       if (origin) fail("reference", "The CUE import resolver returned an empty package", origin.span);
 
@@ -161,6 +183,78 @@ function loadPackages(sources: readonly Source[], options: LoadOptions, modules?
 
     const files = inputs.map(({ text, file }) => parse(text, file));
     const languageVersion = packageVersion(files, fallbackVersion, moduleVersion);
+    return { files, languageVersion };
+  };
+
+  // Replacement imports link to the package graph that discovery actually found.
+  // A physical import cannot add its original namespace during linking.
+  const canonicalize = modules?.canonicalize;
+  const discover = (instance: ModulePackage, origin?: { name: string; span: Span }, depth = 0): void => {
+    if (prepared.has(instance.identity)) return;
+
+    if (depth > limits.depth) fail("limit", "CUE import graph exceeds the nesting limit", present(origin).span);
+
+    const work = prepare(instance.sources, instance.moduleLanguageVersion, origin);
+    prepared.set(instance.identity, work);
+    const reverse = new Map<string, ImportRequest>();
+    const contextual = new Map<string, ImportRequest>();
+    reverseRoutes.set(instance.identity, reverse);
+    contextualRoutes.set(instance.identity, contextual);
+    for (const file of work.files) {
+      for (const spec of file.imports) {
+        if (standardPackage(spec.path) !== undefined) continue;
+
+        context.budget.consume(spec.span, 1 + Math.ceil(spec.path.length / 32));
+        const authored = importRequest(spec);
+        const request = present(canonicalize)(authored, instance, spec.span, "discover");
+        const imported = present(modules).resolve(request, instance, spec.span);
+        if (imported === undefined) fail("reference", `Unable to resolve CUE import ${spec.path}`, spec.span);
+
+        const key = requestKey(imported.request);
+        const rewritten = requestKey(request);
+        const original = requestKey(authored);
+        if (original !== rewritten) reverse.set(original, request);
+
+        if (rewritten !== key) contextual.set(rewritten, imported.request);
+
+        const matches = discovered.get(key) ?? new Map<string, ModulePackage>();
+        matches.set(imported.instance.identity, imported.instance);
+        discovered.set(key, matches);
+        discover(imported.instance, { name: request.packageName, span: spec.span }, depth + 1);
+      }
+    }
+  };
+
+  const resolveModule = (
+    request: ImportRequest,
+    instance: ModulePackage,
+    spec: ImportDeclaration,
+  ): ModulePackage | undefined => {
+    const resolver = present(modules);
+    if (canonicalize === undefined) return resolver.resolve(request, instance, spec.span)?.instance;
+
+    const linked = canonicalize(request, instance, spec.span, "link");
+    const key = requestKey(linked);
+    // The package's contextual routes are applied after its authored reverse routes during discovery.
+    // Linking applies one recorded route to the globally canonicalized request.
+    const routed =
+      contextualRoutes.get(instance.identity)?.get(key) ?? reverseRoutes.get(instance.identity)?.get(key) ?? linked;
+    const matches = discovered.get(requestKey(routed));
+    if (matches?.size === 1) return matches.values().next().value;
+
+    if (matches !== undefined) fail("unsupported", `Ambiguous CUE replacement import ${linked.location}`, spec.span);
+
+    fail("reference", `No CUE dependency found for replacement import ${routed.location}`, spec.span);
+  };
+
+  const loadSources = (
+    inputs: readonly Source[],
+    moduleVersion: ModuleLanguageVersion | undefined,
+    origin?: { name: string; span: Span },
+    instance?: ModulePackage,
+  ): LoadedProgram => {
+    const work = instance === undefined ? undefined : prepared.get(instance.identity);
+    const { files, languageVersion } = work ?? prepare(inputs, moduleVersion, origin);
     const imports = new Map<string, FileImports>();
     const filenames = new Set<string>();
     const fileScopedNames = files.some((file) => file.imports.length > 0 || file.hasLetDeclarations);
@@ -193,10 +287,7 @@ function loadPackages(sources: readonly Source[], options: LoadOptions, modules?
       const bindings = new Map<string, ImportBinding>();
       for (const spec of file.imports) {
         context.budget.consume(spec.span, 1 + Math.ceil(spec.path.length / 32));
-        const standard =
-          spec.path === "strings" || spec.path === "list" || spec.path === "time" || spec.path === "encoding/json"
-            ? spec.path
-            : undefined;
+        const standard = standardPackage(spec.path);
         const request =
           standard === undefined
             ? importRequest(spec)
@@ -231,15 +322,15 @@ function loadPackages(sources: readonly Source[], options: LoadOptions, modules?
           continue;
         }
 
-        const modulePackage = modules?.resolve(request, present(instance), spec.span);
-        const key = modulePackage?.identity ?? `${request.location}:${request.packageName}`;
+        const modulePackage = modules === undefined ? undefined : resolveModule(request, present(instance), spec);
+        const key = modulePackage?.identity ?? requestKey(request);
         let model = loaded.get(key);
         if (!model) {
           if (active.has(key)) {
             fail("cycle", `Cyclic CUE import ${spec.path}`, spec.span);
           }
 
-          if (active.size >= limits.depth || fileCount >= limits.files) {
+          if (active.size >= limits.depth || (canonicalize === undefined && fileCount >= limits.files)) {
             fail("limit", "CUE import graph exceeds the source limit", spec.span);
           }
 
@@ -271,7 +362,11 @@ function loadPackages(sources: readonly Source[], options: LoadOptions, modules?
   };
 
   const root = modules?.root;
-  if (root !== undefined) active.add(root.identity);
+  if (root !== undefined) {
+    if (canonicalize !== undefined) discover(root);
+
+    active.add(root.identity);
+  }
 
   return loadSources(sources, root?.moduleLanguageVersion ?? options.moduleLanguageVersion, undefined, root);
 }

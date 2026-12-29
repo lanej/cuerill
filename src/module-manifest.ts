@@ -17,15 +17,24 @@ export interface ModuleDependency extends ModulePath {
 }
 
 export interface DirectoryReplacement {
+  readonly kind: "directory";
   readonly directory: string;
   readonly span: Span;
 }
+
+export interface VersionedReplacement {
+  readonly kind: "module";
+  readonly target: ModulePath & { readonly version: string };
+  readonly span: Span;
+}
+
+type ModuleReplacement = DirectoryReplacement | VersionedReplacement;
 
 export interface ModuleManifest extends ModulePath {
   readonly language: ModuleLanguageVersion;
   readonly dependencies: readonly ModuleDependency[];
   readonly defaultMajors: ReadonlyMap<string, string>;
-  readonly replacements: ReadonlyMap<string, DirectoryReplacement>;
+  readonly replacements: ReadonlyMap<string, ModuleReplacement>;
   readonly span: Span;
 }
 
@@ -158,7 +167,7 @@ function readDependencies(
   const paths = new Set<string>();
   const defaultMajors = new Map([[identity.base, identity.major]]);
   const inferred = new Map<string, string | undefined>();
-  const replacements = new Map<string, DirectoryReplacement>();
+  const directives = new Map<string, { readonly target: string; readonly span: Span }>();
   const original = new Map(base?.dependencies.map((dependency) => [dependency.name, dependency]));
   for (const [name, entry] of deps === undefined ? [] : structFields(deps)) {
     const fields = structFields(entry);
@@ -187,13 +196,7 @@ function readDependencies(
     const replacement = replaceField === undefined ? "" : stringValue(replaceField.value);
     if (replacement !== "") {
       const span = present(replaceField).value.span;
-      if (!/^(?:[./]|[A-Za-z]:|\\[\\/][^\\/.][^\\/]*[\\/][^\\/.])/.test(replacement)) {
-        fail("unsupported", "CUE replacement by another versioned module is unsupported", span);
-      }
-
-      if (replacement.includes("\0")) fail("syntax", "Invalid CUE replacement directory", span);
-
-      replacements.set(path.path, { directory: replacement, span });
+      directives.set(path.path, { target: replacement, span });
     }
 
     if (version === "" && replacement === "") {
@@ -222,11 +225,47 @@ function readDependencies(
     dependencies.push({ ...path, name, version, span: versionSpan, ...(preferred ? { default: true } : {}) });
   }
 
+  const pins = new Map(dependencies.map((dependency) => [dependency.name, dependency]));
+  const replacements = new Map<string, ModuleReplacement>();
+  for (const [path, { target, span }] of directives) {
+    replacements.set(path, resolveReplacement(target, span, pins, defaultMajors));
+  }
+
   for (const [base, major] of inferred) {
     if (major !== undefined && !defaultMajors.has(base)) defaultMajors.set(base, major);
   }
 
   return { dependencies, defaultMajors, replacements };
+}
+
+function resolveReplacement(
+  target: string,
+  span: Span,
+  pins: ReadonlyMap<string, ModuleDependency>,
+  defaults: ReadonlyMap<string, string>,
+): ModuleReplacement {
+  if (target.includes("\0")) fail("syntax", "Invalid CUE replacement target", span);
+
+  if (/^(?:[./]|[A-Za-z]:|\\[\\/][^\\/.][^\\/]*[\\/][^\\/.])/.test(target)) {
+    return { kind: "directory", directory: target, span };
+  }
+
+  const separator = target.indexOf("@");
+  const base = separator === -1 ? target : target.slice(0, separator);
+  const identity = modulePath(base, span);
+  const authored = separator === -1 ? undefined : target.slice(separator + 1);
+  const fullVersion = authored !== undefined && !/^v(?:0|[1-9][0-9]*)$/.test(authored) ? authored : undefined;
+  const major = fullVersion !== undefined ? readVersion(fullVersion, span) : (authored ?? defaults.get(base));
+  if (major === undefined || major === "") {
+    fail("required", `CUE replacement ${target} needs a major version or a declared default`, span);
+  }
+
+  const path = { ...identity, major, path: `${identity.base}@${major}` };
+  const pinned = pins.get(path.path)?.version;
+  const version = pinned === undefined || pinned === "" ? fullVersion : pinned;
+  if (version === undefined) fail("required", `Missing version for CUE replacement module ${path.path}`, span);
+
+  return { kind: "module", target: { ...path, version }, span };
 }
 
 function readLanguage(field: Field): ModuleLanguageVersion {
