@@ -5,6 +5,7 @@ import { labelSteps, testLabel } from "./label.js";
 import type { LabelMatcher } from "./label.js";
 import { listLengthRange } from "./list-length.js";
 import { stringTestsWork } from "./string-tests.js";
+import { dataUniqueness } from "./unique-items.js";
 import { acceptsScalar, isNumber } from "./value.js";
 import type { Atom, Choice, Constraint, Struct } from "./value.js";
 
@@ -335,6 +336,12 @@ class Compiler {
         const list = (input: unknown): input is unknown[] =>
           Array.isArray(input) && input.length >= minimum && input.length <= maximum;
 
+        const uniqueness = (input: readonly unknown[], fuel: Fuel, level: number) =>
+          dataUniqueness(input, (units, depth) => {
+            fuel.remaining -= units;
+            return fuel.remaining >= 0 && level + depth + 1 <= limits.depth;
+          });
+
         return {
           check: (input, fuel, level) => {
             if (!spend(fuel, level) || !list(input)) {
@@ -347,7 +354,7 @@ class Compiler {
                 return false;
               }
             }
-            return true;
+            return atom.uniqueItems !== true || uniqueness(input, fuel, level).kind === "unique";
           },
           explain: (input, fuel, path) => {
             if (!spend(fuel, path.length)) {
@@ -369,6 +376,17 @@ class Compiler {
                 return error;
               }
             }
+            if (atom.uniqueItems === true) {
+              const result = uniqueness(input, fuel, path.length);
+              if (result.kind === "limit") return failure(path, "limit", "Validation uniqueness work limit exceeded");
+
+              if (result.kind === "duplicate") {
+                return failure([...path, result.index], "conflict", "List items must be unique");
+              }
+
+              if (result.kind === "unknown") return failure(path, "type", "Expected comparable list items");
+            }
+
             return undefined;
           },
         };

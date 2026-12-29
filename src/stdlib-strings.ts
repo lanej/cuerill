@@ -1,7 +1,7 @@
 import { fail, limits, present } from "./ast.js";
 import type { Scalar, Span } from "./ast.js";
 import { builtinOperand, utf8Length } from "./builtins.js";
-import { violatesPresentListLength } from "./list-length.js";
+import { violatesPresentListConstraints } from "./list-constraints.js";
 import { matchesStringTests, runeCount, stringTestsWork } from "./string-tests.js";
 import type { StringTest } from "./string-tests.js";
 import { choice } from "./value.js";
@@ -156,7 +156,9 @@ export function callStrings(name: string, args: readonly (Atom | undefined)[], s
       args.length !== 2 ||
       first?.kind !== "list" ||
       first.lengthBounds?.withoutShape === true ||
-      violatesPresentListLength(first) ||
+      violatesPresentListConstraints(first, (units) => {
+        budget.consume(span, units);
+      }) ||
       separator === undefined
     ) {
       return bottom;

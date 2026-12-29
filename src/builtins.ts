@@ -10,8 +10,8 @@ export function builtinOperand(
   span: Span,
   preserveNumericSpelling = false,
 ): Atom | undefined {
-  const candidates = presentOperandBranches(value, () => {
-    budget.consume(span);
+  const candidates = presentOperandBranches(value, (units) => {
+    budget.consume(span, units);
   });
   const first = candidates[0];
 

@@ -28,10 +28,12 @@ import { concreteOperand } from "./concrete.js";
 import { sameAlternative } from "./equivalence.js";
 import { evaluate } from "./evaluate.js";
 import { compileLabelPattern, labelPatternSource, labelSteps, literalLabels, testLabel } from "./label.js";
-import { conflictsAtPresentLength, violatesPresentListLength } from "./list-length.js";
+import { conflictsAtPresentListConstraints } from "./list-constraints.js";
+import { violatesPresentListLength } from "./list-length.js";
 import { compileRegex } from "./regex.js";
 import { callList } from "./stdlib-list.js";
 import { callStrings } from "./stdlib-strings.js";
+import { authoredUniqueness, keyStability } from "./unique-items.js";
 import {
   bound,
   Budget,
@@ -199,6 +201,7 @@ export class AnalysisContext {
   readonly composedPatternClosure = new WeakSet<Struct>();
   readonly closedConjunctions = new WeakSet<Choice>();
   hasShallowDefinitionsOrClosedConjunctions = false;
+  hasUniqueItems = false;
   readonly beforePattern = new WeakMap<FieldValue, Choice>();
 }
 
@@ -1368,6 +1371,12 @@ class Analyzer {
       if (origin === this.importScope) {
         const binding = present(this.imports.get(span.file)?.get(name));
         if ("standard" in binding) {
+          const member = selectors?.length === 1 ? this.selectorField(present(selectors[0])) : undefined;
+          if (binding.standard === "list" && member?.name === "UniqueItems") {
+            this.context.hasUniqueItems = true;
+            return callList(member.name, [], span, this.budget);
+          }
+
           fail("unsupported", "CUE standard-library members are supported only as calls", span);
         }
 
@@ -1987,6 +1996,42 @@ class Analyzer {
     return [...byMatcher.values()].map((rule) => ({ ...rule, value: this.close(rule.value, depth + 1) }));
   }
 
+  private uniquenessNeedsSharedClosure(value: Choice, depth: number): boolean {
+    const span = present(value.sources[0]);
+    this.budget.consume(span);
+    if (depth > limits.depth) fail("limit", "CUE closure nesting limit exceeded", span);
+
+    const nested = (child: Choice) => this.uniquenessNeedsSharedClosure(child, depth + 1);
+    for (const atom of value.branches) {
+      this.budget.consume(span);
+      if (atom.kind === "list") {
+        if (atom.uniqueItems === true && atom.prefix.some((item) => this.containsStruct(item, false, depth + 1))) {
+          const result = authoredUniqueness(atom, (units) => {
+            this.budget.consume(span, units);
+            return true;
+          });
+          if (result.kind === "duplicate" && result.concrete) return true;
+        }
+
+        if (atom.prefix.some(nested) || (atom.rest !== undefined && nested(atom.rest))) return true;
+      }
+
+      if (atom.kind === "struct") {
+        for (const field of atom.fields.values()) {
+          if (nested(field.value)) return true;
+        }
+
+        if (atom.pattern !== undefined && nested(atom.pattern)) return true;
+
+        for (const rule of atom.labelRules ?? []) {
+          if (nested(rule.value)) return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
   private close(value: Choice, depth: number): Choice {
     const span = present(value.sources[0]);
     this.budget.consume(span);
@@ -2006,6 +2051,10 @@ class Analyzer {
       return existing;
     }
 
+    if (this.context.hasUniqueItems && value.branches.length > 1 && this.uniquenessNeedsSharedClosure(value, depth)) {
+      fail("unsupported", "A uniqueness comparison of open structs in a CUE disjunction requires shared closure", span);
+    }
+
     const mapped = new Map<Atom, Atom>();
     for (const atom of value.branches) {
       let closed: Atom = atom;
@@ -2013,10 +2062,25 @@ class Analyzer {
         closed = this.closeStructAtom(atom, depth);
       }
 
-      if (atom.kind === "list") {
+      // A list constraint supplies its own list value and keeps inherited closure off the elements.
+      if (atom.kind === "list" && atom.lengthBounds === undefined && atom.uniqueItems !== true) {
         const prefix = atom.prefix.map((item) => this.close(item, depth + 1));
         const rest = atom.rest && this.close(atom.rest, depth + 1);
         closed = { ...atom, prefix, rest };
+      }
+
+      if (
+        atom.kind === "list" &&
+        atom.uniqueItems === true &&
+        atom.prefix.some((item) => item.branches.some((branch) => branch.kind !== "scalar"))
+      ) {
+        const result = authoredUniqueness(atom, (units) => {
+          this.budget.consume(span, units);
+          return true;
+        });
+        if (result.kind === "duplicate" && result.concrete && result.stability !== keyStability.fixedScalar) {
+          fail("unsupported", "Uniqueness of composite duplicates in a definition requires deferred closure", span);
+        }
       }
 
       mapped.set(atom, closed);
@@ -2160,8 +2224,8 @@ class Analyzer {
   }
 
   private presentOperands(value: Choice, span: Span): readonly Atom[] {
-    return presentOperandBranches(value, () => {
-      this.budget.consume(span);
+    return presentOperandBranches(value, (units) => {
+      this.budget.consume(span, units);
     });
   }
 
@@ -2173,8 +2237,8 @@ class Analyzer {
     const presentBranches: Atom[] = [];
     const pending: Atom[] = [];
     for (const branch of value.branches) {
-      const conflicts = conflictsAtPresentLength(branch, () => {
-        this.budget.consume(span);
+      const conflicts = conflictsAtPresentListConstraints(branch, (units) => {
+        this.budget.consume(span, units);
       });
       (conflicts ? pending : presentBranches).push(branch);
     }
@@ -2445,6 +2509,8 @@ class Analyzer {
         return builtinOperand(this.operandValue(argument, scope), this.budget, argument.span, member.name === "Range");
       });
       const result = callList(member.name, values, span, this.budget);
+      if (member.name === "UniqueItems" && expr.arguments.length === 0) this.context.hasUniqueItems = true;
+
       return result.branches[0]?.kind === "list" ? this.markFoldMaterialization(result) : result;
     }
 

@@ -1,6 +1,6 @@
 import { fail, limits, present } from "./ast.js";
 import type { Scalar, Span } from "./ast.js";
-import { violatesPresentListLength } from "./list-length.js";
+import { violatesPresentListConstraints } from "./list-constraints.js";
 import { presentOperandBranches } from "./value.js";
 import type { Budget, Choice, Constraint } from "./value.js";
 
@@ -15,8 +15,8 @@ export function concreteOperand(value: Choice, budget: Budget, span: Span, depth
     fail("limit", "CUE operand nesting limit exceeded", span);
   }
 
-  const branches = presentOperandBranches(value, () => {
-    budget.consume(span);
+  const branches = presentOperandBranches(value, (units) => {
+    budget.consume(span, units);
   });
   const atom = branches[0];
   if (!atom) {
@@ -44,10 +44,14 @@ export function concreteOperand(value: Choice, budget: Budget, span: Span, depth
       fail("unsupported", "A CUE list operand needs a shape as well as a length bound", span);
     }
 
-    if (violatesPresentListLength(atom)) {
+    if (
+      violatesPresentListConstraints(atom, (units) => {
+        budget.consume(span, units);
+      })
+    ) {
       if (depth === 0) return undefined;
 
-      fail("unsupported", "A nested CUE list length conflict requires deferred evaluation", span);
+      fail("unsupported", "A nested CUE list constraint conflict requires deferred evaluation", span);
     }
 
     const items: Concrete[] = [];
