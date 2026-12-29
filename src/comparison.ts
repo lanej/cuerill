@@ -1,3 +1,4 @@
+import { CueBytes } from "./bytes.js";
 import { arithmeticScalar, runArithmetic, scalarArithmeticOperand } from "./arithmetic-plan.js";
 import type { ArithmeticStep } from "./arithmetic-plan.js";
 import { compareNumeric, isNumeric, sameScalar } from "./numeric.js";
@@ -113,6 +114,13 @@ export function compareScalar(
   budget: Budget,
   span: Span,
 ): boolean | undefined {
+  if (a instanceof CueBytes && b instanceof CueBytes) {
+    budget.consume(span, Math.ceil(Math.min(a.length, b.length) / 32));
+    if (op === "==" || op === "!=") return (a.data === b.data) === (op === "==");
+
+    return satisfiesOrder(op, a.data < b.data ? -1 : a.data > b.data ? 1 : 0);
+  }
+
   if (op === "==" || op === "!=") {
     if (typeof a === "string" && typeof b === "string") {
       budget.consume(span, Math.ceil(Math.min(a.length, b.length) / 32));

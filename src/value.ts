@@ -1,3 +1,4 @@
+import { CueBytes } from "./bytes.js";
 import type { InterpolationPart } from "./interpolation.js";
 import type { PredicatePlan } from "./predicate.js";
 import type { ArithmeticStep } from "./arithmetic-plan.js";
@@ -32,7 +33,7 @@ import type { ListMatch } from "./list-match.js";
 interface Located {
   readonly sources: readonly Span[];
 }
-export type Kind = "string" | "number" | "int" | "float" | "bool" | "null" | "any";
+export type Kind = "string" | "bytes" | "number" | "int" | "float" | "bool" | "null" | "any";
 
 export interface Choice extends Located {
   readonly branches: readonly Atom[];
@@ -140,7 +141,7 @@ export function isComputationReference(reference: FieldReference): reference is 
 export type BoundReference = PathReference & {
   readonly operation: Bound;
   /** The source family established by deferred preparation for a live bound. */
-  readonly valueType?: "number" | "string";
+  readonly valueType?: "number" | "string" | "bytes";
 };
 
 export function isBoundReference(reference: FieldReference): reference is BoundReference {
@@ -463,6 +464,10 @@ export function isNumber(value: unknown): value is number {
 
 export function acceptsScalar(value: unknown, scalar: Constraint, budget?: Budget): boolean {
   switch (scalar.type) {
+    case "bytes":
+      if (!(value instanceof CueBytes)) return false;
+
+      break;
     case "string":
       if (typeof value !== "string") {
         return false;
@@ -520,13 +525,14 @@ function satisfiesRefinements(value: unknown, scalar: Constraint, budget?: Budge
     }
   }
 
-  if (typeof value === "string") {
+  const text = value instanceof CueBytes ? value.data : value;
+  if (typeof text === "string") {
     const { stringLower, stringUpper } = scalar;
-    if (stringLower && !satisfiesOrder(stringLower.inclusive ? ">=" : ">", stringOrder(value, stringLower.value))) {
+    if (stringLower && !satisfiesOrder(stringLower.inclusive ? ">=" : ">", stringOrder(text, stringLower.value))) {
       return false;
     }
 
-    if (stringUpper && !satisfiesOrder(stringUpper.inclusive ? "<=" : "<", stringOrder(value, stringUpper.value))) {
+    if (stringUpper && !satisfiesOrder(stringUpper.inclusive ? "<=" : "<", stringOrder(text, stringUpper.value))) {
       return false;
     }
   }
@@ -537,15 +543,15 @@ function satisfiesRefinements(value: unknown, scalar: Constraint, budget?: Budge
   );
 }
 
-export function bound(op: Bound, value: CueNumber | string, span: Span): Constraint {
+export function bound(op: Bound, value: CueNumber | string | CueBytes, span: Span): Constraint {
   const inclusive = op.length === 2;
   const upper = op.startsWith("<");
-  if (typeof value === "string") {
-    const limit = { value, inclusive };
+  if (typeof value === "string" || value instanceof CueBytes) {
+    const limit = { value: typeof value === "string" ? value : value.data, inclusive };
 
     return {
       kind: "scalar",
-      type: "string",
+      type: typeof value === "string" ? "string" : "bytes",
       sources: [span],
       ...(upper ? { stringUpper: limit } : { stringLower: limit }),
     };
@@ -645,6 +651,10 @@ function scalarMeet(a: Constraint, b: Constraint, sources: readonly Span[], budg
     return undefined;
   }
 
+  if (a.literal instanceof CueBytes && b.literal instanceof CueBytes) {
+    budget.consume(present(sources[0]), Math.ceil(Math.min(a.literal.length, b.literal.length) / 32));
+  }
+
   if ("literal" in a && "literal" in b && !sameScalar(a.literal, b.literal)) {
     return undefined;
   }
@@ -713,6 +723,10 @@ function scalarMeet(a: Constraint, b: Constraint, sources: readonly Span[], budg
       present(sources[0]),
       testsWork + regexConstraintsWork(regex, result.literal) + stringBoundsWork(result.literal, result),
     );
+  }
+
+  if (result.literal instanceof CueBytes) {
+    budget.consume(present(sources[0]), stringBoundsWork(result.literal.data, result));
   }
 
   if ("literal" in result && !satisfiesRefinements(result.literal, result, budget)) {

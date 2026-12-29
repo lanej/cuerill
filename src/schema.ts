@@ -1,3 +1,4 @@
+import { CueBytes } from "./bytes.js";
 import { hasCapturedDefinitions } from "./deferred.js";
 import { isExtendedNumber } from "./numeric.js";
 import { fail, limits, present } from "./ast.js";
@@ -50,7 +51,7 @@ export function generateSchema(value: Choice, prepare: (value: Choice) => Choice
   function constant(value: Concrete, depth: number): Json | undefined {
     spend(12, depth);
     if (value.kind === "scalar") {
-      if (isExtendedNumber(value.literal)) return undefined;
+      if (isExtendedNumber(value.literal) || value.literal instanceof CueBytes) return undefined;
 
       if (value.type === "float" && typeof value.literal === "number" && Number.isInteger(value.literal)) {
         return undefined;
@@ -110,7 +111,7 @@ export function generateSchema(value: Choice, prepare: (value: Choice) => Choice
       }
 
       const { lower, upper, literal } = count;
-      if (isExtendedNumber(literal) || isExtendedNumber(lower?.value) || isExtendedNumber(upper?.value)) {
+      if (literal instanceof CueBytes || isExtendedNumber(literal) || isExtendedNumber(lower?.value) || isExtendedNumber(upper?.value)) {
         fail("unsupported", "JSON Schema export cannot represent an exact CUE number outside the JavaScript range", present(count.sources[0]));
       }
 
@@ -214,6 +215,10 @@ export function generateSchema(value: Choice, prepare: (value: Choice) => Choice
         if (input.type === "any") return jsonValue;
 
         const { lower, upper, literal } = input;
+        if (input.type === "bytes" || literal instanceof CueBytes) {
+          fail("unsupported", "JSON Schema cannot describe JavaScript byte data", present(input.sources[0]));
+        }
+
         if (isExtendedNumber(literal) || isExtendedNumber(lower?.value) || isExtendedNumber(upper?.value)) {
           fail("unsupported", "JSON Schema export cannot represent an exact CUE number outside the JavaScript range", present(input.sources[0]));
         }

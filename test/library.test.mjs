@@ -705,7 +705,7 @@ test('string parsing preserves interpolation spans and bounds delimiter handling
     assert.equal(text.slice(expression.span.start, expression.span.end), text.slice(3));
   }
 
-  for (const text of [String.raw`x: '\xFF'`, String.raw`x: #"\##n"#`]) {
+  for (const text of [String.raw`x: '\xFG'`, String.raw`x: #"\##n"#`]) {
     assert.throws(() => parse(text), CueError);
   }
 

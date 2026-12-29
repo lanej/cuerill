@@ -1,3 +1,4 @@
+import type { CueBytes } from "./bytes.js";
 import type { CueNumber } from "./numeric.js";
 
 export interface Span {
@@ -10,7 +11,7 @@ export interface Span {
   readonly column: number;
 }
 
-export type Scalar = string | CueNumber | boolean | null;
+export type Scalar = string | CueBytes | CueNumber | boolean | null;
 export type Primitive = "string" | "number" | "int" | "float" | "bool" | "_";
 export type ArithmeticOperator = "+" | "-" | "*" | "/";
 export type BuiltinName = "len" | "and" | "or";
@@ -70,6 +71,7 @@ export type Expr = Located &
   (
     | { readonly kind: "literal"; readonly value: Scalar; readonly decimal?: true; readonly numberText?: string }
     | { readonly kind: "interpolation"; readonly parts: readonly (string | Expr)[] }
+    | { readonly kind: "byteInterpolation"; readonly parts: readonly (CueBytes | Expr)[] }
     | { readonly kind: "primitive"; readonly type: Primitive }
     | { readonly kind: "bottom" }
     | { readonly kind: "reference"; readonly name: string; readonly selectors?: readonly Selector[] }

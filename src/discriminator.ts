@@ -36,7 +36,7 @@ function discriminatorTags(
 
     for (const atom of field.value.branches) {
       spend();
-      if (atom.kind !== "scalar" || atom.literal === undefined || isExtendedNumber(atom.literal)) return undefined;
+      if (atom.kind !== "scalar" || atom.type === "bytes" || atom.literal === undefined || isExtendedNumber(atom.literal)) return undefined;
 
       // Compare JavaScript values because validation has no access to CUE number spelling.
       const prior = tags.get(atom.literal);
@@ -85,6 +85,7 @@ export function guardDiscriminator(
         field.presence === "optional" ||
         field.value.branches.length !== 1 ||
         tag?.kind !== "scalar" ||
+        tag.type === "bytes" ||
         tag.literal === undefined ||
         isExtendedNumber(tag.literal)
       ) {

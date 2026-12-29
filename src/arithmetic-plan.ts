@@ -1,3 +1,4 @@
+import { CueBytes } from "./bytes.js";
 import {
   arithmeticText,
   authoredNumber,
@@ -13,8 +14,8 @@ import { fail, limits } from "./ast.js";
 import type { ArithmeticOperator, IntegerOperator, Scalar, Span } from "./ast.js";
 import type { Atom, Budget, Constraint, OperandReference } from "./value.js";
 
-export type ArithmeticValue = ExactNumber | string;
-export type ArithmeticInput = ArithmeticValue | { readonly input: "number" | "string" };
+export type ArithmeticValue = ExactNumber | string | CueBytes;
+export type ArithmeticInput = ArithmeticValue | { readonly input: "number" | "string" | "bytes" };
 
 export type ArithmeticStep =
   | { readonly kind: "literal"; readonly value: ArithmeticValue; readonly span: Span }
@@ -29,17 +30,17 @@ export function arithmeticOperand(literal: Constraint | undefined): ArithmeticVa
     return exactNumber(literal.literal, literal.type === "float", literal.numberText);
   }
 
-  return typeof literal?.literal === "string" ? literal.literal : undefined;
+  return typeof literal?.literal === "string" || literal?.literal instanceof CueBytes ? literal.literal : undefined;
 }
 
 export function scalarArithmeticOperand(value: Scalar | undefined): ArithmeticValue | undefined {
   if (isNumeric(value)) return exactNumber(value, typeof value !== "bigint" && !Number.isInteger(value), undefined);
 
-  return typeof value === "string" ? value : undefined;
+  return typeof value === "string" || value instanceof CueBytes ? value : undefined;
 }
 
 export function arithmeticScalar(result: ArithmeticValue | undefined, span: Span): Scalar | undefined {
-  return typeof result === "object" ? authoredNumber(result) : result;
+  return typeof result === "object" && !(result instanceof CueBytes) ? authoredNumber(result) : result;
 }
 
 export function concreteArithmeticOperand(
@@ -51,11 +52,11 @@ export function concreteArithmeticOperand(
   if (first?.kind !== "scalar" || first.labelTerms !== undefined) return undefined;
 
   const literal = first.literal;
-  if (typeof literal !== "string" && !isNumeric(literal)) return undefined;
+  if (typeof literal !== "string" && !(literal instanceof CueBytes) && !isNumeric(literal)) return undefined;
 
   let sameSpelling = true;
   for (const atom of candidates) {
-    budget.consume(span, typeof literal === "string" ? 1 + Math.ceil(literal.length / 32) : 1);
+    budget.consume(span, typeof literal === "string" || literal instanceof CueBytes ? 1 + Math.ceil(literal.length / 32) : 1);
     if (
       atom.kind !== "scalar" ||
       atom.labelTerms !== undefined ||
@@ -74,7 +75,7 @@ export function concreteArithmeticOperand(
 export function arithmeticIndexKey(value: ArithmeticInput | undefined): string | number | undefined {
   if (typeof value === "string") return value;
 
-  if (value === undefined || "input" in value || value.float) return undefined;
+  if (value === undefined || value instanceof CueBytes || "input" in value || value.float) return undefined;
 
   const index = authoredNumber(value);
   return typeof index === "number" && Number.isSafeInteger(index) && index >= 0 ? index : undefined;
@@ -83,6 +84,7 @@ export function arithmeticIndexKey(value: ArithmeticInput | undefined): string |
 export function arithmeticResult(result: ArithmeticValue, span: Span): Constraint {
   const sources = [span];
   if (typeof result === "string") return { kind: "scalar", type: "string", literal: result, sources };
+  if (result instanceof CueBytes) return { kind: "scalar", type: "bytes", literal: result, sources };
 
   const literal = authoredNumber(result);
   const numberText = arithmeticText(result);
@@ -111,6 +113,35 @@ export function applyArithmetic(
     return left + right;
   }
 
+  if (left instanceof CueBytes || right instanceof CueBytes) {
+    if (op === "+" && left instanceof CueBytes && right instanceof CueBytes) {
+      const length = left.length + right.length;
+      budget.consume(span, Math.ceil(length / 32));
+      if (length > limits.string) fail("limit", "CUE byte concatenation exceeds the byte limit", span);
+
+      return new CueBytes(left.data + right.data);
+    }
+
+    const bytes = left instanceof CueBytes ? left : right;
+    const count = left instanceof CueBytes ? right : left;
+    if (op !== "*" || !(bytes instanceof CueBytes) || typeof count !== "object" ||
+        count instanceof CueBytes || count.float) {
+      return undefined;
+    }
+
+    const value = authoredNumber(count);
+    if (typeof value !== "number" && typeof value !== "bigint") return undefined;
+
+    const repeats = BigInt(value);
+    if (repeats < 0n) return undefined;
+
+    const size = BigInt(bytes.length) * repeats;
+    if (size > BigInt(limits.string)) fail("limit", "CUE byte repetition exceeds the byte limit", span);
+
+    budget.consume(span, 1 + Math.ceil(Number(size) / 32));
+    return new CueBytes(bytes.length === 0 ? "" : bytes.data.repeat(Number(repeats)));
+  }
+
   if (op === "*") {
     if (typeof left === "string") rejectStringRepetition(right, span);
     else if (typeof right === "string") rejectStringRepetition(left, span);
@@ -124,18 +155,19 @@ export function applyArithmetic(
   return integer ? calculateInteger(op, left, right, span) : calculate(op, left, right, span);
 }
 
-function dynamic(input: ArithmeticInput): input is { readonly input: "number" | "string" } {
+function dynamic(input: ArithmeticInput): input is { readonly input: "number" | "string" | "bytes" } {
   return typeof input === "object" && "input" in input;
 }
 
 function rejectStringRepetition(count: ArithmeticInput | undefined, span: Span): void {
-  if (typeof count === "object" && (dynamic(count) || (!count.float && count.coefficient >= 0n))) {
+  if (typeof count === "object" && !(count instanceof CueBytes) && (dynamic(count) || (!count.float && count.coefficient >= 0n))) {
     fail("unsupported", "CUE string repetition through multiplication is unsupported", span);
   }
 }
 
-function inputType(input: ArithmeticInput): "number" | "string" {
+function inputType(input: ArithmeticInput): "number" | "string" | "bytes" {
   if (dynamic(input)) return input.input;
+  if (input instanceof CueBytes) return "bytes";
 
   return typeof input === "string" ? "string" : "number";
 }
@@ -189,7 +221,9 @@ function runArithmeticSteps(
         } else if (operand === undefined || operand === invalidArithmeticOperand || inputType(operand) !== "number") {
           if (!final) return undefined;
         } else {
-          result = typeof operand === "object" && !dynamic(operand) && step.op === "-" ? negate(operand) : operand;
+          result = typeof operand === "object" && !(operand instanceof CueBytes) && !dynamic(operand) && step.op === "-"
+            ? negate(operand)
+            : operand;
         }
 
         stack.push(result);
@@ -211,13 +245,18 @@ function runArithmeticSteps(
         } else if (dynamic(left) || dynamic(right)) {
           const type = inputType(left);
           const rightType = inputType(right);
-          if (step.op === "*" && type !== rightType) {
+          if (step.op === "*" && (type === "string" || rightType === "string") && type !== rightType) {
             rejectStringRepetition(type === "number" ? left : right, step.span);
           }
 
-          if (type !== rightType || (type === "string" && step.op !== "+")) return undefined;
+          if (step.op === "*" &&
+              ((type === "bytes" && rightType === "number") || (type === "number" && rightType === "bytes"))) {
+            stack.push({ input: "bytes" });
+          } else {
+            if (type !== rightType || (type !== "number" && step.op !== "+")) return undefined;
 
-          stack.push({ input: type });
+            stack.push({ input: type });
+          }
         } else {
           const result = applyArithmetic(step.op, left, right, step.span, budget);
           if (result === undefined && !final) return undefined;

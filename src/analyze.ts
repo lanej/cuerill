@@ -1,3 +1,4 @@
+import { CueBytes } from "./bytes.js";
 import { literalInterpolation, renderInterpolation } from "./interpolation.js";
 import { cyclicGroups } from "./recursive-graph.js";
 import type { InterpolationPart } from "./interpolation.js";
@@ -941,7 +942,7 @@ class Analyzer {
     const { label } = declaration;
     const value = directAnd(label) ? this.operandValue(label, scope) : this.expr(label, scope.closed, scope);
     for (const branch of value.branches) {
-      if (branch.kind !== "scalar") {
+      if (branch.kind !== "scalar" || branch.type === "bytes") {
         fail("unsupported", "A dynamic label must resolve to a concrete string", label.span);
       }
 
@@ -1894,7 +1895,7 @@ class Analyzer {
 
       if (order === undefined) return choice(arithmeticResult(staticResult, expr.span));
 
-      const literal = typeof staticResult === "string" ? staticResult : authoredNumber(staticResult);
+      const literal = typeof staticResult === "string" || staticResult instanceof CueBytes ? staticResult : authoredNumber(staticResult);
       return choice(bound(order.op, literal, order.span));
     }
 
@@ -2020,7 +2021,7 @@ class Analyzer {
     }
 
     const literal = value.branches[0];
-    if (literal?.kind === "scalar" && (isNumeric(literal.literal) || typeof literal.literal === "string")) {
+    if (literal?.kind === "scalar" && (isNumeric(literal.literal) || typeof literal.literal === "string" || literal.literal instanceof CueBytes)) {
       return choice(bound(expr.op, literal.literal, expr.span));
     }
 
@@ -2628,11 +2629,19 @@ class Analyzer {
   private slice(atom: Atom, selector: ResolvedSlice, context: SelectionContext, writtenList: boolean): Choice {
     const { range, span } = selector;
     const sources = joinSources([span], atom.sources);
-    if (atom.kind !== "list" || atom.lengthBounds?.withoutShape === true || range === undefined) {
-      return { branches: [], sources };
-    }
+    if (range === undefined) return { branches: [], sources };
 
     const [start, requestedEnd] = range;
+    if (atom.kind === "scalar" && atom.literal instanceof CueBytes) {
+      const end = requestedEnd ?? atom.literal.length;
+      if (start > end || end > atom.literal.length) return { branches: [], sources };
+
+      this.budget.consume(span, end - start);
+      return choice({ kind: "scalar", type: "bytes", literal: new CueBytes(atom.literal.data.slice(start, end)), sources });
+    }
+
+    if (atom.kind !== "list" || atom.lengthBounds?.withoutShape === true) return { branches: [], sources };
+
     if (requestedEnd !== undefined && start > requestedEnd) {
       return { branches: [], sources };
     }
@@ -2861,6 +2870,10 @@ class Analyzer {
   ): Choice {
     const { name, span } = expr;
     const selectors = expr.selectors?.map((selector) => this.resolveSelector(selector, scope));
+    if (name === "bytes" && selectors === undefined && this.findLexicalScope(scope, name, span) === undefined) {
+      return choice({ kind: "scalar", type: "bytes", sources: [span] });
+    }
+
     const origin = this.lexicalScope(scope, name, span);
     if (name.startsWith("#") && origin !== this.root) origin.definitionReads.add(name);
 
@@ -4240,9 +4253,7 @@ class Analyzer {
     if (expr.kind === "sign") {
       this.budget.consume(expr.span);
       const value = this.arithmeticValue(expr.value, scope);
-      if (typeof value !== "object") {
-        return undefined;
-      }
+      if (typeof value !== "object" || value instanceof CueBytes) return undefined;
 
       return expr.op === "-" ? negate(value) : value;
     }
@@ -5059,13 +5070,15 @@ class Analyzer {
     switch (expr.kind) {
       case "literal": {
         const value = expr.value;
-        let type: "null" | "bool" | "string" | "int" | "float" = expr.decimal === true ? "float" : "int";
+        let type: "null" | "bool" | "string" | "bytes" | "int" | "float" = expr.decimal === true ? "float" : "int";
         if (value === null) {
           type = "null";
         } else if (typeof value === "boolean") {
           type = "bool";
         } else if (typeof value === "string") {
           type = "string";
+        } else if (value instanceof CueBytes) {
+          type = "bytes";
         }
 
         return choice({
@@ -5078,6 +5091,35 @@ class Analyzer {
       }
       case "interpolation":
         return this.labelString(expr, scope) ?? this.interpolate(expr, scope);
+      case "byteInterpolation": {
+        const parts: string[] = [];
+        let size = 0;
+        for (const part of expr.parts) {
+          this.budget.consume(expr.span);
+          let bytes: CueBytes;
+          if (part instanceof CueBytes) {
+            bytes = part;
+          } else {
+            const operand = this.literalOperand(part, scope, "interpolation operand");
+            if (operand?.literal instanceof CueBytes) {
+              bytes = operand.literal;
+            } else {
+              const text = literalInterpolation(operand, part.span);
+              if (text === undefined) return { branches: [], sources };
+
+              bytes = CueBytes.fromText(text);
+            }
+          }
+
+          size += bytes.length;
+          this.budget.consume(expr.span, Math.ceil(bytes.length / 32));
+          if (size > limits.string) fail("limit", "CUE byte interpolation exceeds the byte limit", expr.span);
+
+          parts.push(bytes.data);
+        }
+
+        return choice({ kind: "scalar", type: "bytes", literal: new CueBytes(parts.join("")), sources });
+      }
       case "bottom":
         return { branches: [], sources };
       case "primitive":
@@ -5086,7 +5128,7 @@ class Analyzer {
         const value =
           isNumeric(expr.value) ? expr.value : this.literalOperand(expr.value, scope, "bound")?.literal;
 
-        return isNumeric(value) || typeof value === "string"
+        return isNumeric(value) || typeof value === "string" || value instanceof CueBytes
           ? choice(bound(expr.op, value, expr.span))
           : { branches: [], sources };
       }

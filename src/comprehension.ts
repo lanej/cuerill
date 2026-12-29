@@ -1,3 +1,4 @@
+import { CueBytes } from "./bytes.js";
 import { isNumeric } from "./numeric.js";
 import { fail, limits } from "./ast.js";
 import type { Comprehension, Declaration, Expr, Selector, Span } from "./ast.js";
@@ -164,7 +165,7 @@ export function checkNames(expr: Expr, known: KnownName, budget: Budget, allowDe
     case "bottom":
       return;
     case "reference":
-      if (known(expr.name, expr.span) === false) {
+      if (known(expr.name, expr.span) === false && (expr.name !== "bytes" || expr.selectors !== undefined)) {
         fail("reference", `Unknown CUE name ${expr.name}`, expr.span);
       }
 
@@ -257,8 +258,9 @@ export function checkNames(expr: Expr, known: KnownName, budget: Budget, allowDe
 
       return;
     case "interpolation":
+    case "byteInterpolation":
       for (const part of expr.parts) {
-        if (typeof part !== "string") {
+        if (typeof part !== "string" && !(part instanceof CueBytes)) {
           checkNames(part, known, budget);
         }
       }

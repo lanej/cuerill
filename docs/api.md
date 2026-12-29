@@ -142,6 +142,12 @@ For JavaScript input, `compile()` and `complete()` treat integral numbers as CUE
 
 Hash delimiters keep ordinary backslashes literal. For example, `#"C:\logs\app"#` preserves both backslashes, and `#"first\#nsecond"#` contains a newline because its escape uses the matching hash. Triple-quoted strings remove the indentation of the closing delimiter from each nonempty line. They can also use hash delimiters.
 
+## Bytes
+
+CUE single-quoted literals describe bytes. They support raw and multiline delimiters, byte escapes such as `\xff` and `\377`, Unicode escapes, and interpolation of concrete values. Byte constraints support equality, bytewise ordering, concatenation, integer repetition, concrete slices, and `len()`.
+
+Give `compile()` or `complete()` a `Uint8Array` to supply bytes. For example, `load("#Packet: {payload!: bytes, size: len(payload)}").complete("#Packet", {payload: Uint8Array.of(0, 255)})` returns the JSON value `{payload: "AP8=", size: 2}`. Evaluation and JSON export use CUE’s base64 representation, and TypeScript describes the validator input as `Uint8Array`. A base64 string supplied to validation remains a string. JSON Schema export reports `unsupported` for byte constraints. Live byte interpolation and live byte slicing remain outside the supported subset.
+
 ## Universal field patterns
 
 A `[string]: constraint` declaration applies to every ordinary field in its struct, including named declarations. For example, `{ [string]: int, count!: >=0 }` requires a nonnegative integer `count` and allows other integer-valued fields. Multiple `[string]` declarations combine by unification. An optional field whose constraints conflict may still be omitted.
@@ -250,7 +256,7 @@ List slices use half-open bounds such as `items[1:3]`. Omitted bounds start at z
 
 ## Core built-ins
 
-Use `len(value)` to count UTF-8 bytes in a string, present elements in a list, or regular fields in a struct. The specified prefix determines the current size of an open list. Optional and required field constraints only contribute to a struct’s length once a field has a value. An assignment such as `#Config: {items!: [...int], count: len(items)}` computes `count` after `complete()` supplies `items`. The source can be a sibling, an enclosing field, or a static path such as `policy.items` or `groups[0]`. Compiled validation checks that the supplied count agrees with the source in the concrete input. It counts UTF-8 bytes for strings, elements for lists, and present fields for structs. Required counts must be supplied. Optional counts may be omitted. A length can also serve as an operand in a field computation such as `total: base + len(items)`, `present: len(items) > 0`, or `ready: enabled && len(items) > 0`.
+Use `len(value)` to count UTF-8 bytes in a string, octets in a byte sequence, present elements in a list, or regular fields in a struct. The specified prefix determines the current size of an open list. Optional and required field constraints only contribute to a struct’s length once a field has a value. An assignment such as `#Config: {items!: [...int], count: len(items)}` computes `count` after `complete()` supplies `items`. The source can be a sibling, an enclosing field, or a static path such as `policy.items` or `groups[0]`. Compiled validation checks that the supplied count agrees with the source in the concrete input. It counts UTF-8 bytes for strings, elements for lists, and present fields for structs. Required counts must be supplied. Optional counts may be omitted. A length can also serve as an operand in a field computation such as `total: base + len(items)`, `present: len(items) > 0`, or `ready: enabled && len(items) > 0`.
 
 TypeScript projects `number` and records live field length equality in `runtimeOnly`. A statically fixed length projects to a literal in both TypeScript and JSON Schema. JSON Schema reports `unsupported` for a live length relationship. Live package-qualified length sources, data-dependent selectors, lengths inside deferred calls other than the supported integer arithmetic operators, and deferred lengths in unresolved structural alternatives or from overlapping struct sources remain outside this subset.
 

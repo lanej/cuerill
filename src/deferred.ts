@@ -1,3 +1,4 @@
+import { CueBytes } from "./bytes.js";
 import { isNumeric, sameScalar } from "./numeric.js";
 import { DataReader, inputSpan } from "./data.js";
 import { interpolationScalar, literalInterpolation, renderInterpolation } from "./interpolation.js";
@@ -121,10 +122,10 @@ export function hasCapturedDefinitions(atom: Struct): boolean {
   return false;
 }
 
-function boundType(atom: Atom): "number" | "string" | undefined {
+function boundType(atom: Atom): "number" | "string" | "bytes" | undefined {
   if (atom.kind !== "scalar") return undefined;
 
-  if (atom.type === "string") return "string";
+  if (atom.type === "string" || atom.type === "bytes") return atom.type;
 
   return atom.type === "int" || atom.type === "float" || atom.type === "number" ? "number" : undefined;
 }
@@ -931,7 +932,7 @@ class DeferredFields {
         } else {
           const constraint = reference.bound === undefined
             ? arithmeticResult(result, span)
-            : bound(reference.bound, typeof result === "string" ? result : authoredNumber(result), span);
+            : bound(reference.bound, typeof result === "string" || result instanceof CueBytes ? result : authoredNumber(result), span);
           value = meet(value, choice(constraint), this.budget, path.length);
         }
       } catch (error) {
@@ -1229,8 +1230,8 @@ class DeferredFields {
     return reject(
       this.requireConcrete ? "unsupported" : "incomplete",
       this.requireConcrete
-        ? "A deferred CUE arithmetic operand needs a uniformly numeric or string source"
-        : "A deferred CUE arithmetic operand needs a concrete numeric or string source",
+        ? "A deferred CUE arithmetic operand needs a uniformly numeric, string, or byte source"
+        : "A deferred CUE arithmetic operand needs a concrete numeric, string, or byte source",
       path,
       [span],
     );
@@ -1273,12 +1274,14 @@ class DeferredFields {
       this.budget.consume(span, candidates.length);
       const first = present(candidates[0]);
       const literal = first.kind === "scalar" ? first.literal : undefined;
-      if (!located.mayBeAbsent && (isNumeric(literal) || typeof literal === "string")) {
+      if (!located.mayBeAbsent && (isNumeric(literal) || typeof literal === "string" || literal instanceof CueBytes)) {
         const concrete = candidates.every((atom) => {
           if (atom.kind !== "scalar" || first.kind !== "scalar" || atom.type !== first.type) return false;
 
           if (typeof literal === "string" && typeof atom.literal === "string") {
             this.budget.consume(span, stringOrderWork(literal, atom.literal));
+          } else if (literal instanceof CueBytes && atom.literal instanceof CueBytes) {
+            this.budget.consume(span, Math.ceil(Math.min(literal.length, atom.literal.length) / 32));
           }
 
           return sameScalar(atom.literal, literal);
@@ -1301,7 +1304,7 @@ class DeferredFields {
       }
 
       if (valueType === undefined || !candidates.every((atom) => boundType(atom) === valueType)) {
-        return reject("unsupported", "A deferred CUE bound requires a uniformly numeric or string source", path, [
+        return reject("unsupported", "A deferred CUE bound requires a uniformly numeric, string, or byte source", path, [
           span,
         ]);
       }
@@ -2335,7 +2338,7 @@ class DeferredFields {
         ? raw.branches.every((atom) => boundType(atom) !== undefined)
         : raw.branches.length === 1 &&
           first?.kind === "scalar" &&
-          (isNumeric(first.literal) || typeof first.literal === "string");
+          (isNumeric(first.literal) || typeof first.literal === "string" || first.literal instanceof CueBytes);
       if (ordered) return raw;
     }
 

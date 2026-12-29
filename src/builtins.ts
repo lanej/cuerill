@@ -1,3 +1,4 @@
+import { CueBytes } from "./bytes.js";
 import { isNumeric } from "./numeric.js";
 import { present } from "./ast.js";
 import type { Span } from "./ast.js";
@@ -72,6 +73,8 @@ export function builtinLength(atom: Atom | undefined, span: Span, budget: Budget
     }
   } else if (atom?.kind === "scalar" && typeof atom.literal === "string") {
     literal = utf8Length(atom.literal, budget, span);
+  } else if (atom?.kind === "scalar" && atom.literal instanceof CueBytes) {
+    literal = atom.literal.length;
   } else {
     return { branches: [], sources };
   }
