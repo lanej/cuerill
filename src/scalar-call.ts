@@ -1,7 +1,14 @@
+import { present } from "./ast.js";
 import type { Scalar, Span } from "./ast.js";
+import {
+  classifyCallArgument,
+  invalidCallArgument,
+  pendingCallArgument,
+  unresolvedCallArgument,
+} from "./call-argument.js";
 import type { CallArgument, CallArgumentKind } from "./call-argument.js";
 import type { ContentTest } from "./string-tests.js";
-import type { Budget, Choice } from "./value.js";
+import type { Budget, Choice, OperandReference } from "./value.js";
 
 export interface ScalarCall {
   readonly module: "strings" | "time";
@@ -16,7 +23,7 @@ export type ScalarCallPlan =
   | {
       readonly call: ScalarCall;
       readonly validator?: ContentTest["kind"];
-      readonly arguments: readonly CallArgument[];
+      readonly arguments: readonly ScalarCallArgument[];
       readonly fixed?: never;
     }
   | {
@@ -25,3 +32,72 @@ export type ScalarCallPlan =
       readonly call?: never;
       readonly arguments: readonly [];
     };
+
+export interface NestedScalarCall {
+  readonly kind: "call";
+  readonly call: ScalarCall;
+  readonly arguments: readonly ScalarCallArgument[];
+  readonly span: Span;
+}
+
+export type ScalarCallArgument = CallArgument | NestedScalarCall;
+
+export function isNestedScalarCall(argument: ScalarCallArgument): argument is NestedScalarCall {
+  return typeof argument === "object" && "kind" in argument;
+}
+
+export function visitScalarCallSources(
+  args: readonly ScalarCallArgument[],
+  spend: () => void,
+  visit: (source: OperandReference) => void,
+): void {
+  for (const argument of args) {
+    spend();
+    if (isNestedScalarCall(argument)) visitScalarCallSources(argument.arguments, spend, visit);
+    else if (typeof argument === "object") visit(argument);
+  }
+}
+
+export function concreteScalarArguments(
+  args: readonly ScalarCallArgument[],
+): args is readonly (string | number | bigint)[] {
+  return args.every((arg) => typeof arg === "string" || typeof arg === "number" || typeof arg === "bigint");
+}
+
+export function resolveScalarArguments(
+  args: readonly ScalarCallArgument[],
+  call: ScalarCall,
+  offset: number,
+  span: Span,
+  budget: Budget,
+  read: (source: OperandReference, kind: CallArgumentKind) => CallArgument,
+  final: boolean,
+): ScalarCallArgument[] {
+  return args.map((arg, index) => {
+    budget.consume(span);
+    if (typeof arg !== "object") return arg;
+
+    const kind = present(call.parameters[index + offset]);
+    if (!isNestedScalarCall(arg)) return read(arg, kind);
+
+    const operands = resolveScalarArguments(arg.arguments, arg.call, 0, arg.span, budget, read, final);
+    if (operands.includes(undefined)) return undefined;
+
+    if (final && operands.includes(unresolvedCallArgument)) return unresolvedCallArgument;
+
+    // An invalid invocation is a failed subexpression, rather than a concrete
+    // value of the wrong kind passed to the outer call.
+    if (operands.includes(invalidCallArgument)) return undefined;
+
+    if (operands.some((operand) => typeof operand === "symbol")) {
+      return final ? unresolvedCallArgument : pendingCallArgument;
+    }
+
+    if (!concreteScalarArguments(operands)) return { ...arg, arguments: operands };
+
+    const value = arg.call.run(operands, arg.span, budget);
+    if (value === undefined) return undefined;
+
+    return classifyCallArgument(kind, { kind: "scalar", type: arg.call.result, literal: value, sources: [arg.span] });
+  });
+}

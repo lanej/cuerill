@@ -33,6 +33,7 @@ import {
   unresolvedCallArgument,
 } from "./call-argument.js";
 import type { CallArgument, CallArgumentKind } from "./call-argument.js";
+import { concreteScalarArguments, resolveScalarArguments, visitScalarCallSources } from "./scalar-call.js";
 import { createStringTest } from "./stdlib-strings.js";
 import { RegexCompileError } from "./re2-syntax.js";
 import { listMembershipConstraint } from "./list-equality.js";
@@ -394,10 +395,9 @@ class DeferredFields {
         if (arithmeticSource(operand)) inspectArithmetic(operand.steps);
         else inspectPath(operand);
       } else if (ref.operation === "scalarCall") {
-        for (const argument of ref.plan.arguments) {
+        visitScalarCallSources(ref.plan.arguments, () => {
           this.budget.consume(ref.span);
-          if (typeof argument === "object") inspectPath(argument);
-        }
+        }, inspectPath);
       } else if (ref.operation === "predicate") {
         mapPredicateOperands(ref.plan, (operand) => {
           if (arithmeticSource(operand)) inspectArithmetic(operand.steps);
@@ -1231,12 +1231,9 @@ class DeferredFields {
     const pendingType = validator === undefined ? "any" : "string";
     const sources = [span];
     const bottom: Choice = { branches: [], sources };
-    const args = plan.arguments.map((operand, index) => {
-      this.budget.consume(span);
-      if (typeof operand !== "object") return operand;
-
+    const args = resolveScalarArguments(plan.arguments, plan.call, offset, span, this.budget, (source, kind) => {
       try {
-        return this.callArgument(frame, operand, path, present(plan.call.parameters[index + offset]));
+        return this.callArgument(frame, source, path, kind);
       } catch (error) {
         if (this.finalValidation && error instanceof CueError && error.diagnostic.code === "incomplete") {
           return unresolvedCallArgument;
@@ -1244,7 +1241,7 @@ class DeferredFields {
 
         throw error;
       }
-    });
+    }, this.finalValidation);
     if (args.includes(undefined)) return { constraint: bottom };
 
     // CUE waits for unresolved expressions before checking parameter kinds.
@@ -1273,7 +1270,7 @@ class DeferredFields {
       return { constraint: choice({ kind: "scalar", type: pendingType, sources }), pending: reference };
     }
 
-    if (!args.every((arg) => typeof arg === "string" || typeof arg === "number" || typeof arg === "bigint")) {
+    if (!concreteScalarArguments(args)) {
       const type = validator === undefined && !this.finalValidation ? plan.call.result : pendingType;
       const constraint = choice({ kind: "scalar", type, sources });
 

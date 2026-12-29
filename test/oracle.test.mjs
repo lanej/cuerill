@@ -12583,3 +12583,105 @@ test('JSON Final reports unsupported for fixed validators on a live duration con
     assert.throws(() => load(source).evaluate('x'), error => error.diagnostic?.code === 'unsupported', source);
   }
 });
+
+test('nested standard-library calls derive configuration in evaluation, completion, and compilation', () => {
+  const cases = [
+    ['timeout!:string, normalized:time.FormatDuration(time.ParseDuration(strings.TrimSpace(timeout)))', [
+      {timeout: ' 0.25s '}, {timeout: ' -0.000000001s '}, {timeout: 'bad'}, {}, {timeout: '1s', normalized: '1000ms'},
+      {timeout: '-9223372036854775808ns'},
+    ]],
+    ['settings!:{delay!:string},node:{normalized:time.FormatDuration(time.ParseDuration(settings.delay))}', [
+      {settings: {delay: '1001ns'}}, {settings: {delay: 'bad'}}, {settings: {delay: '1s'}, node: {normalized: '1ms'}},
+    ]],
+    ['key!:string, values!:{[string]:string}, result:strings.Count(strings.TrimSpace(values[key]),strings.TrimSpace(key))', [
+      {key: 'a', values: {a: ' aa '}}, {key: 'z', values: {a: 'a'}},
+      {key: 'a', values: {a: ' aa '}, result: 1},
+    ]],
+    ['text: *" a "|string, let Trimmed = strings.TrimSpace(text), normalized:strings.Repeat(Trimmed,2)', [
+      {}, {text: ' ø '}, {text: ' a ', normalized: ' a a '},
+    ]],
+    ['fields!:[...string],text:strings.Repeat("a",strings.Count(strings.TrimSpace(fields[0]),"a"))', [
+      {fields: [' aa ']}, {fields: []}, {fields: [' aa '], text: 'a'},
+    ]],
+    ['prefix!:string, value!:strings.HasPrefix(strings.TrimSpace(prefix))', [
+      {prefix: ' a ', value: 'abc'}, {prefix: ' a ', value: 'zab'}, {value: 'abc'},
+    ]],
+  ];
+  for (const [fields, inputs] of cases) {
+    const modules = ['time', 'strings'].filter(module => fields.includes(module + '.'));
+    const schema = 'import (' + modules.map(module => JSON.stringify(module)).join('\n') + ')\n#Rule:{' + fields + '}';
+    const model = load(schema);
+    const validator = model.compile('#Rule');
+    assert.throws(() => model.jsonSchema('#Rule'), error => error.diagnostic?.code === 'unsupported');
+    for (const input of inputs) {
+      const source = schema + '\nx:#Rule & ' + JSON.stringify(input);
+      const oracle = reference(source, ['export', '-e', 'x', '-']);
+      const valid = oracle.status === 0;
+      const evaluated = load(source).evaluate('x');
+      const completed = model.complete('#Rule', input);
+      assert.equal(evaluated.ok, valid, source + '\n' + JSON.stringify(evaluated) + '\n' + oracle.stderr);
+      assert.equal(completed.ok, valid, source + '\n' + JSON.stringify(completed) + '\n' + oracle.stderr);
+      const concrete = valid ? JSON.parse(oracle.stdout) : input;
+      if (valid) {
+        assert.deepEqual(JSON.parse(JSON.stringify(evaluated.value)), concrete, source);
+        assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), concrete, source);
+      }
+      assert.equal(validator.check(concrete), valid, source);
+      assert.equal(validator.validate(concrete).ok, valid, source);
+    }
+  }
+});
+
+test('JSON Final distinguishes pending nested scalar arguments from concrete failures', () => {
+  const cases = [
+    ['raw:string,out:time.FormatDuration(time.ParseDuration(raw))',
+      ['{}', '{"out":"bad"}', '{"out":4}', '{"raw":"1s","out":"1s"}', '{"raw":"bad"}', '{"raw":"-9223372036854775808ns","out":"-2562047h47m16.854775808s"}']],
+    ['raw:string,out:strings.Repeat(strings.TrimSpace(raw),-1)',
+      ['{}', '{"out":"bad"}', '{"raw":"x"}', '{"raw":"x","out":""}']],
+    ['raw:string,out:strings.Repeat(strings.TrimSpace(raw),strings.Count(4,""))',
+      ['{}', '{"out":"bad"}', '{"raw":"x"}', '{"raw":"x","out":""}']],
+    ['num:int,out:time.FormatDuration(time.ParseDuration(num))',
+      ['{}', '{"out":"bad"}', '{"num":4}']],
+    ['raw:string,out:strings.HasPrefix(strings.TrimSpace(raw))',
+      ['{}', '{"out":"x"}', '{"out":4}', '{"raw":" a ","out":"abc"}', '{"raw":" a ","out":"zzz"}']],
+  ];
+  for (const [fields, inputs] of cases) {
+    for (const named of [true, false]) {
+      const schema = '{' + fields + '}';
+      const modules = ['time', 'strings'].filter(module => fields.includes(module + '.')).concat('encoding/json');
+      const sourcePrefix = 'import (' + modules.map(module => JSON.stringify(module)).join('\n') + ')\n' +
+        (named ? '#Rule:' + schema + '\n' : '');
+      for (const input of inputs) {
+        const source = sourcePrefix + 'x:json.Validate(' + JSON.stringify(input) + ',' + (named ? '#Rule' : schema) + ')';
+        const oracle = reference(source, ['export', '-e', 'x', '-']);
+        const actual = load(source).evaluate('x');
+        assert.equal(actual.ok, oracle.status === 0, source + '\n' + JSON.stringify(actual) + '\n' + oracle.stderr);
+      }
+    }
+  }
+});
+
+test('JSON Final reports unsupported for fixed built-in tests on a nested scalar call field', () => {
+  const fields = '{n:int,out:strings.TrimSpace(time.FormatDuration(n))&time.Duration}';
+  for (const named of [true, false]) {
+    const preamble = 'import ("time"\n"strings"\n"encoding/json")\n' + (named ? '#Rule:' + fields + '\n' : '');
+    const source = preamble + 'x:json.Validate("{\\"out\\":\\"bad\\"}",' + (named ? '#Rule' : fields) + ')';
+    assert.equal(reference(source, ['export', '-e', 'x', '-']).status, 0, source);
+    assert.throws(() => load(source).evaluate('x'), error => error.diagnostic?.code === 'unsupported', source);
+  }
+});
+
+test('nested scalar calls share the compiled work budget and retain destination diagnostics', () => {
+  const schema = 'import ("time"\n"strings")\n#Rule:{raw!:string,out:time.FormatDuration(time.ParseDuration(strings.TrimSpace(raw)))}';
+  const model = load(schema);
+  const validator = model.compile('#Rule');
+  const conflict = validator.validate({raw: '250ms', out: '1s'});
+  assert.equal(conflict.error.code, 'conflict');
+  assert.deepEqual(conflict.error.path, ['out']);
+  assert.ok(conflict.error.sources.some(span => schema.slice(span.start, span.end).startsWith('time.FormatDuration(')));
+
+  const raw = '0.' + '0'.repeat(250000) + '1s';
+  assert.equal(validator.check({raw, out: '0s'}), false);
+  assert.equal(validator.validate({raw, out: '0s'}).error.code, 'limit');
+  assert.equal(model.complete('#Rule', {raw}).error.code, 'limit');
+});

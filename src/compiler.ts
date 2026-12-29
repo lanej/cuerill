@@ -18,6 +18,7 @@ import type { LabelMatcher } from "./label.js";
 import { satisfiesOrder, stringOrder, stringOrderWork } from "./ordering.js";
 import { listLengthRange, satisfiesListLength } from "./list-length.js";
 import { dataStringOrder } from "./string-list-order.js";
+import { concreteScalarArguments, resolveScalarArguments, visitScalarCallSources } from "./scalar-call.js";
 import { runStringValidator } from "./stdlib-strings.js";
 import { regexConstraintsWork, regexWork, testRegex } from "./regex.js";
 import { stringTestsWork } from "./string-tests.js";
@@ -722,13 +723,12 @@ function checkFieldComputation(
       const { call, validator, arguments: operands } = reference.plan;
       if (call === undefined) fail("unsupported", "A fixed CUE string constraint must be resolved before compilation", reference.span);
 
-      const args = operands.map((operand) => {
-        budget.consume(reference.span);
+      const args = resolveScalarArguments(operands, call, validator === undefined ? 0 : 1, reference.span, budget, (source) => {
+        const value = read(source);
+        return typeof value === "string" || typeof value === "number" || typeof value === "bigint" ? value : undefined;
+      }, false);
+      if (!concreteScalarArguments(args)) return { code: "conflict", message: "A CUE scalar call argument is invalid" };
 
-        if (typeof operand === "object") return read(operand);
-
-        return typeof operand === "symbol" ? undefined : operand;
-      });
       if (validator !== undefined) {
         if (typeof actual === "string" && runStringValidator(validator, actual, args[0], reference.span, budget) === true) {
           return undefined;
@@ -1513,11 +1513,11 @@ class Compiler {
               if (arithmeticSource(operand)) this.registerArithmeticScopes(operand.steps);
               else this.registerReferenceScopes(operand);
             } else if (reference.operation === "scalarCall") {
-              for (const operand of reference.plan.arguments) {
+              visitScalarCallSources(reference.plan.arguments, () => {
                 if (--this.remaining < 0) fail("limit", "CUE compiler work limit exceeded", reference.span);
-
-                if (typeof operand === "object") this.registerReferenceScopes(operand);
-              }
+              }, (source) => {
+                this.registerReferenceScopes(source);
+              });
             } else if (reference.operation === "predicate") {
               mapPredicateOperands(
                 reference.plan,

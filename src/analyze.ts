@@ -57,6 +57,7 @@ import { callJson, jsonMember, validateJson } from "./stdlib-json.js";
 import { callList, callMatchN } from "./stdlib-list.js";
 import { callStrings, scalarStringCall } from "./stdlib-strings.js";
 import { classifyCallArgument, unresolvedCallArgument } from "./call-argument.js";
+import type { ScalarCallArgument, NestedScalarCall } from "./scalar-call.js";
 import { callTime, durationConversion, timeMember } from "./stdlib-time.js";
 import { authoredUniqueness, keyStability } from "./list-equality.js";
 import {
@@ -1716,18 +1717,14 @@ class Analyzer {
     if (validator === undefined && expr.arguments.length !== call.parameters.length) return undefined;
 
     const offset = validator === undefined ? 0 : 1;
-    const reads = expr.arguments.map((argument) => this.deferredOperand(argument, scope));
+    const reads = expr.arguments.map((argument) => this.scalarCallRead(argument, scope, 0));
     const live = reads.some((read) => read !== undefined);
     if (!live && validator === undefined) return undefined;
 
     let fixedArgument: Atom | undefined;
     const args = expr.arguments.map((argument, index) => {
       const read = reads[index];
-      if (read !== undefined) {
-        if (read.scope !== undefined) this.referencedScopes.add(read.scope);
-
-        return read;
-      }
+      if (read !== undefined) return read;
 
       const value = this.operandValue(argument, scope, true);
       if (value.branches.length === 0) return undefined;
@@ -1754,6 +1751,38 @@ class Analyzer {
     });
 
     return choice({ kind: "scalar", type: "any", sources: [expr.span] });
+  }
+
+  private scalarCallRead(expr: Expr, scope: Scope, depth: number): OperandReference | NestedScalarCall | undefined {
+    this.budget.consume(expr.span);
+    if (depth >= limits.depth) fail("limit", "CUE scalar call nesting limit exceeded", expr.span);
+
+    const candidate = this.liveLetExpression(expr, scope) ?? expr;
+    const source = this.deferredOperand(candidate, scope);
+    if (source !== undefined) {
+      this.registerArithmeticScopes([source]);
+      return source;
+    }
+
+    if (candidate.kind !== "call") return undefined;
+
+    const call = this.scalarFunction(candidate, scope);
+    if (call === undefined || candidate.arguments.length !== call.parameters.length) return undefined;
+
+    const reads = candidate.arguments.map((argument) => this.scalarCallRead(argument, scope, depth + 1));
+    if (reads.every((read) => read === undefined)) return undefined;
+
+    const args = candidate.arguments.map((argument, index): ScalarCallArgument => {
+      const read = reads[index];
+      if (read !== undefined) return read;
+
+      const value = this.operandValue(argument, scope, true);
+      if (value.branches.length === 0) return undefined;
+
+      const atom = builtinOperand(value, this.budget, argument.span);
+      return atom === undefined ? unresolvedCallArgument : classifyCallArgument(present(call.parameters[index]), atom);
+    });
+    return { kind: "call", call, arguments: args, span: candidate.span };
   }
 
   private hasLocalFieldOperand(owner: Binding, scope: Scope): boolean {
