@@ -1853,3 +1853,119 @@ test('equivalent declared shapes with distinct extensions reject uncertain neste
     assert.deepEqual(JSON.parse(load(outerDefault).exportJson()), JSON.parse(marked.stdout), outerDefault);
   }
 });
+
+test('list comprehensions agree with CUE on order, scopes, guards and lazy bindings', () => {
+  const cases = [
+    'x: [0, if true {1}, if false {1 / 0}, if true { !!true }, 2]',
+    'x: [for index, value in [4,5,6] let n = value*2 if n > 8 {index+n}]',
+    'x: [for v in [1,2] let unused = 1 / 0 let v = v+1 for v in [v, v+2] {v}]',
+    'x: [for v in [1,2] for w in [3,4] if v != w {v*10+w}]',
+    'x: [for _, v in [1,2] { [for w in [v,v+10] {w}] }]',
+    'x: [for _, _ in [1,2] {true}, if true let _ = 7 {false}]',
+    'x: [for i, i in [4,5] {i}]',
+    'x: [for v in [1,...int], if v > 0, {v}, 2, ...int]',
+    'x: [for v in [int, string, 1 & 2] {true}]',
+    'x: [for v in [ [1],[2] ] {v[0]}]',
+    'x: [for v in [{a:1},{a:2}] {v.a}]',
+    'x: {values: [1,2], out: [for v in values {v+1}]}',
+    '#D: {values: [3,4], out: [for v in values {v-1}]}\nx: #D',
+    'x: [for v in [1,2] {a: v, b: a+10, index: [v][0]}]',
+    'x: [for v in [1,2] { "v": v, "k\u0065y": v*2 }]',
+    'x: [for v in [1,2] {v, >=1}, if true {}]',
+    'x: [for v in xs\n if v > 1\n {v}]\nxs: [1,2,3]\ny: x[1]',
+    String.raw`#D: {b: 2, a: 1, extra?: int}
+x: [for k, v in #D {"\(k):\(v)"}]`,
+    String.raw`x: [for k, v in {narrow?: int, "zed": 1, narrow: 2} {"\(k):\(v)"}]`,
+    String.raw`x: [for v in ["b","a"] { ("key-\(v)"): v }]`,
+  ];
+  for (const source of cases) {
+    const official = reference(source);
+    assert.equal(official.status, 0, source + '\n' + official.stderr);
+    assert.deepEqual(JSON.parse(load(source).exportJson()), JSON.parse(official.stdout), source);
+  }
+
+  for (const source of [
+    'x: [for v in [1,2] {v}][1]',
+    'x: [for v in (0 | *[3,4]) {v}]',
+    'x: [for v in {a!:int} {v}] | [2]',
+    'x: [if _|_ {1}] | [2]',
+    'x: [for v in null {3}] | [4]',
+  ]) {
+    const official = reference(source);
+    assert.equal(official.status, 0, source + '\n' + official.stderr);
+    assert.deepEqual(JSON.parse(load(source).exportJson()), JSON.parse(official.stdout), source);
+  }
+});
+
+test('comprehensions check names in skipped clauses and reject deferred or unsupported iteration', () => {
+  for (const source of [
+    'x: [if false {missing}]',
+    'x: [for v in [] {a: missing}]',
+    'x: [if false for a in missing {a}]',
+    'x: [if true let unused = missing {1}]',
+    'x: [if false let n = n {1}]',
+    'x: [for v in 1 {v}, if false {missing}] | [2]',
+    'x: [if false {#Missing}]',
+  ]) {
+    const official = reference(source);
+    assert.notEqual(official.status, 0, source);
+    assert.match(official.stderr, /not found/);
+    assert.throws(() => load(source), (error) => error instanceof CueError && error.diagnostic.code === 'reference', source);
+  }
+
+  for (const source of [
+    'x: [for v\n in [1] {v}]',
+    'x: [for v in\n [1] {v}]',
+    'x: [for v in [1] let n\n = v {n}]',
+    'x: [for\n v in [1] {v}]',
+    'x: [if\n true {1}]',
+    'x: [for v in [1] let\n n = v {n}]',
+  ]) {
+    assert.notEqual(reference(source).status, 0, source);
+    assert.throws(() => load(source), (error) => error instanceof CueError && error.diagnostic.code === 'syntax', source);
+  }
+
+  for (const source of [
+    'x: [for v in ([1] | [2]) {v}]',
+    '#D: {xs: [...int], out: [for v in xs {v}]}\nx: #D & {xs: [1,2]}',
+    'x: [for k, v in ({b:2} & {a:1}) {k}]',
+    'key: "b"\nx: [for k, v in {(key):2, a:1} {k}]',
+    'x: [if false {1} else {2}]',
+    'x: [if false {a: 1, 2}]',
+    'x: [for v in [1] {let q = v, q}]',
+    'x: [if true {if true {v: 1}}]',
+    'x: {if true {v: 1}}',
+  ]) {
+    assert.throws(() => load(source), (error) => error instanceof CueError && error.diagnostic.code === 'unsupported', source);
+  }
+});
+
+test('generated list constraints agree with CUE through completion, validation and projection', () => {
+  const schema = '#D: {values!: [for v in [1,2] {v}, ...int], mode: *"ready" | string}';
+  const program = load(schema);
+  const validator = program.compile('#D');
+  for (const values of [[1, 2], [1, 2, 3], [1], [1, 3], [1, 2, 'x']]) {
+    const input = { values, mode: 'ready' };
+    const official = reference(schema + '\nx: #D & ' + JSON.stringify(input), ['export', '-e', 'x', '-']);
+    assert.equal(validator.check(input), official.status === 0, JSON.stringify(input));
+    const actual = program.complete('#D', { values });
+    assert.equal(actual.ok, official.status === 0, JSON.stringify(input));
+    if (actual.ok) assert.deepEqual({ ...actual.value }, JSON.parse(official.stdout));
+  }
+
+  assert.match(program.types('#D').declaration, /\[1, 2, \.\.\.\(number\)\[\]\]/);
+  assert.deepEqual(program.jsonSchema('#D').properties.values.prefixItems.map((item) => item.const), [1, 2]);
+});
+
+
+test('generated comprehensions preserve lexical bindings across many iterations', () => {
+  const cases = Array.from({ length: 24 }, (_, offset) => {
+    const values = JSON.stringify([offset - 2, offset, offset + 1, offset + 4]);
+    return `[for i, v in ${values} let n = v + i if mod(n, 2) == 0 { [for n in [n, n + 1] {"i": i, "n": n}] }]`;
+  });
+  // Quoted labels keep the yielded fields from shadowing loop bindings.
+  const source = 'x: [' + cases.join(',') + ']';
+  const official = reference(source);
+  assert.equal(official.status, 0, official.stderr);
+  assert.deepEqual(JSON.parse(load(source).exportJson()), JSON.parse(official.stdout));
+});

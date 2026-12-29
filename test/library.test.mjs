@@ -959,3 +959,17 @@ test('logical tokens and negation preserve precedence, source spans and nesting 
   assert.throws(() => parse('x: ' + '!'.repeat(100) + 'true'), (error) =>
     error instanceof CueError && error.diagnostic.code === 'limit');
 });
+
+test('comprehension clauses retain source locations and share the analysis budget', () => {
+  const source = 'items: [for i, value in [1] let n = value+1 if n>1 {i+n}]';
+  const expression = parse(source, 'comprehension.cue').declarations[0].value;
+  assert.equal(expression.kind, 'comprehensionList');
+  const item = expression.prefix[0];
+  assert.equal(item.kind, 'comprehension');
+  assert.deepEqual(item.clauses.map(({ kind, span }) => [kind, span.file, span.column]),
+    [['for', 'comprehension.cue', 9], ['let', 'comprehension.cue', 29], ['if', 'comprehension.cue', 45]]);
+
+  const items = Array(100).fill('1').join(',');
+  assert.throws(() => load(`xs: [${items}]\nout: [for a in xs for b in xs for c in xs {a+b+c}]`), (error) =>
+    error instanceof CueError && error.diagnostic.code === 'limit');
+});

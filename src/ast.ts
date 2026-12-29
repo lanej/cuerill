@@ -46,6 +46,21 @@ export interface ComparisonTerm extends Located {
   readonly value: Expr;
 }
 
+export type ComprehensionClause = Located &
+  (
+    | { readonly kind: "for"; readonly key: string | undefined; readonly name: string; readonly source: Expr }
+    | { readonly kind: "if"; readonly condition: Expr }
+    | { readonly kind: "let"; readonly name: string; readonly value: Expr }
+  );
+
+export interface ListComprehension extends Located {
+  readonly kind: "comprehension";
+  readonly clauses: readonly ComprehensionClause[];
+  readonly body: Expr;
+}
+
+export type ListItem = Expr | ListComprehension;
+
 export type Expr = Located &
   (
     | { readonly kind: "literal"; readonly value: Scalar; readonly decimal?: true; readonly numberText?: string }
@@ -72,6 +87,7 @@ export type Expr = Located &
     | { readonly kind: "close"; readonly value: Expr }
     | { readonly kind: "struct"; readonly declarations: readonly Declaration[] }
     | { readonly kind: "list"; readonly prefix: readonly Expr[]; readonly rest: Expr | undefined }
+    | { readonly kind: "comprehensionList"; readonly prefix: readonly ListItem[]; readonly rest: Expr | undefined }
   );
 
 export type LabelPattern = Located &
