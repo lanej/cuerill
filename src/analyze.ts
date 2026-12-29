@@ -26,7 +26,8 @@ import { builtinLength, builtinOperand, fixedLength, incompatibleElementKinds } 
 import { compare, regexComparison } from "./comparison.js";
 import type { ComparisonOperand, ComparisonTermPlan } from "./comparison.js";
 import { checkComprehension, checkDeclarations, checkNames } from "./comprehension.js";
-import { conditionalDomain, conditionalGuard } from "./conditional.js";
+import { conditionalDomain, conditionalGuard, finiteLabel, stringLabelDomain } from "./conditional.js";
+import type { FiniteLabel } from "./conditional.js";
 import { concreteOperand } from "./concrete.js";
 import { booleanValue, combineLogical } from "./predicate.js";
 import type { PredicatePlan } from "./predicate.js";
@@ -4706,7 +4707,7 @@ class Analyzer {
     }
   }
 
-  private conditionalFields(expr: StructExpr, closed: boolean, scope: Scope, owner?: Binding): Choice | undefined {
+  private finiteFields(expr: StructExpr, closed: boolean, scope: Scope, owner?: Binding): Choice | undefined {
     const predicates = new Map<
       Declaration,
       {
@@ -4715,9 +4716,30 @@ class Analyzer {
       }
     >();
     const names = new Set<string>();
+    const labelSources = new Set<string>();
+    const labels = new Map<DynamicFieldDecl, FiniteLabel>();
+    const patterns: PatternDecl[] = [];
     for (const declaration of expr.declarations) {
       this.budget.consume(declaration.span);
       if (declaration.kind === "field" || declaration.kind === "ellipsis") continue;
+
+      if (declaration.kind === "pattern") {
+        patterns.push(declaration);
+        continue;
+      }
+
+      if (declaration.kind === "dynamicField") {
+        const label = finiteLabel(declaration.label, this.budget);
+        if (label === undefined) return undefined;
+
+        for (const name of label.names) {
+          names.add(name);
+          labelSources.add(name);
+        }
+
+        labels.set(declaration, label);
+        continue;
+      }
 
       if (declaration.kind !== "comprehension" || declaration.clauses.length !== 1) return undefined;
 
@@ -4732,7 +4754,23 @@ class Analyzer {
       predicates.set(declaration, { clause, predicate });
     }
 
-    if (names.size === 0) return undefined;
+    if (names.size === 0 || (labelSources.size === 0 && patterns.length > 0)) return undefined;
+
+    // The source domain must remain independent of the generated fields and patterns.
+    for (const declaration of patterns) {
+      const matcher = compileLabelPattern(declaration.label, (span, units) => {
+        this.budget.consume(span, units);
+      });
+      if (matcher.kind === "none") return undefined;
+
+      for (const name of names) {
+        this.budget.consume(
+          declaration.span,
+          labelSteps(matcher) * (1 + Math.ceil(name.length / 32)) + labelRegexWork(matcher, name),
+        );
+        if (testLabel(matcher, name)) return undefined;
+      }
+    }
 
     for (const node of predicates.keys()) {
       if (
@@ -4759,20 +4797,31 @@ class Analyzer {
 
       declared.add(field.name);
 
-      const variants = conditionalDomain(field.value, this.budget);
-      if (variants === undefined) return undefined;
+      const labelSource = labelSources.has(field.name);
+      const definition = labelSource && field.value.kind === "reference" && field.value.name.startsWith("#") &&
+        field.value.selectors === undefined
+        ? this.expr(field.value, closed, scope)
+        : undefined;
+      const variants = definition === undefined
+        ? conditionalDomain(field.value, this.budget)
+        : stringLabelDomain(definition, this.budget);
+      if (
+        variants === undefined ||
+        (labelSource && variants.some((variant) => typeof variant.value !== "string"))
+      ) {
+        return undefined;
+      }
 
       if (selections.length * variants.length > limits.alternatives) {
         fail("limit", "Too many CUE conditional field alternatives", field.span);
       }
 
-      const domain =
-        field.value.kind === "primitive"
-          ? {
-              branches: variants.flatMap((variant) => this.expr(variant, closed, scope).branches),
-              sources: [field.value.span],
-            }
-          : this.expr(field.value, closed, scope);
+      const domain = definition ?? (field.value.kind === "primitive"
+        ? {
+            branches: variants.flatMap((variant) => this.expr(variant, closed, scope).branches),
+            sources: [field.value.span],
+          }
+        : this.expr(field.value, closed, scope));
       if (domain.groupedDefaultMarks === true) {
         fail("unsupported", "Grouped defaults in a CUE conditional guard need branch-local evaluation", field.value.span);
       }
@@ -4810,6 +4859,27 @@ class Analyzer {
         if (name !== undefined && declaration.kind === "field") {
           // A synthetic branch narrows the guard but cannot supply its value as data.
           return { ...declaration, presence: "required", value: present(selection.get(name)) };
+        }
+
+        if (declaration.kind === "dynamicField") {
+          const template = present(labels.get(declaration));
+          const label = renderInterpolation(
+            template.parts,
+            (part) => {
+              if (typeof part === "string") return part;
+
+              const value = values.get(part.name);
+              return typeof value === "string" ? value : undefined;
+            },
+            declaration.label.span,
+            this.budget,
+          );
+          const resolved = present(label);
+          if (names.has(resolved)) {
+            fail("unsupported", "A dynamic label cannot change a field used to resolve labels", declaration.label.span);
+          }
+
+          return { ...declaration, label: { kind: "literal", value: resolved, span: declaration.label.span } };
         }
 
         const condition = conditions.get(declaration);
@@ -4976,8 +5046,8 @@ class Analyzer {
       }
       case "struct": {
         const child = this.structScope(expr, scope, closed, owner);
-        const conditional = child.comprehensions && this.conditionalFields(expr, closed, scope, owner);
-        return conditional ?? this.structValue(expr, child);
+        const finite = (child.comprehensions || child.dynamic) && this.finiteFields(expr, closed, scope, owner);
+        return finite ?? this.structValue(expr, child);
       }
       case "close":
         return this.closeStruct(expr, closed, scope, owner);

@@ -3,7 +3,7 @@ import { fail, limits, present } from "./ast.js";
 import type { Expr, Scalar } from "./ast.js";
 import { compareScalar } from "./comparison.js";
 import { combineLogical } from "./predicate.js";
-import type { Budget } from "./value.js";
+import type { Budget, Choice } from "./value.js";
 
 type Literal = Extract<Expr, { kind: "literal" }>;
 
@@ -58,6 +58,65 @@ interface Guard {
 
 function fieldName(expr: Expr): string | undefined {
   return expr.kind === "reference" && expr.selectors === undefined ? expr.name : undefined;
+}
+
+type LabelPart = string | { readonly name: string };
+
+export interface FiniteLabel {
+  readonly names: ReadonlySet<string>;
+  readonly parts: readonly LabelPart[];
+}
+
+export function finiteLabel(expr: Expr, budget: Budget): FiniteLabel | undefined {
+  const names = new Set<string>();
+  const parts: LabelPart[] = [];
+  const collect = (value: Expr, depth: number): boolean => {
+    budget.consume(value.span);
+    if (depth > limits.depth) fail("limit", "CUE dynamic label nesting limit exceeded", value.span);
+
+    const name = fieldName(value);
+    if (name !== undefined) {
+      names.add(name);
+      parts.push({ name });
+      return true;
+    }
+
+    if (value.kind === "literal" && typeof value.value === "string") {
+      parts.push(value.value);
+      return true;
+    }
+
+    if (value.kind === "interpolation") {
+      return value.parts.every((part) => {
+        if (typeof part !== "string") return collect(part, depth + 1);
+
+        budget.consume(value.span);
+        parts.push(part);
+        return true;
+      });
+    }
+
+    return (
+      value.kind === "arithmetic" &&
+      collect(value.first, depth + 1) &&
+      value.terms.every((term) => term.op === "+" && collect(term.value, depth + 1))
+    );
+  };
+
+  return collect(expr, 0) ? { names, parts } : undefined;
+}
+
+export function stringLabelDomain(domain: Choice, budget: Budget): readonly Literal[] | undefined {
+  const variants = new Map<string, Literal>();
+  for (const member of domain.branches) {
+    const span = present(member.sources[0]);
+    budget.consume(span);
+    if (member.kind !== "scalar" || typeof member.literal !== "string") return undefined;
+
+    variants.set(member.literal, { kind: "literal", value: member.literal, span });
+  }
+
+  return variants.size > 0 ? [...variants.values()] : undefined;
 }
 
 export function conditionalGuard(expr: Expr, budget: Budget): Guard | undefined {

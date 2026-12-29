@@ -1820,6 +1820,133 @@ test('resolved dynamic fields are admitted by closure and share validation and c
   }
 });
 
+test('finite dynamic labels match official CUE after authored and external unification', async () => {
+  const { default: Ajv2020 } = await import('ajv/dist/2020.js');
+  const cases = [
+    ['{name: "blue" | "green", (name)!: int}', [
+      {name: 'blue', blue: 1},
+      {name: 'green', green: 2},
+      {name: 'green', green: 'wrong'},
+      {name: 'blue', green: 2},
+      {name: 'blue', blue: 1, green: 2},
+      {name: 'blue'},
+      {blue: 1},
+    ]],
+    ['{name: *"blue" | "green", (name): *3 | int}', [
+      {},
+      {name: 'green'},
+      {blue: 4},
+      {green: 4},
+      {name: 'green', green: 4},
+      {name: 'green', blue: 4},
+    ]],
+    ['{name!: *"blue" | "green", (name)?: int}', [
+      {},
+      {name: 'blue'},
+      {name: 'blue', blue: 1},
+      {name: 'blue', blue: 'wrong'},
+      {name: 'green', blue: 1},
+    ]],
+    ['{name: "blue" | "green", ("slot-" + name): *3 | int, [=~"^slot-"]: >0}', [
+      {name: 'blue'},
+      {name: 'blue', 'slot-blue': 2, 'slot-green': 5},
+      {name: 'blue', 'slot-blue': 0},
+      {name: 'blue', 'slot-green': -1},
+      {name: 'blue', spare: 2},
+    ]],
+    ['{name: "blue" | "green", blue?: >0, (name): *3 | int, ...}', [
+      {name: 'blue', spare: 2},
+      {name: 'blue', blue: 0},
+      {name: 'green', blue: 1},
+      {name: 'green', blue: 0},
+    ]],
+    [String.raw`{name:"blue"|"green", zone:*"east"|"west", "slot-\(name)-\(zone)": {count: *1 | int}, if zone=="west" {remote: true}}`, [
+      {name: 'blue'},
+      {name: 'blue', zone: 'west'},
+      {name: 'green', zone: 'east', 'slot-green-east': {count: 9}},
+      {name: 'green', zone: 'west', 'slot-green-east': {count: 9}},
+      {name: 'green', zone: 'west', remote: false},
+    ]],
+  ];
+  for (const [shape, inputs] of cases) {
+    const schema = '#D: ' + shape;
+    const model = load([{file:'labels.cue', text:schema}]);
+    const validator = model.compile('#D');
+    const checkJson = new Ajv2020({strict: false, ownProperties: true}).compile(model.jsonSchema('#D'));
+    for (const input of inputs) {
+      const source = schema + '\nx: #D & ' + JSON.stringify(input);
+      const expected = reference(source, ['export', '-e', 'x', '-']);
+      const result = model.complete('#D', input);
+      assert.equal(result.ok, expected.status === 0, source + '\n' + expected.stderr);
+      assert.equal(load(source).evaluate('x').ok, result.ok, source);
+      if (result.ok) {
+        const value = JSON.parse(expected.stdout);
+        assert.deepEqual(JSON.parse(JSON.stringify(result.value)), value, source);
+        assert.deepEqual(JSON.parse(load(source).exportJson('x')), value, source);
+        assert.equal(validator.check(value), true, source);
+        assert.equal(checkJson(value), true, source + '\n' + JSON.stringify(checkJson.errors));
+      }
+      assert.equal(validator.check(input), checkJson(input), source + '\n' + JSON.stringify(checkJson.errors));
+      assert.equal(validator.validate(input).ok, validator.check(input), source);
+    }
+  }
+
+  const model = load([{file:'labels.cue', text:'#D: {name: "blue" | "green", (name)!: int}'}]);
+  const result = model.compile('#D').validate({name:'green', green:'wrong'});
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.error.path, ['green']);
+  assert.equal(result.error.sources[0].file, 'labels.cue');
+  assert.match(model.types('#D').declaration, /"green": number; "name": "green"/);
+});
+
+test('finite dynamic labels keep per-record scope and reject unresolved source dependencies', () => {
+  const schema = String.raw`#D:[...{name:"blue"|"green", "slot-\(name)": {id:name}}]`;
+  const data = [{name:'blue'}, {name:'green'}, {name:'blue', 'slot-blue':{id:'blue'}}];
+  const expected = reference(schema + '\nx: #D & ' + JSON.stringify(data), ['export', '-e', 'x', '-']);
+  assert.equal(expected.status, 0, expected.stderr);
+  const model = load(schema);
+  const result = model.complete('#D', data);
+  assert.equal(result.ok, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.value)), JSON.parse(expected.stdout));
+  const validator = model.compile('#D');
+  assert.equal(validator.check(result.value), true);
+  assert.equal(validator.check([{name:'blue', 'slot-blue':{id:'green'}}]), false);
+
+  for (const source of [
+    '#D:{name:string,(name):int}',
+    '#D:{name?:"blue"|"green",(name):int}',
+    '#D:{name:"name"|"green",(name):int}',
+    '#D:{name:"blue"|"green",(name):int,[string]:string}',
+  ]) {
+    assert.throws(() => load(source), error => error.diagnostic?.code === 'unsupported', source);
+  }
+
+  const values = Array.from({length: 12}, (_, index) => JSON.stringify('k' + index)).join('|');
+  const tooMany = String.raw`#D:{left:${values},right:${values},"\(left)-\(right)":1}`;
+  assert.throws(() => load(tooMany), error => error.diagnostic?.code === 'limit');
+});
+
+test('definition-backed dynamic label domains work in JSON text validation', () => {
+  const schema = `
+import "encoding/json"
+#Names: *"blue" | "green"
+#D: {name: #Names, (name): {count: *3 | int}}
+#Wrap: {text!: json.Validate(#D)}
+`;
+  const model = load(schema);
+  const validator = model.compile('#Wrap');
+  for (const data of [{}, {blue:{}}, {green:{}}, {name:'green'}, {name:'green', green:{count:1}}, {name:'blue',green:{}}]) {
+    const input = {text:JSON.stringify(data)};
+    const source = schema + '\nx: #Wrap & ' + JSON.stringify(input);
+    const expected = reference(source, ['export', '-e', 'x', '-']);
+    const valid = expected.status === 0;
+    assert.equal(model.complete('#Wrap', input).ok, valid, source + '\n' + expected.stderr);
+    assert.equal(validator.check(input), valid, source);
+    assert.equal(validator.validate(input).ok, valid, source);
+  }
+  assert.deepEqual(JSON.parse(JSON.stringify(model.complete('#D', {}).value)), {name:'blue',blue:{count:3}});
+});
+
 test('dynamic label dependencies resolve across same-package files', () => {
   const directory = mkdtempSync(join(tmpdir(), 'cuerill-oracle-labels-'));
   const files = [
