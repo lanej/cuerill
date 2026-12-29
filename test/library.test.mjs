@@ -1291,3 +1291,34 @@ test('live alias checks reject composite sources explicitly', () => {
   assert.equal(validator.validate(input).error.code, 'unsupported');
   assert.equal(program.complete('#D', input).error.code, 'unsupported');
 });
+
+test('compiled live length checks expose destination diagnostics and projection limits', () => {
+  const schema = '#D: {payload?: {name?: string}, size?: len(payload.name)}';
+  const p = load([{file: 'lengths.cue', text: schema}]);
+  const validator = p.compile('#D');
+  for (const [input, code] of [
+    [{size:0}, 'required'],
+    [{payload:{name:'é🙂'},size:3}, 'conflict'],
+  ]) {
+    assert.equal(validator.check(input), false);
+    const result = validator.validate(input);
+    assert.equal(result.error.code, code);
+    assert.deepEqual(result.error.path, ['size']);
+    assert.equal(result.error.sources[0].file, 'lengths.cue');
+  }
+  assert.equal(validator.check({payload:{name:'é🙂'},size:6}), true);
+  assert.ok(p.types('#D').runtimeOnly.includes('field length equality'));
+  assert.throws(() => p.jsonSchema('#D'), error => error.diagnostic?.code === 'unsupported');
+
+  const fixed = load('#D: {name!: "é", size: len(name)}');
+  assert.equal(fixed.jsonSchema('#D').properties.size.const, 2);
+  assert.match(fixed.types('#D').declaration, /"size": 2/);
+});
+
+test('compiled UTF-8 length work is bounded by the shared validation budget', () => {
+  const validator = load('#D: {text!: string, bytes!: len(text)}').compile('#D');
+  assert.equal(validator.check({text: 'é'.repeat(100), bytes: 200}), true);
+  const data = {text: 'é'.repeat(300_000), bytes: 600_000};
+  assert.equal(validator.check(data), false);
+  assert.equal(validator.validate(data).error.code, 'limit');
+});

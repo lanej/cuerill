@@ -33,6 +33,10 @@ export function builtinOperand(
 
 export function utf8Length(text: string, budget: Budget, span: Span): number {
   budget.consume(span, 1 + text.length);
+  return utf8ByteCount(text);
+}
+
+export function utf8ByteCount(text: string): number {
   let bytes = 0;
   for (const character of text) {
     const point = present(character.codePointAt(0));
@@ -74,7 +78,7 @@ export function builtinLength(atom: Atom | undefined, span: Span, budget: Budget
 
 export function fixedLength(atom: Atom | undefined, span: Span, budget: Budget): boolean {
   if (atom?.kind === "list") {
-    return atom.rest === undefined;
+    return atom.rest === undefined && atom.lengthBounds?.withoutShape !== true;
   }
 
   if (atom?.kind === "struct") {
@@ -93,7 +97,7 @@ export function fixedLength(atom: Atom | undefined, span: Span, budget: Budget):
   }
 
   // A concrete scalar is immutable even if len() ultimately rejects its kind.
-  return atom?.kind === "scalar" && "literal" in atom;
+  return atom?.kind === "scalar" && "literal" in atom && atom.labelKeys === undefined;
 }
 
 const elementKinds = ["int", "float", "string", "bool", "null", "struct", "list"] as const;

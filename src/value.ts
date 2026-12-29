@@ -78,7 +78,8 @@ export interface PathReference {
 }
 
 export type AliasReference = PathReference & { readonly operation?: undefined; readonly packageReceiver?: true };
-export type DirectReference = AliasReference | BoundReference | (PathReference & { readonly operation: "length" });
+export type LengthReference = PathReference & { readonly operation: "length" };
+export type DirectReference = AliasReference | BoundReference | LengthReference;
 
 export interface ArithmeticReference {
   readonly operation: "arithmetic";
