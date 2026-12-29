@@ -240,9 +240,10 @@ export interface ListTransformReference {
 }
 
 interface ComprehensionStep {
-  readonly source: AliasReference;
+  readonly sources: readonly AliasReference[];
+  readonly hasAuthoredDestination?: true;
   expand(
-    source: Choice,
+    inputs: readonly Choice[],
     closure: "open" | "deferred" | "apply",
     destination: Choice | undefined,
     budget: Budget,
@@ -437,6 +438,8 @@ export interface Struct extends Located, NestedDefinitions {
   readonly hasEllipsis?: true;
   readonly authoredFieldOrder?: true;
   readonly recursivelyClosed?: true;
+  /** A closure emitted by a generator can receive other contributions from its own struct. */
+  readonly generatedClosure?: true;
   /** Preserve missing-key behavior for generated results during JSON Final. */
   readonly generatedStruct?: true;
 }
@@ -1274,13 +1277,19 @@ function structMeet(
   budget: Budget,
   depth: number,
   patternContext: boolean,
+  shareClosure: boolean,
 ): Struct | undefined {
   let pendingGuards: Map<string, ConditionalGuard> | undefined;
   const fields = new Map<string, FieldValue>();
   const hasEllipsis = a.hasEllipsis || b.hasEllipsis;
+  const sharedLeft = shareClosure && a.generatedClosure === true;
+  const sharedRight = shareClosure && b.generatedClosure === true;
+  const leftClosed = a.closed && !sharedLeft;
+  const rightClosed = b.closed && !sharedRight;
+  const closed = leftClosed || rightClosed || (!hasEllipsis && (sharedLeft || sharedRight));
   // Preserve universal patterns even when another operand supplies a closed
   // label set. An embedding can later lift that set and expose the pattern.
-  const hasClosedLabels = (a.closed && a.pattern === undefined) || (b.closed && b.pattern === undefined);
+  const hasClosedLabels = (leftClosed && a.pattern === undefined) || (rightClosed && b.pattern === undefined);
   const selective =
     a.labelRules !== undefined ||
     b.labelRules !== undefined ||
@@ -1310,8 +1319,9 @@ function structMeet(
 
     if (
       selective
-        ? (!left && !permitsLabel(a, key, budget)) || (!right && !permitsLabel(b, key, budget))
-        : (!left && !a.pattern && a.closed) || (!right && !b.pattern && b.closed)
+        ? (!left && !sharedLeft && !permitsLabel(a, key, budget)) ||
+          (!right && !sharedRight && !permitsLabel(b, key, budget))
+        : (!left && !a.pattern && leftClosed) || (!right && !b.pattern && rightClosed)
     ) {
       if (presence === "regular") {
         return undefined;
@@ -1323,7 +1333,7 @@ function structMeet(
 
     const va = left?.value ?? labelConstraint(key, a.pattern, a.labelRules, budget, depth + 1);
     const vb = right?.value ?? labelConstraint(key, b.pattern, b.labelRules, budget, depth + 1);
-    const value = va && vb ? meet(va, vb, budget, depth + 1, patternContext || !left || !right) : field.value;
+    const value = va && vb ? meet(va, vb, budget, depth + 1, patternContext || !left || !right, shareClosure) : field.value;
     const references =
       left?.references && right?.references
         ? [...left.references, ...right.references]
@@ -1353,11 +1363,11 @@ function structMeet(
   let pattern: Choice | undefined;
   if (a.pattern && b.pattern) {
     pattern = meet(a.pattern, b.pattern, budget, depth + 1, true);
-  } else if (selective || (!a.closed && !b.closed)) {
+  } else if (selective || (!leftClosed && !rightClosed)) {
     pattern = a.pattern ?? b.pattern;
-  } else if (a.closed && !b.closed) {
+  } else if (leftClosed && !rightClosed) {
     pattern = a.pattern;
-  } else if (b.closed && !a.closed) {
+  } else if (rightClosed && !leftClosed) {
     pattern = b.pattern;
   }
 
@@ -1375,7 +1385,8 @@ function structMeet(
     kind: "struct",
     fields,
     pattern,
-    closed: a.closed || b.closed,
+    closed,
+    ...(closed && !leftClosed && !rightClosed ? { generatedClosure: true } : {}),
     ...(hasEllipsis ? { hasEllipsis: true } : {}),
     ...(pendingGuards === undefined ? {} : { conditionalGuards: pendingGuards }),
     ...(a.deferredConditionalFields || b.deferredConditionalFields ? { deferredConditionalFields: true } : {}),
@@ -1389,17 +1400,20 @@ function structMeet(
     return result;
   }
 
-  const leftClosures = a.labelClosures ?? (a.closed && !a.pattern ? [labelClosure(a)] : []);
-  const rightClosures = b.labelClosures ?? (b.closed && !b.pattern ? [labelClosure(b)] : []);
+  const leftClosures = sharedLeft ? [] : a.labelClosures ?? (leftClosed && !a.pattern ? [labelClosure(a)] : []);
+  const rightClosures = sharedRight ? [] : b.labelClosures ?? (rightClosed && !b.pattern ? [labelClosure(b)] : []);
+  const labelRules = [...(a.labelRules ?? []), ...(b.labelRules ?? [])];
+  const shared = { ...result, labelRules };
+  const generatedLabels = closed && !hasEllipsis && (sharedLeft || sharedRight) && pattern === undefined
+    ? [labelClosure(shared)] : [];
   budget.consume(
     present(sources[0]),
-    (a.labelRules?.length ?? 0) + (b.labelRules?.length ?? 0) + leftClosures.length + rightClosures.length,
+    labelRules.length + leftClosures.length + rightClosures.length + generatedLabels.length,
   );
 
   return {
-    ...result,
-    labelRules: [...(a.labelRules ?? []), ...(b.labelRules ?? [])],
-    labelClosures: [...leftClosures, ...rightClosures],
+    ...shared,
+    labelClosures: [...leftClosures, ...rightClosures, ...generatedLabels],
   };
 }
 
@@ -1477,6 +1491,7 @@ function listMeet(
   budget: Budget,
   depth: number,
   patternContext: boolean,
+  shareClosure: boolean,
 ): List | undefined {
   const length = Math.max(a.prefix.length, b.prefix.length);
   if ((!a.rest && a.prefix.length !== length) || (!b.rest && b.prefix.length !== length)) {
@@ -1492,9 +1507,9 @@ function listMeet(
     }
 
     // Element conflicts retain the list shape for operations such as len().
-    prefix.push(meet(left, right, budget, depth + 1, patternContext));
+    prefix.push(meet(left, right, budget, depth + 1, patternContext, shareClosure));
   }
-  const rest = a.rest && b.rest ? meet(a.rest, b.rest, budget, depth + 1, patternContext) : undefined;
+  const rest = a.rest && b.rest ? meet(a.rest, b.rest, budget, depth + 1, patternContext, shareClosure) : undefined;
   // A list conjunct supplies explicit list structure. Two slice-only
   // conjuncts still need CUE's deferred closure when moved into a definition.
   const sliceOrigin = a.sliceOrigin && b.sliceOrigin && (a.sliceOrigin.writtenList ? a.sliceOrigin : b.sliceOrigin);
@@ -1537,7 +1552,7 @@ export function joinSources(a: readonly Span[], b: readonly Span[]): readonly Sp
   return [...new Set([...a, ...b])].slice(0, 16);
 }
 
-function meetAtom(a: Atom, b: Atom, budget: Budget, depth: number, patternContext: boolean): Atom | undefined {
+function meetAtom(a: Atom, b: Atom, budget: Budget, depth: number, patternContext: boolean, shareClosure: boolean): Atom | undefined {
   if (a === b) {
     return a;
   }
@@ -1561,11 +1576,11 @@ function meetAtom(a: Atom, b: Atom, budget: Budget, depth: number, patternContex
   }
 
   if (a.kind === "recursive" && b.kind === "struct") {
-    return meetAtom(present(recursiveBody(a).branches[0]), b, budget, depth, patternContext);
+    return meetAtom(present(recursiveBody(a).branches[0]), b, budget, depth, patternContext, shareClosure);
   }
 
   if (b.kind === "recursive" && a.kind === "struct") {
-    return meetAtom(a, present(recursiveBody(b).branches[0]), budget, depth, patternContext);
+    return meetAtom(a, present(recursiveBody(b).branches[0]), budget, depth, patternContext, shareClosure);
   }
 
   const sources = joinSources(a.sources, b.sources);
@@ -1574,11 +1589,11 @@ function meetAtom(a: Atom, b: Atom, budget: Budget, depth: number, patternContex
   }
 
   if (a.kind === "struct" && b.kind === "struct") {
-    return structMeet(a, b, sources, budget, depth, patternContext);
+    return structMeet(a, b, sources, budget, depth, patternContext, shareClosure);
   }
 
   if (a.kind === "list" && b.kind === "list") {
-    return listMeet(a, b, sources, budget, depth, patternContext);
+    return listMeet(a, b, sources, budget, depth, patternContext, shareClosure);
   }
 
   return undefined;
@@ -1907,7 +1922,7 @@ function collapsePartialStructs(value: Choice, budget: Budget, depth: number): C
   return collapseEquivalentProducts(value, substitutions, budget, false);
 }
 
-export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPattern = false): Choice {
+export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPattern = false, shareClosure = false): Choice {
   if (a === b) {
     return a;
   }
@@ -1984,7 +1999,7 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPatter
   for (const left of a.branches) {
     for (const right of b.branches) {
       budget.consume(span);
-      const result = meetAtom(left, right, budget, depth, patternContext);
+      const result = meetAtom(left, right, budget, depth, patternContext, shareClosure);
       if (!result || (hasAlternatives && !viable(result, budget, depth))) {
         continue;
       }

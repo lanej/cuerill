@@ -7,60 +7,6 @@ import type { Budget } from "./value.js";
 
 type KnownName = (name: string, span: Span, use?: boolean) => boolean | "field" | "let" | "comprehension";
 
-export function hasExplicitClose(expr: Expr, budget: Budget): boolean {
-  budget.consume(expr.span);
-  const closed = (child: Expr) => hasExplicitClose(child, budget);
-  switch (expr.kind) {
-    case "close":
-      return true;
-    case "struct":
-      return expr.declarations.some((declaration) => {
-        budget.consume(declaration.span);
-        if (declaration.kind === "comprehension") return closed(declaration.body);
-
-        return declaration.kind !== "ellipsis" && closed(declaration.value);
-      });
-    case "list":
-      return expr.prefix.some(closed) || (expr.rest !== undefined && closed(expr.rest));
-    case "comprehensionList":
-      return (
-        expr.prefix.some((item) => closed(item.kind === "comprehension" ? item.body : item)) ||
-        (expr.rest !== undefined && closed(expr.rest))
-      );
-    case "and":
-    case "or":
-    case "logicalAnd":
-    case "logicalOr":
-    case "embeddingGroup":
-      return expr.values.some(closed);
-    case "selection":
-    case "default":
-    case "not":
-    case "sign":
-      return closed(expr.value);
-    case "call":
-    case "builtin":
-      return expr.arguments.some(closed);
-    case "interpolation":
-    case "byteInterpolation":
-      return expr.parts.some((part) => typeof part === "object" && !(part instanceof CueBytes) && closed(part));
-    case "comparison":
-    case "arithmetic":
-      return closed(expr.first) || expr.terms.some(({ value }) => closed(value));
-    case "integerArithmetic":
-      return closed(expr.left) || closed(expr.right);
-    case "bound":
-      return !isNumeric(expr.value) && closed(expr.value);
-    case "regex":
-      return typeof expr.pattern === "object" && closed(expr.pattern);
-    case "literal":
-    case "reference":
-    case "primitive":
-    case "bottom":
-      return false;
-  }
-}
-
 function checkSelectors(selectors: readonly Selector[], known: KnownName, budget: Budget): void {
   for (const selector of selectors) {
     budget.consume(selector.span);

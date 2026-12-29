@@ -30,7 +30,7 @@ import type {
 import { builtinLength, builtinOperand, fixedLength, incompatibleElementKinds } from "./builtins.js";
 import { compare, equalityOperator, matchOperator, regexComparison } from "./comparison.js";
 import type { ComparisonOperand, ComparisonTermPlan } from "./comparison.js";
-import { checkComprehension, checkDeclarations, checkNames, hasExplicitClose } from "./comprehension.js";
+import { checkComprehension, checkDeclarations, checkNames } from "./comprehension.js";
 import { conditionalDomain, conditionalGuard, finiteLabel, oppositeBound, partitionGuard, reverseBound, stringLabelDomain } from "./conditional.js";
 import type { FiniteLabel, GuardPartition, PartitionTest } from "./conditional.js";
 import { concreteOperand } from "./concrete.js";
@@ -1482,7 +1482,7 @@ class Analyzer {
           this.checkEmbeddedOverlap(value, contribution.value);
         }
 
-        value = this.meet(value, contribution.value, groupedDefaults);
+        value = this.meet(value, contribution.value, groupedDefaults, 0, true);
         for (const reference of contribution.references ?? []) {
           this.budget.consume(reference.span);
           if (
@@ -1512,6 +1512,7 @@ class Analyzer {
       this.authoredPatterns(scope),
       scope.comprehensions?.generatedPatterns,
       scope.comprehensions?.embeddedClosure,
+      generated !== undefined,
     );
     if (
       scope.closed &&
@@ -1549,6 +1550,7 @@ class Analyzer {
     authored: Patterns | undefined,
     generated?: readonly Patterns[],
     embeddedClosure?: EmbeddingClosure,
+    colocated = false,
   ): FieldValue {
     const constraint = this.fieldPattern(name, authored);
     let value = field.value;
@@ -1564,7 +1566,7 @@ class Analyzer {
         }
       }
 
-      value = this.meet(value, match, true);
+      value = this.meet(value, match, true, 0, colocated || generated !== undefined);
     };
     if (!generated) {
       if (constraint) {
@@ -2128,20 +2130,43 @@ class Analyzer {
         );
       }
 
-      const destination =
+      const authoredValue =
         authored.length > 0
           ? this.expr({ ...expr, declarations: authored }, scope.closed, scope)
           : choice({ kind: "scalar", type: "any", sources: [expr.span] });
-      if (this.containsStruct(destination, true)) {
-        fail(
-          "unsupported",
-          "A deferred CUE map cannot share an explicit close() with colocated declarations",
-          expr.span,
-        );
+      if (!this.plainComprehensionDestination(authoredValue, 0)) {
+        fail("unsupported", "A colocated CUE map needs an ordinary destination to share closure", expr.span);
       }
 
-      references.push(...deferred);
-      return destination;
+      const steps = deferred.flatMap((reference) => reference.operation === "comprehension" ? reference.plan.steps : []);
+      references.push({
+        operation: "comprehension",
+        span: expr.span,
+        plan: {
+          shape: "struct",
+          steps: [{
+            sources: steps.flatMap((step) => step.sources),
+            ...(authored.length === 0 ? {} : { hasAuthoredDestination: true as const }),
+            expand(inputs, closure, destination, budget) {
+              const replay = new Analyzer([], expr.span, new Map(), new AnalysisContext(budget, true));
+              const mode = closure === "open" ? "open" : "deferred";
+              let combined = authoredValue;
+              let position = 0;
+              for (const step of steps) {
+                const end = position + step.sources.length;
+                const generated = step.expand(inputs.slice(position, end), mode, undefined, budget);
+                position = end;
+                combined = replay.meetComprehensionDestination(combined, generated, true);
+              }
+
+              if (destination !== undefined) combined = replay.meetComprehensionDestination(destination, combined);
+
+              return closure === "apply" ? replay.close(combined, 0) : combined;
+            },
+          }],
+        },
+      });
+      return choice({ kind: "scalar", type: "any", sources: [expr.span] });
     }
 
     const items = expr.kind === "comprehensionList" ? expr.prefix : expr.declarations;
@@ -2191,13 +2216,6 @@ class Analyzer {
         fail("unsupported", "A deferred CUE map comprehension must generate one field per source key", expr.span);
       }
 
-      if (destinationFields !== undefined && hasExplicitClose(node.body, this.budget)) {
-        fail(
-          "unsupported",
-          "A deferred CUE map cannot share an explicit close() with colocated declarations",
-          node.body.span,
-        );
-      }
     }
 
     const imports = this.imports;
@@ -2231,8 +2249,9 @@ class Analyzer {
         shape,
         steps: [
           {
-            source,
-            expand(value, closure, destination, budget) {
+            sources: [source],
+            expand(inputs, closure, destination, budget) {
+              const value = present(inputs[0]);
               const closed = closure !== "open";
               const replay = new Analyzer(
                 [],
@@ -2248,14 +2267,6 @@ class Analyzer {
               const locals = new Map([[input.name, () => iterationValue]]);
               const receiver = { ...fieldScope([], closed, replay.root), locals };
               const result = replay.expr(expr, closed, receiver);
-              if (destinationFields !== undefined && replay.containsStruct(result, true)) {
-                fail(
-                  "unsupported",
-                  "A deferred CUE map cannot share an explicit close() with colocated declarations",
-                  expr.span,
-                );
-              }
-
               if (
                 (destination !== undefined || closure === "deferred") &&
                 !replay.plainComprehensionDestination(result, 0)
@@ -2281,13 +2292,7 @@ class Analyzer {
                   );
                 }
 
-                const retain = budget.retainScalarDefaultGroups;
-                budget.retainScalarDefaultGroups = true;
-                try {
-                  combined = replay.meet(destination, result);
-                } finally {
-                  budget.retainScalarDefaultGroups = retain;
-                }
+                combined = replay.meetComprehensionDestination(destination, result);
               }
 
               return closure === "apply" ? replay.close(combined, 0) : combined;
@@ -2298,6 +2303,16 @@ class Analyzer {
     });
 
     return choice({ kind: "scalar", type: "any", sources: [expr.span] });
+  }
+
+  private meetComprehensionDestination(left: Choice, right: Choice, shareClosure = false): Choice {
+    const retain = this.budget.retainScalarDefaultGroups;
+    this.budget.retainScalarDefaultGroups = true;
+    try {
+      return this.meet(left, right, false, 0, shareClosure);
+    } finally {
+      this.budget.retainScalarDefaultGroups = retain;
+    }
   }
 
   private fieldListSlice(
@@ -4818,7 +4833,8 @@ class Analyzer {
             }
 
             const raw = hasPatterns ? this.context.beforePattern.get(field) : undefined;
-            const contribution = raw ? { ...field, value: raw } : field;
+            const value = this.generatedFieldClosure(raw ?? field.value, 0);
+            const contribution = value === field.value ? field : { ...field, value };
             const previous = fields.get(key);
             if (previous) {
               previous.push(contribution);
@@ -4894,6 +4910,57 @@ class Analyzer {
     } finally {
       state.reads = undefined;
     }
+  }
+
+  private generatedFieldClosure(value: Choice, depth: number): Choice {
+    const span = present(value.sources[0]);
+    this.budget.consume(span, 1 + value.branches.length);
+    if (depth > limits.depth) fail("limit", "CUE generated closure exceeds the nesting limit", span);
+
+    const child = (part: Choice) => this.generatedFieldClosure(part, depth + 1);
+    let replacements: Map<Atom, Atom> | undefined;
+    for (const atom of value.branches) {
+      if (atom.kind === "struct") {
+        let fields: Map<string, FieldValue> | undefined;
+        for (const [name, field] of atom.fields) {
+          this.budget.consume(span);
+          const part = child(field.value);
+          if (part === field.value) continue;
+
+          if (fields === undefined) {
+            this.budget.consume(span, atom.fields.size);
+            fields = new Map(atom.fields);
+          }
+
+          fields.set(name, { ...field, value: part });
+        }
+
+        if (fields !== undefined || (atom.closed && atom.generatedClosure !== true)) {
+          (replacements ??= new Map()).set(atom, {
+            ...atom,
+            fields: fields ?? atom.fields,
+            ...(atom.closed ? { generatedClosure: true } : {}),
+          });
+        }
+      } else if (atom.kind === "list") {
+        const prefix = atom.prefix.map(child);
+        const rest = atom.rest === undefined ? undefined : child(atom.rest);
+        if (rest !== atom.rest || prefix.some((part, index) => part !== atom.prefix[index])) {
+          (replacements ??= new Map()).set(atom, { ...atom, prefix, rest });
+        }
+      }
+    }
+
+    if (replacements === undefined) return value;
+
+    const branches: Atom[] = [];
+    for (const atom of value.branches) {
+      const branch = replacements.get(atom) ?? atom;
+      replacements.set(atom, branch);
+      branches.push(branch);
+    }
+
+    return replaceBranches(value, branches, replacements, this.budget);
   }
 
   private repeatsConcreteField(original: FieldValue | undefined, contribution: FieldValue): boolean {
@@ -5364,8 +5431,8 @@ class Analyzer {
     return value;
   }
 
-  private meet(left: Choice, right: Choice, fromPattern = false, depth = 0): Choice {
-    const result = meet(left, right, this.budget, depth, fromPattern);
+  private meet(left: Choice, right: Choice, fromPattern = false, depth = 0, shareClosure = false): Choice {
+    const result = meet(left, right, this.budget, depth, fromPattern, shareClosure);
     const leftDisjunction = this.context.closeDisjunctions.has(left);
     const rightDisjunction = this.context.closeDisjunctions.has(right);
     if (this.context.structOperands.has(left) && this.context.structOperands.has(right)) {

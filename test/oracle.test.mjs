@@ -4007,11 +4007,6 @@ test('selective comprehension destinations share closure across matching pattern
     }
   }
 
-  const colocatedClose = types+String.raw`{for k,n in items {"\(k)":close({v:n})}, [=~"^a"]:{tag:"api"}}`+'}';
-  assert.equal(reference(colocatedClose+'\nx:#Rule & {items:{apple:2}}',['export','-e','x','-']).status,0);
-  assert.throws(() => load(colocatedClose),error =>
-    error.diagnostic?.code === 'unsupported' && /colocated declarations/.test(error.message));
-
   const tooMany = Array.from({length:8},(_,i) => '[=~"^a.*'+i+'"]:{extra?:int}').join(',');
   const bounded = load(types+'{'+generator+','+tooMany+'}}');
   assert.equal(bounded.complete('#Rule',{items:{apple:1}}).error.code,'limit');
@@ -4021,6 +4016,70 @@ test('selective comprehension destinations share closure across matching pattern
   const final = 'import "encoding/json"\n'+explicit+'\nx:json.Validate('+JSON.stringify(JSON.stringify(data))+',#Rule)';
   assert.equal(reference(final,['export','-e','x','-']).status,0,final);
   assert.throws(() => load(final),error => error.diagnostic?.code === 'unsupported',final);
+});
+
+test('colocated generators share explicit closure before meeting separate constraints', () => {
+  const loop = (source,body) => String.raw`for k,n in ${source} {"\(k)":${body}}`;
+  const left = loop('items','close({v:n})');
+  const right = loop('more','{m:n}');
+  const pattern = '[=~"^a"]:{tag:"api"}';
+  const records = [
+    {items:{apple:2},more:{apple:3}},
+    {items:{apple:2},more:{banana:3}},
+    {items:{apple:2},more:{apple:3},out:{apple:{extra:1}}},
+    {items:{apple:2},more:{apple:3},out:{apple:{m:8}}},
+  ];
+  const cases = [
+    ['{'+left+','+right+'}',records],
+    ['{'+right+','+left+'}',records],
+    ['{'+left+','+pattern+'}',records],
+    ['{'+left+'} & {'+right+'}',records],
+    ['{'+left+','+right+'} & {apple:{separate:1}}',records],
+    ['{'+left+', apple:close({m:3})}',records],
+    ['{'+left+', [=~"^a"]:close({m:3})}',records],
+    ['{'+loop('items','{p:close({v:n})}')+','+loop('more','{p:{m:n}}')+'}',records],
+    ['{'+loop('items','close({v:n,...})')+','+loop('more','close({m:n})')+'}',records],
+    ['{'+loop('more','close({m:n})')+','+loop('items','close({v:n,...})')+'}',records],
+  ];
+  for (const [destination,inputs] of cases) {
+    const schema = '#Rule:{items!:{[string]:int},more!:{[string]:int},out:'+destination+'}';
+    compareComprehensionClosure(schema, inputs.map(input => {
+      const referenceResult = reference(schema+'\nx:#Rule & '+JSON.stringify(input),['export','-e','x','-']);
+      return [input,referenceResult.status === 0];
+    }));
+  }
+
+  const direct = 'items:{apple:2}\nmore:{apple:3}\nout:{'+left+','+right+'}';
+  const official = reference(direct,['export','-e','out','-']);
+  assert.equal(official.status,0,official.stderr);
+  assert.deepEqual(JSON.parse(load(direct).exportJson('out')),JSON.parse(official.stdout));
+});
+
+test('grouped map closure checks all Final sources and supports empty optional-only output', () => {
+  const loop = (source,body) => String.raw`for k,n in ${source} {"\(k)":${body}}`;
+  const notIterable = '#Rule:{a?:{[string]:int},b!:int,out:{'+loop('a','{v:n}')+','+loop('b','{v:n}')+'}}';
+  const invalid = 'import "encoding/json"\n'+notIterable+'\nx:json.Validate('+JSON.stringify(JSON.stringify({b:1}))+',#Rule)';
+  assert.notEqual(reference(invalid,['export','-e','x','-']).status,0);
+  assert.equal(load(invalid).evaluate('x').ok,false);
+
+  for (const [declarations,listsAllowed] of [['a?:int',false],['a?:int,...',true]]) {
+    const schema = '#Rule:{items!:{[string]:int},out:{'+loop('items','{v:n}')+','+declarations+'}}';
+    const program = load(schema);
+    const validator = program.compile('#Rule');
+    for (const [out,valid] of [[42,true],[null,true],[[],true],[[1],listsAllowed]]) {
+      const input = {items:{},out};
+      const json = JSON.stringify(input);
+      const source = schema+'\nx:#Rule & '+json;
+      const final = 'import "encoding/json"\n'+schema+'\nx:json.Validate('+JSON.stringify(json)+',#Rule)';
+      assert.equal(reference(source,['export','-e','x','-']).status === 0,valid,source);
+      assert.equal(reference(final,['export','-e','x','-']).status === 0,valid,final);
+      assert.equal(load(source).evaluate('x').ok,valid,source);
+      assert.equal(load(final).evaluate('x').ok,valid,final);
+      assert.equal(program.complete('#Rule',input).ok,valid,source);
+      assert.equal(validator.check(input),valid,source);
+      assert.equal(validator.validate(input).ok,valid,source);
+    }
+  }
 });
 
 test('deferred comprehensions share inherited closure with authored destination fields', () => {
