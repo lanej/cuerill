@@ -2234,6 +2234,7 @@ class Analyzer {
     }
 
     const sources = new Map<Expr, OperandReference>();
+    const calls = new Map<Expr, NestedScalarCall>();
     const liveNodes = new Set<Expr>();
     const initializers = new Map<Expr, Expr>();
     const detect = (node: Expr, depth: number, comparisonOperand = false, structural = false): boolean => {
@@ -2261,6 +2262,12 @@ class Analyzer {
       } else if (comparisonOperand && node.kind === "arithmetic") {
         live = detect(node.first, depth + 1, true);
         for (const { value } of node.terms) live = detect(value, depth + 1, true) || live;
+      } else if (node.kind === "call") {
+        const call = this.arithmeticCallOperand(node, scope, depth);
+        if (call !== undefined) {
+          calls.set(node, call);
+          live = true;
+        }
       } else {
         const source = this.deferredOperand(node, scope, undefined, structural);
         if (source !== undefined) {
@@ -2284,8 +2291,11 @@ class Analyzer {
         return source;
       }
 
+      const call = calls.get(node);
+      if (call !== undefined) return call;
+
       if (comparison && liveNodes.has(node)) {
-        const arithmetic = this.arithmeticPlan(node, scope, (value) => sources.get(value));
+        const arithmetic = this.arithmeticPlan(node, scope, (value) => sources.get(value), (value) => calls.get(value));
         if (!arithmetic) fail("unsupported", "A deferred CUE comparison needs valid arithmetic", node.span);
 
         this.registerArithmeticScopes(arithmetic.reads);
@@ -2346,7 +2356,10 @@ class Analyzer {
     };
 
     this.deferred = true;
-    references.push({ operation: "predicate", span: expr.span, plan: lower(expr) });
+    references.push({
+      operation: "predicate", span: expr.span, plan: lower(expr),
+      ...(calls.size === 0 ? {} : { hasScalarCalls: true as const }),
+    });
 
     return choice({ kind: "scalar", type: "any", sources: [expr.span] });
   }

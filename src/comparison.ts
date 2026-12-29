@@ -7,6 +7,8 @@ import type { ComparisonOperator, RegexOperator, Scalar, Span } from "./ast.js";
 import type { Concrete } from "./concrete.js";
 import { compileRegex, regexWork } from "./regex.js";
 import type { RegexExpression } from "./regex.js";
+import { isNestedScalarCall } from "./scalar-call.js";
+import type { NestedScalarCall } from "./scalar-call.js";
 import { satisfiesOrder, stringOrder, stringOrderWork } from "./ordering.js";
 import type { Budget, OperandReference } from "./value.js";
 
@@ -44,8 +46,15 @@ type ScalarOperator = Exclude<ComparisonOperator, RegexOperator>;
 
 export type CompositeOperand = Exclude<Concrete, { kind: "scalar" }>;
 export type ComparisonValue = Scalar | CompositeOperand;
-export type ComparisonOperand = ComparisonValue | OperandReference | ArithmeticExpression | undefined;
+export type ComparisonOperand =
+  | ComparisonValue
+  | OperandReference
+  | ArithmeticExpression
+  | NestedScalarCall
+  | undefined;
 export type ComparisonReader = (reference: OperandReference, structural?: boolean) => ComparisonValue | undefined;
+
+export type ComparisonCallReader = (call: NestedScalarCall) => Scalar | undefined;
 
 export function compositeOperand(value: ComparisonValue | undefined): value is CompositeOperand {
   return typeof value === "object" && value !== null && "kind" in value;
@@ -84,7 +93,16 @@ export function resolveComparisonOperand(
   read: ComparisonReader,
   budget: Budget,
   structural = false,
+  readCall?: ComparisonCallReader,
 ): ComparisonValue | undefined {
+  if (isNestedScalarCall(operand)) {
+    if (readCall === undefined) {
+      fail("unsupported", "CUE scalar calls are unsupported in this comparison context", operand.span);
+    }
+
+    return readCall(operand);
+  }
+
   if (arithmeticSource(operand)) {
     const result = runArithmetic(
       operand.steps,
@@ -93,6 +111,7 @@ export function resolveComparisonOperand(
         return compositeOperand(value) ? undefined : scalarArithmeticOperand(value);
       },
       budget,
+      readCall === undefined ? undefined : (call) => scalarArithmeticOperand(readCall(call)),
     );
     if (typeof result === "object" && "input" in result) return undefined;
 
@@ -185,15 +204,20 @@ export function compareScalar(
   return undefined;
 }
 
-export function runComparison(plan: ComparisonPlan, read: ComparisonReader, budget: Budget): boolean | undefined {
+export function runComparison(
+  plan: ComparisonPlan,
+  read: ComparisonReader,
+  budget: Budget,
+  readCall?: ComparisonCallReader,
+): boolean | undefined {
   const structural = plan.structuralEquality === true;
-  let left = resolveComparisonOperand(plan.first, read, budget, structural);
+  let left = resolveComparisonOperand(plan.first, read, budget, structural, readCall);
   let result: boolean | undefined;
   for (const term of plan.terms) {
     const { span } = term;
     budget.consume(span);
     if ("right" in term) {
-      const right = resolveComparisonOperand(term.right, read, budget, structural);
+      const right = resolveComparisonOperand(term.right, read, budget, structural, readCall);
       if (left === undefined || right === undefined) {
         result = undefined;
       } else if (matchOperator(term.op)) {

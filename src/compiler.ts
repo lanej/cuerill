@@ -19,7 +19,7 @@ import { satisfiesOrder, stringOrder, stringOrderWork } from "./ordering.js";
 import { listLengthRange, satisfiesListLength } from "./list-length.js";
 import { dataStringOrder } from "./string-list-order.js";
 import { arithmeticCallArgument, concreteScalarArguments, isNestedScalarCall, resolveScalarArguments, resolveScalarInvocation, visitScalarCallSources } from "./scalar-call.js";
-import type { NestedScalarCall, ScalarArgumentReaders } from "./scalar-call.js";
+import type { NestedScalarCall, ScalarArgumentReaders, ScalarCallArgument } from "./scalar-call.js";
 import { runStringValidator } from "./stdlib-strings.js";
 import { regexConstraintsWork, regexWork, testRegex } from "./regex.js";
 import { stringTestsWork } from "./string-tests.js";
@@ -637,9 +637,13 @@ function compiledScalarArguments(
   return readers;
 }
 
-function compiledArithmeticCall(call: NestedScalarCall, budget: Budget, readers: ScalarArgumentReaders) {
+function compiledScalarCall(call: NestedScalarCall, budget: Budget, readers: ScalarArgumentReaders): Scalar | undefined {
   const value = resolveScalarInvocation(call, budget, readers, false);
-  return typeof value === "symbol" || isNestedScalarCall(value) ? undefined : scalarArithmeticOperand(value);
+  return typeof value === "symbol" || isNestedScalarCall(value) ? undefined : value;
+}
+
+function compiledArithmeticCall(call: NestedScalarCall, budget: Budget, readers: ScalarArgumentReaders) {
+  return scalarArithmeticOperand(compiledScalarCall(call, budget, readers));
 }
 
 function checkFieldComputation(
@@ -660,6 +664,7 @@ function checkFieldComputation(
     const read = fieldOperandReader(input, fuel, level, operation, limit);
     if (reference.operation === "predicate") {
       let reader: DataReader | undefined;
+      let readers: ScalarArgumentReaders | undefined;
       const expected = runPredicate(reference.plan, (source, structural) => {
         if (structural !== true) return read(source);
 
@@ -674,7 +679,10 @@ function checkFieldComputation(
         });
         const concrete = concreteOperand(reader.read(value, []), budget, source.span, level + 1);
         return concrete?.kind === "scalar" ? concrete.literal : concrete;
-      }, budget);
+      }, budget, reference.hasScalarCalls === true ? (call) => {
+        readers ??= compiledScalarArguments(read, budget);
+        return compiledScalarCall(call, budget, readers);
+      } : undefined);
       if (expected !== undefined && expected === actual) return undefined;
     } else if (reference.operation === "interpolation") {
       const expected = renderInterpolation(
@@ -1127,15 +1135,19 @@ class Compiler {
       if (step.kind === "read") this.registerReferenceScopes(step.reference);
 
       if (step.kind === "call") {
-        visitScalarCallSources(step.call.arguments, () => {
-          if (--this.remaining < 0) fail("limit", "CUE compiler work limit exceeded", step.span);
-        }, (source) => {
-          this.registerReferenceScopes(source);
-        }, (steps) => {
-          this.registerArithmeticScopes(steps);
-        });
+        this.registerScalarCallScopes(step.call.arguments, step.span);
       }
     }
+  }
+
+  private registerScalarCallScopes(args: readonly ScalarCallArgument[], span: Span): void {
+    visitScalarCallSources(args, () => {
+      if (--this.remaining < 0) fail("limit", "CUE compiler work limit exceeded", span);
+    }, (source) => {
+      this.registerReferenceScopes(source);
+    }, (steps) => {
+      this.registerArithmeticScopes(steps);
+    });
   }
 
   private registerReferenceScopes(reference: PathReference): void {
@@ -1552,13 +1564,7 @@ class Compiler {
               if (arithmeticSource(operand)) this.registerArithmeticScopes(operand.steps);
               else this.registerReferenceScopes(operand);
             } else if (reference.operation === "scalarCall") {
-              visitScalarCallSources(reference.plan.arguments, () => {
-                if (--this.remaining < 0) fail("limit", "CUE compiler work limit exceeded", reference.span);
-              }, (source) => {
-                this.registerReferenceScopes(source);
-              }, (steps) => {
-                this.registerArithmeticScopes(steps);
-              });
+              this.registerScalarCallScopes(reference.plan.arguments, reference.span);
             } else if (reference.operation === "predicate") {
               mapPredicateOperands(
                 reference.plan,
@@ -1567,6 +1573,8 @@ class Compiler {
                     this.registerArithmeticScopes(operand.steps);
                   } else if (scalarSource(operand)) {
                     this.registerReferenceScopes(operand);
+                  } else if (isNestedScalarCall(operand)) {
+                    this.registerScalarCallScopes(operand.arguments, operand.span);
                   }
 
                   return operand;
