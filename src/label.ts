@@ -123,6 +123,51 @@ function finiteMatcher(candidates: readonly string[], span: Span): Predicate {
   };
 }
 
+/** Match precisely the labels in one partition of independently tested patterns. */
+export function labelPartition(
+  matchers: readonly LabelMatcher[],
+  included: readonly boolean[],
+  span: Span,
+  charge: (span: Span, units: number) => void,
+): LabelMatcher | undefined {
+  const test = (key: string) => matchers.every((matcher, index) => testLabel(matcher, key) === included[index]);
+  for (const [index, matcher] of matchers.entries()) {
+    const labels = included[index] === true ? literalLabels(matcher) : undefined;
+    if (labels === undefined) continue;
+
+    const result = finiteMatcher(
+      labels.filter((key) => {
+        for (const pattern of matchers) {
+          charge(span, labelSteps(pattern) * (1 + Math.ceil(key.length / 32)) + labelRegexWork(pattern, key));
+        }
+
+        return test(key);
+      }),
+      span,
+    );
+    return result.kind === "none" ? undefined : result;
+  }
+
+  let steps = 1;
+  let regexWork = 0;
+  const assertions = matchers.map((matcher, index) => {
+    steps += labelSteps(matcher);
+    regexWork += workPerCharacter(matcher);
+    const assertion = assertionSource(labelPatternSource(matcher));
+    charge(span, 1 + Math.ceil(assertion.length / 32));
+    return (included[index] === true ? "(?=" : "(?!") + assertion + ")";
+  });
+
+  return {
+    kind: "compound",
+    source: compoundSource("^" + assertions.join(""), span),
+    steps,
+    regexWork,
+    ...(matchers.every(portableLabel) ? {} : { portable: false }),
+    test,
+  };
+}
+
 export function compileLabelPattern(label: LabelPattern, charge: (span: Span, units: number) => void): Predicate {
   let remaining: number = limits.alternatives;
   function compile(pattern: LabelPattern): Predicate {
