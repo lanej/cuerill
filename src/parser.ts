@@ -142,6 +142,7 @@ function tokenize(source: string, file: string): Token[] {
 
 class Parser {
   private index = 0;
+  private hasLetDeclarations = false;
 
   constructor(
     private readonly tokens: readonly Token[],
@@ -199,6 +200,7 @@ class Parser {
 
       const parser = new Parser(part, this.depth);
       const expression = parser.expression();
+      this.hasLetDeclarations ||= parser.hasLetDeclarations;
       if (parser.peek().text !== "") {
         fail("syntax", "Expected the end of CUE string interpolation", parser.peek().span);
       }
@@ -248,7 +250,14 @@ class Parser {
     }
 
     const declarations = this.declarations("");
-    return { span: this.span(start), packageName, imports, declarations };
+
+    return {
+      span: this.span(start),
+      packageName,
+      imports,
+      declarations,
+      ...(this.hasLetDeclarations ? { hasLetDeclarations: true } : {}),
+    };
   }
 
   private importSpec(): ImportDeclaration {
@@ -300,6 +309,20 @@ class Parser {
 
     const token = this.take();
     const { text, span } = token;
+    if (text === "let" && token.value === undefined) {
+      this.sameLine("let binding");
+      const name = this.comprehensionBinding();
+      if (name === "_") {
+        fail("reference", "A CUE let cannot bind _", span);
+      }
+
+      this.sameLine("=");
+      this.expect("=");
+      const value = this.expression();
+      this.hasLetDeclarations = true;
+      return { kind: "let", name, value, span: this.span(span) };
+    }
+
     if (text === "[") {
       const name = this.peek();
       const binding = this.peek(1).text === "=" ? { name: this.take().text, span: name.span } : undefined;
@@ -882,13 +905,9 @@ class Parser {
     const embeddings: Expr[] = [];
     while (this.peek().text !== "}") {
       const token = this.peek();
-      if (token.text === "for" || token.text === "if" || this.isComprehensionField()) {
+      if (token.text === "for" || token.text === "if" || token.text === "let" || this.isComprehensionField()) {
         declarations.push(this.declaration());
       } else {
-        if (token.text === "let") {
-          fail("unsupported", "Body-local let declarations in CUE comprehensions are unsupported", token.span);
-        }
-
         embeddings.push(this.expression());
       }
 

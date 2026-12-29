@@ -111,6 +111,7 @@ export type LabelPattern = Located &
 export type Declaration = Located &
   (
     | Comprehension
+    | { readonly kind: "let"; readonly name: string; readonly value: Expr }
     | {
         readonly kind: "field";
         readonly name: string;
@@ -138,6 +139,7 @@ export interface CueFile extends Located {
   readonly packageName: string | undefined;
   readonly imports: readonly ImportDeclaration[];
   readonly declarations: readonly Declaration[];
+  readonly hasLetDeclarations?: true;
 }
 
 export type Path = readonly (string | number)[];

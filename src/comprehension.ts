@@ -1,8 +1,8 @@
-import { fail } from "./ast.js";
-import type { Comprehension, Expr, Selector, Span } from "./ast.js";
+import { fail, limits } from "./ast.js";
+import type { Comprehension, Declaration, Expr, Selector, Span } from "./ast.js";
 import type { Budget } from "./value.js";
 
-type KnownName = (name: string, span: Span) => boolean;
+type KnownName = (name: string, span: Span, use?: boolean) => boolean | "field" | "let" | "comprehension";
 
 function checkSelectors(selectors: readonly Selector[], known: KnownName, budget: Budget): void {
   for (const selector of selectors) {
@@ -24,7 +24,14 @@ function checkSelectors(selectors: readonly Selector[], known: KnownName, budget
 export function checkComprehension(node: Comprehension, known: KnownName, budget: Budget): void {
   budget.consume(node.span);
   const locals = new Set<string>();
-  const inScope: KnownName = (name, span) => locals.has(name) || known(name, span);
+  const inScope: KnownName = (name, span, use) => (locals.has(name) ? "comprehension" : known(name, span, use));
+  const bind = (name: string, span: Span) => {
+    if (known(name, span, false) === "let") {
+      fail("reference", `CUE comprehension binding ${name} conflicts with a let`, span);
+    }
+
+    locals.add(name);
+  };
   for (const clause of node.clauses) {
     budget.consume(clause.span);
     switch (clause.kind) {
@@ -34,20 +41,116 @@ export function checkComprehension(node: Comprehension, known: KnownName, budget
       case "for":
         checkNames(clause.source, inScope, budget);
         if (clause.key !== undefined) {
-          locals.add(clause.key);
+          bind(clause.key, clause.span);
         }
 
-        locals.add(clause.name);
+        bind(clause.name, clause.span);
         break;
       case "let":
         checkNames(clause.value, inScope, budget);
-        locals.add(clause.name);
+        bind(clause.name, clause.span);
         break;
     }
   }
 
   // CUE resolves names even when a guard skips a body or an unused let is never evaluated.
   checkNames(node.body, inScope, budget);
+}
+
+export function checkDeclarations(declarations: readonly Declaration[], known: KnownName, budget: Budget): void {
+  const fields = new Set<string>();
+  const bindings = new Map<string, Extract<Declaration, { kind: "let" }>>();
+  const used = new Set<string>();
+  const dependencies = new Map<string, Set<string>>();
+  for (const declaration of declarations) {
+    budget.consume(declaration.span);
+    if (declaration.kind === "let") {
+      if (bindings.has(declaration.name)) {
+        fail("reference", `CUE let ${declaration.name} redeclared in the same scope`, declaration.span);
+      }
+
+      bindings.set(declaration.name, declaration);
+    } else if (declaration.kind === "definition" || (declaration.kind === "field" && !declaration.quoted)) {
+      fields.add(declaration.name);
+    }
+  }
+
+  const lookup = (name: string, span: Span, use = true, excluded?: string) => {
+    if (name !== excluded && bindings.has(name)) {
+      if (use) {
+        used.add(name);
+        if (excluded !== undefined) dependencies.get(excluded)?.add(name);
+      }
+
+      return "let";
+    }
+
+    return fields.has(name) ? "field" : known(name, span, use);
+  };
+  const inScope: KnownName = (name, span, use) => lookup(name, span, use);
+  for (const declaration of declarations) {
+    if (declaration.kind === "let") {
+      const { name, span, value } = declaration;
+      const enclosing = known(name, span, false);
+      if (fields.has(name) || enclosing === "field" || enclosing === "comprehension") {
+        fail("reference", `CUE let ${name} conflicts with a field, import, or comprehension binding`, span);
+      }
+
+      const inInitializer: KnownName = (candidate, at, use) => lookup(candidate, at, use, name);
+      dependencies.set(name, new Set());
+      checkNames(value, inInitializer, budget);
+      continue;
+    }
+
+    if (declaration.kind === "comprehension") {
+      checkComprehension(declaration, inScope, budget);
+      continue;
+    }
+
+    if (
+      declaration.kind === "field" &&
+      !declaration.quoted &&
+      known(declaration.name, declaration.span, false) === "let"
+    ) {
+      fail("reference", `CUE field ${declaration.name} conflicts with a let`, declaration.span);
+    }
+
+    if (declaration.kind === "dynamicField") {
+      checkNames(declaration.label, inScope, budget);
+    }
+
+    const binding = declaration.kind === "pattern" ? declaration.binding : undefined;
+    const inValue: KnownName =
+      binding === undefined ? inScope : (name, span, use) => name === binding.name || inScope(name, span, use);
+    checkNames(declaration.value, inValue, budget);
+  }
+
+  for (const [name, declaration] of bindings) {
+    if (!used.has(name)) fail("reference", `Unused CUE let ${name}`, declaration.span);
+  }
+
+  if (bindings.size === 0) return;
+
+  const active = new Set<string>();
+  const checked = new Set<string>();
+  const visit = (name: string, span: Span): void => {
+    budget.consume(span);
+    if (checked.has(name)) return;
+
+    if (active.has(name)) fail("cycle", `Cyclic CUE let ${name}`, span);
+
+    if (active.size >= limits.depth) fail("limit", "CUE let dependency depth limit exceeded", span);
+
+    active.add(name);
+    for (const dependency of dependencies.get(name) ?? []) {
+      visit(dependency, span);
+    }
+    active.delete(name);
+    checked.add(name);
+  };
+  for (const [name, declaration] of bindings) {
+    visit(name, declaration.span);
+  }
 }
 
 export function checkNames(expr: Expr, known: KnownName, budget: Budget, allowDefault = false): void {
@@ -58,7 +161,7 @@ export function checkNames(expr: Expr, known: KnownName, budget: Budget, allowDe
     case "bottom":
       return;
     case "reference":
-      if (!known(expr.name, expr.span)) {
+      if (known(expr.name, expr.span) === false) {
         fail("reference", `Unknown CUE name ${expr.name}`, expr.span);
       }
 
@@ -68,34 +171,9 @@ export function checkNames(expr: Expr, known: KnownName, budget: Budget, allowDe
       checkNames(expr.value, known, budget);
       checkSelectors(expr.selectors, known, budget);
       return;
-    case "struct": {
-      const fields = new Set<string>();
-      for (const declaration of expr.declarations) {
-        budget.consume(declaration.span);
-        if (declaration.kind === "definition" || (declaration.kind === "field" && !declaration.quoted)) {
-          fields.add(declaration.name);
-        }
-      }
-
-      const inStruct: KnownName = (name, span) => fields.has(name) || known(name, span);
-      for (const declaration of expr.declarations) {
-        if (declaration.kind === "comprehension") {
-          checkComprehension(declaration, inStruct, budget);
-          continue;
-        }
-
-        if (declaration.kind === "dynamicField") {
-          checkNames(declaration.label, inStruct, budget);
-        }
-
-        const binding = declaration.kind === "pattern" ? declaration.binding : undefined;
-        const inValue: KnownName =
-          binding === undefined ? inStruct : (name, span) => name === binding.name || inStruct(name, span);
-        checkNames(declaration.value, inValue, budget);
-      }
-
+    case "struct":
+      checkDeclarations(expr.declarations, known, budget);
       return;
-    }
     case "list":
     case "comprehensionList":
       for (const item of expr.prefix) {

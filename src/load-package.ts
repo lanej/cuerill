@@ -74,7 +74,7 @@ export function loadPackage(source: string | readonly Source[], options: LoadOpt
     const files = inputs.map(({ text, file }) => parse(text, file));
     const imports = new Map<string, FileImports>();
     const filenames = new Set<string>();
-    const hasImports = files.some((file) => file.imports.length > 0);
+    const fileScopedNames = files.some((file) => file.imports.length > 0 || file.hasLetDeclarations);
     for (const file of files) {
       if (file.packageName !== files[0]?.packageName || (files.length > 1 && file.packageName === undefined)) {
         fail("unsupported", "Composition requires files from a single named CUE package", file.span);
@@ -84,8 +84,8 @@ export function loadPackage(source: string | readonly Source[], options: LoadOpt
         fail("reference", `Imported CUE sources must declare package ${origin.name}`, file.span);
       }
 
-      if (hasImports && filenames.has(file.span.file)) {
-        fail("unsupported", "CUE packages with imports require distinct source names", file.span);
+      if (fileScopedNames && filenames.has(file.span.file)) {
+        fail("unsupported", "CUE packages with imports or let bindings require distinct source names", file.span);
       }
 
       filenames.add(file.span.file);
