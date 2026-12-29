@@ -212,11 +212,18 @@ export interface NestedDefinitions {
   readonly recursivelyScopedDefinitions?: ReadonlySet<string>;
 }
 
+export interface ConditionalGuard {
+  readonly name: string;
+  /** Constraints on the discriminator before selecting any conditional fields. */
+  readonly domain: Choice;
+  readonly regular: boolean;
+}
+
 export interface Struct extends Located, NestedDefinitions {
   readonly kind: "struct";
   readonly fields: ReadonlyMap<string, FieldValue>;
-  /** A required boolean narrowed for conditional fields still needs a concrete value from data. */
-  readonly conditionalGuard?: string;
+  readonly conditionalGuard?: ConditionalGuard;
+  readonly deferredConditionalFields?: true;
   readonly lexicalScopes?: ReadonlySet<symbol>;
   readonly pattern: Choice | undefined;
   readonly labelRules?: readonly LabelRule[];
@@ -586,6 +593,12 @@ export function closeLabels(atom: Struct): Struct {
   };
 }
 
+export function requireResolvedConditionalFields(atom: Struct, span: Span): void {
+  if (atom.conditionalGuard !== undefined || atom.deferredConditionalFields === true) {
+    fail("unsupported", "Reading a CUE struct with unresolved conditional fields requires deferred evaluation", span);
+  }
+}
+
 function permitsLabel(atom: Struct, key: string, budget: Budget): boolean {
   if (atom.labelClosures) {
     const span = present(atom.sources[0]);
@@ -738,7 +751,8 @@ function structMeet(
   patternContext: boolean,
 ): Struct | undefined {
   const guard = a.conditionalGuard ?? b.conditionalGuard;
-  const pendingGuard = guard === undefined ? undefined : meetConditionalGuard(guard, a, b, present(sources[0]));
+  const pendingGuard =
+    guard === undefined ? undefined : meetConditionalGuard(guard, a, b, present(sources[0]), budget, depth + 1);
   const fields = new Map<string, FieldValue>();
   const hasEllipsis = a.hasEllipsis || b.hasEllipsis;
   // Preserve universal patterns even when another operand supplies a closed
@@ -756,7 +770,9 @@ function structMeet(
       continue;
     }
 
-    const presence = left && right ? withPresence(left.presence, right.presence) : field.presence;
+    let presence = left && right ? withPresence(left.presence, right.presence) : field.presence;
+    if (guard?.name === key) presence = pendingGuard ? "required" : "regular";
+
     if (
       selective
         ? (!left && !permitsLabel(a, key, budget)) || (!right && !permitsLabel(b, key, budget))
@@ -818,6 +834,7 @@ function structMeet(
     closed: a.closed || b.closed,
     ...(hasEllipsis ? { hasEllipsis: true } : {}),
     ...(pendingGuard === undefined ? {} : { conditionalGuard: pendingGuard }),
+    ...(a.deferredConditionalFields || b.deferredConditionalFields ? { deferredConditionalFields: true } : {}),
     ...(a.recursivelyClosed || b.recursivelyClosed ? { recursivelyClosed: true } : {}),
     sources,
     ...nested,
@@ -841,32 +858,73 @@ function structMeet(
   };
 }
 
-function meetConditionalGuard(name: string, a: Struct, b: Struct, span: Span): string | undefined {
-  if (a.conditionalGuard !== undefined && b.conditionalGuard !== undefined) {
-    if (a.conditionalGuard !== b.conditionalGuard) {
-      fail("unsupported", "Combining structs with different unresolved CUE guards is unsupported", span);
-    }
-
-    return name;
+function meetConditionalGuard(
+  guard: ConditionalGuard,
+  a: Struct,
+  b: Struct,
+  span: Span,
+  budget: Budget,
+  depth: number,
+): ConditionalGuard | undefined {
+  const other = a.conditionalGuard === undefined ? a : b;
+  const otherGuard = other.conditionalGuard;
+  if (otherGuard && otherGuard.name !== guard.name) {
+    fail("unsupported", "Combining structs with different unresolved CUE guards is unsupported", span);
   }
 
-  const field = (a.conditionalGuard === undefined ? a : b).fields.get(name);
-  if (field === undefined || field.presence !== "regular") return name;
-
-  const atom = field.value.branches[0];
-  if (
-    field.references !== undefined ||
-    field.value.branches.length > 1 ||
-    (atom?.kind === "scalar" && (atom.type === "bool" || atom.type === "any") && !("literal" in atom))
-  ) {
+  const field = other.fields.get(guard.name);
+  if (field?.references !== undefined) {
     fail(
       "unsupported",
-      "A CUE conditional field guard requires a concrete supplied value",
+      "A CUE conditional field guard needs deferred reference resolution",
       present(field.value.sources[0]),
     );
   }
 
-  return undefined;
+  const constraint =
+    otherGuard?.domain ?? field?.value ?? labelConstraint(guard.name, other.pattern, other.labelRules, budget, depth);
+  if (constraint === undefined) return guard;
+
+  const regular = guard.regular || otherGuard?.regular === true || field?.presence === "regular";
+  const supplied = constraint.branches[0];
+  if (
+    otherGuard === undefined &&
+    field?.presence === "regular" &&
+    constraint.branches.length === 1 &&
+    supplied?.kind === "scalar" &&
+    "literal" in supplied
+  ) {
+    return undefined;
+  }
+
+  const domain = meet(guard.domain, constraint, budget, depth);
+  if (domain.branches.length === 0) return undefined;
+
+  const first = present(domain.branches[0]);
+  if (
+    regular &&
+    first.kind === "scalar" &&
+    "literal" in first &&
+    domain.branches.every(
+      (atom) => atom.kind === "scalar" && atom.type === first.type && atom.literal === first.literal,
+    )
+  ) {
+    return undefined;
+  }
+
+  if (
+    constraint.defaults !== undefined ||
+    constraint.conjoinedDefaults !== undefined ||
+    constraint.unresolvedDefaults === true
+  ) {
+    fail(
+      "unsupported",
+      "A CUE conditional field guard needs deferred default selection",
+      present(constraint.sources[0]),
+    );
+  }
+
+  return { name: guard.name, domain, regular };
 }
 
 function listMeet(

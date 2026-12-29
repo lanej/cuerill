@@ -1,7 +1,7 @@
 import { fail, limits, present } from "./ast.js";
 import type { Scalar, Span } from "./ast.js";
 import { violatesPresentListConstraints } from "./list-constraints.js";
-import { invalidDefinition, presentOperandBranches } from "./value.js";
+import { invalidDefinition, presentOperandBranches, requireResolvedConditionalFields } from "./value.js";
 import type { Budget, Choice, Constraint } from "./value.js";
 
 export type Concrete =
@@ -67,6 +67,7 @@ export function concreteOperand(value: Choice, budget: Budget, span: Span, depth
     return { kind: "list", items };
   }
 
+  requireResolvedConditionalFields(atom, span);
   if (invalidDefinition(atom, budget, depth)) return undefined;
 
   const fields = new Map<string, Concrete>();
