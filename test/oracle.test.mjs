@@ -9937,7 +9937,7 @@ test('deferred scalar comparisons agree with CUE after authored and external uni
   }
 });
 
-test('deferred comparison preserves numeric kind rules and fails explicitly on dynamic patterns', () => {
+test('deferred comparison preserves numeric kind rules', () => {
   const data = {n: 1};
   const source = '#D: {n!: int, same: n == 1.0}';
   const oracle = reference(source + '\nout: #D & {n:1}', ['export', '-e', 'out', '-']);
@@ -9945,9 +9945,6 @@ test('deferred comparison preserves numeric kind rules and fails explicitly on d
   assert.equal(load(source).complete('#D', data).value.same, JSON.parse(oracle.stdout).same);
   assert.equal(load(source).compile('#D').check({n: 1, same: true}), true);
 
-  const dynamic = '#D: {value!: string, pattern!: string, matched: value =~ pattern}';
-  assert.equal(reference(dynamic + '\nout: #D & {value:"abc",pattern:"^abc$"}', ['export', '-e', 'out', '-']).status, 0);
-  assert.throws(() => load(dynamic), error => error.diagnostic?.code === 'unsupported' && /fixed pattern/.test(error.message));
 });
 
 test('deferred logical predicates compose scalar fields and comparisons like official CUE', () => {
@@ -11505,5 +11502,137 @@ test('structural predicates retain nested CUE numeric kinds and partial JSON sem
     const compiled = model.compile('#Wrap');
     assert.equal(compiled.check(input), valid, source);
     assert.equal(compiled.validate(input).ok, valid, source);
+  }
+});
+
+test('live CUE match operators read supplied, computed, and indexed patterns', () => {
+  const cases = [
+    ['value!:string, pattern!:string, matched: value =~ pattern', [
+      {value: 'abc', pattern: '^a'}, {value: 'abc', pattern: 'z'}, {value: 'Ω', pattern: '^\\p{Greek}$'},
+      {value: 'name.example', pattern: '^[a-z][a-z0-9-]*(\\.[a-z0-9][a-z0-9-]*)*$'},
+    ]],
+    ['value!:string, pattern!:string, matched: value !~ pattern', [
+      {value: 'abc', pattern: '^a'}, {value: 'abc', pattern: 'z'}, {value: '🙂', pattern: 'a|🙂'},
+    ]],
+    ['value!:string, prefix!:string, matched: value =~ ("^" + prefix)', [
+      {value: 'abc', prefix: 'a'}, {value: 'abc', prefix: 'z'},
+    ]],
+    ['value!:string, options: {pattern!:string}, matched: value =~ options.pattern', [
+      {value: 'abc', options: {pattern: 'b'}},
+    ]],
+    ['value!:string, key!:string, rules!:{[string]:string}, matched: value =~ rules[key]', [
+      {value: 'abc', key: 'accepted', rules: {accepted: 'bc'}},
+    ]],
+    ['value!:string, pattern: *"^x"|string, matched: !(value =~ pattern)', [
+      {value: 'x'}, {value: 'a'}, {value: 'a', pattern: '^a'},
+    ]],
+    ['value!:string, pattern!:string, matched: value =~ pattern == true', [
+      {value: 'abc', pattern: 'b'},
+    ]],
+  ];
+  for (const [fields, inputs] of cases) {
+    const schema = '#Rule: {' + fields + '}';
+    const model = load(schema);
+    const validator = model.compile('#Rule');
+    assert.match(model.types('#Rule').declaration, /"matched": boolean/);
+    assert.throws(() => model.jsonSchema('#Rule'), error => error.diagnostic?.code === 'unsupported');
+    for (const input of inputs) {
+      const source = schema + '\nx: #Rule & ' + JSON.stringify(input);
+      const official = reference(source, ['export', '-e', 'x', '-']);
+      assert.equal(official.status, 0, source + '\n' + official.stderr);
+      const expected = JSON.parse(official.stdout);
+      const completed = model.complete('#Rule', input);
+      assert.equal(completed.ok, true, source);
+      assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected, source);
+      assert.deepEqual(JSON.parse(load(source).exportJson('x')), expected, source);
+      assert.equal(validator.check(expected), true, source);
+      const wrong = {...expected, matched: !expected.matched};
+      assert.equal(validator.check(wrong), false, source);
+      assert.equal(validator.validate(wrong).error.code, 'conflict', source);
+      assert.deepEqual(validator.validate(wrong).error.path, ['matched'], source);
+      assert.equal(model.complete('#Rule', wrong).ok, false, source);
+    }
+  }
+});
+
+test('live CUE matches support UTF-8 byte patterns and reject misplaced or invalid operands', () => {
+  const schema = '#Rule: {value!: string, pattern!: bytes, matched: value =~ pattern}';
+  const source = schema + "\nx: #Rule & {value: \"π\", pattern: '^π$'}";
+  const official = reference(source, ['export', '-e', 'x', '-']);
+  assert.equal(official.status, 0, official.stderr);
+  assert.deepEqual(JSON.parse(load(source).exportJson('x')), JSON.parse(official.stdout));
+  const model = load(schema);
+  const validator = model.compile('#Rule');
+  const pattern = new TextEncoder().encode('^π$');
+  assert.equal(model.complete('#Rule', {value: 'π', pattern}).value.matched, true);
+  assert.equal(validator.check({value: 'π', pattern, matched: true}), true);
+  assert.equal(validator.check({value: 'π', pattern, matched: false}), false);
+  const invalid = {value: 'π', pattern: Uint8Array.of(255), matched: false};
+  assert.equal(validator.check(invalid), false);
+  assert.equal(validator.validate(invalid).error.code, 'type');
+
+  for (const [fields, data] of [
+    ['value!:string, pattern!:_, matched: true || (value =~ pattern)', {value: 'a', pattern: 1, matched: true}],
+    ['value!:string, pattern!:string, matched: false && (value =~ pattern)', {value: 'a', pattern: '[', matched: false}],
+    ['value!:_, pattern!:string, matched: value =~ pattern', {value: false, pattern: 'a', matched: false}],
+    ['value!:string, key!:string, rules!:{[string]: string}, matched: value =~ rules[key]', {
+      value: 'a', key: 'missing', rules: {other: 'a'}, matched: false,
+    }],
+  ]) {
+    const schema = '#Rule: {' + fields + '}';
+    const source = schema + '\nx: #Rule & ' + JSON.stringify(data);
+    assert.notEqual(reference(source, ['export', '-e', 'x', '-']).status, 0, source);
+    const model = load(schema);
+    assert.equal(model.complete('#Rule', data).ok, false, source);
+    const compiled = model.compile('#Rule');
+    assert.equal(compiled.check(data), false, source);
+    assert.deepEqual(compiled.validate(data).error.path, ['matched'], source);
+  }
+});
+
+test('JSON final validation waits for both match operands before compiling a live pattern', () => {
+  const schema = 'import "encoding/json"\n#Rule: {value:string, pattern:string, matched: value =~ pattern}\n'
+    + '#Wrap: {doc!: json.Validate(#Rule)}';
+  const model = load(schema);
+  const validator = model.compile('#Wrap');
+  for (const [data, valid] of [
+    [{}, true],
+    [{pattern: '[', matched: false}, true],
+    [{value: 'abc', matched: false}, true],
+    [{value: 'abc', pattern: '[', matched: false}, false],
+    [{value: 'abc', pattern: '^a', matched: true}, true],
+    [{value: 'abc', pattern: '^a', matched: false}, false],
+  ]) {
+    const input = {doc: JSON.stringify(data)};
+    const source = schema + '\nx: #Wrap & ' + JSON.stringify(input);
+    const official = reference(source, ['export', '-e', 'x', '-']);
+    assert.equal(official.status === 0, valid, source + '\n' + official.stderr);
+    assert.equal(model.complete('#Wrap', input).ok, valid, source);
+    assert.equal(validator.check(input), valid, source);
+    assert.equal(validator.validate(input).ok, valid, source);
+  }
+});
+
+test('JSON final comparison checks a resolved match before an incomplete comparison suffix', () => {
+  for (const op of ['=~', '!~']) {
+    for (const pattern of ['pattern', '"["']) {
+      const schema = 'import "encoding/json"\n#Rule: {value:string, pattern:string, expected:bool, matched:'
+        + ' value ' + op + ' ' + pattern + ' == expected}\n#Wrap: {doc!: json.Validate(#Rule)}';
+      const model = load(schema);
+      const validator = model.compile('#Wrap');
+      for (const [data, valid] of [
+        [{pattern: '['}, true],
+        [{value: 'abc', pattern: '['}, false],
+        [{value: 'abc', pattern: 'a'}, pattern === 'pattern'],
+      ]) {
+        const input = {doc: JSON.stringify(data)};
+        const source = schema + '\nx: #Wrap & ' + JSON.stringify(input);
+        const official = reference(source, ['export', '-e', 'x', '-']);
+        assert.equal(official.status === 0, valid, source + '\n' + official.stderr);
+        assert.equal(model.complete('#Wrap', input).ok, valid, source);
+        assert.equal(validator.check(input), valid, source);
+        assert.equal(validator.validate(input).ok, valid, source);
+      }
+    }
   }
 });

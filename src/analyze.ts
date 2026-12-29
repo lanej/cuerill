@@ -26,7 +26,7 @@ import type {
   Span,
 } from "./ast.js";
 import { builtinLength, builtinOperand, fixedLength, incompatibleElementKinds } from "./builtins.js";
-import { compare, equalityOperator, regexComparison } from "./comparison.js";
+import { compare, equalityOperator, matchOperator, regexComparison } from "./comparison.js";
 import type { ComparisonOperand, ComparisonTermPlan } from "./comparison.js";
 import { checkComprehension, checkDeclarations, checkNames } from "./comprehension.js";
 import { conditionalDomain, conditionalGuard, finiteLabel, stringLabelDomain } from "./conditional.js";
@@ -2079,12 +2079,16 @@ class Analyzer {
           const first = operand(node.first, true, structural);
           const terms = node.terms.map(({ op, span: termSpan, value }): ComparisonTermPlan => {
             const right = operand(value, true, structural);
-            if (op === "=~" || op === "!~") {
-              if (typeof right !== "string") {
-                fail("unsupported", "A deferred CUE match needs a fixed pattern", value.span);
-              }
+            if (matchOperator(op) && (typeof right === "string" || right instanceof CueBytes)) {
+              try {
+                return regexComparison(op, right, termSpan, this.budget);
+              } catch (error) {
+                if (!(error instanceof CueError) || (error.diagnostic.code !== "unsupported" && error.diagnostic.code !== "type")) {
+                  throw error;
+                }
 
-              return regexComparison(op, right, termSpan, this.budget);
+                // CUE can leave the match incomplete until its subject is supplied.
+              }
             }
 
             return { op, right, span: termSpan };

@@ -165,6 +165,18 @@ Use `encoding/json.Validate` to check JSON text against a CUE constraint. It che
 
 The two-argument call returns `true` or a validation error. The schema-only form creates a reusable string constraint. Use `program.complete()` or `program.exportJson()` when you need to materialize a concrete configuration. CUE checks a bare schema reference for conflicts before applying the JSON. With an inline schema, the JSON can refine the expression directly. Unresolved selectors, guards, and root structural alternatives whose surviving arms all need an operand still report an unsupported diagnostic.
 
+Infix `=~` and `!~` can read a pattern from a field, including a supported selector or a string expression. The value being matched is a string. The pattern can be a string or UTF-8 bytes. Fixed patterns are compiled during analysis. Live patterns use the same grammar, pattern-size limit, and shared work budget when both operands resolve.
+
+```cue
+#Rule: {
+    value!: string
+    pattern!: string
+    matches: value =~ pattern
+}
+```
+
+Completing `#Rule` with `{value: "item-42", pattern: "^item-"}` fills `matches` with `true`. The compiled validator checks the supplied result. JSON final validation can leave the comparison incomplete while one of its operands is missing.
+
 ## Data and trust boundaries
 
 Give validation and completion values from a JSON parser or equivalent plain, enumerable-data trees. The compiler assumes input is ordinary data and accesses properties directly. Pass ordinary data without accessors or proxies. The compiler accesses properties directly, and proxies can run traps during completion. Cycles in data trees and unsupported numeric values are rejected when traversed. Reject precision-sensitive numbers at the host's JSON decoding boundary if a lossy decoder could already have rounded them.

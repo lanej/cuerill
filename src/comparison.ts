@@ -2,7 +2,7 @@ import { CueBytes } from "./bytes.js";
 import { arithmeticScalar, runArithmetic, scalarArithmeticOperand } from "./arithmetic-plan.js";
 import type { ArithmeticStep } from "./arithmetic-plan.js";
 import { compareNumeric, isNumeric, sameScalar } from "./numeric.js";
-import { present } from "./ast.js";
+import { fail, present } from "./ast.js";
 import type { ComparisonOperator, Scalar, Span } from "./ast.js";
 import type { Concrete } from "./concrete.js";
 import { compileRegex, regexWork } from "./regex.js";
@@ -61,14 +61,20 @@ export function compositeOperand(value: ComparisonValue | undefined): value is C
 export function equalityOperator(op: ComparisonOperator): boolean {
   return op === "==" || op === "!=";
 }
+
+export function matchOperator(op: ComparisonOperator): op is RegexOperator {
+  return op === "=~" || op === "!~";
+}
+interface FixedRegexTerm {
+  readonly op: RegexOperator;
+  readonly expression: RegexExpression;
+  readonly patternLength: number;
+  readonly span: Span;
+}
+
 export type ComparisonTermPlan =
-  | { readonly op: ScalarOperator; readonly right: ComparisonOperand; readonly span: Span }
-  | {
-      readonly op: RegexOperator;
-      readonly expression: RegexExpression;
-      readonly patternLength: number;
-      readonly span: Span;
-    };
+  | { readonly op: ComparisonOperator; readonly right: ComparisonOperand; readonly span: Span }
+  | FixedRegexTerm;
 
 export interface ComparisonPlan {
   readonly first: ComparisonOperand;
@@ -107,11 +113,41 @@ export function resolveComparisonOperand(
   return scalarSource(operand) ? read(operand, structural) : operand;
 }
 
-export function regexComparison(op: RegexOperator, pattern: string, span: Span, budget: Budget): ComparisonTermPlan {
-  const { expression } = compileRegex(pattern, span, (units) => {
+function patternText(pattern: string | CueBytes, span: Span, budget: Budget): string {
+  if (typeof pattern === "string") return pattern;
+
+  budget.consume(span, 1 + pattern.length);
+  const text = pattern.toText();
+  if (CueBytes.fromText(text).data !== pattern.data) fail("type", "A CUE match pattern must contain valid UTF-8", span);
+
+  return text;
+}
+
+export function regexComparison(
+  op: RegexOperator,
+  pattern: string | CueBytes,
+  span: Span,
+  budget: Budget,
+): FixedRegexTerm {
+  // The native regex fast path also incurs work for parsing and compilation.
+  budget.consume(span, 1 + pattern.length);
+  const text = patternText(pattern, span, budget);
+  const { expression } = compileRegex(text, span, (units) => {
     budget.consume(span, units);
   });
-  return { op, expression, patternLength: pattern.length, span };
+
+  return { op, expression, patternLength: text.length, span };
+}
+
+function matchWithPattern(
+  op: RegexOperator,
+  text: string,
+  pattern: string | CueBytes,
+  span: Span,
+  budget: Budget,
+): boolean {
+  const { expression, patternLength } = regexComparison(op, pattern, span, budget);
+  return match(op, expression, patternLength, text, budget, span);
 }
 
 function match(
@@ -171,15 +207,26 @@ export function runComparison(plan: ComparisonPlan, read: ComparisonReader, budg
       const right = resolveComparisonOperand(term.right, read, budget, structural);
       if (left === undefined || right === undefined) {
         result = undefined;
+      } else if (matchOperator(term.op)) {
+        if (typeof left !== "string") fail("type", "A CUE match needs a string value", span);
+
+        if (typeof right !== "string" && !(right instanceof CueBytes)) {
+          fail("type", "A CUE match needs a string or byte pattern", span);
+        }
+
+        result = matchWithPattern(term.op, left, right, span, budget);
       } else if (compositeOperand(left) || compositeOperand(right)) {
         const same = compositeOperand(left) && compositeOperand(right) && equal(left, right, budget, span);
         result = structural ? same === (term.op === "==") : undefined;
       } else {
         result = compareScalar(term.op, left, right, budget, span);
       }
+    } else if (left !== undefined) {
+      if (typeof left !== "string") fail("type", "A CUE match needs a string value", span);
+
+      result = match(term.op, term.expression, term.patternLength, left, budget, span);
     } else {
-      result =
-        typeof left === "string" ? match(term.op, term.expression, term.patternLength, left, budget, span) : undefined;
+      result = undefined;
     }
 
     left = result;
@@ -213,15 +260,10 @@ export function compare(
 
   const a = left.literal;
   const b = right.literal;
-  if (op === "=~" || op === "!~") {
-    if (typeof a !== "string" || typeof b !== "string") {
-      return undefined;
-    }
-
-    const regex = compileRegex(b, span, (units) => {
-      budget.consume(span, units);
-    });
-    return match(op, regex.expression, b.length, a, budget, span);
+  if (matchOperator(op)) {
+    return typeof a === "string" && (typeof b === "string" || b instanceof CueBytes)
+      ? matchWithPattern(op, a, b, span, budget)
+      : undefined;
   }
 
   return compareScalar(op, a, b, budget, span);
