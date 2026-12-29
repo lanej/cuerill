@@ -1372,8 +1372,9 @@ class Analyzer {
         const binding = present(this.imports.get(span.file)?.get(name));
         if ("standard" in binding) {
           const member = selectors?.length === 1 ? this.selectorField(present(selectors[0])) : undefined;
-          if (binding.standard === "list" && member?.name === "UniqueItems") {
-            this.context.hasUniqueItems = true;
+          if (binding.standard === "list" && (member?.name === "UniqueItems" || member?.name === "IsSortedStrings")) {
+            if (member.name === "UniqueItems") this.context.hasUniqueItems = true;
+
             return callList(member.name, [], span, this.budget);
           }
 

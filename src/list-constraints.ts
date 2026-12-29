@@ -1,10 +1,19 @@
 import { fail, limits, present } from "./ast.js";
 import { violatesPresentListLength } from "./list-length.js";
+import { authoredStringOrder } from "./string-list-order.js";
 import { authoredUniqueness, keyStability } from "./unique-items.js";
 import type { Atom, Choice, List } from "./value.js";
 
 export function violatesPresentListConstraints(list: List, spend: (units?: number) => void, direct = true): boolean {
   if (direct && violatesPresentListLength(list)) return true;
+
+  if (list.sortedStrings === true) {
+    const order = authoredStringOrder(list, (units) => {
+      spend(units);
+      return true;
+    });
+    if (order.kind === "descending" || order.kind === "type" || (direct && order.kind === "incomplete")) return true;
+  }
 
   if (list.uniqueItems !== true) return false;
 

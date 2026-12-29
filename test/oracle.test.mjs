@@ -3677,3 +3677,133 @@ import "list"
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test('IsSortedStrings constraints agree with CUE on present strings, defaults and late conjuncts', () => {
+  const expressions = [
+    'l.IsSortedStrings', 'l.IsSortedStrings()', 'l.IsSortedStrings & []',
+    'l.IsSortedStrings & ["a","a"]', 'l.IsSortedStrings() & ["","𐀀"]',
+    'l.IsSortedStrings & ["𐀀",""]', 'l["IsSortedStrings"] & ["a"]',
+    'l.IsSortedStrings & ["b","a"]', 'l.IsSortedStrings & [1]',
+    'l.IsSortedStrings & [string]', 'l.IsSortedStrings & ["a",...int]',
+    '(l.IsSortedStrings & [_,_]) | 9', '(l.IsSortedStrings & [int]) | 9',
+    '(l.IsSortedStrings & ["z",string,"a"]) | 9', '(l.IsSortedStrings & [string,"z","a"]) | 9',
+    '(l.IsSortedStrings & ["z",*"a"|"z"]) | 9', '(l.IsSortedStrings & ["z",*1|"z"]) | 9',
+    '((l.IsSortedStrings & ["z",*"a"|"z"]) | 9) & ["z","z"]',
+    '(*(l.IsSortedStrings & ["b",*"a"|"z"]) | *9) | 99',
+    '[[l.IsSortedStrings & ["b",*"a"|"z"]]] | 9', '[[l.IsSortedStrings & ["b","a",string]]] | 9',
+    '[[l.IsSortedStrings & [int,string]]] | 9', '[[l.IsSortedStrings & [string,int]]] | 9',
+    '[[l.IsSortedStrings & [1|"a"]]] | 9', '[[l.IsSortedStrings & [*1|"a"]]] | 9',
+    '[[l.IsSortedStrings & [true|1]]] | 9', '[[l.IsSortedStrings & ["b","a"]]] | 9',
+    'len(l.IsSortedStrings & [1])', 'len(l.IsSortedStrings & ["z","a"])',
+    'len(l.IsSortedStrings & [_|_]) | 9', 'len(l.IsSortedStrings & [_|_] & [...string]) | 9',
+    'len(l.IsSortedStrings & [1] & ["a"]) | 9', 'len(l.UniqueItems & [_|_,1]) | 9',
+    'len(l.MinItems(2) & [_|_]) | 9', 'len(l.MaxItems(1) & [_|_]) | 9',
+    'l.IsSortedStrings & [_|_] | 9', '(l.IsSortedStrings & [_|_])[0] | 9',
+    '(l.IsSortedStrings & ["z","a"])[0]', '(l.IsSortedStrings & [string]) == _|_',
+    'l.Reverse(l.IsSortedStrings & ["z","a"]) | 9', 'l.MinItems(l.IsSortedStrings & [string],1) | 9',
+    'l.IsSortedStrings & l.UniqueItems & ["a","a"]',
+    'l.IsSortedStrings & l.MinItems(3) & ["a",...string] & ["a","b","c"]',
+    'l.IsSortedStrings([*1|"a"]) | 9', 'l.IsSortedStrings(["","𐀀"])',
+  ];
+  for (const expression of expressions) {
+    const source = 'import l "list"\nx: ' + expression;
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    const actual = load(source).evaluate('x');
+    assert.equal(actual.ok, oracle.status === 0, source + '\n' + oracle.stderr);
+    if (actual.ok) assert.deepEqual(JSON.parse(JSON.stringify(actual.value)), JSON.parse(oracle.stdout), source);
+  }
+});
+
+test('sorted list contracts agree across completion and compiled checks with source-addressed errors', () => {
+  const source = `
+import "list"
+#Order: list.IsSortedStrings
+#Record: {
+  tags!: #Order & list.MinItems(1)
+  ids: list.IsSortedStrings() & (*["a","z"] | [...string])
+  unique?: #Order & list.UniqueItems & [...string]
+}
+`;
+  const program = load([{ file: 'sorted.cue', text: source }]);
+  const validator = program.compile('#Record');
+  const valid = { tags: ['a', 'a', '', '𐀀'] };
+  for (const input of [
+    valid, { tags: [''] }, { tags: ['𐀀',''] }, { tags: ['a',1] },
+    { tags: [] }, { tags: null }, { tags: ['b','a'] }, { tags: ['é','é'] },
+    { ...valid, ids: ['a','α'] }, { ...valid, ids: ['z','a'] },
+    { ...valid, unique: ['a','a'] }, { ...valid, unique: ['b','a'] }, { ...valid, unique: ['a','b'] },
+  ]) {
+    const oracle = reference(source + '\nx: #Record & ' + JSON.stringify(input), ['export', '-e', 'x', '-']);
+    const actual = program.complete('#Record', input);
+    const candidate = { ids: ['a','z'], ...input };
+    assert.equal(actual.ok, oracle.status === 0, JSON.stringify(input) + '\n' + oracle.stderr);
+    assert.equal(validator.check(candidate), actual.ok);
+    assert.equal(validator.validate(candidate).ok, actual.ok);
+    if (actual.ok) assert.deepEqual(JSON.parse(JSON.stringify(actual.value)), JSON.parse(oracle.stdout));
+  }
+  const descending = validator.validate({ tags: ['b','a'], ids: ['a','z'] });
+  assert.equal(descending.error.code, 'conflict');
+  assert.deepEqual(descending.error.path, ['tags', 1]);
+  assert.ok(descending.error.sources.some(({ file, line }) => file === 'sorted.cue' && line === 3));
+  const nonString = validator.validate({ tags: ['a',1], ids: ['a','z'] });
+  assert.equal(nonString.error.code, 'type');
+  assert.deepEqual(nonString.error.path, ['tags', 1]);
+  const generated = program.types('#Record');
+  assert.match(generated.declaration, /"tags": \[\.\.\.\(string\)\[\]\]/);
+  assert.ok(generated.runtimeOnly.includes('sorted string items'));
+  assert.throws(
+    () => program.jsonSchema('#Record'),
+    (error) => error instanceof CueError && error.diagnostic.code === 'unsupported' && /ordering/.test(error.message),
+  );
+});
+
+test('JSON Schema projects sorted lists only where order is statically representable', async () => {
+  const program = load(`
+import "list"
+#Small: list.IsSortedStrings & list.MaxItems(1)
+#Tuple: list.IsSortedStrings & ["a","b"]
+#Impossible: list.IsSortedStrings & ["b","a"]
+#General: list.IsSortedStrings & ["a",...string]
+`);
+  const { default: Ajv2020 } = await import('ajv/dist/2020.js');
+  const ajv = new Ajv2020({ strict: true, ownProperties: true });
+  for (const name of ['#Small', '#Tuple', '#Impossible']) {
+    const check = program.compile(name).check;
+    const projected = ajv.compile(program.jsonSchema(name));
+    for (const input of [[],['a'],[1],['a','b'],['b','a'],['a',2],{}]) {
+      assert.equal(projected(input), check(input), name + JSON.stringify(input));
+    }
+  }
+  assert.match(program.types('#Impossible').declaration, / = never;/);
+  assert.ok(!program.types('#Tuple').runtimeOnly.includes('sorted string items'));
+  assert.throws(() => program.jsonSchema('#General'), (error) => error.diagnostic.code === 'unsupported');
+});
+
+test('sorted list checks and diagnostics share the ordering work budget', () => {
+  const program = load('import "list"\n#S: list.IsSortedStrings\n#Either: (list.IsSortedStrings & [..._]) | [..._]');
+  const check = program.compile('#S');
+  const long = 'a'.repeat(450000);
+  const values = [long + '0', long + '1'];
+  assert.equal(check.check(values), true);
+  assert.equal(check.validate(values).ok, true);
+
+  // UTF-16 validation can finish before the ordering work consumes the remaining budget.
+  const rows = Array.from({ length: 90000 }, () => 'abcdefgh');
+  const validation = check.validate(rows);
+  assert.equal(check.check(rows), false);
+  assert.equal(validation.error.code, 'limit');
+  const alternative = program.compile('#Either');
+  assert.equal(alternative.check(rows), false);
+  assert.equal(alternative.validate(rows).error.code, 'limit');
+  assert.equal(program.complete('#S', rows).error.code, 'limit');
+});
+
+test('list length survives conflicting elements but not incompatible shapes', () => {
+  for (const expression of ['len([1] & [2]) | 9', 'len([_|_] & [...string]) | 9', 'len([1,2] & [1]) | 9']) {
+    const source = 'x: ' + expression;
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    const actual = load(source).evaluate('x');
+    assert.equal(actual.ok, oracle.status === 0, source + '\n' + oracle.stderr);
+    if (actual.ok) assert.equal(actual.value, JSON.parse(oracle.stdout), source);
+  }
+});

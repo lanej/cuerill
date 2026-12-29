@@ -77,6 +77,8 @@ If later data revives a branch in a grouped disjunction and Cuerill cannot resol
 
 `list.Sum`, `list.Product`, `list.Avg`, `list.Min`, and `list.Max` operate on the present numeric entries of a list. `list.Range(start, end, step)` accepts either step direction and excludes the end. These functions use exact decimal arithmetic and return CUE integers for integral results. Results that require decimal rounding or fall outside Cuerill's JavaScript representation fail explicitly. Range generation also shares the semantic work budget.
 
+Use `list.IsSortedStrings` or `list.IsSortedStrings()` to require strings in nondecreasing UTF-8 order. Equal neighbors are allowed. An open list can acquire entries during unification or completion. Generated TypeScript preserves string element types and reports general ordering as a runtime constraint. JSON Schema can project an already sorted fixed tuple or a list limited to at most one item. Other ordering constraints report `unsupported` during schema export.
+
 ## Data and trust boundaries
 
 Give validation and completion values from a JSON parser or equivalent plain, enumerable-data trees. The compiler assumes input is ordinary data and accesses properties directly. Pass ordinary data without accessors or proxies. The compiler accesses properties directly, and proxies can run traps during completion. Cycles in data trees and unsupported numeric values are rejected when traversed. Reject precision-sensitive numbers at the host's JSON decoding boundary if a lossy decoder could already have rounded them.

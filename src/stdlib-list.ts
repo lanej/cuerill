@@ -1,11 +1,12 @@
-import { fail, limits } from "./ast.js";
+import { fail, limits, present } from "./ast.js";
 import type { Span } from "./ast.js";
 import { builtinOperand } from "./builtins.js";
-import { equal, stringOrder } from "./comparison.js";
+import { equal } from "./comparison.js";
 import { concreteOperand } from "./concrete.js";
 import type { Concrete } from "./concrete.js";
 import { conflictsAtPresentListConstraints, violatesPresentListConstraints } from "./list-constraints.js";
 import { numericListRange, reduceNumericList } from "./stdlib-list-numeric.js";
+import { authoredStringOrder, compareListStrings } from "./string-list-order.js";
 import { authoredUniqueness } from "./unique-items.js";
 import { choice, joinSources, viable } from "./value.js";
 import type { Atom, Budget, Choice, Constraint, List } from "./value.js";
@@ -90,13 +91,11 @@ const arities = new Map<string, number>([
   ["UniqueItems", 1],
 ]);
 
-const unsupportedValidators = new Set(["Contains", "IsSortedStrings"]);
-
 export function callList(name: string, args: readonly (Atom | undefined)[], span: Span, budget: Budget): Choice {
   const arity = arities.get(name);
   if (arity === undefined) fail("unsupported", `Unsupported CUE list function ${name}`, span);
 
-  if (unsupportedValidators.has(name) && args.length === arity - 1) {
+  if (name === "Contains" && args.length === arity - 1) {
     fail("unsupported", `CUE list.${name} as a list constraint is unsupported`, span);
   }
 
@@ -110,13 +109,13 @@ export function callList(name: string, args: readonly (Atom | undefined)[], span
   const boolean = (literal: boolean) => choice({ kind: "scalar", type: "bool", literal, sources });
   const list = (prefix: readonly Choice[]) => choice({ kind: "list", prefix, rest: undefined, sources });
   const first = args[0];
-  if (name === "UniqueItems" && args.length === 0) {
+  if ((name === "UniqueItems" || name === "IsSortedStrings") && args.length === 0) {
     return choice({
       kind: "list",
       prefix: [],
       rest: choice({ kind: "scalar", type: "any", sources }),
       lengthBounds: { minimum: 0, maximum: Infinity, withoutShape: true },
-      uniqueItems: true,
+      ...(name === "UniqueItems" ? { uniqueItems: true } : { sortedStrings: true }),
       sources,
     });
   }
@@ -228,24 +227,28 @@ export function callList(name: string, args: readonly (Atom | undefined)[], span
 
       return flatten(prefix, count, output, budget, span) ? list(output) : bottom;
     }
-    case "IsSortedStrings":
+    case "IsSortedStrings": {
+      const result = authoredStringOrder(first, (units) => {
+        budget.consume(span, units);
+        return true;
+      });
+      if (result.kind === "incomplete" || result.kind === "type") return bottom;
+
+      return boolean(result.kind === "sorted");
+    }
     case "SortStrings": {
       const items = stringItems(first, budget, span);
       if (!items) return bottom;
 
-      const order = (a: StringLiteral, b: StringLiteral) => {
-        budget.consume(span, 1 + Math.ceil(Math.min(a.literal.length, b.literal.length) / 32));
-        return stringOrder(a.literal, b.literal);
-      };
+      const order = (a: StringLiteral, b: StringLiteral) =>
+        present(
+          compareListStrings(a.literal, b.literal, (units) => {
+            budget.consume(span, units);
+            return true;
+          }),
+        );
 
-      if (name === "SortStrings") return list(items.sort(order).map(choice));
-
-      return boolean(
-        items.every((item, index) => {
-          const previous = items[index - 1];
-          return previous === undefined || order(previous, item) <= 0;
-        }),
-      );
+      return list(items.sort(order).map(choice));
     }
     case "Contains": {
       const target = args[1];

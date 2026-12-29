@@ -4,6 +4,7 @@ import type { Diagnostic, Path } from "./ast.js";
 import { labelSteps, testLabel } from "./label.js";
 import type { LabelMatcher } from "./label.js";
 import { listLengthRange } from "./list-length.js";
+import { dataStringOrder } from "./string-list-order.js";
 import { stringTestsWork } from "./string-tests.js";
 import { dataUniqueness } from "./unique-items.js";
 import { acceptsScalar, isNumber } from "./value.js";
@@ -342,6 +343,12 @@ class Compiler {
             return fuel.remaining >= 0 && level + depth + 1 <= limits.depth;
           });
 
+        const order = (input: readonly unknown[], fuel: Fuel) =>
+          dataStringOrder(input, (units) => {
+            fuel.remaining -= units;
+            return fuel.remaining >= 0;
+          });
+
         return {
           check: (input, fuel, level) => {
             if (!spend(fuel, level) || !list(input)) {
@@ -354,7 +361,11 @@ class Compiler {
                 return false;
               }
             }
-            return atom.uniqueItems !== true || uniqueness(input, fuel, level).kind === "unique";
+
+            return (
+              (atom.sortedStrings !== true || order(input, fuel).kind === "sorted") &&
+              (atom.uniqueItems !== true || uniqueness(input, fuel, level).kind === "unique")
+            );
           },
           explain: (input, fuel, path) => {
             if (!spend(fuel, path.length)) {
@@ -376,6 +387,21 @@ class Compiler {
                 return error;
               }
             }
+            if (atom.sortedStrings === true) {
+              const result = order(input, fuel);
+              if (result.kind === "limit") {
+                return failure(path, "limit", "Validation string ordering work limit exceeded");
+              }
+
+              if (result.kind === "descending") {
+                return failure([...path, result.index], "conflict", "List strings must be sorted");
+              }
+
+              if (result.kind === "type" || result.kind === "incomplete") {
+                return failure([...path, result.index], "type", "Expected a string in the sorted list");
+              }
+            }
+
             if (atom.uniqueItems === true) {
               const result = uniqueness(input, fuel, path.length);
               if (result.kind === "limit") return failure(path, "limit", "Validation uniqueness work limit exceeded");

@@ -3,6 +3,12 @@ import type { Json } from "./evaluate.js";
 import { escapePatternLiteral, labelPatternSource, labelSteps, testLabel } from "./label.js";
 import type { LabelMatcher } from "./label.js";
 import { listLengthRange } from "./list-length.js";
+import {
+  authoredStringOrder,
+  fixedStringOrder,
+  permanentStringConflict,
+  sortedListElements,
+} from "./string-list-order.js";
 import { Budget } from "./value.js";
 import type { Atom, Choice } from "./value.js";
 
@@ -230,13 +236,31 @@ export function generateSchema(value: Choice): { [key: string]: Json } {
         const [minimum, maximum] = listLengthRange(input);
         if (minimum > maximum) return false;
 
+        let elements = input;
+        if (input.sortedStrings === true) {
+          const span = present(input.sources[0]);
+          const order = authoredStringOrder(input, (units) => {
+            budget.consume(span, units);
+            return true;
+          });
+          if (permanentStringConflict(input, order)) return false;
+
+          if (maximum > 1 && (!fixedStringOrder(input) || order.kind !== "sorted")) {
+            fail("unsupported", "JSON Schema cannot express the CUE string ordering constraint", span);
+          }
+
+          elements = { ...input, ...sortedListElements(input, budget) };
+        }
+
         return {
           type: "array",
           minItems: minimum,
           ...(input.uniqueItems === true ? { uniqueItems: true } : {}),
           ...(input.rest !== undefined && Number.isFinite(maximum) ? { maxItems: maximum } : {}),
-          ...(input.prefix.length > 0 ? { prefixItems: input.prefix.map((item) => choice(item, depth + 1)) } : {}),
-          items: input.rest ? choice(input.rest, depth + 1) : false,
+          ...(elements.prefix.length > 0
+            ? { prefixItems: elements.prefix.map((item) => choice(item, depth + 1)) }
+            : {}),
+          items: elements.rest ? choice(elements.rest, depth + 1) : false,
         };
       }
     }
