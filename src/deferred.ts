@@ -35,6 +35,7 @@ import {
 import type { CallArgument, CallArgumentKind } from "./call-argument.js";
 import { createStringTest, runScalarStringCall } from "./stdlib-strings.js";
 import { RegexCompileError } from "./re2-syntax.js";
+import { listMembershipConstraint } from "./list-equality.js";
 import { hasListTests } from "./list-constraints.js";
 import { listLengthConstraint, listLengthRange } from "./list-length.js";
 import { stringOrderWork } from "./ordering.js";
@@ -77,7 +78,7 @@ import type {
   InterpolationReference,
   Kind,
   LengthReference,
-  ListLengthReference,
+  ListValidatorReference,
   OperandReference,
   StringCallReference,
   Struct,
@@ -388,7 +389,7 @@ class DeferredFields {
           if (arithmeticSource(part)) inspectArithmetic(part.steps);
           else if (typeof part === "object") inspectPath(part);
         }
-      } else if (ref.operation === "listLength") {
+      } else if (ref.operation === "listValidator") {
         const { operand } = ref.plan;
         if (arithmeticSource(operand)) inspectArithmetic(operand.steps);
         else inspectPath(operand);
@@ -961,7 +962,7 @@ class DeferredFields {
     let value = field.value;
     let waiting = false;
     const live: FieldReference[] = [];
-    const hasListValidator = references.some((reference) => reference.operation === "listLength");
+    const hasListValidator = references.some((reference) => reference.operation === "listValidator");
     const hasValidator = hasListValidator || references.some(
       (reference) => reference.operation === "stringCall" && reference.plan.validator !== undefined,
     );
@@ -1037,7 +1038,7 @@ class DeferredFields {
           const result = this.scalarComputation(frame, reference, path);
           const { constraint, pending } = result;
           const atom = constraint.branches[0];
-          const validator = reference.operation === "listLength" ||
+          const validator = reference.operation === "listValidator" ||
             (reference.operation === "stringCall" && reference.plan.validator !== undefined);
           if (validator && (atom?.kind === "scalar" || atom?.kind === "list")) {
             if ("abstractOnly" in result) {
@@ -1149,7 +1150,7 @@ class DeferredFields {
 
   private scalarComputation(
     frame: StructFrame,
-    reference: InterpolationReference | PredicateReference | StringCallReference | ListLengthReference,
+    reference: InterpolationReference | PredicateReference | StringCallReference | ListValidatorReference,
     path: Path,
   ) {
     switch (reference.operation) {
@@ -1159,17 +1160,19 @@ class DeferredFields {
         return this.interpolation(frame, reference, path);
       case "stringCall":
         return this.stringCall(frame, reference, path);
-      case "listLength":
+      case "listValidator":
         return this.listValidator(frame, reference, path);
     }
   }
 
   private listValidator(
     frame: StructFrame,
-    reference: ListLengthReference,
+    reference: ListValidatorReference,
     path: Path,
-  ): { constraint: Choice; pending?: ListLengthReference; abstractOnly?: true; unsettled?: true } {
+  ): { constraint: Choice; pending?: ListValidatorReference; abstractOnly?: true; unsettled?: true } {
     const { span, plan: { operand, operator } } = reference;
+    if (operator === "Contains") return this.listMembership(frame, reference, path);
+
     const sources = [span];
     const list = () => choice(listLengthConstraint(sources));
     let count: CallArgument;
@@ -1330,6 +1333,81 @@ class DeferredFields {
 
     const value = classifyCallArgument(kind, first);
     return value === pendingCallArgument && this.requireConcrete ? operand : value;
+  }
+
+  private membershipOperand(
+    frame: StructFrame,
+    operand: OperandReference | ArithmeticExpression,
+    path: Path,
+  ): Atom | typeof unresolvedCallArgument | undefined {
+    if (arithmeticSource(operand)) {
+      const result = this.finalValidation
+        ? runFinalArithmetic(operand.steps, (source) => this.finalArithmeticInput(frame, source, path), this.budget)
+        : runArithmetic(operand.steps, (source) => this.arithmeticInput(frame, source, path), this.budget);
+      if (result === undefined) return undefined;
+
+      if (result === incompleteArithmetic || (typeof result === "object" && "input" in result)) {
+        return unresolvedCallArgument;
+      }
+
+      return arithmeticResult(result, operand.span);
+    }
+
+    if (operand.operation === "length") {
+      const value = this.lengthOperand(frame, operand, path, this.finalValidation);
+      if (value === "live") return unresolvedCallArgument;
+
+      return value === undefined ? undefined : { kind: "scalar", type: "int", literal: value, sources: [operand.span] };
+    }
+
+    const source = this.source(frame, operand, path, this.finalValidation ? "membership" : "predicate");
+    if (source.value.branches.length === 0) return undefined;
+
+    if (source.pendingIndex === true || (source.mayBeAbsent && !this.finalValidation)) return unresolvedCallArgument;
+
+    const selected = builtinOperand(source.value, this.budget, operand.span);
+    if (selected?.kind !== "struct" && selected?.kind !== "list") return selected ?? unresolvedCallArgument;
+
+    const materialized = this.resolve(source.value, source.path, source.parent, source.path.length);
+    if (materialized.branches.length === 0) return undefined;
+
+    return builtinOperand(materialized, this.budget, operand.span) ?? unresolvedCallArgument;
+  }
+
+  private listMembership(
+    frame: StructFrame,
+    reference: ListValidatorReference,
+    path: Path,
+  ): { constraint: Choice; pending?: ListValidatorReference; unsettled?: true } {
+    const { span, plan: { operand } } = reference;
+    const sources = [span];
+    if (this.requireConcrete) {
+      return { constraint: choice(listLengthConstraint(sources)), pending: reference };
+    }
+
+    try {
+      const atom = this.membershipOperand(frame, operand, path);
+      if (atom === undefined) return { constraint: { branches: [], sources } };
+
+      if (atom !== unresolvedCallArgument) {
+        const list = listMembershipConstraint(atom, span, (units) => {
+          this.budget.consume(span, units);
+          return true;
+        });
+        const needle = list.contains[0];
+        if (needle.concrete || needle.invalid === true) return { constraint: choice(list) };
+
+        if (this.finalValidation) return { constraint: choice(list), pending: reference };
+      }
+    } catch (error) {
+      if (!this.finalValidation || !(error instanceof CueError) || error.diagnostic.code !== "incomplete") throw error;
+    }
+
+    if (this.finalValidation) {
+      return { constraint: choice({ kind: "scalar", type: "any", sources }), pending: reference, unsettled: true };
+    }
+
+    return reject("incomplete", "A CUE list membership validator needs a concrete member", path, sources);
   }
 
   private regexComputation(value: Choice, op: RegexOperator, pattern: ArithmeticValue, span: Span, depth: number): Choice {
@@ -2675,7 +2753,8 @@ class DeferredFields {
     frame: StructFrame,
     reference: DirectReference,
     destination: Path,
-    preparePath?: "alias" | "arithmetic" | "bound" | "indexReceiver" | "interpolation" | "length" | "predicate",
+    preparePath?:
+      "alias" | "arithmetic" | "bound" | "indexReceiver" | "interpolation" | "length" | "membership" | "predicate",
   ): Source {
     if (reference.indexPath !== undefined) {
       const selected = this.indexedAlias(frame, reference, destination);
@@ -2751,8 +2830,27 @@ class DeferredFields {
     const recordPending = () => {
       pendingFinal = true;
     };
-    const read = (receiver: StructFrame, key: string, field: FieldValue, leaf: boolean): Choice =>
-      this.referencedValue(receiver, key, field, bound, leaf && preparePath === "alias" ? recordPending : undefined);
+    const read = (receiver: StructFrame, key: string, field: FieldValue, next?: string | number): Choice => {
+      if (
+        this.finalValidation &&
+        typeof next === "number" &&
+        field.references?.some((ref) => ref.operation === "listValidator" && ref.plan.operator === "Contains") === true &&
+        field.value.branches.every((atom) => atom.kind !== "list" || atom.lengthBounds?.withoutShape === true)
+      ) {
+        const resolved = this.field(receiver, key, field);
+        if (this.pendingFinalFields?.has(resolved) === true) {
+          return reject("type", "A CUE list membership validator does not supply an indexable list", destination, [span]);
+        }
+
+        if (resolved.value.branches.some((atom) => atom.kind === "list" && atom.lengthBounds?.withoutShape === true)) {
+          return reject("unsupported", "CUE Final cannot index a list shaped only by a membership validator", destination, [span]);
+        }
+
+        return resolved.value;
+      }
+
+      return this.referencedValue(receiver, key, field, bound, next === undefined && preparePath === "alias" ? recordPending : undefined);
+    };
 
     const project = (source: Source, start: number, projecting = false): Source => {
       let { value, path, parent, mayBeAbsent } = source;
@@ -2811,9 +2909,11 @@ class DeferredFields {
           parent = this.frame(atom, path, parent);
           let field = hidden?.index === index + 1 ? readHidden(atom, hidden.key) : atom.fields.get(key);
           if (field === undefined) {
-            if (preparePath === "bound" && this.finalValidation) {
+            if ((preparePath === "bound" || preparePath === "membership") && this.finalValidation) {
               const pattern = labelConstraint(key, atom.pattern, atom.labelRules, this.budget, path.length);
-              if (!permitsLabel(atom, key, this.budget) || (pattern === undefined && !atom.hasEllipsis)) {
+              const closed = !permitsLabel(atom, key, this.budget) ||
+                (pattern === undefined && !atom.hasEllipsis && (preparePath === "bound" || atom.closed));
+              if (closed) {
                 return { value: { branches: [], sources: [span] }, path: [...path, key], parent, mayBeAbsent: true };
               }
             }
@@ -2823,11 +2923,11 @@ class DeferredFields {
           if (!available(field)) return unavailable(`CUE field ${key} has no supplied value`);
 
           mayBeAbsent ||= field.presence === "optional";
-          value = read(parent, key, field, index + 1 === selectors.length);
+          value = read(parent, key, field, selectors[index + 1]);
         } else if (atom.kind === "list" && typeof key === "number") {
           const [minimum, maximum] = listLengthRange(atom);
           const item = atom.prefix[key] ?? (acceptShape && key < maximum ? atom.rest : undefined);
-          if (item === undefined && (prepareSelector || projecting || preparePath === "bound") && key >= maximum) {
+          if (item === undefined && (prepareSelector || projecting || preparePath === "bound" || preparePath === "membership") && key >= maximum) {
             return { value: { branches: [], sources: [span] }, path: [...path, key], parent, mayBeAbsent: true };
           }
 
@@ -2860,7 +2960,7 @@ class DeferredFields {
 
     return project(
       {
-        value: read(owner, name, target, selectors.length === 0),
+        value: read(owner, name, target, selectors[0]),
         path: sourcePath,
         parent: owner,
         mayBeAbsent: target.presence === "optional",

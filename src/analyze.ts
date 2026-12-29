@@ -1429,7 +1429,7 @@ class Analyzer {
       this.fieldPredicate(value, scope, references) ??
       this.fieldInterpolation(value, scope, references) ??
       this.fieldStringCall(value, scope, owner, references) ??
-      this.fieldListLength(value, scope, references) ??
+      this.fieldListValidator(value, scope, references) ??
       this.fieldLength(value, scope, references) ??
       this.fieldAlias(value, scope, references, allowPackageReceiver);
 
@@ -1452,9 +1452,9 @@ class Analyzer {
       });
       if (
         (grouping.prunedListTest || (grouping.hasFixedListTest && grouping.listAlternatives > result.branches.length)) &&
-        references.some((reference) => reference.operation === "listLength")
+        references.some((reference) => reference.operation === "listValidator")
       ) {
-        fail("unsupported", "A fixed CUE list test pruned an alternative before a live list bound could resolve", expr.span);
+        fail("unsupported", "A fixed CUE list test pruned an alternative before a live list validator could resolve", expr.span);
       }
 
       return result;
@@ -1649,10 +1649,10 @@ class Analyzer {
     return name === undefined ? undefined : scalarStringCall(name);
   }
 
-  private listLengthOperator(expr: Extract<Expr, { kind: "call" }>, scope: Scope) {
+  private listValidatorOperator(expr: Extract<Expr, { kind: "call" }>, scope: Scope) {
     const name = this.standardMember(expr.callee, scope, "list");
 
-    return name !== undefined && isListLengthOperator(name) ? name : undefined;
+    return name !== undefined && (name === "Contains" || isListLengthOperator(name)) ? name : undefined;
   }
 
   private hasListTestExpression(expr: Expr, scope: Scope, depth = 0): boolean {
@@ -1674,15 +1674,17 @@ class Analyzer {
     return name === "MatchN" ? count === 2 : (name === "Contains" || isListLengthOperator(name)) && count === 1;
   }
 
-  private fieldListLength(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
+  private fieldListValidator(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
     if (expr.kind !== "call" || scope.parent === undefined || expr.arguments.length !== 1) return undefined;
 
-    const operator = this.listLengthOperator(expr, scope);
+    const operator = this.listValidatorOperator(expr, scope);
     if (operator === undefined) return undefined;
 
     const argument = present(expr.arguments[0]);
     const expression = this.liveLetExpression(argument, scope) ?? argument;
-    let operand: OperandReference | ArithmeticExpression | undefined = this.deferredOperand(expression, scope);
+    let operand: OperandReference | ArithmeticExpression | undefined = this.deferredOperand(
+      expression, scope, undefined, operator === "Contains",
+    );
     if (operand !== undefined) {
       this.registerArithmeticScopes([operand]);
     } else if (expression.kind === "arithmetic" || expression.kind === "integerArithmetic" || expression.kind === "sign") {
@@ -1696,7 +1698,7 @@ class Analyzer {
     if (operand === undefined) return undefined;
 
     this.deferred = true;
-    references.push({ operation: "listLength", span: expr.span, plan: { operator, operand } });
+    references.push({ operation: "listValidator", span: expr.span, plan: { operator, operand } });
 
     return choice({ kind: "scalar", type: "any", sources: [expr.span] });
   }
@@ -2848,7 +2850,7 @@ class Analyzer {
       value.kind === "logicalOr" ||
       value.kind === "interpolation" ||
       (value.kind === "call" &&
-        (this.stringFunction(value, lexical) !== undefined || this.listLengthOperator(value, lexical) !== undefined)) ||
+        (this.stringFunction(value, lexical) !== undefined || this.listValidatorOperator(value, lexical) !== undefined)) ||
       (value.kind === "builtin" && value.name === "len");
     if (!canLower) return undefined;
 

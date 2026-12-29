@@ -12319,3 +12319,154 @@ test('live list bounds report unsupported when fixed tests can prune a provision
     }
   }
 });
+
+test('live list membership uses lexical data in evaluation, completion, and compilation', () => {
+  const cases = [
+    ['needle!:string, xs!: [...string] & L.Contains(needle)', [
+      {needle: 'a', xs: ['a']}, {needle: 'b', xs: ['a']}, {needle: 'a', xs: []}, {xs: ['a']},
+    ]],
+    ['needle!: {name!:string, tags!:[...int]}, node!: {xs!: L.Contains(needle)}', [
+      {needle: {name: 'a', tags: [1, 2]}, node: {xs: [{tags: [1, 2], name: 'a'}]}},
+      {needle: {name: 'a', tags: [1, 2]}, node: {xs: [{tags: [2, 1], name: 'a'}]}},
+      {needle: {name: 'a', tags: [1, 2]}, node: {xs: [{tags: [1, 2], name: 'a', extra: true}]}},
+    ]],
+    ['key!:string, catalog!:{[string]:string}, let Match = L.Contains(catalog[key]), xs!:Match', [
+      {key: 'a', catalog: {a: 'b'}, xs: ['a', 'b']},
+      {key: 'a', catalog: {a: 'b'}, xs: ['a']},
+      {key: 'z', catalog: {a: 'b'}, xs: ['b']},
+    ]],
+    ['needle: *"a"|string, xs: (*["a"]|[...string]) & L.Contains(needle)', [
+      {}, {xs: ['b']}, {needle: 'b', xs: ['b']}, {needle: 'b'},
+    ]],
+    ['parts!: [...string], xs!: L.Contains(len(parts)+1) & L.MinItems(2)', [
+      {parts: ['a', 'b'], xs: [1, 3]}, {parts: ['a', 'b'], xs: [3]}, {parts: ['a', 'b'], xs: [2, 4]},
+    ]],
+    ['a!:number, b!:number, xs!: L.Contains(a) & L.Contains(b)', [
+      {a: 3, b: 1.5, xs: [1.5, 3]}, {a: 3, b: 1.5, xs: [3]},
+    ]],
+    ['needle?:bool, xs?:L.Contains(needle)', [
+      {}, {needle: true}, {xs: [true]}, {needle: false, xs: [false]},
+    ]],
+  ];
+  for (const [fields, inputs] of cases) {
+    const schema = 'import L "list"\n#Rule: {' + fields + '}';
+    const program = load(schema);
+    const validator = program.compile('#Rule');
+    assert.ok(program.types('#Rule').runtimeOnly.includes('required list members'));
+    assert.throws(() => program.jsonSchema('#Rule'), error => error.diagnostic?.code === 'unsupported');
+    for (const input of inputs) {
+      const source = schema + '\nx:#Rule & ' + JSON.stringify(input);
+      const official = reference(source, ['export', '-e', 'x', '-']);
+      const valid = official.status === 0;
+      const completed = program.complete('#Rule', input);
+      const evaluated = load(source).evaluate('x');
+      assert.equal(evaluated.ok, valid, source + '\n' + JSON.stringify(evaluated) + '\n' + official.stderr);
+      assert.equal(completed.ok, valid, source + '\n' + JSON.stringify(completed) + '\n' + official.stderr);
+      const concrete = valid ? JSON.parse(official.stdout) : input;
+      if (valid) {
+        assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), concrete, source);
+        assert.deepEqual(JSON.parse(JSON.stringify(evaluated.value)), concrete, source);
+      }
+
+      assert.equal(validator.check(concrete), valid, source + '\n' + JSON.stringify(validator.validate(concrete)));
+      assert.equal(validator.validate(concrete).ok, valid, source);
+    }
+  }
+});
+
+test('JSON Final resolves live list members and defers incomplete operands', () => {
+  for (const fields of ['needle:_', 'needle:string', 'needle?:string', 'needle:string|int', 'needle:{tag!:string}']) {
+    for (const input of [
+      {xs: ['x']}, {xs: 42}, {needle: 'x', xs: []}, {needle: 'x', xs: ['x']},
+      {needle: {tag: 'x'}, xs: [{tag: 'x'}]}, {needle: {tag: 'x'}, xs: [{tag: 'y'}]},
+    ]) {
+      const schema = 'import ("list"\n"encoding/json")\n#Rule:{' + fields + ', xs:list.Contains(needle)}';
+      const source = schema + '\nx:json.Validate(' + JSON.stringify(JSON.stringify(input)) + ',#Rule)';
+      const official = reference(source, ['export', '-e', 'x', '-']);
+      const result = load(source).evaluate('x');
+      assert.equal(result.ok, official.status === 0, source + '\n' + JSON.stringify(result) + '\n' + official.stderr);
+    }
+  }
+});
+
+test('JSON Final preserves list shape and distinguishes invalid live members from pending ones', () => {
+  const cases = [
+    ['n:int,xs:list.Contains(n),after:len(xs)', [
+      {xs: [1], after: 999}, {xs: 1, after: 999}, {n: 1, xs: [1], after: 999}, {n: 1, xs: [1], after: 1},
+    ]],
+    ['n:string,xs:list.Contains(-n)', [{}, {n: 'x', xs: []}]],
+    ['n:int,xs:list.Contains(n/0)', [{n: 1}, {n: 1, xs: []}]],
+    ['n:int,xs:list.Contains(n+(1/0))', [{xs: []}]],
+    ['n:int,xs:list.Contains(len(n))', [{n: 1, xs: []}]],
+    ['arr:[...int],i:int,xs:list.Contains(arr[i])', [
+      {arr: [1], xs: [1]}, {arr: [1], i: 0, xs: [1]}, {arr: [1], i: 1, xs: [1]}, {arr: [1], i: -1, xs: [1]},
+    ]],
+    ['obj:{},k:string,xs:list.Contains(obj[k])', [{obj: {}, k: 'x', xs: [1]}]],
+  ];
+  for (const [fields, inputs] of cases) {
+    const schema = 'import ("list"\n"encoding/json")\n#Rule:{' + fields + '}';
+    for (const input of inputs) {
+      const source = schema + '\nx:json.Validate(' + JSON.stringify(JSON.stringify(input)) + ',#Rule)';
+      const official = reference(source, ['export', '-e', 'x', '-']);
+      const result = load(source).evaluate('x');
+      assert.equal(result.ok, official.status === 0, source + '\n' + JSON.stringify(result) + '\n' + official.stderr);
+    }
+  }
+});
+
+test('JSON Final respects open lookup keys and list indexability before applying data', () => {
+  const cases = [
+    ['obj:{},k:string,xs:list.Contains(obj[k])', {obj: {x: 1}, k: 'y', xs: [1]}],
+    ['n:int,xs:list.Contains(n),after:xs[0]', {}],
+    ['n:int,xs:list.Contains(n),after:xs[0]', {n: 1, xs: [1], after: 1}],
+    ['n:int,xs:[...int] & list.Contains(n),after:xs[0]', {n: 1, xs: [1], after: 1}],
+  ];
+  for (const [fields, input] of cases) {
+    for (const named of [true, false]) {
+      const rule = '{' + fields + '}';
+      const schema = 'import ("list"\n"encoding/json")' + (named ? '\n#Rule:' + rule : '');
+      const source = schema + '\nx:json.Validate(' + JSON.stringify(JSON.stringify(input)) + ',' + (named ? '#Rule' : rule) + ')';
+      const official = reference(source, ['export', '-e', 'x', '-']);
+      assert.equal(load(source).evaluate('x').ok, official.status === 0, source + '\n' + official.stderr);
+    }
+  }
+});
+
+test('JSON Final reports unsupported when a live membership validator supplies no indexable list', () => {
+  const schema = 'import ("list"\n"encoding/json")';
+  const rule = '{n:int,xs:list.Contains(n),after:xs[0]}';
+  for (const [input, valid] of [[{n: 2}, false], [{n: 2, after: 999}, true]]) {
+    const source = schema + '\nx:json.Validate(' + JSON.stringify(JSON.stringify(input)) + ',' + rule + ')';
+    assert.equal(reference(source, ['export', '-e', 'x', '-']).status === 0, valid, source);
+    const run = () => load(source).evaluate('x');
+    try {
+      const result = run();
+      assert.equal(result.error?.code, 'unsupported', source + '\n' + JSON.stringify(result));
+    } catch (error) {
+      if (!error.diagnostic) throw error;
+
+      assert.equal(error.diagnostic.code, 'unsupported', source);
+    }
+  }
+});
+
+test('live list membership preserves CUE numeric kinds and validation diagnostics', () => {
+  const schema = 'import "list"\n#Rule:{needle!:number,xs!:list.Contains(needle)}';
+  for (const data of ['{needle:1.0,xs:[1]}', '{needle:1,xs:[1.0]}', '{needle:1.0,xs:[1.0]}']) {
+    const text = schema + '\nx:#Rule & ' + data;
+    const official = reference(text, ['export', '-e', 'x', '-']);
+    assert.equal(load(text).evaluate('x').ok, official.status === 0, text + '\n' + official.stderr);
+  }
+
+  const program = load('import "list"\n#Rule:{needle!:string,xs!:list.Contains(needle)}');
+  const validator = program.compile('#Rule');
+  const conflict = validator.validate({needle: 'x', xs: ['y']});
+  assert.equal(conflict.error.code, 'conflict');
+  assert.deepEqual(conflict.error.path, ['xs']);
+  assert.ok(conflict.error.sources.length > 0);
+
+  const large = {needle: 'x', xs: ['a'.repeat(250000), 'x']};
+  assert.equal(validator.check(large), false);
+  assert.equal(validator.validate(large).error.code, 'limit');
+  assert.equal(program.complete('#Rule', large).error.code, 'limit');
+});
