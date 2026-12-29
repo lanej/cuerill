@@ -1147,6 +1147,111 @@ test('close() agrees with official CUE for external shapes', () => {
   }
 });
 
+test('close() reads finite fields before applying shallow closure to the receiver', () => {
+  const dynamic = '{name: "a" | "b", ("slot-" + name): {count: *3 | int}}';
+  const defaulted = '{name: *"a" | "b", ("slot-" + name): {count: *3 | int}}';
+  const conditional = '{active: bool, if active {nest: {port: *3 | int}}}';
+  const cases = [
+    `x: close(${dynamic}) & {name:"b"}`,
+    `x: close(${dynamic} & {name:"b"}) & {"slot-b":{extra:true}}`,
+    `x: close(${dynamic} & {name:"b"}) & {extra:true}`,
+    `x: close(${dynamic} & {name:"b"}) & {"slot-a":{}}`,
+    `base: ${dynamic} & {name:"b"}\nx: close(base) & {"slot-b":{extra:true}}`,
+    `base: ${dynamic} & {name:"b"}\nx: close(base) & {extra:true}`,
+    `base: ${defaulted}\nx: close(base) & {name:"b","slot-b":{extra:true}}`,
+    `#Base: ${defaulted}\nx: close(#Base) & {name:"b","slot-b":{extra:true}}`,
+    `x: close(close(${defaulted})) & {name:"b","slot-b":{extra:true}}`,
+    `x: close(${conditional}) | {fallback:2}`,
+    `x: close(${conditional} & {active:true}) & {nest:{extra:true}}`,
+    `x: close(${conditional} & {active:true}) & {extra:true}`,
+    `x: close({box:${conditional}}) & {box:{active:true, extra:true}}`,
+    'x: close({active!: *true | false, if active {port: 3}}) & {active:true}',
+    'x: close({active!: *true | false, if active {port: 3}} & {active:true})',
+    'x: close({active: *true | false, if active {port: 3}, port?: 2})',
+    'x: close({active: *true | false, if active {port: 3}, port?: 2}) & {active:false}',
+    'x: close({active: *false | true, if active {port: 3, ...}}) & {active:true, extra:true}',
+    'x: close({active: *true | false, if active {port: 3, ...}}) & {active:false, extra:true}',
+    'x: close({a:*true|false, b:bool, if a && b {port:3}} & {b:true})',
+    'x: close({a:*true|false, b:bool, if a && b {port:3}}) & {b:true}',
+    'x: close({a:*true|false, b:bool, if a && b {port:3}}) | {fallback:2}',
+  ];
+  for (const source of cases) {
+    const expected = reference(source, ['export', '-e', 'x', '-']);
+    const model = load(source);
+    assert.equal(model.evaluate('x').ok, expected.status === 0, source + '\n' + expected.stderr);
+    if (expected.status === 0) assert.deepEqual(JSON.parse(model.exportJson('x')), JSON.parse(expected.stdout), source);
+  }
+});
+
+test('close() materializes default-selected fields in authored disjunctions while preserving selector domains', () => {
+  const defaulted = '{active: *true | false, if active {positive: true, note?: int}}';
+  const cases = [
+    `x: close(*${defaulted} | {alternate:2}) & {extra:3}`,
+    `x: close(*${defaulted} | {alternate:2}) & {active:false}`,
+    `x: close(*${defaulted} | {alternate:2}) & {active:false, positive:false}`,
+    `x: close(*${defaulted} | {alternate:2}) & {active:false, note:"allowed"}`,
+    `x: close(${defaulted} | *{alternate:2}) & {extra:3}`,
+    'x: close(*{name:*"a"|"b",(name):1} | {alternate:2}) & {name:"b", b:3}',
+    'x: close(*{name:*"a"|"b",(name):1} | {alternate:2}) & {name:"b", a:3}',
+    'x: close({active:bool, if active {positive:true}} | *{alternate:2}) & {extra:3}',
+  ];
+  for (const source of cases) {
+    const expected = reference(source, ['export', '-e', 'x', '-']);
+    const model = load(source);
+    assert.equal(model.evaluate('x').ok, expected.status === 0, source + '\n' + expected.stderr);
+    if (expected.status === 0) assert.deepEqual(JSON.parse(model.exportJson('x')), JSON.parse(expected.stdout), source);
+  }
+
+  for (const source of [
+    'x: close(*{active:bool,if active {positive:true}} | {alternate:2}) & {active:true}',
+    'x: close(*{active:*true|false,if active {positive:true},positive?:false} | {alternate:2}) & {active:false}',
+  ]) {
+    assert.equal(reference(source, ['export', '-e', 'x', '-']).status, 0, source);
+    assert.throws(() => load(source), error =>
+      error.diagnostic?.code === 'unsupported' && /late field selection/.test(error.message), source);
+  }
+});
+
+test('close() shares generated field closure across completion, compiled checks, and projections', async () => {
+  const schema = `
+#Config: close({
+  name: *"a" | "b"
+  ("slot-" + name): {count: *3 | int}
+  [=~"^meta-"]: string
+})
+`;
+  const model = load(schema);
+  const validator = model.compile('#Config');
+  const { default: Ajv2020 } = await import('ajv/dist/2020.js');
+  const checkJson = new Ajv2020({strict: false, ownProperties: true}).compile(model.jsonSchema('#Config'));
+  const cases = [
+    [{}, false],
+    [{name:'b'}, false],
+    [{name:'b', 'slot-b':{extra:true}}, false],
+    [{name:'b', 'slot-b':{count:5, extra:true}, 'meta-tag':'test'}, true],
+    [{name:'b', 'slot-a':{count:5}}, false],
+    [{name:'b', 'slot-b':{count:'bad'}}, false],
+    [{name:'b', 'slot-b':{count:5}, 'meta-tag':2}, false],
+    [{name:'b', 'slot-b':{count:5}, extra:true}, false],
+  ];
+  for (const [input, accepted] of cases) {
+    const source = schema + '\nx: #Config & ' + JSON.stringify(input);
+    const expected = reference(source, ['export', '-e', 'x', '-']);
+    const result = model.complete('#Config', input);
+    assert.equal(result.ok, expected.status === 0, source + '\n' + expected.stderr);
+    assert.equal(validator.check(input), accepted, source);
+    assert.equal(validator.validate(input).ok, accepted, source);
+    assert.equal(checkJson(input), accepted, source + '\n' + JSON.stringify(checkJson.errors));
+    if (result.ok) {
+      const completed = JSON.parse(expected.stdout);
+      assert.deepEqual(JSON.parse(JSON.stringify(result.value)), completed, source);
+      assert.equal(validator.check(completed), true, source);
+      assert.equal(checkJson(completed), true, source);
+    }
+  }
+  assert.match(model.types('#Config').declaration, /"slot-b": \{ "count": 3 \| number/);
+});
+
 test('raw and multiline strings agree with official CUE on escapes, indentation and composition', () => {
   const cases = [
     String.raw`x: #"first "quoted" \(literal) \#n \#U0001F604"#`,

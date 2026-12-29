@@ -136,7 +136,7 @@ For JavaScript input, `compile()` and `complete()` treat integral numbers as CUE
 
 ## Shallow struct closure
 
-`close({ settings: { mode: string } })` allows only `settings` at the outer boundary. The nested `settings` struct can still accept additional fields. Use `close()` on a nested struct to close that boundary explicitly. A surrounding recursive definition can also close nested fields. The [compatibility matrix](compatibility.md) describes the supported argument forms.
+`close({ settings: { mode: string } })` allows only `settings` at the outer boundary. The nested `settings` struct can still accept additional fields. Use `close()` on a nested struct to close that boundary explicitly. A direct receiver with conditional fields or finite dynamic labels needs its selectors resolved inside the call or by their own regular defaults. For example, `close({name:"a"|"b", (name):{count:3}} & {name:"b"})` admits field `b` and rejects other outer fields. A selector default also lets the call close the receiver while a supplied selector can still choose another branch. Within an authored disjunction, `close()` copies the selected regular field names and preserves their selector domains. Authored disjunctions that need later input to materialize a branch report `unsupported`. A surrounding recursive definition can also close nested fields. The [compatibility matrix](compatibility.md) describes the supported argument forms.
 
 ## Quoted strings
 

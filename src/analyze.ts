@@ -56,9 +56,11 @@ import { callTime, timeMember } from "./stdlib-time.js";
 import { authoredUniqueness, keyStability } from "./list-equality.js";
 import {
   activateConditionalDefaults,
+  activateConditionalGuards,
   bound,
   Budget,
   capturedNestedDefinitions,
+  conditionalGuardDefault,
   fieldReferenceSteps,
   choice,
   closeLabels,
@@ -71,6 +73,7 @@ import {
   meet,
   liveNestedDefinitions,
   presentOperandBranches,
+  operandBranches,
   requireResolvedConditionalFields,
   replaceBranches,
   sameFieldReference,
@@ -3799,7 +3802,8 @@ class Analyzer {
         fail("unsupported", "close() needs a struct default that resolves without branch-local evaluation", expr.span);
       }
 
-      const selected = builtinOperand(value, this.budget, expr.value.span);
+      const resolved = this.closeDisjunctionValue(value, expr.value.span);
+      const selected = builtinOperand(resolved, this.budget, expr.value.span);
       if (selected?.kind !== "struct") return { branches: [], sources: joinSources([expr.span], value.sources) };
 
       if (selected.closed) {
@@ -3811,7 +3815,6 @@ class Analyzer {
       return this.materializeClose(selected, expr.span);
     }
 
-    const atom = present(value.branches[0]);
     // The pinned evaluator rejects a direct and() argument, but not a field alias of its result.
     if (
       call === "and" ||
@@ -3820,7 +3823,7 @@ class Analyzer {
       return { branches: [], sources: joinSources([expr.span], value.sources) };
     }
 
-    if (atom.kind !== "struct" || !this.context.structOperands.has(value) || value.branches.length !== 1) {
+    if (!this.context.structOperands.has(value)) {
       fail(
         "unsupported",
         "close() requires a struct with known closure provenance",
@@ -3828,6 +3831,83 @@ class Analyzer {
       );
     }
 
+    const replacements = new Map<Atom, Atom>();
+    for (const atom of value.branches) {
+      this.budget.consume(expr.span);
+      if (atom.kind !== "struct") fail("unsupported", "close() requires struct alternatives", expr.span);
+
+      // CUE reads the generated field names before it closes the receiver.
+      // The read needs a concrete guard or its own default, but does not prune
+      // alternatives that can be selected by subsequently supplied data.
+      for (const guard of atom.conditionalGuards?.values() ?? []) {
+        if (conditionalGuardDefault(guard, this.budget) === undefined) {
+          return { branches: [], sources: joinSources([expr.span], guard.domain.sources) };
+        }
+      }
+
+      replacements.set(atom, this.shallowCloseAtom(atom, expr.span));
+    }
+
+    // Keep the ordinary single-struct path and its closure metadata.
+    const only = value.branches[0];
+    const first = only && present(replacements.get(only));
+    const base = { ...value };
+    delete base.importClosure;
+    const result = value.branches.length === 1 && first?.kind === "struct"
+      ? this.structOperand(first)
+      : {
+          ...replaceBranches(base, [...replacements.values()], replacements, this.budget),
+          sources: joinSources([expr.span], value.sources),
+        };
+    this.context.structOperands.add(result);
+    this.context.shallowClosed.add(result);
+    if (this.context.closedConjunctions.has(value)) {
+      this.context.closedConjunctions.add(result);
+    }
+
+    return result;
+  }
+
+  private closeDisjunctionValue(value: Choice, span: Span): Choice {
+    if (!operandBranches(value).some((atom) => atom.kind === "struct" && atom.conditionalGuards !== undefined)) {
+      return value;
+    }
+
+    const groups = new Set<ReadonlyMap<string, ConditionalGuard>>();
+    const materialized = new Set<ReadonlyMap<string, ConditionalGuard>>();
+    const replacements = new Map<Atom, Atom>();
+    for (const atom of value.branches) {
+      this.budget.consume(span);
+      if (atom.kind !== "struct" || atom.conditionalGuards === undefined) {
+        replacements.set(atom, atom);
+        continue;
+      }
+
+      const guards = atom.conditionalGuards;
+      groups.add(guards);
+      for (const guard of guards.values()) {
+        if (conditionalGuardDefault(guard, this.budget) === undefined) {
+          fail("unsupported", "close() of a disjunction with late field selection needs deferred materialization", span);
+        }
+      }
+
+      // Reading an authored disjunction copies the selected field names but
+      // keeps each regular selector's original scalar constraint and default.
+      const selected = activateConditionalGuards(atom, this.budget, "domain");
+      if (selected !== undefined) {
+        replacements.set(atom, selected);
+        materialized.add(guards);
+      }
+    }
+
+    if (materialized.size !== groups.size) {
+      fail("unsupported", "close() of a disjunction with late field selection needs deferred materialization", span);
+    }
+
+    return replaceBranches(value, [...replacements.values()], replacements, this.budget);
+  }
+
+  private shallowCloseAtom(atom: Struct, span: Span): Struct {
     for (const field of atom.fields.values()) {
       this.checkSliceClosure(field.value, 1);
     }
@@ -3839,7 +3919,7 @@ class Analyzer {
       this.checkSliceClosure(rule.value, 1);
     }
 
-    const closedAtom = closeLabels({ ...atom, sources: joinSources([expr.span], atom.sources) });
+    const closedAtom = closeLabels({ ...atom, sources: joinSources([span], atom.sources) });
     if (this.context.directStructs.has(atom)) {
       this.context.directStructs.add(closedAtom);
     }
@@ -3852,13 +3932,7 @@ class Analyzer {
       this.context.composedPatternClosure.add(closedAtom);
     }
 
-    const result = this.structOperand(closedAtom);
-    this.context.shallowClosed.add(result);
-    if (this.context.closedConjunctions.has(value)) {
-      this.context.closedConjunctions.add(result);
-    }
-
-    return result;
+    return closedAtom;
   }
 
   private materializeClose(atom: Struct, span: Span): Choice {
@@ -4896,7 +4970,12 @@ class Analyzer {
 
     this.context.hasConditionalFields = true;
 
-    return this.combineAlternatives(branches, false, [expr.span]);
+    // The finite product implements one authored struct. A close() call must
+    // still distinguish this receiver from an authored structural disjunction.
+    const value = this.combineAlternatives(branches, false, [expr.span]);
+    this.context.closeDisjunctions.delete(value);
+    this.context.structOperands.add(value);
+    return value;
   }
 
   private structValue(expr: StructExpr, child: Scope, conditionalGuards?: ReadonlyMap<string, ConditionalGuard>): Choice {
