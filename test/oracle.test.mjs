@@ -2025,12 +2025,46 @@ test('arithmetic results agree across CUE completion, compiled validation, and J
   }
 });
 
-test('arithmetic requiring rounding, excess range, or late data fails explicitly', () => {
+test('decimal arithmetic matches CUE rounding, evaluation order, and quotient spelling', () => {
+  const operands = ['0', '0.000', '1', '-3', '0.01', '-0.01', '1000.5', '1e34', '1.00e-35',
+    '9.9999999999999999999999999999999995', '-9.9999999999999999999999999999999995',
+    '1.2222222222222222222222222222222225', '33333333333333333333333333333333335'];
+  const expressions = operands.flatMap(left => operands.flatMap(right =>
+    ['+', '-', '*', '/'].filter(op => op !== '/' || Number(right) !== 0)
+      .map(op => left + ' ' + op + ' ' + right)));
+  expressions.push('(1 / 3) * 3', '1 + 1e-40', '1 / 6', 'quo(1234567890123456789012345678901234567890, 1)');
+  const preamble = 'import "encoding/json"\n';
+  const source = preamble + 'x: json.Marshal([' + expressions.join(',') + '])';
+  const official = reference(source, ['export', '-e', 'x', '-']);
+  assert.equal(official.status, 0, official.stderr);
+  const expected = JSON.parse(official.stdout).slice(1, -1).split(',');
+  for (const [index, expression] of expressions.entries()) {
+    const program = load(preamble + 'x: json.Marshal(' + expression + ')');
+    assert.equal(program.evaluate('x').value, expected[index], expression);
+  }
+
+  const quotient = load('x: 1 / 3');
+  assert.equal(quotient.exportJson('x'), '0.3333333333333333333333333333333333');
+  assert.equal(quotient.evaluate('x').error.code, 'unsupported');
+
+  const schema = '#D: {n!: int, valid: n / 3 > 0.3333333333333333333333333333333332}';
+  const program = load(schema);
+  const validator = program.compile('#D');
+  for (const n of [-1, 0, 1, 2]) {
+    const oracle = reference(schema + '\nx: #D & {n: ' + n + '}', ['export', '-e', 'x', '-']);
+    assert.equal(oracle.status, 0, oracle.stderr);
+    const output = JSON.parse(oracle.stdout);
+    const completion = program.complete('#D', {n});
+    assert.equal(completion.value?.valid, output.valid);
+    assert.equal(validator.check(output), true);
+    assert.equal(validator.check({...output, valid: !output.valid}), false);
+  }
+
+  assert.throws(() => load('x: 1e-1024 / 3'), error => error.diagnostic?.code === 'limit');
+});
+
+test('arithmetic that requires unsupported late data fails explicitly', () => {
   for (const source of [
-    'x: 1/3',
-    'x: (1/3)*3',
-    'x: 1+1e-40',
-    'x: (9007199254740991*9007199254740991*9007199254740991) - (9007199254740991*9007199254740991*9007199254740991+1)',
     'config: {count!: int, amount: count * 2}\nx: config & {count: 4}',
     'div: 4\nx: div(3, 2) | 9',
   ]) {
@@ -5068,28 +5102,21 @@ import l "list"
   assert.match(program.types('#Record').declaration, /"series": \[0, 0.5, 1, 1.5\]/);
 });
 
-test('numeric list operations reject rounding and bound range expansion', () => {
-  for (const expression of [
-    'l.Avg([1,2,2])',
-    'l.Product([0.00000000000000000000000000000001,9007199254740991,9007199254740991,9007])',
-    'l.Range(0.1,1,1e-40)',
-  ]) {
-    const source = 'import l "list"\nx: ' + expression;
-    if (!expression.startsWith('l.Range')) {
-      const oracle = reference(source, ['export', '-e', 'x', '-']);
-      assert.equal(oracle.status, 0, source + '\n' + oracle.stderr);
-    }
-    assert.throws(
-      () => load(source),
-      (error) => error instanceof CueError && ['limit', 'unsupported'].includes(error.diagnostic.code),
-      expression,
-    );
-  }
+test('numeric list operations round each step and bound range expansion', () => {
+  const expressions = [
+    'list.Avg([1,2,2])',
+    'list.Product([0.00000000000000000000000000000001,9007199254740991,9007199254740991,9007])',
+    'list.Range(1,1.000000000000000000000000000000002,6e-34)',
+    'list.Range(1.000000000000000000000000000000002,1,-6e-34)',
+  ];
+  const source = 'import ("list"\n"encoding/json")\nx: json.Marshal([' + expressions.join(',') + '])';
+  const official = reference(source, ['export', '-e', 'x', '-']);
+  assert.equal(official.status, 0, official.stderr);
+  assert.equal(load(source).evaluate('x').value, JSON.parse(official.stdout));
 
-  assert.throws(
-    () => load('import "list"\nx: list.Range(0, 9007199254740991, 1)'),
-    (error) => error instanceof CueError && error.diagnostic.code === 'limit',
-  );
+  for (const expression of ['list.Range(0.1,1,1e-40)', 'list.Range(0,9007199254740991,1)']) {
+    assert.throws(() => load('import "list"\nx: ' + expression), error => error.diagnostic?.code === 'limit');
+  }
 });
 
 test('UniqueItems constraints agree with CUE on authored values, choices and later conjuncts', () => {

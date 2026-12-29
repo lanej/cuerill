@@ -1,4 +1,4 @@
-import { fail, present } from "./ast.js";
+import { fail } from "./ast.js";
 import type { ArithmeticOperator, IntegerOperator, Span } from "./ast.js";
 import { decimalKey, decimalParts, decimalScale, formatDecimal, packDecimal } from "./numeric.js";
 import type { CueNumber } from "./numeric.js";
@@ -67,6 +67,8 @@ export function arithmeticText(value: ExactNumber): string | null {
   return sign + formatDecimal(coefficient, scale);
 }
 
+const precision = 34;
+
 function normalized(coefficient: bigint, scale: number, float: boolean, span: Span): ExactNumber {
   if (coefficient === 0n) {
     return { coefficient: 0n, scale: 0, float };
@@ -75,17 +77,26 @@ function normalized(coefficient: bigint, scale: number, float: boolean, span: Sp
   const digits = coefficient.toString();
   const trimmed = digits.replace(/0+$/, "");
   const normalizedScale = scale + trimmed.length - digits.length;
-  const length = trimmed.startsWith("-") ? trimmed.length - 1 : trimmed.length;
   if (Math.abs(normalizedScale) > 1024) {
     fail("limit", "CUE arithmetic intermediate exceeds the bounded exact representation", span);
   }
 
-  // CUE v0.17 uses 34-digit arithmetic for both CUE numeric kinds.
-  if (length > 34) {
-    fail("unsupported", "CUE arithmetic would require decimal rounding", span);
-  }
-
   return { coefficient: BigInt(trimmed), scale: normalizedScale, float };
+}
+
+// CUE v0.17 applies 34 significant digits and rounds ties away from zero.
+function roundMagnitude(numerator: bigint, denominator: bigint): bigint {
+  const quotient = numerator / denominator;
+  return (numerator % denominator) * 2n >= denominator ? quotient + 1n : quotient;
+}
+
+function roundToPrecision(coefficient: bigint, scale: number, float: boolean, span: Span): ExactNumber {
+  const discard = width(coefficient) - precision;
+  if (discard <= 0) return normalized(coefficient, scale, float, span);
+
+  const negative = coefficient < 0n;
+  const rounded = roundMagnitude(negative ? -coefficient : coefficient, 10n ** BigInt(discard));
+  return normalized(negative ? -rounded : rounded, scale - discard, float, span);
 }
 
 function divide(left: ExactNumber, right: ExactNumber, span: Span): ExactNumber | undefined {
@@ -103,40 +114,24 @@ function divide(left: ExactNumber, right: ExactNumber, span: Span): ExactNumber 
   }
 
   const negative = left.coefficient < 0n !== right.coefficient < 0n;
-  const numerator = left.coefficient < 0n ? -left.coefficient : left.coefficient;
-  const denominator = right.coefficient < 0n ? -right.coefficient : right.coefficient;
-  let a = numerator;
-  let b = denominator;
-  while (b !== 0n) {
-    const remainder = a % b;
-    a = b;
-    b = remainder;
+  let numerator = left.coefficient < 0n ? -left.coefficient : left.coefficient;
+  let denominator = right.coefficient < 0n ? -right.coefficient : right.coefficient;
+  let shift = width(denominator) - width(numerator);
+  if (shift >= 0) numerator *= 10n ** BigInt(shift);
+  else denominator *= 10n ** BigInt(-shift);
+
+  if (numerator < denominator) {
+    numerator *= 10n;
+    shift++;
   }
 
-  let reduced = denominator / a;
-  let twos = 0;
-  let fives = 0;
-  while (reduced % 2n === 0n) {
-    twos++;
-    reduced /= 2n;
-  }
-  while (reduced % 5n === 0n) {
-    fives++;
-    reduced /= 5n;
-  }
-  if (reduced !== 1n) {
-    fail("unsupported", "CUE arithmetic division would require decimal rounding", span);
-  }
+  const coefficient = roundMagnitude(numerator * 10n ** BigInt(precision - 1), denominator);
+  const scale = left.scale - right.scale + shift + precision - 1;
+  const value = normalized(negative ? -coefficient : coefficient, scale, true, span);
 
-  const places = Math.max(twos, fives);
-  const coefficient = (numerator / a) * 2n ** BigInt(places - twos) * 5n ** BigInt(places - fives);
-
-  const value = normalized(negative ? -coefficient : coefficient, left.scale - right.scale + places, true, span);
-  // CUE reduces exact quotients, keeping one decimal digit when reduction removes every decimal place.
-  const fractional = width(value.coefficient) - value.scale <= 33;
-  const scale = fractional && value.scale <= 0 ? value.scale + 1 : value.scale;
-
-  return { ...value, display: { scale, negativeZero: false } };
+  // CUE reduces trailing zeros, retaining one decimal place if the raw quotient had a fraction.
+  const displayScale = scale > 0 && value.scale <= 0 ? value.scale + 1 : value.scale;
+  return { ...value, display: { scale: displayScale, negativeZero: false } };
 }
 
 export function calculate(
@@ -160,7 +155,7 @@ export function calculate(
     coefficient = op === "+" ? a + b : a - b;
   }
 
-  const value = normalized(coefficient, scale, float, span);
+  const value = roundToPrecision(coefficient, scale, float, span);
   if (!left.display || !right.display) {
     return value;
   }
@@ -174,7 +169,7 @@ export function calculate(
     coefficient === 0n &&
     (op === "*" ? leftNegative !== rightNegative : leftNegative && rightNegative !== (op === "-"));
   const displayScale =
-    coefficient === 0n ? preferred : Math.min(preferred, value.scale + 34 - width(value.coefficient));
+    coefficient === 0n ? preferred : Math.min(preferred, value.scale + precision - width(value.coefficient));
   if (Math.abs(displayScale) > 1024) {
     return value;
   }
