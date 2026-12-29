@@ -1,4 +1,5 @@
 import { isCalendarDate, isTimestamp } from "./calendar.js";
+import { parseDuration } from "./duration.js";
 import { validJson } from "./json-text.js";
 import { validJsonAgainstSchema } from "./json-validation.js";
 import type { JsonSchemaTest } from "./json-validation.js";
@@ -9,11 +10,11 @@ export type ContentTest =
   | { readonly kind: "minRunes" | "maxRunes"; readonly count: number }
   | { readonly kind: "prefix" | "suffix" | "contains"; readonly text: string };
 
-export type TimeTest = { readonly kind: "calendarDate" | "timestamp" };
+export type TimeTest = { readonly kind: "calendarDate" | "timestamp" | "duration" };
 export type StringTest = ContentTest | TimeTest | { readonly kind: "validJson" } | JsonSchemaTest;
 
 export function isTimeTest(test: StringTest): test is TimeTest {
-  return test.kind === "calendarDate" || test.kind === "timestamp";
+  return test.kind === "calendarDate" || test.kind === "timestamp" || test.kind === "duration";
 }
 
 export function runeCount(value: string): number {
@@ -32,6 +33,8 @@ export function stringTestsWork(value: string, tests: readonly StringTest[]): nu
 
     if (test.kind === "calendarDate") {
       units++;
+    } else if (test.kind === "duration") {
+      units += 1 + value.length;
     } else if (test.kind === "validJson") {
       units += 1 + Math.ceil(value.length / 8);
     } else if (test.kind === "contains") {
@@ -52,6 +55,8 @@ export function matchesStringTests(value: string, tests: readonly StringTest[], 
       if (test.kind === "minRunes" ? runes < test.count : runes > test.count) {
         return false;
       }
+    } else if (test.kind === "duration") {
+      if (parseDuration(value) === undefined) return false;
     } else if (isTimeTest(test)) {
       if (!(test.kind === "calendarDate" ? isCalendarDate(value) : isTimestamp(value))) return false;
     } else if (test.kind === "validJson") {

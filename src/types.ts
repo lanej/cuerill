@@ -156,7 +156,8 @@ export function generate(
   }
 
   function noteTimeTest(test: TimeTest): void {
-    runtimeOnly.add(test.kind === "calendarDate" ? "calendar date validation" : "timestamp validation");
+    const label = test.kind === "calendarDate" ? "calendar date" : test.kind;
+    runtimeOnly.add(label + " validation");
   }
 
   const inspectedPatterns = new WeakSet<Choice>();

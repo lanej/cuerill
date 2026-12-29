@@ -7698,6 +7698,88 @@ test('CUE calendar dates match the oracle across completion and both compiled pa
   }
 });
 
+test('CUE duration grammar agrees across completion, compiled validation, and direct calls', () => {
+  const inputs = [
+    '', '0', '+0', '-0', '00', '0.0', '0ns', '-0s', '+1ns', '2h45m30.25s', '1m1h',
+    '1.5h2.25m', '-.5ns', '1.s', '.s', '1µs', '1μs', '1us', ' 1s', '1s\n', '1s ',
+    '1d', '1MS', '1e3s', '１s', '1s-2ms', '1s..1s', '1s0', null, 0,
+    '2562047h47m16.854775807s', '2562047h47m16.854775808s', '-2562047h47m16.854775808s',
+    '-2562047h47m16.854775809s', '9223372036854775808ns9223372036854775808ns',
+  ];
+  for (const constraint of ['clock.Duration', 'clock.Duration()', 'clock["Duration"]']) {
+    const schema = 'import clock "time"\n#D: ' + constraint;
+    const model = load(schema);
+    const checked = model.compile('#D');
+    for (const input of inputs) {
+      const source = schema + '\nx: #D & ' + JSON.stringify(input);
+      const oracle = reference(source, ['export', '-e', 'x', '-']);
+      const valid = oracle.status === 0;
+      const completed = model.complete('#D', input);
+      assert.equal(completed.ok, valid, source);
+      assert.equal(checked.check(input), valid, source);
+      assert.equal(checked.validate(input).ok, valid, source);
+      if (completed.ok) assert.equal(completed.value, JSON.parse(oracle.stdout), source);
+      if (constraint === 'clock.Duration') {
+        const call = 'import clock "time"\nx: clock.Duration(' + JSON.stringify(input) + ')';
+        const expected = reference(call, ['export', '-e', 'x', '-']);
+        assert.equal(load(call).evaluate('x').ok, expected.status === 0, call);
+        if (expected.status === 0) assert.equal(load(call).evaluate('x').value, true, call);
+      }
+    }
+  }
+});
+
+test('CUE duration conversion preserves signed nanoseconds and formatting boundaries', () => {
+  const parse = [
+    '0', '+0', '1.5h2.25m', '-.5ns', '0.333333333333333333h', '0.9999999999999999999ns',
+    '0.' + '0'.repeat(340) + '1h', '9223372036854775807ns', '-9223372036854775808ns',
+    '9223372036854775808ns', '9223372036854775808ns9223372036854775808ns1ns',
+    '9223372036854775808ns9223372036854775807ns', '-9223372036854775809ns', '1d',
+  ].map(value => 'ParseDuration(' + JSON.stringify(value) + ')');
+  const format = [
+    '0', '1', '999', '1000', '1001', '999999', '1000000', '1000001', '999999999',
+    '1000000000', '-1000000001', '60000000000', '3600000000000', '3660000000001', '2K',
+    '9223372036854775807', '9223372036854775808', '-9223372036854775808', '-9223372036854775809',
+    '18446744073709551615', '18446744073709551616', '-18446744073709551615', '-18446744073709551616',
+    '1000.0', '"1000"', 'true',
+  ].map(value => 'FormatDuration(' + value + ')');
+  for (const call of [...parse, ...format]) {
+    const source = 'import "time"\nx: time.' + call;
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    const model = load(source);
+    if (oracle.status === 0) {
+      assert.equal(model.exportJson('x'), oracle.stdout.trim(), source);
+    } else {
+      assert.equal(model.evaluate('x').ok, false, source);
+    }
+  }
+});
+
+test('duration schemas share defaults, diagnostics, projection limits, and validation budgets', () => {
+  const schema = 'import "time"\n#Config: {timeout: *"1.5s" | time.Duration, retry!: time.Duration}';
+  const model = load(schema, {file: 'config.cue'});
+  const validator = model.compile('#Config');
+  const result = model.complete('#Config', {retry: '100ms'});
+  assert.equal(result.ok, true);
+  assert.deepEqual({...result.value}, {timeout: '1.5s', retry: '100ms'});
+  assert.equal(validator.check(result.value), true);
+  const bad = validator.validate({timeout: '1.5s', retry: '5d'});
+  assert.equal(bad.ok, false);
+  assert.deepEqual(bad.error.path, ['retry']);
+  assert.ok(bad.error.sources.some(span => schema.slice(span.start, span.end) === 'time.Duration'));
+  assert.ok(model.types('#Config').runtimeOnly.includes('duration validation'));
+  assert.throws(() => model.jsonSchema('#Config'), error => error.diagnostic?.code === 'unsupported');
+  const fixed = load('import "time"\n#D: time.Duration & "1s"');
+  assert.equal(fixed.jsonSchema('#D').const, '1s');
+
+  const list = load('import "time"\n#D: [...time.Duration]');
+  const large = Array(12).fill('0'.repeat(90_000) + 's');
+  const bounded = list.compile('#D');
+  assert.equal(bounded.check(large), false);
+  assert.equal(bounded.validate(large).error.code, 'limit');
+  assert.equal(list.complete('#D', large).error.code, 'limit');
+});
+
 test('CUE time layouts preserve the oracle timestamp grammar rather than normalizing it', () => {
   const inputs = [
     '0000-02-29T0:00:00Z', '2023-02-29T23:59:59Z', '2024-02-29T23:59:59Z',

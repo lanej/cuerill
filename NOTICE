@@ -13,6 +13,9 @@ The generated RE2 Unicode tables use Go 1.26.4 regexp/syntax and Unicode
 https://github.com/golang/go/tree/go1.26.4/src/unicode
 https://www.unicode.org/Public/15.0.0/ucd/
 
+Duration parsing and formatting follow Go 1.26.4's time package.
+https://github.com/golang/go/tree/go1.26.4/src/time
+
 Copyright 2009 The Go Authors.
 
 Redistribution and use in source and binary forms, with or without

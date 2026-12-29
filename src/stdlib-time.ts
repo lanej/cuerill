@@ -1,6 +1,8 @@
 import { fail } from "./ast.js";
 import type { Span } from "./ast.js";
 import { builtinOperand } from "./builtins.js";
+import { formatDuration, parseDuration } from "./duration.js";
+import { packInteger } from "./numeric.js";
 import { matchesStringTests, stringTestsWork } from "./string-tests.js";
 import type { StringTest } from "./string-tests.js";
 import { choice, joinSources } from "./value.js";
@@ -19,6 +21,7 @@ export function timeMember(name: string, span: Span, budget: Budget): Choice {
     case "RFC3339Nano":
       return choice({ kind: "scalar", type: "string", literal: layouts[name], sources: [span] });
     case "Time":
+    case "Duration":
       return callTime(name, [], span, budget);
     default:
       return fail("unsupported", `Unsupported CUE time member ${name}`, span);
@@ -38,11 +41,32 @@ export function callTime(name: string, args: readonly Choice[], span: Span, budg
   };
 
   const bottom: Choice = { branches: [], sources };
+  if (name === "ParseDuration") {
+    const value = text(0);
+    if (args.length !== 1 || value === undefined) return bottom;
+
+    budget.consume(span, 1 + value.length);
+    const nanos = parseDuration(value);
+    return nanos === undefined ? bottom : choice({ kind: "scalar", type: "int", literal: packInteger(nanos), sources });
+  }
+
+  if (name === "FormatDuration") {
+    const operand = operands[0];
+    if (args.length !== 1 || operand?.kind !== "scalar" || operand.type !== "int") return bottom;
+
+    const value = operand.literal;
+    if (typeof value !== "number" && typeof value !== "bigint") return bottom;
+
+    const formatted = formatDuration(BigInt(value));
+    return formatted === undefined ? bottom : choice({ kind: "scalar", type: "string", literal: formatted, sources });
+  }
+
+  const unaryValidator = name === "Time" || name === "Duration";
   let test: StringTest;
-  if (name === "Time") {
+  if (unaryValidator) {
     if (args.length > 1) return bottom;
 
-    test = { kind: "timestamp" };
+    test = { kind: name === "Time" ? "timestamp" : "duration" };
   } else if (name === "Format") {
     if (args.length < 1 || args.length > 2) return bottom;
 
@@ -68,7 +92,7 @@ export function callTime(name: string, args: readonly Choice[], span: Span, budg
   }
 
   const tests = [test];
-  if (args.length === (name === "Time" ? 0 : 1)) {
+  if (args.length === (unaryValidator ? 0 : 1)) {
     return choice({ kind: "scalar", type: "string", stringTests: tests, sources });
   }
 
