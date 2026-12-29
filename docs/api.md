@@ -4,6 +4,7 @@
 | --- | --- |
 | `parse(text, file?)` | Returns a typed AST with UTF-16 offsets and one-based line and column. Throws `CueError` on malformed or unsupported syntax. |
 | `load(textOrSources, options?)` | Parses and analyzes a source string or array of `{file, text}` values. Multi-file inputs must declare the same package name. Supply `options.resolveImport` to load imported packages from host-provided source files. |
+| `loadModule(host, options?)` | Loads a named entry package from a host-supplied CUE module tree and returns the same program API as `load()`. |
 | `program.evaluate(name?)` | Returns `{ok: true, value}` or `{ok: false, error}`. With no selection, exports the package root. The result can be a struct, list, or scalar. Select a named definition with `#Name` or a regular top-level field by its label. Unknown selectors throw `CueError`. |
 | `program.exportJson(name?)` | Returns compact JSON sorted by UTF-16 key order, including integer-like property names. Conflicts and incomplete output throw `CueError`. Numeric serialization uses the JavaScript representation. |
 | `program.compile(name)` | Specializes the semantic model into reusable closures. `check(input)` returns a boolean. `validate(input)` returns the first failure with an input path and contributing CUE spans. Reuse the compiled result across records. |
@@ -49,6 +50,39 @@ service.complete("#Service", {}); // { ok: true, value: { port: 8080 } }
 ```
 
 Each alias belongs to its source file, so files in one package can use different aliases for the same imported package. The default alias is its package name. Use dot selectors for definitions such as `limits.#Port`, and dot or string-index selection for regular fields. Missing packages, cycles, duplicate aliases and unused imports raise diagnostics. Give each file a distinct source name within any package that declares imports. A missing or nonregular selector is bottom and can be eliminated by a disjunction. Use the import alias as an expression to read the package root. For a list-valued package, a concrete numeric index selects an element. The built-in `strings`, `list`, `time`, and `encoding/json` imports are resolved internally. Other standard-library packages and projections that require re-expanding copied closed definitions remain outside the current subset.
+
+## Loading a CUE module
+
+Use `loadModule(host, { directory, packageName })` when you have a directory tree starting at a modern module’s `cue.mod/module.cue`. It loads the named package in the entry directory and inherits same-package files from ancestors within that module. The entry directory defaults to `"."`. If the entry directory has several named packages, select one with `packageName`.
+
+```ts
+import { loadModule, type ModuleFiles } from "cuerill";
+
+function tree(files: Readonly<Record<string, string>>): ModuleFiles {
+  return {
+    readFile: path => files[path],
+    listFiles(directory) {
+      const prefix = directory === "." ? "" : directory + "/";
+      return Object.keys(files).flatMap(path => {
+        const name = path.slice(prefix.length);
+        return path.startsWith(prefix) && !name.includes("/") ? [name] : [];
+      });
+    },
+  };
+}
+
+const program = loadModule(tree({
+  "cue.mod/module.cue": 'module: "example.test/service@v0"\nlanguage: version: "v0.17.0"',
+  "defaults.cue": 'package service\nport: *8080 | int',
+  "dev/service.cue": 'package service\nname: "dev"',
+}), { directory: "dev" });
+
+program.exportJson(); // {"name":"dev","port":8080}
+```
+
+The host returns module-relative POSIX files and lists immediate file basenames. Use `resolveModule({ module, version })` to provide the exact dependency snapshot, including that snapshot’s `cue.mod/module.cue`. The adapter tries root requirements before consulting the dependency graph as CUE v0.17 does. It opens snapshots as needed, uses each importing module’s major-version defaults, and retries with root defaults when the package is absent. Explicit major versions and package qualifiers participate in package identity. It passes each package’s `language.version` to the existing loader.
+
+The host owns I/O, trust, and snapshot retrieval. The adapter supports named packages and canonical module metadata. It reports unsupported build attributes, manifest field unification, local manifest overrides, and legacy vendored packages. For a nested module, supply a host rooted at that module. Hidden, test, and tool files are skipped under normal package loading.
 
 ## File embeddings and root values
 

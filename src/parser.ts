@@ -420,7 +420,7 @@ class Parser {
       this.expect("]");
       this.sameLine(":");
       this.expect(":");
-      const value = this.expression();
+      const value = this.fieldValue();
       return { kind: "pattern", label, ...(binding === undefined ? {} : { binding }), value, span: this.span(span) };
     }
 
@@ -429,7 +429,7 @@ class Parser {
       this.sameLine(")");
       this.expect(")");
       const presence = this.fieldPresence();
-      const value = this.expression();
+      const value = this.fieldValue();
 
       return { kind: "dynamicField", label, presence, value, span: this.span(span) };
     }
@@ -437,7 +437,7 @@ class Parser {
     if (token.parts) {
       const label = this.interpolation(token);
       const presence = this.fieldPresence();
-      const value = this.expression();
+      const value = this.fieldValue();
 
       return { kind: "dynamicField", label, presence, value, span: this.span(span) };
     }
@@ -449,7 +449,7 @@ class Parser {
       }
 
       const presence = this.fieldPresence();
-      const value = this.expression();
+      const value = this.fieldValue();
 
       return {
         kind: "definition",
@@ -475,9 +475,21 @@ class Parser {
 
     const name = quoted ? this.fieldName(this.string(token), span) : text;
     const presence = this.fieldPresence();
-    const value = this.expression();
+    const value = this.fieldValue();
 
     return { kind: "field", name, presence, quoted, value, span: this.span(span) };
+  }
+
+  private fieldValue(): Expr {
+    const token = this.peek();
+    const label = identifier.test(token.text) || isScopedMember(token.text) || token.value !== undefined;
+    if (!label || ![":", "!", "?"].includes(this.peek(1).text)) return this.expression();
+
+    if (++this.depth > limits.depth) fail("limit", "CUE shorthand field nesting limit exceeded", token.span);
+
+    const child = this.declaration();
+    this.depth--;
+    return { kind: "struct", declarations: [child], span: child.span };
   }
 
   private fieldName(name: string, span: Span): string {

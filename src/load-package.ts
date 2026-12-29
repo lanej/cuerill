@@ -39,8 +39,17 @@ export interface LoadOptions {
   readonly resolveImport?: (request: ImportRequest) => readonly Source[] | ResolvedPackage | undefined;
 }
 
-interface LoadedProgram extends ProgramModel {
+export interface LoadedProgram extends ProgramModel {
   readonly languageVersion: CueLanguageVersion;
+}
+
+export interface ModulePackage extends ResolvedPackage {
+  readonly identity: string;
+}
+
+export interface ModulePackages {
+  readonly root: ModulePackage;
+  readonly resolve: (request: ImportRequest, from: ModulePackage, span: Span) => ModulePackage | undefined;
 }
 
 function supportedVersion(version: string, span: Span): CueLanguageVersion {
@@ -107,6 +116,15 @@ function importRequest({ path, span }: ImportDeclaration): ImportRequest {
 }
 
 export function loadPackage(source: string | readonly Source[], options: LoadOptions): LoadedProgram {
+  const sources = typeof source === "string" ? [{ file: "<input>", text: source }] : source;
+  return loadPackages(sources, options);
+}
+
+export function loadModulePackages(packages: ModulePackages): LoadedProgram {
+  return loadPackages(packages.root.sources, {}, packages);
+}
+
+function loadPackages(sources: readonly Source[], options: LoadOptions, modules?: ModulePackages): LoadedProgram {
   const context = new AnalysisContext();
   const active = new Set<string>();
   const loaded = new Map<string, LoadedProgram>();
@@ -118,6 +136,7 @@ export function loadPackage(source: string | readonly Source[], options: LoadOpt
     inputs: readonly Source[],
     moduleVersion: ModuleLanguageVersion | undefined,
     origin?: { name: string; span: Span },
+    instance?: ModulePackage,
   ): LoadedProgram => {
     if (inputs.length === 0) {
       if (origin) fail("reference", "The CUE import resolver returned an empty package", origin.span);
@@ -212,7 +231,8 @@ export function loadPackage(source: string | readonly Source[], options: LoadOpt
           continue;
         }
 
-        const key = `${request.location}:${request.packageName}`;
+        const modulePackage = modules?.resolve(request, present(instance), spec.span);
+        const key = modulePackage?.identity ?? `${request.location}:${request.packageName}`;
         let model = loaded.get(key);
         if (!model) {
           if (active.has(key)) {
@@ -223,7 +243,7 @@ export function loadPackage(source: string | readonly Source[], options: LoadOpt
             fail("limit", "CUE import graph exceeds the source limit", spec.span);
           }
 
-          const resolution = options.resolveImport?.(request);
+          const resolution = modules === undefined ? options.resolveImport?.(request) : modulePackage;
           if (resolution === undefined) {
             fail("reference", `Unable to resolve CUE import ${spec.path}`, spec.span);
           }
@@ -231,7 +251,12 @@ export function loadPackage(source: string | readonly Source[], options: LoadOpt
           const sources = "sources" in resolution ? resolution.sources : resolution;
           const importedModuleVersion = "sources" in resolution ? resolution.moduleLanguageVersion : undefined;
           active.add(key);
-          model = loadSources(sources, importedModuleVersion, { name: request.packageName, span: spec.span });
+          model = loadSources(
+            sources,
+            importedModuleVersion,
+            { name: request.packageName, span: spec.span },
+            modulePackage,
+          );
           active.delete(key);
           loaded.set(key, model);
         }
@@ -245,8 +270,8 @@ export function loadPackage(source: string | readonly Source[], options: LoadOpt
     return { ...analyze(files, imports, context), languageVersion };
   };
 
-  return loadSources(
-    typeof source === "string" ? [{ file: "<input>", text: source }] : source,
-    options.moduleLanguageVersion,
-  );
+  const root = modules?.root;
+  if (root !== undefined) active.add(root.identity);
+
+  return loadSources(sources, root?.moduleLanguageVersion ?? options.moduleLanguageVersion, undefined, root);
 }

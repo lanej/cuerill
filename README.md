@@ -47,7 +47,7 @@ Bun 1.5 consumers can package an application that uses the library into a native
 
 The development and CI oracle is CUE v0.17.0. Review builds use the normal npm tarball format and can be installed from the PR release artifact. Registry publication is a separate release step.
 
-- [API and host integration](docs/api.md)
+- [API and host integration](docs/api.md), including module loading with host-supplied dependencies
 - [Language compatibility](docs/compatibility.md)
 - [Prior art and architectural decision](docs/architecture.md)
 - [Benchmark methodology and results](docs/benchmarks.md)
