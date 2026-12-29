@@ -2,18 +2,18 @@ import { arithmeticText, calculate, calculateInteger, exactNumber, negate, round
 import type { ExactNumber } from "./arithmetic.js";
 import { fail, limits, present } from "./ast.js";
 import type {
+  Comprehension,
   ComprehensionClause,
   CueFile,
   Declaration,
   Expr,
   FieldSelector,
-  ListComprehension,
   Selector,
   SliceSelector,
   Span,
 } from "./ast.js";
 import { compare } from "./comparison.js";
-import { checkNames } from "./comprehension.js";
+import { checkComprehension, checkNames } from "./comprehension.js";
 import { concreteOperand } from "./concrete.js";
 import { sameAlternative } from "./equivalence.js";
 import { evaluate } from "./evaluate.js";
@@ -61,6 +61,12 @@ interface Scope {
   readonly hasEmbeddings: boolean;
   readonly fields: Map<string, FieldValue>;
   readonly locals?: ReadonlyMap<string, () => Choice>;
+  readonly comprehensions?: {
+    readonly declarations: readonly Comprehension[];
+    fields: ReadonlyMap<string, readonly FieldValue[]> | undefined;
+    reads: Set<string> | undefined;
+    failure: readonly Span[] | undefined;
+  };
   readonly dynamic?: {
     readonly pending: readonly DynamicFieldDecl[];
     readonly ordered: readonly (FieldDecl | DynamicFieldDecl)[];
@@ -124,6 +130,7 @@ function fieldScope(declarations: readonly Declaration[], closed: boolean, paren
     }
   }
   const fields = ordered.filter((field) => field.kind === "field");
+  const comprehensions = declarations.filter((declaration) => declaration.kind === "comprehension");
 
   return {
     parent,
@@ -134,6 +141,11 @@ function fieldScope(declarations: readonly Declaration[], closed: boolean, paren
     names: new Set(fields.filter((field) => !field.quoted).map((field) => field.name)),
     hasEmbeddings: declarations.some((declaration) => declaration.kind === "embedding"),
     fields: new Map(),
+    ...(comprehensions.length > 0
+      ? {
+          comprehensions: { declarations: comprehensions, fields: undefined, reads: undefined, failure: undefined },
+        }
+      : {}),
     ...(pending.length > 0 ? { dynamic: { pending, ordered, reads: undefined, materialized: false } } : {}),
   };
 }
@@ -186,7 +198,11 @@ class Analyzer {
     }
 
     return {
-      root: invalidDefinition ?? choice(root),
+      root:
+        invalidDefinition ??
+        (this.root.comprehensions?.failure
+          ? { branches: [], sources: this.root.comprehensions.failure }
+          : choice(root)),
       fields: root.fields,
       definitions: this.definitions,
       deferred: this.deferred,
@@ -359,15 +375,23 @@ class Analyzer {
   }
 
   private field(scope: Scope, name: string, span: Span): FieldValue {
+    this.materializeComprehensions(scope);
     this.materializeLabels(scope);
     scope.dynamic?.reads?.add(name);
+    scope.comprehensions?.reads?.add(name);
     const cached = scope.fields.get(name);
     if (cached) {
       return cached;
     }
 
     const declarations = scope.groups.get(name);
+    const generated = scope.comprehensions?.fields?.get(name);
     if (!declarations) {
+      if (generated) {
+        const first = present(generated[0]);
+        return this.storeField(scope, name, first, generated.slice(1));
+      }
+
       if (scope.dynamic?.reads) {
         fail("unsupported", "A dynamic label depends on a field whose label is unresolved", span);
       }
@@ -384,15 +408,45 @@ class Analyzer {
         presence = withPresence(presence, declaration.presence);
         value = this.meet(value, this.fieldConstraint(declaration, scope, declarations, references));
       }
-      const pattern = this.fieldPattern(name, this.pattern(scope));
-      if (pattern) {
-        value = this.meet(value, pattern, true);
-      }
 
-      const result = { presence, value, ...(references.length > 0 ? { references } : {}) };
-      scope.fields.set(name, result);
-      return result;
+      return this.storeField(
+        scope,
+        name,
+        { presence, value, ...(references.length > 0 ? { references } : {}) },
+        generated,
+      );
     });
+  }
+
+  private storeField(scope: Scope, name: string, original: FieldValue, generated?: readonly FieldValue[]): FieldValue {
+    let { presence, value } = original;
+    const references = [...(original.references ?? [])];
+    if (generated && generated.length > 0) {
+      const originalGroupedDefaults = original.value.disjunctiveConjuncts?.marked === true;
+      const seen = new Set(references.map((reference) => reference.name));
+      for (const contribution of generated) {
+        presence = withPresence(presence, contribution.presence);
+        // An embedded choice may hide the order of several marked conjuncts from this merge.
+        const groupedDefaults = originalGroupedDefaults || contribution.value.disjunctiveConjuncts?.marked === true;
+        value = this.meet(value, contribution.value, groupedDefaults);
+        for (const reference of contribution.references ?? []) {
+          this.budget.consume(reference.span);
+          if (!seen.has(reference.name)) {
+            seen.add(reference.name);
+            references.push(reference);
+          }
+        }
+      }
+    }
+
+    const pattern = this.fieldPattern(name, this.pattern(scope));
+    if (pattern) {
+      value = this.meet(value, pattern, true);
+    }
+
+    const result = { presence, value, ...(references.length > 0 ? { references } : {}) };
+    scope.fields.set(name, result);
+    return result;
   }
 
   private fieldConstraint(
@@ -640,6 +694,10 @@ class Analyzer {
 
     // Resolve a declared child before evaluating unrelated siblings.
     const scope = this.structScope(expr, parent, closed, owner);
+    if (scope.comprehensions) {
+      return undefined;
+    }
+
     this.materializeLabels(scope);
     if (scope.groups.has(label.name)) {
       this.budget.consume(label.span);
@@ -669,7 +727,7 @@ class Analyzer {
     for (; index < selectors.length; index++) {
       this.materializeLabels(scope);
       const group = scope.groups.get(label.name);
-      if (!group || scope.fields.has(label.name) || scope.patterns.length > 0) {
+      if (!group || scope.fields.has(label.name) || scope.patterns.length > 0 || scope.comprehensions) {
         break;
       }
 
@@ -975,11 +1033,129 @@ class Analyzer {
     return field.value;
   }
 
+  private materializeComprehensions(scope: Scope): void {
+    const state = scope.comprehensions;
+    if (!state || state.fields !== undefined || state.reads !== undefined || state.failure !== undefined) {
+      return;
+    }
+
+    const first = present(state.declarations[0]);
+    if (scope.dynamic || scope.hasEmbeddings) {
+      fail(
+        "unsupported",
+        "Combining a CUE struct comprehension with computed labels or definition embeddings in the same scope is unsupported",
+        first.span,
+      );
+    }
+
+    for (const node of state.declarations) {
+      checkComprehension(
+        node,
+        (name, span) =>
+          name.startsWith("#") ? this.defDecls.has(name) : this.findLexicalScope(scope, name, span) !== undefined,
+        this.budget,
+      );
+    }
+
+    const fields = new Map<string, FieldValue[]>();
+    const reads = new Set<string>();
+    state.reads = reads;
+    try {
+      for (const node of state.declarations) {
+        const yielded: [string, FieldValue][] = [];
+        const expanded = this.comprehension(node, scope, scope.closed, (value) => {
+          if (value.branches.length === 0) {
+            state.failure ??= value.sources;
+            return false;
+          }
+
+          const atom = present(value.branches[0]);
+          if (value.branches.length !== 1 || atom.kind !== "struct") {
+            fail("unsupported", "A CUE struct comprehension must yield an unambiguous struct", node.body.span);
+          }
+
+          if (atom.pattern || atom.labelRules || atom.closed) {
+            fail(
+              "unsupported",
+              "A CUE struct comprehension cannot yet embed a closed struct or contribute field patterns",
+              node.body.span,
+            );
+          }
+
+          for (const [key, field] of atom.fields) {
+            this.budget.consume(node.span, 1 + Math.ceil(key.length / 32));
+            yielded.push([key, field]);
+          }
+
+          return true;
+        });
+        if (!expanded) {
+          state.failure ??= [node.span];
+          continue;
+        }
+
+        for (const [key, field] of yielded) {
+          const previous = fields.get(key);
+          if (previous) {
+            previous.push(field);
+          } else {
+            fields.set(key, [field]);
+          }
+        }
+      }
+
+      for (const [key, contributions] of fields) {
+        if (reads.has(key)) {
+          const original = scope.fields.get(key);
+          if (!contributions.every((contribution) => this.repeatsConcreteField(original, contribution))) {
+            fail(
+              "unsupported",
+              "A CUE struct comprehension cannot change a field it used during expansion",
+              present(present(contributions[0]).value.sources[0]),
+            );
+          }
+        }
+
+        scope.fields.delete(key);
+      }
+
+      state.fields = fields;
+    } finally {
+      state.reads = undefined;
+    }
+  }
+
+  private repeatsConcreteField(original: FieldValue | undefined, contribution: FieldValue): boolean {
+    if (
+      original?.presence !== "regular" ||
+      contribution.presence !== "regular" ||
+      original.references !== undefined ||
+      contribution.references !== undefined
+    ) {
+      return false;
+    }
+
+    const left = original.value.branches[0];
+    const right = contribution.value.branches[0];
+
+    return (
+      original.value.branches.length === 1 &&
+      contribution.value.branches.length === 1 &&
+      left?.kind === "scalar" &&
+      right?.kind === "scalar" &&
+      "literal" in left &&
+      left.type === right.type &&
+      left.literal === right.literal &&
+      left.numberText === right.numberText
+    );
+  }
+
   private struct(declarations: readonly Declaration[], scope: Scope, span: Span): Struct {
     if (scope.dynamic?.reads) {
       fail("unsupported", "A dynamic label cannot read its containing struct before its labels resolve", span);
     }
 
+    this.materializeComprehensions(scope);
     this.materializeLabels(scope);
     const fields = new Map<string, FieldValue>();
     const patterns = this.pattern(scope);
@@ -1019,8 +1195,15 @@ class Analyzer {
 
       fields.set(name, this.field(scope, name, first.span));
     }
+    for (const [name, generated] of scope.comprehensions?.fields ?? []) {
+      if (!fields.has(name)) {
+        fields.set(name, this.field(scope, name, present(present(generated[0]).value.sources[0])));
+      }
+    }
+
     const authoredFieldOrder = declarations.every(
-      (declaration) => declaration.kind !== "embedding" && declaration.kind !== "dynamicField",
+      (declaration) =>
+        declaration.kind !== "embedding" && declaration.kind !== "dynamicField" && declaration.kind !== "comprehension",
     );
 
     return {
@@ -1417,12 +1600,17 @@ class Analyzer {
     return this.operandValue(expr, scope);
   }
 
-  private comprehension(node: ListComprehension, scope: Scope, closed: boolean, output: Choice[], index = 0): boolean {
+  private comprehension(
+    node: Comprehension,
+    scope: Scope,
+    closed: boolean,
+    yieldValue: (value: Choice) => boolean,
+    index = 0,
+  ): boolean {
     const clause = node.clauses[index];
     this.budget.consume(clause?.span ?? node.body.span);
     if (!clause) {
-      output.push(this.expr(node.body, closed, scope));
-      return true;
+      return yieldValue(this.expr(node.body, closed, scope));
     }
 
     return this.resolve(clause, "comprehension clause", clause.span, () => {
@@ -1432,13 +1620,13 @@ class Analyzer {
           return false;
         }
 
-        return !guard.literal || this.comprehension(node, scope, closed, output, index + 1);
+        return !guard.literal || this.comprehension(node, scope, closed, yieldValue, index + 1);
       }
 
       if (clause.kind === "let") {
         let value: Choice | undefined;
         const locals = new Map([[clause.name, () => (value ??= this.expr(clause.value, closed, scope))]]);
-        return this.comprehension(node, { ...fieldScope([], closed, scope), locals }, closed, output, index + 1);
+        return this.comprehension(node, { ...fieldScope([], closed, scope), locals }, closed, yieldValue, index + 1);
       }
 
       const candidates = operandBranches(this.iterationSource(clause.source, scope));
@@ -1468,7 +1656,7 @@ class Analyzer {
           locals.set(clause.name, () => value);
         }
 
-        return this.comprehension(node, { ...fieldScope([], closed, scope), locals }, closed, output, index + 1);
+        return this.comprehension(node, { ...fieldScope([], closed, scope), locals }, closed, yieldValue, index + 1);
       };
       if (source.kind === "list") {
         return source.prefix.every((value, position) => emit(position, value));
@@ -1610,10 +1798,13 @@ class Analyzer {
 
         return field.value;
       }
-      case "struct":
-        return this.structOperand(
-          this.struct(expr.declarations, this.structScope(expr, scope, closed, owner), expr.span),
-        );
+      case "struct": {
+        const child = this.structScope(expr, scope, closed, owner);
+        const atom = this.struct(expr.declarations, child, expr.span);
+        const failure = child.comprehensions?.failure;
+
+        return failure ? { branches: [], sources: failure } : this.structOperand(atom);
+      }
       case "close":
         return this.closeStruct(expr, closed, scope, owner);
       case "comprehensionList": {
@@ -1631,7 +1822,13 @@ class Analyzer {
         for (const item of expr.prefix) {
           if (item.kind !== "comprehension") {
             prefix.push(this.listItem(item, closed, scope));
-          } else if (!this.comprehension(item, scope, closed, prefix)) {
+          } else if (
+            !this.comprehension(item, scope, closed, (value) => {
+              prefix.push(value);
+
+              return true;
+            })
+          ) {
             return { branches: [], sources };
           }
         }

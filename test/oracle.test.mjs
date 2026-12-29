@@ -1933,8 +1933,6 @@ test('comprehensions check names in skipped clauses and reject deferred or unsup
     'x: [if false {1} else {2}]',
     'x: [if false {a: 1, 2}]',
     'x: [for v in [1] {let q = v, q}]',
-    'x: [if true {if true {v: 1}}]',
-    'x: {if true {v: 1}}',
   ]) {
     assert.throws(() => load(source), (error) => error instanceof CueError && error.diagnostic.code === 'unsupported', source);
   }
@@ -1968,4 +1966,200 @@ test('generated comprehensions preserve lexical bindings across many iterations'
   const official = reference(source);
   assert.equal(official.status, 0, official.stderr);
   assert.deepEqual(JSON.parse(load(source).exportJson()), JSON.parse(official.stdout));
+});
+
+test('struct comprehensions agree with CUE on generated fields and lexical scope', () => {
+  const cases = [
+    'x: {if true {a: 1}, b: 2, if false {c: 1/0}}',
+    'x: {a: int, b: a, if true {a: 1}}',
+    'x: {a: int, if true {a: int, b: a}, a: 1}',
+    'x: {if true {a: int, b: a}, if true {a: 1}}',
+    'x: {if true {a!: int}, if true {a: 1}}',
+    'x: {for n in [1,1] {a: n}, a: int}',
+    'x: {for n in [1,2] {a: n}} | {backup: true}',
+    'x: {if true {{a: 1} & {a: int}}}',
+    'x: {if null {a: 1}} | {backup: true}',
+    'if false {bad: 1/0}\nif true {x: 1}',
+    'if true {x:1}, x: int',
+    '#D: {if true {a:1}}, x: #D.a',
+    's: {if true {a:1}}, x: s.a',
+    'x: [if true {if true {v: 1}}]',
+    String.raw`values: [1,2,3]
+x: {if true {for i, v in values let n = i+v if n>1 {("p\(n)"): {"n": n + v}}}}`,
+    String.raw`x: {[=~"^p"]: int, for v in [1,2] {("p\(v)"): v}, note: "ignored by the pattern"}`,
+    String.raw`x: {a: *1 | int, b: "b-\(a)", if true {a: 2}}`,
+    'x: {flag: true, if flag {flag: true, enabled: flag}}',
+  ];
+  for (const source of cases) {
+    const official = reference(source, ['export', '-e', 'x', '-']);
+    assert.equal(official.status, 0, source + '\n' + official.stderr);
+    assert.deepEqual(JSON.parse(load(source).exportJson('x')), JSON.parse(official.stdout), source);
+  }
+});
+
+test('struct comprehensions preserve closed definitions and authored field patterns', () => {
+  const schema = String.raw`
+#Service: {
+  [=~"^metric"]: int
+  for value in [1,2] {
+    ("metric\(value)")!: >=value
+  }
+  if true { mode: *"ready" | string }
+}
+`;
+  const cases = [
+    { metric1: 1, metric2: 2 },
+    { metric1: 2, metric2: 3, metric3: 4 },
+    { metric1: 0, metric2: 2 },
+    { metric1: 1 },
+    { metric1: 1, metric2: 2, spare: true },
+    { metric1: 1, metric2: 2, metric3: 'bad' },
+  ];
+  const program = load(schema);
+  const { check } = program.compile('#Service');
+  for (const input of cases) {
+    const official = reference(schema + '\nx: #Service & ' + JSON.stringify(input), ['export', '-e', 'x', '-']);
+    const result = program.complete('#Service', input);
+    assert.equal(result.ok, official.status === 0, JSON.stringify(input));
+    assert.equal(check({ ...input, mode: 'ready' }), official.status === 0, JSON.stringify(input));
+    if (result.ok) assert.deepEqual({ ...result.value }, JSON.parse(official.stdout), JSON.stringify(input));
+  }
+
+  assert.match(program.types('#Service').declaration, /"metric1": number/);
+  const projected = program.jsonSchema('#Service');
+  assert.ok(projected.required.includes('metric2'));
+  assert.equal(projected.properties.metric2.minimum, 2);
+});
+
+test('struct comprehension checks inactive names and rejects unresolved expansion explicitly', () => {
+  for (const source of [
+    'x: {if false {a: missing}}',
+    'x: {if true {a: 1}, b: a}',
+    'if true {a:1}, x: a',
+    'x: ({if null {a: 1}, if false {b: missing}}) | {good: true}',
+  ]) {
+    const official = reference(source);
+    assert.notEqual(official.status, 0, source);
+    assert.match(official.stderr, /not found/);
+    assert.throws(() => load(source), (error) => error instanceof CueError && error.diagnostic.code === 'reference', source);
+  }
+
+  for (const source of [
+    'x: {flag: bool, if flag {value: 1}} & {flag: true}',
+    'x: {flag: true, if flag {flag: false}}',
+    'x: {a: int, if true {a: 1}, if a > 0 {b: 2}}',
+    'x: {if true {[string]: int}, y: 1}',
+    'x: {if true {1}}',
+    'x: {if true {close({a:1})}, b:2}',
+    'name: "known"\nx: {(name):1, if true {a:2}}',
+  ]) {
+    assert.throws(() => load(source), (error) => error instanceof CueError && error.diagnostic.code === 'unsupported', source);
+  }
+});
+
+test('package comprehensions contribute to declared fields across files', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'cuerill-package-comprehension-'));
+  try {
+    const files = [
+      { file: join(directory, 'declarations.cue'), text: 'package demo\nconfig: int\nx: config' },
+      { file: join(directory, 'generated.cue'), text: 'package demo\nif true {config: 42, unbound: "visible by selection"}' },
+    ];
+    for (const { file, text } of files) writeFileSync(file, text);
+    const official = reference('', ['export', ...files.map(({ file }) => file)]);
+    assert.equal(official.status, 0, official.stderr);
+    const program = load(files);
+    assert.deepEqual(JSON.parse(program.exportJson()), JSON.parse(official.stdout));
+    assert.equal(program.evaluate('unbound').value, 'visible by selection');
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('generated fields preserve default provenance across authored and generated conjuncts', () => {
+  const cases = [
+    'x: {a:*3|int, if true {a:*1|int}, if true {a:*2|int}}',
+    'x: {if true {a:*2|int}, a:*1|int, if true {a:*3|int}}',
+  ];
+  for (const source of cases) {
+    const official = reference(source);
+    assert.notEqual(official.status, 0, source);
+    assert.match(official.stderr, /incomplete value/);
+    const program = load(source);
+    const result = program.evaluate();
+    assert.equal(result.ok, false, source);
+    assert.equal(result.error.code, 'incomplete', source);
+    assert.equal(program.compile('x').check({a: 2}), true);
+  }
+});
+
+test('a failed package comprehension preserves independent generated selections', () => {
+  for (const source of [
+    'if true {a:1}\nif _|_ {b:3}\nx:2',
+    'if _|_ {b:3}\nif true {a:1}\nx:2',
+    'for v in [1,null] if v < 2 {b:v}\nif true {a:1}\nx:2',
+  ]) {
+    assert.notEqual(reference(source).status, 0, source);
+    assert.notEqual(reference(source, ['export', '-e', 'b', '-']).status, 0, source);
+    const official = reference(source, ['export', '-e', 'a', '-']);
+    assert.equal(official.status, 0, official.stderr);
+    const program = load(source);
+    assert.equal(program.evaluate().ok, false);
+    assert.equal(JSON.parse(program.exportJson('a')), JSON.parse(official.stdout));
+    assert.throws(() => program.exportJson('b'), (error) => error.diagnostic.code === 'reference');
+  }
+});
+
+test('repeated generated aliases share their deferred sibling connection', () => {
+  const schema = '#D: {for n in [1,2] {a: int, b: a}}';
+  const official = reference(schema + '\nx: #D & {a:2}', ['export', '-e', 'x', '-']);
+  assert.equal(official.status, 0, official.stderr);
+  const program = load(schema);
+  const actual = program.complete('#D', {a: 2});
+  assert.equal(actual.ok, true);
+  assert.deepEqual({ ...actual.value }, JSON.parse(official.stdout));
+  assert.throws(() => program.compile('#D'), (error) => error.diagnostic.code === 'unsupported');
+  const fixed = load(schema + '\n#Fixed: #D & {a:2}').compile('#Fixed');
+  assert.equal(fixed.check({a:2, b:2}), true);
+  assert.equal(fixed.check({a:2, b:3}), false);
+});
+
+test('already grouped generated defaults fail closed while concrete narrowing still works', () => {
+  for (const body of [
+    'a: *1 | int, a: *2 | int',
+    'a: (*1 | int) & (*2 | int)',
+    'if true {a: *1 | int}, if true {a: *2 | int}',
+    '{a: *1 | int} & {a: *2 | int}',
+  ]) {
+    const source = `x: {a: *3 | int, if true {${body}}}`;
+    const official = reference(source);
+    assert.notEqual(official.status, 0, source);
+    assert.match(official.stderr, /incomplete value/);
+    const program = load(source);
+    const result = program.evaluate();
+    assert.equal(result.ok, false, source);
+    assert.equal(result.error.code, 'unsupported', source);
+    assert.equal(program.compile('x').check({a: 2}), true);
+
+    const narrowed = `x: {a: *3 | int, a: 3, if true {${body}}}`;
+    const concrete = reference(narrowed);
+    assert.equal(concrete.status, 0, narrowed + '\n' + concrete.stderr);
+    assert.deepEqual(JSON.parse(load(narrowed).exportJson()), JSON.parse(concrete.stdout), narrowed);
+  }
+
+  const reversed = 'x: {if true {a: (((*1 | int) & (*2 | int)) | 2)}, if true {a: *3 | int}}';
+  const official = reference(reversed);
+  assert.notEqual(official.status, 0, reversed);
+  assert.match(official.stderr, /incomplete value/);
+  const reversedProgram = load(reversed);
+  const result = reversedProgram.evaluate();
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, 'unsupported');
+
+  for (const a of [1, 2, 3, 4]) {
+    const completed = reversedProgram.complete('x', {a});
+    const concrete = reference(reversed + `\ncheck: x & {a: ${a}}`, ['export', '-e', 'check', '-']);
+    assert.equal(concrete.status, 0, concrete.stderr);
+    assert.equal(completed.ok, true);
+    assert.deepEqual({ ...completed.value }, JSON.parse(concrete.stdout));
+  }
 });

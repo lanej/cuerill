@@ -4,13 +4,13 @@ import type {
   ArithmeticTerm,
   Bound,
   ComparisonTerm,
+  Comprehension,
   ComprehensionClause,
   CueFile,
   Declaration,
   Expr,
   IntegerOperator,
   LabelPattern,
-  ListComprehension,
   ListItem,
   Presence,
   Selector,
@@ -239,6 +239,11 @@ class Parser {
   }
 
   private declaration(): Declaration {
+    const start = this.peek().text;
+    if ((start === "for" || start === "if") && !this.isComprehensionField()) {
+      return this.comprehension();
+    }
+
     const token = this.take();
     const { text, span } = token;
     if (text === "[") {
@@ -696,7 +701,7 @@ class Parser {
     return text;
   }
 
-  private comprehension(): ListComprehension {
+  private comprehension(): Comprehension {
     const span = this.peek().span;
     if (++this.depth > limits.depth) {
       fail("limit", "CUE comprehension nesting limit exceeded", span);
@@ -757,12 +762,12 @@ class Parser {
     const declarations: Declaration[] = [];
     const embeddings: Expr[] = [];
     while (this.peek().text !== "}") {
-      if (this.isComprehensionField()) {
+      const token = this.peek();
+      if (token.text === "for" || token.text === "if" || this.isComprehensionField()) {
         declarations.push(this.declaration());
       } else {
-        const token = this.peek();
-        if (token.text === "let" || token.text === "for" || token.text === "if") {
-          fail("unsupported", "Body-local declarations and struct comprehensions are unsupported", token.span);
+        if (token.text === "let") {
+          fail("unsupported", "Body-local let declarations in CUE comprehensions are unsupported", token.span);
         }
 
         embeddings.push(this.expression());

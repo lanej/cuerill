@@ -1,5 +1,5 @@
 import { fail } from "./ast.js";
-import type { Expr, ListComprehension, Selector, Span } from "./ast.js";
+import type { Comprehension, Expr, Selector, Span } from "./ast.js";
 import type { Budget } from "./value.js";
 
 type KnownName = (name: string, span: Span) => boolean;
@@ -21,7 +21,7 @@ function checkSelectors(selectors: readonly Selector[], known: KnownName, budget
   }
 }
 
-function checkComprehension(node: ListComprehension, known: KnownName, budget: Budget): void {
+export function checkComprehension(node: Comprehension, known: KnownName, budget: Budget): void {
   budget.consume(node.span);
   const locals = new Set<string>();
   const inScope: KnownName = (name, span) => locals.has(name) || known(name, span);
@@ -79,6 +79,11 @@ export function checkNames(expr: Expr, known: KnownName, budget: Budget, allowDe
 
       const inStruct: KnownName = (name, span) => fields.has(name) || known(name, span);
       for (const declaration of expr.declarations) {
+        if (declaration.kind === "comprehension") {
+          checkComprehension(declaration, inStruct, budget);
+          continue;
+        }
+
         if (declaration.kind === "definition") {
           fail("unsupported", "Nested definitions are unsupported", declaration.span);
         }
