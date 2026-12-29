@@ -9,6 +9,7 @@ import type {
   CueFile,
   Declaration,
   Expr,
+  ImportDeclaration,
   IntegerOperator,
   LabelPattern,
   ListItem,
@@ -208,8 +209,40 @@ class Parser {
       this.separator("");
     }
 
+    const imports: ImportDeclaration[] = [];
+    while (this.accept("import")) {
+      this.sameLine("an import path or group");
+      if (this.accept("(")) {
+        while (this.peek().text !== ")") {
+          imports.push(this.importSpec());
+          this.separator(")");
+        }
+
+        this.expect(")");
+      } else {
+        imports.push(this.importSpec());
+      }
+
+      this.separator("");
+    }
+
     const declarations = this.declarations("");
-    return { span: this.span(start), packageName, declarations };
+    return { span: this.span(start), packageName, imports, declarations };
+  }
+
+  private importSpec(): ImportDeclaration {
+    const start = this.take();
+    const alias = start.value === undefined && identifier.test(start.text) ? start.text : undefined;
+    if (alias !== undefined) {
+      this.sameLine("the import path");
+    }
+
+    const token = alias === undefined ? start : this.take();
+    if (token.value === undefined || !token.text.startsWith('"') || token.text.startsWith('"""')) {
+      fail("syntax", "Expected a quoted CUE import path", token.span);
+    }
+
+    return { path: token.value, ...(alias === undefined ? {} : { alias }), span: this.span(start.span) };
   }
 
   private separator(end: string): void {
@@ -493,12 +526,17 @@ class Parser {
         const label = this.take();
         if (
           !identifier.test(label.text) &&
+          !definition.test(label.text) &&
           (label.value === undefined || !label.text.startsWith('"') || label.text.startsWith('"""'))
         ) {
           fail("unsupported", "A CUE field selector must use a static label", label.span);
         }
 
-        selectors.push({ name: label.value ?? label.text, span: label.span });
+        selectors.push({
+          name: label.value ?? label.text,
+          span: label.span,
+          ...(definition.test(label.text) ? { definition: true } : {}),
+        });
       }
     }
 

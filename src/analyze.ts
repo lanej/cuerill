@@ -8,6 +8,7 @@ import type {
   Declaration,
   Expr,
   FieldSelector,
+  ImportDeclaration,
   Selector,
   SliceSelector,
   Span,
@@ -49,7 +50,7 @@ type ResolvedSelector =
   | FieldSelector
   | { readonly key: string | number | undefined; readonly span: Span }
   | ResolvedSlice;
-type SelectionContext = "live" | "definition" | "inline";
+type SelectionContext = "live" | "definition" | "inline" | "importedField" | "importedDefinition";
 interface EmbeddingClosure {
   readonly sources: readonly Span[];
   readonly recursive: boolean;
@@ -157,37 +158,92 @@ function fieldScope(declarations: readonly Declaration[], closed: boolean, paren
   };
 }
 
+export interface ImportBinding {
+  readonly spec: ImportDeclaration;
+  readonly model: ProgramModel;
+}
+
+export type FileImports = ReadonlyMap<string, ImportBinding>;
+
+export class AnalysisContext {
+  readonly budget = new Budget();
+  readonly closed = new WeakMap<Choice, Choice>();
+  // Struct closure and pattern provenance must travel with imported choices.
+  readonly structOperands = new WeakSet<Choice>();
+  readonly shallowClosed = new WeakSet<Choice>();
+  readonly directStructs = new WeakSet<Struct>();
+  readonly recursiveClosure = new WeakSet<Struct>();
+  readonly shallowDefinitions = new WeakSet<Choice>();
+  readonly composedPatternClosure = new WeakSet<Struct>();
+  readonly closedConjunctions = new WeakSet<Choice>();
+  hasShallowDefinitionsOrClosedConjunctions = false;
+  readonly beforePattern = new WeakMap<FieldValue, Choice>();
+}
+
 class Analyzer {
-  private readonly budget = new Budget();
-  private readonly closed = new Map<Choice, Choice>();
+  private readonly budget: Budget;
   private readonly viability = new WeakMap<Choice, boolean>();
   private readonly pendingProjections = new Map<Binding, ProjectionCheck>();
-  // An ordinary struct operand retains its shape through aliases and conjunctions.
-  // CUE treats closing a recursively closed reference or a disjunction differently.
-  private readonly structOperands = new WeakSet<Choice>();
-  private readonly shallowClosed = new WeakSet<Choice>();
   private readonly active = new Set<Binding | Expr | ComprehensionClause>();
   private readonly listItems = new WeakMap<Scope, WeakMap<Expr, Choice>>();
   private readonly scopes = new WeakMap<Scope, WeakMap<StructExpr, Scope>>();
   private readonly checkedComprehensions = new WeakSet<Expr>();
   private readonly patterns = new WeakMap<Scope, Patterns>();
-  private readonly directStructs = new WeakSet<Struct>();
-  private readonly recursiveClosure = new WeakSet<Struct>();
-  private readonly shallowDefinitions = new WeakSet<Choice>();
-  private readonly composedPatternClosure = new WeakSet<Struct>();
-  private readonly closedConjunctions = new WeakSet<Choice>();
-  private readonly beforePattern = new WeakMap<FieldValue, Choice>();
   private readonly definitions = new Map<string, Choice>();
   private readonly defDecls: Map<string, DefDecl[]>;
   private readonly root: Scope;
+  private readonly importScope = fieldScope([], false);
   private deferred = false;
 
   constructor(
     private readonly declarations: readonly Declaration[],
     private readonly span: Span,
+    private readonly imports: ReadonlyMap<string, FileImports>,
+    private readonly context: AnalysisContext,
   ) {
+    this.budget = context.budget;
     this.defDecls = declarationsByName(declarations.filter((d) => d.kind === "definition"));
     this.root = fieldScope(declarations, false);
+  }
+
+  checkImportUsage(files: readonly CueFile[]): void {
+    for (const file of files) {
+      const imports = this.imports.get(file.span.file);
+      if (!imports) {
+        continue;
+      }
+
+      const used = new Set<string>();
+      const known = (name: string, span: Span) => {
+        if (imports.has(name)) {
+          used.add(name);
+          return true;
+        }
+
+        return name.startsWith("#")
+          ? this.defDecls.has(name)
+          : this.findLexicalScope(this.root, name, span) !== undefined;
+      };
+
+      for (const declaration of file.declarations) {
+        if (declaration.kind === "comprehension") {
+          checkComprehension(declaration, known, this.budget);
+          continue;
+        }
+
+        if (declaration.kind === "dynamicField") {
+          checkNames(declaration.label, known, this.budget);
+        }
+
+        checkNames(declaration.value, known, this.budget);
+      }
+
+      for (const [alias, { spec }] of imports) {
+        if (!used.has(alias)) {
+          fail("reference", `Unused CUE import ${spec.path} as ${alias}`, spec.span);
+        }
+      }
+    }
   }
 
   model(): ProgramModel {
@@ -256,13 +312,14 @@ class Analyzer {
         result = this.meet(result, this.expr(declaration.value, true, this.root, declarations));
       }
       result = this.close(result, 0);
-      if (this.shallowClosed.has(result)) {
+      if (this.context.shallowClosed.has(result)) {
         // The same close() value can also be used directly, where it stays shallow.
-        const definition = { ...result };
-        this.shallowClosed.add(definition);
-        this.shallowDefinitions.add(definition);
-        if (this.closedConjunctions.has(result)) {
-          this.closedConjunctions.add(definition);
+        const definition: Choice = { ...result, importClosure: result.importClosure ?? "shallow" };
+        this.context.shallowClosed.add(definition);
+        this.context.hasShallowDefinitionsOrClosedConjunctions = true;
+        this.context.shallowDefinitions.add(definition);
+        if (this.context.closedConjunctions.has(result)) {
+          this.context.closedConjunctions.add(definition);
         }
 
         result = definition;
@@ -580,7 +637,7 @@ class Analyzer {
     }
 
     const result = { ...field, value };
-    this.beforePattern.set(result, field.value);
+    this.context.beforePattern.set(result, field.value);
     return result;
   }
 
@@ -741,7 +798,7 @@ class Analyzer {
 
   private selectorField(selector: ResolvedSelector): FieldSelector | undefined {
     if ("name" in selector) {
-      return selector;
+      return selector.definition ? undefined : selector;
     }
 
     return "key" in selector && typeof selector.key === "string"
@@ -804,6 +861,10 @@ class Analyzer {
   private findLexicalScope(start: Scope, name: string, span: Span): Scope | undefined {
     for (let scope: Scope | undefined = start; scope; scope = scope.parent) {
       this.budget.consume(span);
+      if (scope === this.root && this.imports.get(span.file)?.has(name) === true) {
+        return this.importScope;
+      }
+
       if (scope.names.has(name) || scope.locals?.has(name) === true) {
         return scope;
       }
@@ -930,20 +991,42 @@ class Analyzer {
   ): FieldValue {
     let field = initial;
     let impossibleParent: Span | undefined;
+    const fromImport = context === "importedField" || context === "importedDefinition";
     for (let index = start; index < selectors.length; index++) {
       const selector = present(selectors[index]);
       const { span } = selector;
       this.budget.consume(span);
+      if ("name" in selector && selector.definition) {
+        fail("unsupported", "Nested CUE definition selectors are unsupported", span);
+      }
+
       if (field.presence === "regular" && field.value.branches.length === 0) {
         return field;
+      }
+
+      if (field.value.importClosure === "view") {
+        fail("unsupported", "Selecting through a copy of an imported shallow definition requires re-expansion", span);
       }
 
       const bracket = "key" in selector;
       const label = this.selectorField(selector);
       const candidates = context === "live" ? field.value.branches : operandBranches(field.value);
       const atom = candidates[0];
+      if (fromImport && field.presence !== "regular") {
+        return { presence: "regular", value: { branches: [], sources: joinSources([span], field.value.sources) } };
+      }
+
       if (field.presence !== "regular" || field.references !== undefined || candidates.length !== 1 || !atom) {
         fail("unsupported", "A CUE selector requires an unambiguous regular value", span);
+      }
+
+      if (
+        context === "importedField" &&
+        (this.context.closedConjunctions.has(field.value) ||
+          field.value.importClosure !== undefined ||
+          (atom.kind === "struct" && atom.closed && !this.context.shallowClosed.has(field.value)))
+      ) {
+        fail("unsupported", "Selecting through a re-exported CUE definition requires re-expansion", span);
       }
 
       if (context !== "inline" && !this.hasValue(field.value)) {
@@ -977,7 +1060,7 @@ class Analyzer {
           fail("unsupported", "Selecting through an impossible CUE struct is unsupported", impossibleParent);
         }
 
-        if (!bracket) {
+        if (!bracket && !fromImport) {
           fail("reference", `Unknown CUE field ${label.name}`, span);
         }
 
@@ -1103,11 +1186,112 @@ class Analyzer {
     }
   }
 
+  private containsImportReexpansion(value: Choice, depth = 0): boolean {
+    const span = present(value.sources[0]);
+    this.budget.consume(span, 1 + value.branches.length);
+    if (depth > limits.depth) {
+      fail("limit", "CUE import projection depth limit exceeded", span);
+    }
+
+    if (
+      (value.importClosure !== undefined && value.importClosure !== "view") ||
+      this.context.closedConjunctions.has(value)
+    ) {
+      return true;
+    }
+
+    for (const atom of value.branches) {
+      if (atom.kind === "struct") {
+        if (atom.pattern !== undefined && this.containsImportReexpansion(atom.pattern, depth + 1)) {
+          return true;
+        }
+
+        for (const field of atom.fields.values()) {
+          if (this.containsImportReexpansion(field.value, depth + 1)) {
+            return true;
+          }
+        }
+
+        for (const rule of atom.labelRules ?? []) {
+          if (this.containsImportReexpansion(rule.value, depth + 1)) {
+            return true;
+          }
+        }
+      }
+
+      if (
+        atom.kind === "list" &&
+        (atom.prefix.some((item) => this.containsImportReexpansion(item, depth + 1)) ||
+          (atom.rest !== undefined && this.containsImportReexpansion(atom.rest, depth + 1)))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private importedValue(expr: Reference, selectors: readonly ResolvedSelector[], model: ProgramModel): Choice {
+    const first = selectors[0];
+    if (!first) {
+      fail("unsupported", "A CUE import requires an exported field or definition selector", expr.span);
+    }
+
+    const label = "name" in first ? first : this.selectorField(first);
+    if (!label) {
+      fail("unsupported", "A CUE import requires a string field or definition selector", first.span);
+    }
+
+    const definition = label.definition ? model.definitions.get(label.name) : undefined;
+    const exported = label.definition
+      ? definition && { presence: "regular" as const, value: this.close(definition, 1) }
+      : model.fields.get(label.name);
+    if (!exported || exported.presence !== "regular") {
+      return { branches: [], sources: joinSources([first.span], exported?.value.sources ?? []) };
+    }
+
+    this.deferred ||= model.deferred;
+    const context = label.definition ? "importedDefinition" : "importedField";
+    const selected = this.select(exported, selectors, 1, context);
+    if (selected.presence !== "regular") {
+      return { branches: [], sources: joinSources([first.span], selected.value.sources) };
+    }
+
+    if (selected.references !== undefined) {
+      fail("unsupported", "A CUE import selector requires a value without deferred references", first.span);
+    }
+
+    const original = definition ?? selected.value;
+    if (original.importClosure === "merged" || this.context.closedConjunctions.has(original)) {
+      fail("unsupported", "An imported CUE conjunction requires re-expansion", first.span);
+    }
+
+    const shallowDefinition = this.context.shallowDefinitions.has(original);
+    const value = definition === undefined && shallowDefinition ? this.close(original, 1) : selected.value;
+    if (this.context.hasShallowDefinitionsOrClosedConjunctions && this.containsImportReexpansion(value)) {
+      fail("unsupported", "An import containing copied CUE constraints requires re-expansion", first.span);
+    }
+
+    if (shallowDefinition && value.branches.some((atom) => atom.kind !== "scalar")) {
+      // Direct constraints are closed recursively. CUE can re-expand a local alias
+      // differently, so keep this boundary visible to later local references.
+      const view: Choice = { ...value, importClosure: "view" };
+      this.context.closed.set(view, view);
+      return view;
+    }
+
+    return value;
+  }
+
   private reference(expr: Reference, scope: Scope, allowStruct = false): Choice {
     const { name, span } = expr;
     const selectors = expr.selectors?.map((selector) => this.resolveSelector(selector, scope));
     if (name.startsWith("#") && selectors === undefined) {
-      return this.definition(name, span);
+      const value = this.definition(name, span);
+      if (value.importClosure === "view") {
+        fail("unsupported", "A local alias of an imported shallow definition requires re-expansion", span);
+      }
+
+      return value;
     }
 
     let field: FieldValue;
@@ -1116,6 +1300,11 @@ class Analyzer {
       field = this.definitionSelection(name, span, present(selectors));
     } else {
       const origin = this.lexicalScope(scope, name, span);
+      if (origin === this.importScope) {
+        const binding = present(this.imports.get(span.file)?.get(name));
+        return this.importedValue(expr, selectors ?? [], binding.model);
+      }
+
       const local = origin.locals?.get(name);
       if (local) {
         const selected = this.select({ presence: "regular", value: local() }, selectors ?? [], 0);
@@ -1332,12 +1521,12 @@ class Analyzer {
 
         for (const atom of yielded) {
           if (atom.closed) {
-            if (this.composedPatternClosure.has(atom)) {
+            if (this.context.composedPatternClosure.has(atom)) {
               fail("unsupported", "Embedding intersecting CUE label closures is unsupported", node.body.span);
             }
 
             closureSources = joinSources(closureSources ?? [], atom.sources);
-            recursive ||= this.recursiveClosure.has(atom);
+            recursive ||= this.context.recursiveClosure.has(atom);
           }
 
           if (atom.pattern || atom.labelRules) {
@@ -1352,7 +1541,7 @@ class Analyzer {
             this.budget.consume(node.span, 1 + Math.ceil(key.length / 32));
             // Apply the body's patterns once, together with the receiving struct's patterns.
             const hasPatterns = atom.pattern !== undefined || atom.labelRules !== undefined;
-            if (hasPatterns && !this.directStructs.has(atom) && this.fieldPattern(key, atom)) {
+            if (hasPatterns && !this.context.directStructs.has(atom) && this.fieldPattern(key, atom)) {
               fail(
                 "unsupported",
                 "A composed CUE comprehension body cannot contribute a field constrained by its own patterns",
@@ -1364,7 +1553,7 @@ class Analyzer {
               fail("unsupported", "A closed embedding with deferred CUE references is unsupported", node.body.span);
             }
 
-            const raw = hasPatterns ? this.beforePattern.get(field) : undefined;
+            const raw = hasPatterns ? this.context.beforePattern.get(field) : undefined;
             const contribution = raw ? { ...field, value: raw } : field;
             const previous = fields.get(key);
             if (previous) {
@@ -1493,7 +1682,9 @@ class Analyzer {
             fail("unsupported", "Overlapping embedded fields are unsupported", declaration.span);
           }
 
-          const embedded = this.shallowClosed.has(value) ? { ...field, value: this.close(field.value, 1) } : field;
+          const embedded = this.context.shallowClosed.has(value)
+            ? { ...field, value: this.close(field.value, 1) }
+            : field;
           fields.set(name, this.applyFieldPattern(name, embedded, patterns));
         }
       }
@@ -1529,7 +1720,7 @@ class Analyzer {
     };
     const embeddedClosure = scope.comprehensions?.embeddedClosure;
     if (!embeddedClosure) {
-      this.directStructs.add(atom);
+      this.context.directStructs.add(atom);
       return atom;
     }
 
@@ -1540,7 +1731,7 @@ class Analyzer {
     }
 
     const result = closeLabels(sourced);
-    this.directStructs.add(result);
+    this.context.directStructs.add(result);
     return result;
   }
 
@@ -1556,39 +1747,39 @@ class Analyzer {
 
   private structOperand(atom: Struct): Choice {
     const value = choice(atom);
-    this.structOperands.add(value);
+    this.context.structOperands.add(value);
     return value;
   }
 
   private meet(left: Choice, right: Choice, fromPattern = false): Choice {
     const result = meet(left, right, this.budget, 0, fromPattern);
-    if (this.structOperands.has(left) && this.structOperands.has(right)) {
-      this.structOperands.add(result);
+    if (this.context.structOperands.has(left) && this.context.structOperands.has(right)) {
+      this.context.structOperands.add(result);
     }
 
-    if (this.shallowClosed.has(left) || this.shallowClosed.has(right)) {
-      this.shallowClosed.add(result);
+    if (this.context.shallowClosed.has(left) || this.context.shallowClosed.has(right)) {
+      this.context.shallowClosed.add(result);
     }
 
-    if (this.closedConjunctions.has(left) || this.closedConjunctions.has(right)) {
-      this.closedConjunctions.add(result);
+    if (this.context.closedConjunctions.has(left) || this.context.closedConjunctions.has(right)) {
+      this.context.closedConjunctions.add(result);
     }
 
     const merged = result.branches[0];
     const a = left.branches[0];
     const b = right.branches[0];
     if (result.branches.length === 1 && merged?.kind === "struct" && a?.kind === "struct" && b?.kind === "struct") {
-      if (this.recursiveClosure.has(a) || this.recursiveClosure.has(b)) {
-        this.recursiveClosure.add(merged);
+      if (this.context.recursiveClosure.has(a) || this.context.recursiveClosure.has(b)) {
+        this.context.recursiveClosure.add(merged);
       }
 
       if (
-        this.composedPatternClosure.has(a) ||
-        this.composedPatternClosure.has(b) ||
+        this.context.composedPatternClosure.has(a) ||
+        this.context.composedPatternClosure.has(b) ||
         (a.closed && (b.pattern !== undefined || b.labelRules !== undefined)) ||
         (b.closed && (a.pattern !== undefined || a.labelRules !== undefined))
       ) {
-        this.composedPatternClosure.add(merged);
+        this.context.composedPatternClosure.add(merged);
       }
     }
 
@@ -1628,7 +1819,7 @@ class Analyzer {
 
     const atom = present(value.branches[0]);
 
-    if (!this.structOperands.has(value) || value.branches.length !== 1 || atom.kind !== "struct") {
+    if (!this.context.structOperands.has(value) || value.branches.length !== 1 || atom.kind !== "struct") {
       fail(
         "unsupported",
         "close() requires a single struct from literals, conjunctions, or package field references",
@@ -1648,22 +1839,22 @@ class Analyzer {
     }
 
     const closedAtom = closeLabels({ ...atom, sources: joinSources([expr.span], atom.sources) });
-    if (this.directStructs.has(atom)) {
-      this.directStructs.add(closedAtom);
+    if (this.context.directStructs.has(atom)) {
+      this.context.directStructs.add(closedAtom);
     }
 
-    if (this.recursiveClosure.has(atom)) {
-      this.recursiveClosure.add(closedAtom);
+    if (this.context.recursiveClosure.has(atom)) {
+      this.context.recursiveClosure.add(closedAtom);
     }
 
-    if (this.composedPatternClosure.has(atom)) {
-      this.composedPatternClosure.add(closedAtom);
+    if (this.context.composedPatternClosure.has(atom)) {
+      this.context.composedPatternClosure.add(closedAtom);
     }
 
     const result = this.structOperand(closedAtom);
-    this.shallowClosed.add(result);
-    if (this.closedConjunctions.has(value)) {
-      this.closedConjunctions.add(result);
+    this.context.shallowClosed.add(result);
+    if (this.context.closedConjunctions.has(value)) {
+      this.context.closedConjunctions.add(result);
     }
 
     return result;
@@ -1686,7 +1877,7 @@ class Analyzer {
     // CUE combines overlapping structural rules before applying their shared
     // definition closure. Closing distinct rules independently can lose fields.
     const structural = (value: Choice) =>
-      this.closed.get(value) !== value && value.branches.some((branch) => branch.kind !== "scalar");
+      this.context.closed.get(value) !== value && value.branches.some((branch) => branch.kind !== "scalar");
     const composite: LabelRule[] = [];
     for (const rule of byMatcher.values()) {
       if (!structural(rule.value)) {
@@ -1728,13 +1919,12 @@ class Analyzer {
 
     // A close() conjunct at the definition root stops inherited closure here.
     // Its nested occurrences still inherit closure from an enclosing definition.
-    if (depth === 0 && this.shallowClosed.has(value)) {
-      this.structOperands.delete(value);
+    if (depth === 0 && this.context.shallowClosed.has(value)) {
       return value;
     }
 
     this.checkSliceClosure(value, depth);
-    const existing = this.closed.get(value);
+    const existing = this.context.closed.get(value);
     if (existing) {
       return existing;
     }
@@ -1754,18 +1944,20 @@ class Analyzer {
 
       mapped.set(atom, closed);
     }
+    const { importClosure, ...base } = value;
     const result: Choice = {
-      ...value,
+      ...base,
+      ...(importClosure !== undefined && importClosure !== "shallow" ? { importClosure } : {}),
       branches: [...mapped.values()],
       ...(value.defaults ? { defaults: value.defaults.map((atom) => present(mapped.get(atom))) } : {}),
       ...(value.lastMarked ? { lastMarked: value.lastMarked.map((atom) => present(mapped.get(atom))) } : {}),
     };
-    if (this.closedConjunctions.has(value)) {
-      this.closedConjunctions.add(result);
+    if (this.context.closedConjunctions.has(value)) {
+      this.context.closedConjunctions.add(result);
     }
 
-    this.closed.set(value, result);
-    this.closed.set(result, result);
+    this.context.closed.set(value, result);
+    this.context.closed.set(result, result);
     return result;
   }
 
@@ -1777,9 +1969,9 @@ class Analyzer {
     const labelRules = this.closeLabelRules(atom, depth);
     const pattern = atom.pattern && this.close(atom.pattern, depth + 1);
     const result = closeLabels({ ...atom, fields, pattern, ...(labelRules ? { labelRules } : {}) });
-    this.recursiveClosure.add(result);
-    if (this.composedPatternClosure.has(atom)) {
-      this.composedPatternClosure.add(result);
+    this.context.recursiveClosure.add(result);
+    if (this.context.composedPatternClosure.has(atom)) {
+      this.context.composedPatternClosure.add(result);
     }
 
     return result;
@@ -2075,11 +2267,22 @@ class Analyzer {
     }
 
     const choice = present(result);
-    if (needsClosure) {
-      this.closedConjunctions.add(choice);
+    if (!needsClosure) {
+      return choice;
     }
 
-    return choice;
+    const combined: Choice = { ...choice, importClosure: "merged" };
+    if (this.context.structOperands.has(choice)) {
+      this.context.structOperands.add(combined);
+    }
+
+    if (this.context.shallowClosed.has(choice)) {
+      this.context.shallowClosed.add(combined);
+    }
+
+    this.context.hasShallowDefinitionsOrClosedConjunctions = true;
+    this.context.closedConjunctions.add(combined);
+    return combined;
   }
 
   private embeddingValue(expr: Expr, scope: Scope, receivingStruct: boolean): Choice {
@@ -2087,7 +2290,7 @@ class Analyzer {
       return this.conjunction(expr.values, (operand) => {
         const value = this.expr(operand, scope.closed, scope);
         if (
-          this.closedConjunctions.has(value) ||
+          this.context.closedConjunctions.has(value) ||
           value.branches.some((atom) => atom.kind === "struct" && atom.closed)
         ) {
           fail("unsupported", "A closed CUE embedding inside a conjunctive body requires shared closure", operand.span);
@@ -2098,13 +2301,13 @@ class Analyzer {
     }
 
     const value = this.expr(expr, scope.closed, scope);
-    if (receivingStruct && this.closedConjunctions.has(value)) {
+    if (receivingStruct && this.context.closedConjunctions.has(value)) {
       fail("unsupported", "A closed CUE embedding inside a conjunctive body requires shared closure", expr.span);
     }
 
     const atom = value.branches[0];
 
-    return this.shallowDefinitions.has(value) && value.branches.length === 1 && atom?.kind === "struct"
+    return this.context.shallowDefinitions.has(value) && value.branches.length === 1 && atom?.kind === "struct"
       ? choice(this.closeStructAtom(atom, 0))
       : value;
   }
@@ -2301,12 +2504,18 @@ class Analyzer {
         let markedConjunct = false;
         let needsClosure = false;
         let embedsShallowDefinition = false;
+        let importClosure: Choice["importClosure"];
         for (const operand of expr.values) {
           const marked = operand.kind === "default";
           const value = this.expr(marked ? operand.value : operand, closed, scope);
           const surviving = value.branches.filter((atom) => viable(atom, this.budget));
-          needsClosure ||= this.closedConjunctions.has(value);
-          embedsShallowDefinition ||= surviving.length > 0 && this.shallowDefinitions.has(value);
+          needsClosure ||= this.context.closedConjunctions.has(value);
+          embedsShallowDefinition ||= surviving.length > 0 && this.context.shallowDefinitions.has(value);
+          if (surviving.length > 0 && value.importClosure !== undefined) {
+            importClosure =
+              importClosure === undefined || importClosure === value.importClosure ? value.importClosure : "merged";
+          }
+
           branches.push(...surviving);
           const inherited = marked || !hasMarks ? this.inheritedDefaults(value, operand.span) : undefined;
           unresolved ||= surviving.length > 0 && value.unresolvedDefaults === true;
@@ -2343,16 +2552,17 @@ class Analyzer {
           ...(nested ? { nestedDefaults: true } : {}),
           ...(unresolved ? { unresolvedDefaults: true } : {}),
           ...(patternDefaults !== undefined ? { patternDefaults } : {}),
+          ...(importClosure !== undefined ? { importClosure } : {}),
           ...(conjunctCount > 1
             ? { disjunctiveConjuncts: { count: conjunctCount, marked: markedConjunct || defaults.length > 0 } }
             : {}),
         };
         if (needsClosure) {
-          this.closedConjunctions.add(result);
+          this.context.closedConjunctions.add(result);
         }
 
         if (embedsShallowDefinition && branches.length === 1) {
-          this.shallowDefinitions.add(result);
+          this.context.shallowDefinitions.add(result);
         }
 
         return result;
@@ -2361,7 +2571,11 @@ class Analyzer {
   }
 }
 
-export function analyze(files: readonly CueFile[]): ProgramModel {
+export function analyze(
+  files: readonly CueFile[],
+  imports: ReadonlyMap<string, FileImports>,
+  context: AnalysisContext,
+): ProgramModel {
   const first = files[0];
   if (!first) {
     throw new RangeError("At least one CUE source file is required");
@@ -2369,11 +2583,9 @@ export function analyze(files: readonly CueFile[]): ProgramModel {
 
   const declarations: Declaration[] = [];
   for (const file of files) {
-    if (file.packageName !== first.packageName || (files.length > 1 && file.packageName === undefined)) {
-      fail("unsupported", "Composition requires files from a single named CUE package", file.span);
-    }
-
     declarations.push(...file.declarations);
   }
-  return new Analyzer(declarations, first.span).model();
+  const analyzer = new Analyzer(declarations, first.span, imports, context);
+  analyzer.checkImportUsage(files);
+  return analyzer.model();
 }

@@ -22,6 +22,7 @@ interface Located {
 
 export interface FieldSelector extends Located {
   readonly name: string;
+  readonly definition?: true;
 }
 
 export interface IndexSelector extends Located {
@@ -115,8 +116,14 @@ export type Declaration = Located &
     | { readonly kind: "pattern"; readonly label: LabelPattern; readonly value: Expr }
   );
 
+export interface ImportDeclaration extends Located {
+  readonly path: string;
+  readonly alias?: string;
+}
+
 export interface CueFile extends Located {
   readonly packageName: string | undefined;
+  readonly imports: readonly ImportDeclaration[];
   readonly declarations: readonly Declaration[];
 }
 
