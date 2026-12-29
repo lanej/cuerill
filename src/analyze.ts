@@ -55,7 +55,7 @@ import { marshalJson } from "./json-marshal.js";
 import type { FieldOrders } from "./json-marshal.js";
 import { callJson, jsonMember, validateJson } from "./stdlib-json.js";
 import { callList, callMatchN } from "./stdlib-list.js";
-import { callStrings } from "./stdlib-strings.js";
+import { callStrings, classifyStringArgument, scalarStringCall, unresolvedStringArgument } from "./stdlib-strings.js";
 import { callTime, timeMember } from "./stdlib-time.js";
 import { authoredUniqueness, keyStability } from "./list-equality.js";
 import {
@@ -1417,6 +1417,7 @@ class Analyzer {
       this.fieldArithmetic(value, scope, references) ??
       this.fieldPredicate(value, scope, references) ??
       this.fieldInterpolation(value, scope, references) ??
+      this.fieldStringCall(value, scope, references) ??
       this.fieldLength(value, scope, references) ??
       this.fieldAlias(value, scope, references, allowPackageReceiver);
 
@@ -1594,6 +1595,53 @@ class Analyzer {
       plan,
       ...(authoredText === undefined ? {} : { authored: { text: authoredText, used: false } }),
     });
+    return choice({ kind: "scalar", type: "any", sources: [expr.span] });
+  }
+
+  private stringFunction(expr: Extract<Expr, { kind: "call" }>, scope: Scope) {
+    const { callee } = expr;
+    if (
+      callee.kind !== "reference" ||
+      callee.selectors?.length !== 1 ||
+      this.lexicalScope(scope, callee.name, callee.span) !== this.importScope
+    ) {
+      return undefined;
+    }
+
+    const binding = this.imports.get(callee.span.file)?.get(callee.name);
+    if (binding === undefined || !("standard" in binding) || binding.standard !== "strings") return undefined;
+
+    const member = this.selectorField(this.resolveSelector(present(callee.selectors[0]), scope));
+    return member === undefined ? undefined : scalarStringCall(member.name);
+  }
+
+  private fieldStringCall(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
+    if (expr.kind !== "call" || scope.parent === undefined) return undefined;
+
+    const call = this.stringFunction(expr, scope);
+    if (call === undefined || expr.arguments.length !== call.parameters.length) return undefined;
+
+    const reads = expr.arguments.map((argument) => this.deferredOperand(argument, scope));
+    if (reads.every((read) => read === undefined)) return undefined;
+
+    const args = expr.arguments.map((argument, index) => {
+      const read = reads[index];
+      if (read !== undefined) {
+        if (read.scope !== undefined) this.referencedScopes.add(read.scope);
+
+        return read;
+      }
+
+      const value = this.operandValue(argument, scope, true);
+      if (value.branches.length === 0) return undefined;
+
+      const atom = builtinOperand(value, this.budget, argument.span);
+
+      return atom === undefined ? unresolvedStringArgument : classifyStringArgument(present(call.parameters[index]), atom);
+    });
+    this.deferred = true;
+    references.push({ operation: "stringCall", plan: { call, arguments: args }, span: expr.span });
+
     return choice({ kind: "scalar", type: "any", sources: [expr.span] });
   }
 
@@ -2675,6 +2723,7 @@ class Analyzer {
       value.kind === "logicalAnd" ||
       value.kind === "logicalOr" ||
       value.kind === "interpolation" ||
+      (value.kind === "call" && this.stringFunction(value, lexical) !== undefined) ||
       (value.kind === "builtin" && value.name === "len");
     if (!canLower) return undefined;
 

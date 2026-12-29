@@ -2,6 +2,7 @@ import { isHiddenFieldKey, memberName } from "./field-name.js";
 import { CueBytes } from "./bytes.js";
 import type { InterpolationPart } from "./interpolation.js";
 import type { PredicatePlan } from "./predicate.js";
+import type { StringCallPlan } from "./stdlib-strings.js";
 import type { ArithmeticStep } from "./arithmetic-plan.js";
 import { fail, limits, present } from "./ast.js";
 import type { Bound, Presence, RegexOperator, Scalar, Span } from "./ast.js";
@@ -129,14 +130,21 @@ export interface InterpolationReference {
   readonly authored?: { readonly text: string; used: boolean };
 }
 
-export type ComputationReference = ArithmeticReference | InterpolationReference | PredicateReference;
+export interface StringCallReference {
+  readonly operation: "stringCall";
+  readonly span: Span;
+  readonly plan: StringCallPlan;
+}
+
+export type ComputationReference = ArithmeticReference | InterpolationReference | PredicateReference | StringCallReference;
 export type FieldReference = DirectReference | ComputationReference;
 
 export function isComputationReference(reference: FieldReference): reference is ComputationReference {
   return (
     reference.operation === "arithmetic" ||
     reference.operation === "interpolation" ||
-    reference.operation === "predicate"
+    reference.operation === "predicate" ||
+    reference.operation === "stringCall"
   );
 }
 
