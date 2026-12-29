@@ -57,6 +57,7 @@ import type {
   Choice,
   Constraint,
   LengthReference,
+  ListTransformReference,
   OperandReference,
   PathReference,
   IndexKey,
@@ -657,13 +658,53 @@ function compiledArithmeticCall(call: NestedScalarCall, budget: Budget, readers:
   return scalarArithmeticOperand(compiledScalarCall(call, budget, readers));
 }
 
+type ComputationFailure = Pick<Diagnostic, "code" | "message">;
+
+function runCompiledListTransform(
+  { plan }: ListTransformReference,
+  readList: (source: AliasReference) => unknown,
+  readers: ScalarArgumentReaders,
+  reader: DataReader,
+  budget: Budget,
+): Choice | ComputationFailure {
+  const conflict = { code: "conflict", message: "Value does not match the CUE list transform" } as const;
+  let result: Choice | undefined;
+  for (const step of plan.steps) {
+    budget.consume(step.span);
+    const args = step.arguments.map((argument) => resolveScalarArgument(argument, "int", budget, readers, false));
+    if (!args.every((argument): argument is number => typeof argument === "number" && Number.isSafeInteger(argument))) {
+      return conflict;
+    }
+
+    let original: Atom | undefined;
+    if (result !== undefined) {
+      original = result.branches[0];
+    } else if ("branches" in plan.source) {
+      original = builtinOperand(plan.source, budget, step.span);
+    } else {
+      const source = readList(plan.source);
+      if (!Array.isArray(source)) return { code: "type", message: "A CUE list transform needs a source list" };
+
+      original = reader.read(source, []).branches[0];
+    }
+
+    const output = transformLiveList(step.name, original, args[0], args[1], step.span, budget);
+    if (typeof output !== "object") return conflict;
+
+    checkListTransformOutput(output, step.span, budget);
+    result = output;
+  }
+
+  return result ?? conflict;
+}
+
 function checkFieldComputation(
   input: Record<string, unknown>,
   actual: unknown,
   reference: ComputationReference,
   fuel: Fuel,
   level: number,
-): Pick<Diagnostic, "code" | "message"> | undefined {
+): ComputationFailure | undefined {
   const operation =
     reference.operation === "predicate" && reference.plan.kind === "comparison" ? "comparison" : reference.operation;
   const limit = `Validation field ${operation} work limit exceeded`;
@@ -777,56 +818,42 @@ function checkFieldComputation(
 
       return { code: "conflict", message: "List length does not satisfy its CUE bounds" };
     } else if (reference.operation === "listTransform") {
-      const { plan } = reference;
       if (!Array.isArray(actual)) return { code: "type", message: "A CUE list transform needs a destination list" };
 
-      const readers = compiledScalarArguments(read, budget);
       const reader = new DataReader(budget, level + 1, (size) => {
         fuel.text -= size;
         return fuel.text >= 0;
       });
-      let result: Choice | undefined;
-      for (const step of plan.steps) {
-        budget.consume(step.span);
-        const args = step.arguments.map((argument) => resolveScalarArgument(argument, "int", budget, readers, false));
-        if (!args.every((argument): argument is number => typeof argument === "number" && Number.isSafeInteger(argument))) {
-          return { code: "conflict", message: "Value does not match the CUE list transform" };
-        }
+      const result = runCompiledListTransform(
+        reference, (source) => fieldOperandValue(input, source, fuel, level, operation, limit),
+        compiledScalarArguments(read, budget), reader, budget,
+      );
+      if (!("branches" in result)) return result;
 
-        let original: Atom | undefined;
-        if (result !== undefined) {
-          original = result.branches[0];
-        } else if ("branches" in plan.source) {
-          original = builtinOperand(plan.source, budget, step.span);
-        } else {
-          const source = fieldOperandValue(input, plan.source, fuel, level, operation, limit);
-          if (!Array.isArray(source)) return { code: "type", message: "A CUE list transform needs a source list" };
-
-          original = reader.read(source, []).branches[0];
-        }
-
-        const output = transformLiveList(step.name, original, args[0], args[1], step.span, budget);
-        if (typeof output !== "object") return { code: "conflict", message: "Value does not match the CUE list transform" };
-
-        checkListTransformOutput(output, step.span, budget);
-        result = output;
-      }
-
-      if (result !== undefined) {
-        const provided = reader.read(actual, []);
-        if (validFinal(meet(result, provided, budget, level + 1), budget, level + 1)) return undefined;
-      }
+      const provided = reader.read(actual, []);
+      if (validFinal(meet(result, provided, budget, level + 1), budget, level + 1)) return undefined;
 
       return { code: "conflict", message: "Value does not match the CUE list transform" };
     } else if (reference.operation === "numericReduction") {
       const { span, plan } = reference;
-      const inputList = fieldOperandValue(input, plan.source, fuel, level, operation, limit);
-      if (!Array.isArray(inputList)) return { code: "type", message: "A CUE list reducer needs a list" };
-
-      const value = new DataReader(budget, level + 1, (size) => {
+      const reader = new DataReader(budget, level + 1, (size) => {
         fuel.text -= size;
         return fuel.text >= 0;
-      }).read(inputList, []);
+      });
+      const readList = (source: AliasReference) => fieldOperandValue(input, source, fuel, level, operation, limit);
+      let value: Choice;
+      if (plan.input.operation === "listTransform") {
+        const transformed = runCompiledListTransform(plan.input, readList, compiledScalarArguments(read, budget), reader, budget);
+        if (!("branches" in transformed)) return transformed;
+
+        value = transformed;
+      } else {
+        const inputList = readList(plan.input);
+        if (!Array.isArray(inputList)) return { code: "type", message: "A CUE list reducer needs a list" };
+
+        value = reader.read(inputList, []);
+      }
+
       const reduced = reduceLiveNumericList(plan.name, value.branches[0], span, budget);
       if (typeof reduced === "object") {
         const atom = reduced.branches[0];
@@ -1375,6 +1402,16 @@ class Compiler {
     }
   }
 
+  private registerListTransformScopes({ plan }: ListTransformReference): void {
+    if (!("branches" in plan.source)) this.registerReferenceScopes(plan.source);
+
+    for (const step of plan.steps) {
+      if (--this.remaining < 0) fail("limit", "CUE compiler work limit exceeded", step.span);
+
+      this.registerScalarCallScopes(step.arguments, step.span);
+    }
+  }
+
   private registerScalarCallScopes(args: readonly ScalarCallArgument[], span: Span): void {
     visitScalarCallSources(args, () => {
       if (--this.remaining < 0) fail("limit", "CUE compiler work limit exceeded", span);
@@ -1799,16 +1836,11 @@ class Compiler {
               const { operand } = reference.plan;
               if (arithmeticSource(operand)) this.registerArithmeticScopes(operand.steps);
               else this.registerReferenceScopes(operand);
-            } else if (reference.operation === "numericReduction" || reference.operation === "listTransform") {
-              if (!("branches" in reference.plan.source)) this.registerReferenceScopes(reference.plan.source);
-
-              if (reference.operation === "listTransform") {
-                for (const step of reference.plan.steps) {
-                  if (--this.remaining < 0) fail("limit", "CUE compiler work limit exceeded", step.span);
-
-                  this.registerScalarCallScopes(step.arguments, step.span);
-                }
-              }
+            } else if (reference.operation === "numericReduction") {
+              if (reference.plan.input.operation === "listTransform") this.registerListTransformScopes(reference.plan.input);
+              else this.registerReferenceScopes(reference.plan.input);
+            } else if (reference.operation === "listTransform") {
+              this.registerListTransformScopes(reference);
             } else if (reference.operation === "stringJoin") {
               const { input, separator } = reference.plan;
               this.registerScalarCallScopes([separator], reference.span);

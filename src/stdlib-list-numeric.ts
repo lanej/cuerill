@@ -79,7 +79,7 @@ export function reduceLiveNumericList(
 
   if (state === "pending") return pendingCallArgument;
 
-  return reducePrefix(name, atom.prefix, [span], span, budget);
+  return reducePrefix(name, atom.prefix, [span], span, budget, final);
 }
 
 function reducePrefix(
@@ -88,6 +88,7 @@ function reducePrefix(
   sources: readonly Span[],
   span: Span,
   budget: Budget,
+  final = false,
 ): Choice | typeof pendingCallArgument | undefined {
   const operands: NumericAtom[] = [];
   for (const item of items) {
@@ -98,6 +99,20 @@ function reducePrefix(
     if (operand === undefined) return pendingCallArgument;
 
     if (!numeric(operand)) {
+      if (
+        final &&
+        operand.kind === "list" &&
+        listCallPrefix(
+          operand,
+          (units) => {
+            budget.consume(span, units);
+          },
+          true,
+        ) === "pending"
+      ) {
+        return pendingCallArgument;
+      }
+
       if (
         operand.kind === "scalar" &&
         operand.literal === undefined &&

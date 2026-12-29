@@ -14283,3 +14283,108 @@ test('nested list transforms charge intermediate expansion even when the result 
   assert.equal(compiled.check(oversized), false);
   assert.equal(compiled.validate(oversized).error.code, 'limit');
 });
+
+test('live numeric reducers consume nested transforms in evaluation, completion and compiled validation', () => {
+  for (const [fields, inputs, path = ['out']] of [
+    ['xs!:[...number],n!:int,out:list.Sum(list.Take(xs,n))', [
+      {xs:[0.1,0.2,9],n:2}, {xs:[1,2],n:0}, {xs:[1,2],n:2,out:3}, {xs:[1,2],n:2,out:1},
+      {xs:[1],n:-1}, {xs:[1],n:1.5},
+    ]],
+    ['xs!:[...number],n!:int,out:list.Product(list.Repeat(list.Drop(xs,1),n))', [
+      {xs:[8,-2,3],n:2}, {xs:[],n:2}, {xs:[0,2],n:0}, {xs:[0,2],n:2,out:2},
+    ]],
+    ['xs:*[5,3,1]|[...number],n:*2|int,out:list.Avg(list.Reverse(list.Take(xs,n)))', [
+      {}, {xs:[3,9,100]}, {xs:[1,2],n:0}, {xs:[1,2],n:2,out:1.5}, {xs:[1,2],n:2,out:1},
+    ]],
+    ['table!:{[string]:[...[...number]]},key!:string,node:{let Parts=list.Concat(table[key]),out:list.Min(Parts)}', [
+      {table:{x:[[],[2,1],[4]]},key:'x'}, {table:{x:[[]]},key:'x'}, {table:{x:[[1]]},key:'missing'},
+      {table:{x:[[1],[2]]},key:'x',node:{out:2}},
+    ], ['node','out']],
+    ['xs!:[..._],n!:int,out:list.Max(list.FlattenN(xs,n))', [
+      {xs:[1,[-3,[4]]],n:2}, {xs:[1,[-3,[4]]],n:1}, {xs:[1,[5]],n:1}, {xs:[],n:2},
+    ]],
+    ['n!:int,out:list.Sum(list.Repeat([1,2],n)) & out', [{n:5}, {n:0}, {n:2,out:4}]],
+    ['xs!:[...string],out:list.Sum(list.SortStrings(xs))', [{xs:[]}, {xs:['b','a']}]],
+  ]) {
+    const schema = 'import "list"\n#Rule:{' + fields + '}';
+    const model = load(schema);
+    const validator = model.compile('#Rule');
+    assert.match(model.types('#Rule').declaration, /"out": number/);
+    assert.ok(model.types('#Rule').runtimeOnly.includes('computed field equality'));
+    assert.throws(() => model.jsonSchema('#Rule'), error => error.diagnostic?.code === 'unsupported');
+    for (const input of inputs) {
+      const source = schema + '\nx:#Rule & ' + JSON.stringify(input);
+      const oracle = reference(source, ['export', '-e', 'x', '-']);
+      const valid = oracle.status === 0;
+      const evaluated = load(source).evaluate('x');
+      const completed = model.complete('#Rule', input);
+      assert.equal(evaluated.ok, valid, source + '\n' + JSON.stringify(evaluated) + '\n' + oracle.stderr);
+      assert.equal(completed.ok, valid, source + '\n' + JSON.stringify(completed) + '\n' + oracle.stderr);
+      const data = valid ? JSON.parse(oracle.stdout) : input;
+      if (valid) {
+        assert.deepEqual(JSON.parse(JSON.stringify(evaluated.value)), data, source);
+        assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), data, source);
+      }
+
+      assert.equal(validator.check(data), valid, source);
+      assert.equal(validator.validate(data).ok, valid, source);
+      if (valid) {
+        const destination = path.slice(0,-1).reduce((value, key) => value[key], data);
+        destination.out += 1;
+        const wrong = validator.validate(data);
+        assert.equal(validator.check(data), false, source);
+        assert.equal(wrong.error.code, 'conflict', source);
+        assert.deepEqual(wrong.error.path, path, source);
+        assert.ok(wrong.error.sources.some(span => schema.slice(span.start, span.end).match(/^list\.(Sum|Product|Avg|Min|Max)\(/)), source);
+      }
+    }
+  }
+});
+
+test('JSON Final reducers over transformed lists preserve argument errors and pending nested minima', () => {
+  for (const [fields, inputs] of [
+    ['xs:_,n:_,out:list.Sum(list.Take(xs,n))', [
+      {}, {out:true}, {xs:[1,2]}, {xs:[1,2],n:1,out:1}, {xs:[1,2],n:1,out:2}, {xs:[1,2],n:-1},
+    ]],
+    ['xs:_,n:int,m:int,out:list.Sum(list.Repeat(list.Take(xs,n),div(m,0)))', [
+      {}, {m:1}, {xs:[1],n:1,m:1},
+    ]],
+    ['xs:[[...int]&list.MinItems(2)],out:list.Sum(list.FlattenN(xs,1))', [
+      {}, {out:true}, {out:3}, {xs:[[1,2]],out:3}, {xs:[[1,2]],out:4},
+    ]],
+    ['xs:[[...int]&list.MinItems(2)],out:list.Sum(list.Reverse(xs))', [
+      {}, {out:true}, {xs:[[1,2]]}, {xs:[[]]},
+    ]],
+    ['xs:[number,"bad"],out:list.Product(list.Reverse(xs))', [{}, {out:true}, {xs:[1,'bad']}]],
+  ]) {
+    const rule = '{' + fields + '}';
+    for (const named of [true, false]) {
+      for (const input of inputs) {
+        const source = 'import ("encoding/json"\n"list")\n' + (named ? '#Rule:' + rule + '\n' : '') +
+          'x:json.Validate(' + JSON.stringify(JSON.stringify(input)) + ',' + (named ? '#Rule' : rule) + ')';
+        const oracle = reference(source, ['export', '-e', 'x', '-']);
+        const result = load(source).evaluate('x');
+        assert.equal(result.ok, oracle.status === 0, source + '\n' + JSON.stringify(result) + '\n' + oracle.stderr);
+      }
+    }
+  }
+});
+
+test('reducers of transformed lists preserve exact export and charge intermediate expansions', () => {
+  const schema = 'import "list"\n#Rule:{xs!:[...number],n!:int,out:list.Sum(list.Take(list.Repeat(xs,n),2))}';
+  const model = load(schema);
+  const validator = model.compile('#Rule');
+  const exact = schema + '\nx:#Rule & {xs:[9007199254740991,2],n:1}';
+  const oracle = reference(exact, ['export', '-e', 'x.out', '-']);
+  assert.equal(oracle.status, 0, oracle.stderr);
+  assert.ok(load(exact).exportJson('x').includes('"out":' + oracle.stdout.trim() + ','));
+  const unsafe = {xs:[9007199254740991,2],n:1};
+  assert.equal(model.complete('#Rule', unsafe).error.code, 'unsupported');
+  assert.equal(validator.check({...unsafe,out:0}), false);
+  assert.equal(validator.validate({...unsafe,out:0}).error.code, 'unsupported');
+
+  const huge = {xs:[1,2],n:250000};
+  assert.equal(model.complete('#Rule', huge).error.code, 'limit');
+  assert.equal(validator.check({...huge,out:3}), false);
+  assert.equal(validator.validate({...huge,out:3}).error.code, 'limit');
+});

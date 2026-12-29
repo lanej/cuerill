@@ -206,7 +206,7 @@ export interface StringJoinReference {
 export interface NumericReductionReference {
   readonly operation: "numericReduction";
   readonly span: Span;
-  readonly plan: { readonly name: NumericReducer; readonly source: AliasReference };
+  readonly plan: { readonly name: NumericReducer; readonly input: AliasReference | ListTransformReference };
 }
 
 export interface ListTransformStep {

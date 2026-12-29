@@ -416,6 +416,14 @@ class DeferredFields {
         this.budget.consume(span);
       }, inspectPath, inspectArithmetic);
     };
+    const inspectListTransform = ({ plan }: ListTransformReference) => {
+      if (!("branches" in plan.source)) inspectPath(plan.source);
+
+      for (const step of plan.steps) {
+        this.budget.consume(step.span);
+        inspectScalarCall(step.arguments, step.span);
+      }
+    };
     for (const ref of references) {
       this.budget.consume(ref.span);
       if (ref.operation === "arithmetic") {
@@ -440,16 +448,11 @@ class DeferredFields {
         if (input.kind === "field") inspectPath(input.source);
         else if (input.kind === "list") inspectScalarCall(input.items, ref.span);
         else if (input.kind === "call") inspectScalarCall(input.plan.arguments, ref.span);
-      } else if (ref.operation === "numericReduction" || ref.operation === "listTransform") {
-        const { source } = ref.plan;
-        if (!("branches" in source)) inspectPath(source);
-
-        if (ref.operation === "listTransform") {
-          for (const step of ref.plan.steps) {
-            this.budget.consume(step.span);
-            inspectScalarCall(step.arguments, step.span);
-          }
-        }
+      } else if (ref.operation === "numericReduction") {
+        if (ref.plan.input.operation === "listTransform") inspectListTransform(ref.plan.input);
+        else inspectPath(ref.plan.input);
+      } else if (ref.operation === "listTransform") {
+        inspectListTransform(ref);
       } else if (ref.operation === "listSlice") {
         inspectPath(ref.plan.source);
         for (const bound of [ref.plan.start, ref.plan.end]) {
@@ -1411,27 +1414,38 @@ class DeferredFields {
       return reject("incomplete", "A live CUE list reducer needs numeric elements", path, sources);
     };
 
-    let source: Source;
-    try {
-      source = this.source(frame, plan.source, path, "reduction");
-    } catch (error) {
-      if (error instanceof CueError && error.diagnostic.code === "cycle") {
-        return reject("unsupported", "A cyclic CUE list reduction needs a supplied-value fixpoint", path, sources);
+    const bottom = { constraint: { branches: [], sources } };
+    let value: Choice;
+    if (plan.input.operation === "listTransform") {
+      const transformed = this.listTransform(frame, plan.input, path);
+      if (this.requireConcrete) return pending("number");
+
+      if (transformed.pending !== undefined) return incomplete();
+
+      value = transformed.constraint;
+    } else {
+      let source: Source;
+      try {
+        source = this.source(frame, plan.input, path, "reduction");
+      } catch (error) {
+        if (error instanceof CueError && error.diagnostic.code === "cycle") {
+          return reject("unsupported", "A cyclic CUE list reduction needs a supplied-value fixpoint", path, sources);
+        }
+
+        if (this.finalValidation && error instanceof CueError && error.diagnostic.code === "incomplete") return incomplete();
+
+        throw error;
       }
 
-      if (this.finalValidation && error instanceof CueError && error.diagnostic.code === "incomplete") return incomplete();
+      if (this.requireConcrete) return pending("number");
 
-      throw error;
+      if (source.value.branches.length === 0) return bottom;
+
+      if (source.mayBeAbsent || source.pendingIndex || source.pendingFinal) return incomplete();
+
+      value = this.resolve(source.value, source.path, source.parent, source.path.length);
     }
 
-    if (this.requireConcrete) return pending("number");
-
-    if (source.value.branches.length === 0) return { constraint: { branches: [], sources } };
-
-    if (source.mayBeAbsent || source.pendingIndex || source.pendingFinal) return incomplete();
-
-    const value = this.resolve(source.value, source.path, source.parent, source.path.length);
-    const bottom = { constraint: { branches: [], sources } };
     if (value.branches.length === 0) return bottom;
 
     const atom = builtinOperand(value, this.budget, span, true);
