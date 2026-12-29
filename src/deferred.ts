@@ -1,3 +1,4 @@
+import { memberName } from "./field-name.js";
 import { CueBytes } from "./bytes.js";
 import { isNumeric, sameScalar } from "./numeric.js";
 import { DataReader, inputSpan } from "./data.js";
@@ -657,7 +658,7 @@ class DeferredFields {
         this.budget.consume(present(value.sources[0]));
         if (!capturedNestedDefinitions.has(value)) continue;
 
-        const resolved = this.resolve(value, [...frame.path, name], frame, depth + 1);
+        const resolved = this.resolve(value, [...frame.path, memberName(name)], frame, depth + 1);
         if (!resolved.branches.some((branch) => viable(branch, this.budget, depth + 1))) return name;
       }
     } finally {
@@ -694,7 +695,7 @@ class DeferredFields {
       : {
           code: "conflict",
           message: "Incompatible CUE definition",
-          path: [...path, invalid],
+          path: [...path, memberName(invalid)],
           sources: present(atom.definitions?.get(invalid)).sources,
         };
   }

@@ -227,7 +227,7 @@ export function generate(
           const existing = selectedNames.get(body);
           if (existing !== undefined) return existing;
 
-          const label = atom.definition.name.slice(1);
+          const label = atom.definition.name.slice(atom.definition.name.startsWith("_#") ? 2 : 1);
           const base = reservedTypeNames.has(label) ? `$${label}` : label;
           let name = base;
           for (let suffix = 2; aliasNames.has(name); suffix++) {

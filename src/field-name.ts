@@ -2,6 +2,27 @@ const longNonStarterRun = /[\p{M}\u1160-\u11ff\u3131-\u318e\uff9e-\uffdc\u{16d67
 
 export const streamSafeLabelLimit = "CUE field label needs stream-safe Unicode normalization";
 
+export function isHiddenName(name: string): boolean {
+  return name.length > 1 && name.startsWith("_") && !name.startsWith("__");
+}
+
+export function isDefinitionName(name: string): boolean {
+  return name.startsWith("#") || name.startsWith("_#");
+}
+
+export function isScopedName(name: string): boolean {
+  return isDefinitionName(name) || isHiddenName(name);
+}
+
+export function memberName(key: string): string {
+  return key.slice(key.indexOf(":") + 1);
+}
+
+export function isHiddenFieldKey(key: string): boolean {
+  const name = memberName(key);
+  return isHiddenName(name) && !name.startsWith("_#");
+}
+
 export function normalizeFieldName(name: string): string | undefined {
   let index = 0;
   while (index < name.length && name.charCodeAt(index) <= 0x7f) index++;

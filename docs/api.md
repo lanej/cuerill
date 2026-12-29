@@ -39,6 +39,20 @@ service.complete("#Service", {}); // { ok: true, value: { port: 8080 } }
 
 Each alias belongs to its source file, so files in one package can use different aliases for the same imported package. The default alias is its package name. Use dot selectors for definitions such as `limits.#Port`, and dot or string-index selection for regular fields. Missing packages, cycles, duplicate aliases and unused imports raise diagnostics. Give each file a distinct source name within any package that declares imports. A missing or nonregular selector is bottom and can be eliminated by a disjunction. The built-in `strings`, `list`, and `time` imports are resolved internally. Other standard-library packages, package namespace values, and projections that require re-expanding copied closed definitions remain outside the current subset.
 
+## Hidden fields and definitions
+
+Use an unquoted `_field` as a package-private field and `_#Definition` as a package-private definition. They can supply authored CUE values and constraints. They stay out of JSON and generated public object properties. A quoted label such as `"_field"` remains a regular data field and can coexist with an unquoted `_field`.
+
+```cue
+_defaultPort: 8080
+_#Port: uint16 & >=1
+#Service: {
+    port: *_defaultPort | _#Port
+}
+```
+
+Hidden fields with `?` or `!` and refinements that need to recompute a previously read hidden value report an unsupported diagnostic.
+
 ## String constraints and functions
 
 Import `"strings"` to use `MinRunes`, `MaxRunes`, `Contains`, `HasPrefix`, and `HasSuffix` as string constraints. Supply the string as the first argument to call the predicate for a boolean result. Rune limits count Unicode code points, including each character of a decomposed sequence. They project to JSON Schema length limits and appear in the TypeScript runtime-only metadata.
