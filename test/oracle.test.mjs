@@ -16588,6 +16588,123 @@ test('module adapter agrees with CUE on inherited package instances and a pinned
 });
 
 
+test('data-driven fields compose with layered definitions from a pinned module', () => {
+  const directory = mkdtempSync(join(tmpdir(),'cuerill-layered-module-'));
+  const dependency = new Map([
+    ['cue.mod/module.cue','module:"dep.test/catalog@v1"\nlanguage:version:"v0.17.0"'],
+    ['defaults.cue','package policies\n#Defaults:{settings:{#Bias:*2|int},bias:settings.#Bias}'],
+  ]);
+  const files = new Map([
+    ['cue.mod/module.cue','module:"example.test/app@v0"\nlanguage:version:"v0.17.0"\ndeps:"dep.test/catalog@v1":v:"v1.2.0"'],
+    ['cue.mod/local-module.cue','deps:"dep.test/catalog@v1":replaceWith:"./catalog"'],
+    ['base.cue','package app\nimport "dep.test/catalog@v1:policies"\n#Base:policies.#Defaults'],
+    ['env/refinement.cue','package app\n#Local:{#Base,settings:{#Bias:3}}'],
+    ['env/rules.cue',[
+      'package app',
+      '#Rule:{',
+      '    #Local',
+      '    port!:int',
+      '    if port > 1024 {tls:*true|bool}',
+      '    items!:[...int]',
+      '    out:[for n in items if n > 0 {n*2}]',
+      '    services!:{[string]:int}',
+      String.raw`    routes:{for name,endpoint in services if endpoint > 0 {"\(name)":{port:endpoint,enabled:*true|bool}}}`,
+      '}',
+    ].join('\n')],
+  ]);
+  const fileView = sources => ({
+    readFile: path => sources.get(path),
+    listFiles: dir => [...sources.keys()].flatMap(path => {
+      const components = path.split('/');
+      const file = components.pop();
+      return (components.join('/') || '.') === dir ? [file] : [];
+    }).reverse(),
+  });
+  const host = {
+    ...fileView(files),
+    resolveLocalModule(request) {
+      assert.deepEqual(request,{module:'dep.test/catalog@v1',directory:'./catalog'});
+      return fileView(dependency);
+    },
+    resolveModule: () => assert.fail('Expected the pinned module to use its local replacement'),
+  };
+  const write = (path,text) => {
+    const file = join(directory,path);
+    mkdirSync(join(directory,...path.split('/').slice(0,-1)),{recursive:true});
+    writeFileSync(file,text);
+  };
+  const options = {directory:'env',packageName:'app'};
+
+  try {
+    for (const [path,text] of files) write(path,text);
+    for (const [path,text] of dependency) write('catalog/' + path,text);
+    const program = loadModule(host,options);
+    const validator = program.compile('#Rule');
+    assert.equal(program.languageVersion,'v0.17.0');
+    assert.equal(program.evaluate('#Base').value.bias,2);
+    const types = program.types('#Rule');
+    assert.deepEqual(types,loadModule(host,options).types('#Rule'));
+    assert.match(types.declaration,/"bias": 3/);
+    for (const name of ['port','items','services']) {
+      assert.ok(types.declaration.includes(JSON.stringify(name) + ':'),types.declaration);
+    }
+    assert.ok(types.runtimeOnly.includes('comprehension expansion'));
+    assert.ok(types.runtimeOnly.includes('numeric bounds'));
+
+    for (const [data,valid] of [
+      [{port:2048,items:[1,-2,3]},true],
+      [{port:1024,items:[1,-2,3]},true],
+      [{port:2048,items:[],tls:false},true],
+      [{port:1024,items:[],tls:true},false],
+      [{port:2048,items:[1],bias:2},false],
+      [{port:2048,items:[1],out:[3]},false],
+      [{port:2048,items:[],routes:{unknown:{port:443}}},false],
+      [{port:2048,items:[],extra:true},false],
+      [{items:[]},false],
+    ]) {
+      const input = {services:{https:443,disabled:0},...data};
+      const text = 'package app\nresult:#Rule & ' + JSON.stringify(input);
+      write('env/result.cue',text);
+      files.set('env/result.cue',text);
+      const official = spawnSync(cue,['export','-e','result','./env:app'],{
+        cwd:directory,encoding:'utf8',timeout:10_000,env:{...process.env,CUE_REGISTRY:'none'},
+      });
+      if (official.error) throw official.error;
+      assert.equal(official.status === 0,valid,text + '\n' + official.stderr);
+      const authored = loadModule(host,options);
+      const evaluation = authored.evaluate('result');
+      const completion = program.complete('#Rule',input);
+      assert.equal(evaluation.ok,valid,text);
+      assert.equal(completion.ok,valid,text);
+      const checked = valid ? JSON.parse(official.stdout) : input;
+      assert.equal(validator.check(checked),valid,text);
+      assert.equal(validator.validate(checked).ok,valid,text);
+      if (valid) {
+        const exported = authored.exportJson('result');
+        assert.deepEqual(JSON.parse(exported),checked,text);
+        assert.deepEqual(JSON.parse(JSON.stringify(completion.value)),checked,text);
+        assert.equal(loadModule(host,options).exportJson('result'),exported,text);
+      }
+    }
+  } finally {
+    rmSync(directory,{recursive:true,force:true});
+  }
+});
+
+test('ordered guards reject embeddings that need to refine the guard or generated field', () => {
+  for (const [embedded, message] of [
+    ['port:int',/independent of embedded constraints/],
+    ['tls:bool',/embeddings and generated fields/],
+  ]) {
+    const schema = '#Base:{' + embedded + '}\n#Rule:{#Base,port!:int,if port > 1024 {tls:true}}';
+    const source = schema + '\nx:#Rule & {port:2048}';
+    const official = reference(source,['export','-e','x','-']);
+    assert.equal(official.status,0,official.stderr);
+    assert.throws(() => load(source), error =>
+      error.diagnostic?.code === 'unsupported' && message.test(error.diagnostic.message), source);
+  }
+});
+
 test('build attributes preserve official CUE package discovery and syntax errors', () => {
   const temp = mkdtempSync(join(tmpdir(), 'cuerill-build-attrs-'));
   const manifest = 'module:"example.test/app@v0"\nlanguage: version:"v0.17.0"';

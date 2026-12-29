@@ -193,6 +193,7 @@ interface Scope {
     generatedPatterns?: readonly Patterns[];
     resolvedPatterns?: Patterns;
     producedStruct?: true;
+    orderedPartition?: true;
   };
   readonly dynamic?: {
     readonly pending: readonly DynamicFieldDecl[];
@@ -1410,7 +1411,7 @@ class Analyzer {
     const declarations = scope.groups.get(name);
     const generated = scope.comprehensions?.fields?.get(name);
     if (embedded && generated) {
-      fail("unsupported", "Overlapping file embeddings and generated fields require shared evaluation", span);
+      fail("unsupported", "Overlapping CUE embeddings and generated fields require shared evaluation", span);
     }
 
 
@@ -4742,7 +4743,8 @@ class Analyzer {
     const first = present(state.declarations[0]);
     if (
       scope.dynamic ||
-      scope.embeddings?.declarations.some((declaration) => declaration.kind === "embedding") === true
+      (state.orderedPartition !== true &&
+        scope.embeddings?.declarations.some((declaration) => declaration.kind === "embedding") === true)
     ) {
       fail(
         "unsupported",
@@ -6980,7 +6982,7 @@ class Analyzer {
     if (
       nodes === undefined ||
       child.dynamic !== undefined ||
-      child.embeddings !== undefined ||
+      child.embeddings?.declarations.some((declaration) => declaration.kind !== "embedding") === true ||
       child.patterns.length > 0 ||
       child.definitionGroups.size > 0 ||
       child.lets !== undefined
@@ -7076,6 +7078,20 @@ class Analyzer {
     const combinations = 2 ** tests.length;
     if (combinations > limits.alternatives) fail("limit", "Too many CUE conditional field alternatives", expr.span);
 
+    const embedded = this.namedEmbeddings(child);
+    if (embedded !== undefined) {
+      if (embedded.remaining.length > 0) {
+        fail("unsupported", "CUE ordered guards require resolved embedded constraints", expr.span);
+      }
+
+      for (const name of names) {
+        this.budget.consume(expr.span);
+        if (embedded.fields.has(name)) {
+          fail("unsupported", "CUE ordered guards require fields independent of embedded constraints", expr.span);
+        }
+      }
+    }
+
     const partitions = tests.map((test): PartitionTest => {
       // Keep the check on a live field when the other operand is already concrete.
       if (
@@ -7125,7 +7141,14 @@ class Analyzer {
         return { ...declaration, clauses: [{ kind: "if", condition, span }] };
       });
       const branch: StructExpr = { ...expr, declarations };
-      const value = this.structValue(branch, this.structScope(branch, scope, child.closed, child.owner), guards);
+      const branchScope = this.structScope(branch, scope, child.closed, child.owner);
+      if (embedded !== undefined) {
+        // Named definitions resolve in their original scope, independently of the synthetic guards.
+        present(branchScope.embeddings).value = embedded;
+        present(branchScope.comprehensions).orderedPartition = true;
+      }
+
+      const value = this.structValue(branch, branchScope, guards);
       branches.push({ marked: false, span: expr.span, value });
     }
 
