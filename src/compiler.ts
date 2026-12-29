@@ -886,7 +886,11 @@ function checkFieldComputation(
       const result = resolveDeferred(meet(expected, data, budget, level + 1), budget);
       if (validFinal(result, budget, level + 1)) return undefined;
 
-      return { code: "conflict", message: "Value does not satisfy the generated CUE comprehension" };
+      return {
+        code: "conflict",
+        message: "Value does not satisfy the generated CUE comprehension",
+        sources: joinSources([reference.span], expected.sources),
+      };
     } else if (reference.operation === "listTransform") {
       if (!Array.isArray(actual)) return { code: "type", message: "A CUE list transform needs a destination list" };
 
@@ -1957,7 +1961,7 @@ class Compiler {
             } else if (reference.operation === "listTransform") {
               this.registerListTransformScopes(reference);
             } else if (reference.operation === "comprehension") {
-              this.registerReferenceScopes(reference.plan.source);
+              for (const step of reference.plan.steps) this.registerReferenceScopes(step.source);
             } else if (reference.operation === "scalarChoice") {
               for (const read of reference.reads) this.registerReferenceScopes(read);
             } else if (reference.operation === "stringJoin") {

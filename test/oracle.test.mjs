@@ -3744,22 +3744,180 @@ test('ordered conditional fields agree with official CUE on narrowing and closur
   }
 });
 
-test('deferred comprehensions report composite destination closure they cannot establish', () => {
+test('deferred comprehensions share inherited closure with authored destination fields', () => {
   const cases = [
-    ['{items!:[...int],out:[for n in items {{v:n}}] & [...{z?:int}]}', {items:[1],out:[{z:2}]}],
-    [String.raw`{items!:{[string]:int},out:{for k,n in items {"\(k)":{v:n}}} & {[string]:{z?:int}}}`, {items:{a:1}}],
-    [String.raw`{items!:{[string]:int},out:{for k,n in items {"\(k)":{v:n}}}} & {out:{a:{z:int}}}`, {items:{a:1},out:{a:{z:2}}}],
+    [
+      'items!:[...int]', '[for n in items {{v:n}}]', '[...{tag!:string, options:{strict:*true|bool}}]',
+      [
+        [{items:[1],out:[{tag:'one'}]}, true],
+        [{items:[1],out:[{tag:'one',v:1,options:{strict:false}}]}, true],
+        [{items:[1],out:[{tag:'one',v:1,options:{strict:true,extra:1}}]}, false],
+        [{items:[1],out:[{tag:'one',extra:true}]}, false],
+        [{items:[1]}, false],
+        [{items:[]}, true],
+      ],
+    ],
+    [
+      'items!:[...int]', '[for n in items {{p:{v:n,...}}}]', '[{p:{tag:"one"}}]',
+      [
+        [{items:[1],out:[{p:{extra:true}}]}, true],
+        [{items:[1,2]}, false],
+        [{items:[]}, false],
+      ],
+    ],
+    [
+      'items!:[...int]', '[for n in items {close({v:n})}]', '[...{tag!:string}]',
+      [[{items:[1],out:[{tag:'one'}]}, false], [{items:[]}, true]],
+    ],
+    [
+      'items!:[...int]', '[for n in items {{v:n}}]', '[...close({tag!:string})]',
+      [[{items:[1],out:[{tag:'one'}]}, false], [{items:[]}, true]],
+    ],
+    [
+      'items!:{[string]:int}', String.raw`{for k,n in items if n > 0 {"\(k)":{v:n}}}`, '{[string]:{tag?:string}}',
+      [
+        [{items:{a:1}}, true],
+        [{items:{a:1},out:{a:{tag:'one'}}}, true],
+        [{items:{a:1},out:{b:{tag:'two'}}}, true],
+        [{items:{a:1},out:{b:{v:2}}}, false],
+        [{items:{a:1},out:{a:{unexpected:1}}}, false],
+        [{items:{a:0},out:{a:{tag:'zero'}}}, true],
+      ],
+    ],
+    [
+      'items!:{[string]:int}', String.raw`{for k,n in items {"\(k)":{v:n}}}`, '{a:{tag!:string}}',
+      [
+        [{items:{a:1},out:{a:{tag:'one'}}}, true],
+        [{items:{a:1},out:{a:{tag:'one'},b:{tag:'two'}}}, false],
+        [{items:{a:1}}, false],
+      ],
+    ],
   ];
-  for (const [expression, input] of cases) {
-    const schema = '#Rule:' + expression;
-    const source = schema + '\nx:#Rule & ' + JSON.stringify(input);
-    const official = reference(source, ['export','-e','x','-']);
-    assert.equal(official.status, 0, official.stderr);
-    const program = load(schema);
-    assert.equal(load(source).evaluate('x').error.code, 'unsupported', source);
-    assert.equal(program.complete('#Rule', input).error.code, 'unsupported', source);
-    assert.throws(() => program.compile('#Rule'), error => error.diagnostic?.code === 'unsupported', source);
+  for (const [source, generated, destination, inputs] of cases) {
+    for (const parts of [[generated,destination],[destination,generated]]) {
+      const schema = '#Rule:{' + source + ', out:' + parts.join(' & ') + '}';
+      compareComprehensionClosure(schema, inputs);
+    }
+
+    // Duplicate receiver declarations exercise the same lexical field grouping.
+    const schema = '#Rule:{' + source + ', out:' + generated + ', out:' + destination + '}';
+    compareComprehensionClosure(schema, inputs);
   }
+});
+
+test('multiple deferred comprehensions close their unified output once', () => {
+  const list = [
+    '[for n in left {{a:n}}]', '[for n in right {{b:n+1}}]', '[...{tag:*"ok"|string}]',
+  ];
+  for (const order of [[0,1,2],[0,2,1],[1,0,2],[1,2,0],[2,0,1],[2,1,0]]) {
+    const schema = '#Rule:{left!:[...int],right!:[...int],out:' + order.map((index) => list[index]).join(' & ') + '}';
+    compareComprehensionClosure(schema, [
+      [{left:[1,2],right:[3,4]}, true],
+      [{left:[1],right:[3],out:[{a:1,b:4,tag:'ok'}]}, true],
+      [{left:[1],right:[3],out:[{a:1,b:3}]}, false],
+      [{left:[1],right:[3],out:[{extra:true}]}, false],
+      [{left:[1,2],right:[3]}, false],
+      [{left:[],right:[]}, true],
+    ]);
+    const validator = load(schema).compile('#Rule');
+    assert.equal(validator.check({left:[1],right:[3],out:[{a:1,b:4}]}), false);
+  }
+
+  const map = [
+    String.raw`{for k,n in left {"\(k)":{a:n}}}`,
+    String.raw`{for k,n in right if n > 0 {"\(k)":{b:n+1}}}`,
+  ];
+  for (const order of [map,map.toReversed()]) {
+    const schema = '#Rule:{left!:{[string]:int},right!:{[string]:int},out:' + order.join(' & ') + '}';
+    compareComprehensionClosure(schema, [
+      [{left:{both:1,one:2},right:{both:3,two:4,skip:0}}, true],
+      [{left:{both:1},right:{both:3},out:{both:{a:1,b:4}}}, true],
+      [{left:{both:1},right:{both:3},out:{both:{a:1,b:4,extra:true}}}, false],
+      [{left:{both:1},right:{both:3},out:{new:{b:1}}}, false],
+      [{left:{},right:{}}, true],
+    ]);
+  }
+});
+
+function compareComprehensionClosure(schema, inputs) {
+  const program = load([{file:'closure.cue',text:schema}]);
+  const validator = program.compile('#Rule');
+  for (const [input, valid] of inputs) {
+    const source = schema + '\nx:#Rule & ' + JSON.stringify(input);
+    const oracle = reference(source, ['export','-e','x','-']);
+    assert.equal(oracle.status === 0, valid, source + '\n' + oracle.stderr);
+    const authored = load(source).evaluate('x');
+    const completed = program.complete('#Rule', input);
+    assert.equal(authored.ok, valid, source);
+    assert.equal(completed.ok, valid, source);
+    const candidate = valid ? JSON.parse(oracle.stdout) : input;
+    if (valid) {
+      assert.deepEqual(JSON.parse(JSON.stringify(authored.value)), candidate, source);
+      assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), candidate, source);
+    }
+    assert.equal(validator.check(candidate), valid, source);
+    const checked = validator.validate(candidate);
+    assert.equal(checked.ok, valid, source);
+    if (!valid) {
+      assert.ok(checked.error.sources.some(({file}) => file === 'closure.cue'), source);
+    }
+  }
+}
+
+test('comprehension layers in separate files retain both sources and one closure', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'cuerill-comprehension-layers-'));
+  try {
+    const base = {
+      file:join(directory, 'base.cue'),
+      text:'package shapes\n#Rule:{items!:[...int],out:[for n in items {{value:n}}]}',
+    };
+    const added = {
+      file:join(directory, 'added.cue'),
+      text:'package shapes\n#Rule:{out:[...{tag:*"ok"|string}]}\nx:#Rule & {items:[1,2]}',
+    };
+    for (const {file,text} of [base,added]) writeFileSync(file, text);
+    for (const files of [[base,added],[added,base]]) {
+      const official = reference('', ['export','-e','x',...files.map(({file}) => file)]);
+      assert.equal(official.status, 0, official.stderr);
+      const expected = JSON.parse(official.stdout);
+      const program = load(files);
+      assert.deepEqual(JSON.parse(program.exportJson('x')), expected);
+      assert.deepEqual(JSON.parse(JSON.stringify(program.complete('#Rule', {items:[1,2]}).value)), expected);
+      const validator = program.compile('#Rule');
+      assert.equal(validator.check(expected), true);
+      const invalid = {items:[1,2],out:[{value:1,tag:'ok'},{value:2,tag:'ok',extra:true}]};
+      const checked = validator.validate(invalid);
+      assert.equal(checked.ok, false);
+      assert.equal(validator.check(invalid), false);
+      assert.deepEqual(checked.error.path, ['out']);
+      for (const {file} of files) assert.ok(checked.error.sources.some((span) => span.file === file));
+    }
+  } finally {
+    rmSync(directory, {recursive:true, force:true});
+  }
+});
+
+test('compiled selectors can read fields from a jointly closed comprehension', () => {
+  const schema = '#Rule:{items!:[...int],out:[for n in items {{v:n}}] & [...{tag:*"ok"|string}], first:out[0].tag, firstNumber:out[0].v}';
+  compareComprehensionClosure(schema, [
+    [{items:[1]}, true],
+    [{items:[1],out:[{tag:'one'}]}, true],
+    [{items:[1],out:[{tag:'two'}],first:'one'}, false],
+    [{items:[1],firstNumber:2}, false],
+    [{items:[]}, false],
+  ]);
+  const model = load(schema);
+  assert.match(model.types('#Rule').declaration, /"tag": [^;]*string/);
+  assert.ok(model.types('#Rule').runtimeOnly.includes('comprehension expansion'));
+});
+
+test('comprehension closure reports unresolved destination rules explicitly', () => {
+  const schema = String.raw`#Rule:{items!:{[string]:int},out:{for k,n in items {"\(k)":{v:n}}} & {[=~"^a"]:{z?:int}}}`;
+  const input = {items:{a:1}};
+  assert.equal(reference(schema + '\nx:#Rule & ' + JSON.stringify(input), ['export','-e','x','-']).status, 0);
+  const program = load(schema);
+  assert.equal(program.complete('#Rule', input).error.code, 'unsupported');
+  assert.throws(() => program.compile('#Rule'), error => error.diagnostic?.code === 'unsupported');
 });
 
 test('deferred comprehension work is bounded and skipped bodies still resolve names', () => {
@@ -3780,6 +3938,14 @@ test('deferred comprehension work is bounded and skipped bodies still resolve na
   assert.equal(validator.check(input), false);
   assert.throws(() => model.jsonSchema('#Rule'), (error) => error.diagnostic?.code === 'unsupported');
   assert.ok(model.types('#Rule').runtimeOnly.includes('comprehension expansion'));
+
+  const joined = load('#Rule:{items!:[...int],out:[for n in items {{a:n}}] & [for n in items {{b:n}}]}');
+  const compiled = joined.compile('#Rule');
+  const completed = joined.complete('#Rule', {items});
+  assert.equal(completed.error.code, 'limit');
+  const output = {items, out:items.map((value) => ({a:value,b:value}))};
+  assert.equal(compiled.validate(output).error.code, 'limit');
+  assert.equal(compiled.check(output), false);
 });
 
 test('generated list constraints agree with CUE through completion, validation and projection', () => {

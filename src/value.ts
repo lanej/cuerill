@@ -226,14 +226,25 @@ export interface ListTransformReference {
   };
 }
 
+interface ComprehensionStep {
+  readonly source: AliasReference;
+  expand(
+    source: Choice,
+    closure: "open" | "deferred" | "apply",
+    destination: Choice | undefined,
+    budget: Budget,
+  ): Choice;
+}
+
 export interface ComprehensionReference {
   readonly operation: "comprehension";
   readonly span: Span;
   readonly closed?: true;
+  /** Constraints authored in the same scope, before inheriting its closure. */
+  readonly destination?: Choice;
   readonly plan: {
-    readonly source: AliasReference;
     readonly shape: "list" | "struct";
-    expand(source: Choice, closed: boolean, budget: Budget): Choice;
+    readonly steps: readonly ComprehensionStep[];
   };
 }
 
@@ -315,6 +326,10 @@ export function fieldReferenceSteps(reference: FieldReference): number {
 }
 
 export function sameFieldReference(left: FieldReference, right: FieldReference): boolean {
+  if (left.operation === "comprehension" && right.operation === "comprehension") {
+    return left.plan === right.plan && left.closed === right.closed && left.destination === right.destination;
+  }
+
   if (isComputationReference(left) || isComputationReference(right)) {
     return (
       isComputationReference(left) &&
