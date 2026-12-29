@@ -1328,15 +1328,19 @@ class DeferredFields {
     });
   }
 
-  resolveSuppliedComprehension(
-    reference: ComprehensionReference,
+  resolveSuppliedProjection(
+    reference: ComprehensionReference | AliasReference,
     context: CaptureFrame,
     reader: DataReader,
   ): Choice {
     const path = Array.from({ length: context.level }, () => patternField);
     const frame = present(this.suppliedAncestors(context, path, () => reader));
 
-    return this.comprehension(frame, reference, [...path, patternField]).constraint;
+    const destination = [...path, patternField];
+
+    return reference.operation === "comprehension"
+      ? this.comprehension(frame, reference, destination).constraint
+      : this.source(frame, reference, destination, "alias").value;
   }
 
   private comprehension(
@@ -3022,7 +3026,8 @@ class DeferredFields {
     if (references.every((item): item is AliasReference =>
       item.operation === undefined && (item.hidden !== undefined || item.definitionSteps !== undefined),
     )) {
-      return references.reduce((result, item) => this.namespaceAlias(frame, result, item, path), field);
+      const initial = { presence: field.presence, value: field.value };
+      return references.reduce<FieldValue>((result, item) => this.namespaceAlias(frame, result, item, path), initial);
     }
 
     if (!references.every((other) => sameFieldReference(reference, other)) || field.value.branches.length > 1) {
@@ -3103,9 +3108,18 @@ class DeferredFields {
     const span = reference.span;
     const source = this.source(frame, reference, path, "alias");
     const value = source.value;
-    if (this.requireConcrete && (source.mayBeAbsent || source.projected)) {
+    if (this.requireConcrete && source.mayBeAbsent) {
       const member = reference.definitionSteps === undefined ? "hidden CUE alias" : "CUE definition alias";
-      return reject("unsupported", `A deferred ${member} needs a present and unambiguous receiver`, path, [span]);
+      return reject("unsupported", `A deferred ${member} needs a present receiver`, path, [span]);
+    }
+
+    let references = field.references;
+    if (this.requireConcrete && source.projected) {
+      if (reference.definitionSteps === undefined || value.branches.some((atom) => atom.kind !== "scalar")) {
+        return reject("unsupported", "A compiled namespace projection needs a scalar definition", path, [span]);
+      }
+
+      references = [...(references ?? []), reference];
     }
 
     let constraint = value;
@@ -3117,7 +3131,11 @@ class DeferredFields {
       }
     }
 
-    return { presence: field.presence, value: meet(constraint, field.value, this.budget, path.length) };
+    return {
+      presence: field.presence,
+      value: meet(constraint, field.value, this.budget, path.length),
+      ...(references === undefined ? {} : { references }),
+    };
   }
 
   private checkCompositeAlias(
@@ -3929,6 +3947,13 @@ class DeferredFields {
         const key = present(selectors[index]);
         if (!this.requireConcrete) value = this.activateGuards(value);
 
+        if (definitionSteps !== undefined && value.branches.length > 1) {
+          const surviving = value.branches.filter((branch) => viable(branch, this.budget, path.length, this.viability));
+          if (surviving.length !== value.branches.length) {
+            value = replaceBranches(value, surviving, new Map(surviving.map((branch) => [branch, branch])), this.budget);
+          }
+        }
+
         const choices = this.requireConcrete
           ? value.branches
           : presentOperandBranches(value, (units) => {
@@ -4189,13 +4214,13 @@ export function resolveCloseFields(atom: Struct, budget: Budget): Struct {
   return new DeferredFields(false, false, budget).readForClose(atom);
 }
 
-export function resolveCompiledComprehension(
-  reference: ComprehensionReference,
+export function resolveCompiledProjection(
+  reference: ComprehensionReference | AliasReference,
   context: CaptureFrame,
   reader: DataReader,
   budget: Budget,
 ): Choice {
-  return new DeferredFields(false, false, budget).resolveSuppliedComprehension(reference, context, reader);
+  return new DeferredFields(false, false, budget).resolveSuppliedProjection(reference, context, reader);
 }
 
 export function resolveDeferred(value: Choice, budget?: Budget): Choice {

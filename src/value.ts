@@ -974,6 +974,16 @@ export function permitsLabel(atom: Struct, key: string, budget: Budget): boolean
 export const liveNestedDefinitions = new WeakSet<Choice>();
 export const capturedNestedDefinitions = new WeakSet<Choice>();
 
+/** Definition namespaces have no data labels that need coordinated closure. */
+export function isDefinitionNamespace(value: Choice): boolean {
+  const atom = value.branches[0];
+
+  return value.branches.length === 1 && atom?.kind === "struct" &&
+    atom.fields.size === 0 && atom.definitions !== undefined && atom.hiddenConstraints === undefined &&
+    atom.pattern === undefined && atom.labelRules === undefined && atom.hasEllipsis !== true &&
+    atom.conditionalGuards === undefined && atom.lexicalScopes === undefined;
+}
+
 export function combineDefinitions(
   a: NestedDefinitions,
   b: NestedDefinitions,
@@ -1038,7 +1048,8 @@ export function combineDefinitions(
     const composite =
       previous.branches.some((branch) => branch.kind !== "scalar") &&
       value.branches.some((branch) => branch.kind !== "scalar");
-    if (composite && fixed?.has(name) !== true && !isHiddenFieldKey(name)) {
+    const namespaces = composite && isDefinitionNamespace(previous) && isDefinitionNamespace(value);
+    if (composite && !namespaces && fixed?.has(name) !== true && !isHiddenFieldKey(name)) {
       fail("unsupported", `Combining the nested CUE definition ${memberName(name)} requires shared closure`, span);
     }
 
