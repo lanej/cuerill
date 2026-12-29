@@ -20,6 +20,8 @@ import { compare, regexComparison } from "./comparison.js";
 import type { ComparisonOperand, ComparisonTermPlan } from "./comparison.js";
 import { checkComprehension, checkNames } from "./comprehension.js";
 import { concreteOperand } from "./concrete.js";
+import { booleanValue, combineLogical } from "./predicate.js";
+import type { PredicatePlan } from "./predicate.js";
 import { sameAlternative } from "./equivalence.js";
 import { evaluate } from "./evaluate.js";
 import {
@@ -781,7 +783,7 @@ class Analyzer {
       const operand = (value: Expr) =>
         this.fieldBound(value, scope, references) ??
         this.fieldArithmetic(value, scope, references) ??
-        this.fieldComparison(value, scope, references) ??
+        this.fieldPredicate(value, scope, references) ??
         this.fieldLength(value, scope, references) ??
         this.fieldAlias(value, scope, references) ??
         this.expr(value, scope.closed, scope, owner);
@@ -793,7 +795,7 @@ class Analyzer {
 
     return (
       this.fieldArithmetic(expr, scope, references) ??
-      this.fieldComparison(expr, scope, references) ??
+      this.fieldPredicate(expr, scope, references) ??
       this.fieldLength(expr, scope, references) ??
       this.fieldAlias(expr, scope, references, declaration.presence === "regular") ??
       this.expr(expr, scope.closed, scope, owner)
@@ -899,14 +901,44 @@ class Analyzer {
     return selected === placeholder ? source : undefined;
   }
 
-  private fieldComparison(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
-    if (expr.kind !== "comparison" || scope.parent === undefined) return undefined;
+  private fieldPredicate(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
+    if (
+      scope.parent === undefined ||
+      (expr.kind !== "comparison" && expr.kind !== "not" && expr.kind !== "logicalAnd" && expr.kind !== "logicalOr")
+    ) {
+      return undefined;
+    }
 
-    const first = this.deferredOperand(expr.first, scope);
-    const sources = expr.terms.map(({ value }) => this.deferredOperand(value, scope));
-    if (first === undefined && sources.every((source) => source === undefined)) return undefined;
+    const sources = new Map<Expr, PathReference>();
+    const liveNodes = new Set<Expr>();
+    const detect = (node: Expr, depth: number, comparisonOperand = false): boolean => {
+      this.budget.consume(node.span);
+      if (depth > limits.depth) fail("limit", "CUE predicate nesting limit exceeded", node.span);
 
-    const operand = (node: Expr, source: PathReference | undefined): ComparisonOperand => {
+      let live = false;
+      if (!comparisonOperand && node.kind === "comparison") {
+        live = detect(node.first, depth + 1, true);
+        for (const { value } of node.terms) live = detect(value, depth + 1, true) || live;
+      } else if (!comparisonOperand && node.kind === "not") {
+        live = detect(node.value, depth + 1);
+      } else if (!comparisonOperand && (node.kind === "logicalAnd" || node.kind === "logicalOr")) {
+        for (const value of node.values) live = detect(value, depth + 1) || live;
+      } else if (node.kind === "reference") {
+        const source = this.deferredOperand(node, scope);
+        if (source !== undefined) {
+          sources.set(node, source);
+          live = true;
+        }
+      }
+
+      if (live) liveNodes.add(node);
+
+      return live;
+    };
+    if (!detect(expr, 0)) return undefined;
+
+    const operand = (node: Expr, scalarOnly: boolean): ComparisonOperand => {
+      const source = sources.get(node);
       if (source !== undefined) {
         if (source.scope !== undefined) this.referencedScopes.add(source.scope);
 
@@ -914,28 +946,47 @@ class Analyzer {
       }
 
       const literal = concreteOperand(this.operandValue(node, scope), this.budget, node.span);
-      if (literal?.kind !== "scalar" || literal.labelKeys !== undefined) {
-        fail("unsupported", "A deferred CUE comparison needs a scalar operand", node.span);
-      }
+      if (literal?.kind === "scalar" && literal.labelKeys === undefined) return literal.literal;
 
-      return literal.literal;
+      if (scalarOnly) fail("unsupported", "A deferred CUE comparison needs a scalar operand", node.span);
+
+      // An already concrete composite is non-boolean but can be ignored by a logical operator.
+      return literal === undefined ? undefined : null;
     };
-    const firstOperand = operand(expr.first, first);
-    const terms = expr.terms.map(({ op, span, value }, index): ComparisonTermPlan => {
-      const right = operand(value, sources[index]);
-      if (op === "=~" || op === "!~") {
-        if (typeof right !== "string") {
-          fail("unsupported", "A deferred CUE match needs a fixed pattern", value.span);
+
+    const lower = (node: Expr): PredicatePlan => {
+      const { span } = node;
+      if (liveNodes.has(node)) {
+        if (node.kind === "not") return { kind: node.kind, value: lower(node.value), span };
+
+        if (node.kind === "logicalAnd" || node.kind === "logicalOr") {
+          return { kind: node.kind, values: node.values.map(lower), span };
         }
 
-        return regexComparison(op, right, span, this.budget);
+        if (node.kind === "comparison") {
+          const first = operand(node.first, true);
+          const terms = node.terms.map(({ op, span: termSpan, value }): ComparisonTermPlan => {
+            const right = operand(value, true);
+            if (op === "=~" || op === "!~") {
+              if (typeof right !== "string") {
+                fail("unsupported", "A deferred CUE match needs a fixed pattern", value.span);
+              }
+
+              return regexComparison(op, right, termSpan, this.budget);
+            }
+
+            return { op, right, span: termSpan };
+          });
+
+          return { kind: "comparison", comparison: { first, terms }, span };
+        }
       }
 
-      return { op, right, span };
-    });
+      return { kind: "operand", value: operand(node, false), span };
+    };
 
     this.deferred = true;
-    references.push({ operation: "comparison", span: expr.span, plan: { first: firstOperand, terms } });
+    references.push({ operation: "predicate", span: expr.span, plan: lower(expr) });
 
     return choice({ kind: "scalar", type: "bool", sources: [expr.span] });
   }
@@ -2817,20 +2868,12 @@ class Analyzer {
   private logical(expr: Expr & { kind: "logicalAnd" | "logicalOr" }, scope: Scope): boolean | undefined {
     const first = present(expr.values[0]);
     const operand = concreteOperand(this.operandValue(first, scope), this.budget, first.span);
-    let result = operand?.kind === "scalar" && typeof operand.literal === "boolean" ? operand.literal : undefined;
+    let result = booleanValue(operand?.kind === "scalar" ? operand.literal : undefined);
     for (let index = 1; index < expr.values.length; index++) {
       const item = present(expr.values[index]);
       // The default evaluator in CUE v0.17 requires a concrete right operand even when its type is unused.
       const right = concreteOperand(this.operandValue(item, scope), this.budget, item.span);
-      if (result === undefined || right === undefined) {
-        result = undefined;
-        continue;
-      }
-
-      const usesRight = expr.kind === "logicalAnd" ? result : !result;
-      if (usesRight) {
-        result = right.kind === "scalar" && typeof right.literal === "boolean" ? right.literal : undefined;
-      }
+      result = combineLogical(expr.kind, result, right?.kind === "scalar" ? right.literal : right);
     }
 
     return result;

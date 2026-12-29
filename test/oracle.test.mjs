@@ -1739,7 +1739,7 @@ test('logical operators require the right operand to resolve in the pinned CUE e
   assert.throws(() => load(unknown), (error) => error.diagnostic.code === 'reference');
   const late = '#D: {flag: bool, result: !flag}\nx: #D & {flag: false}';
   assert.equal(reference(late).status, 0);
-  assert.throws(() => load(late), (error) => error.diagnostic.code === 'unsupported');
+  assert.deepEqual(JSON.parse(load(late).exportJson()), JSON.parse(reference(late).stdout));
 });
 
 test('logical constraints flow through completion, compiled validation and generated types', () => {
@@ -5716,4 +5716,73 @@ test('deferred comparison preserves numeric kind rules and fails explicitly on d
   const dynamic = '#D: {value!: string, pattern!: string, matched: value =~ pattern}';
   assert.equal(reference(dynamic + '\nout: #D & {value:"abc",pattern:"^abc$"}', ['export', '-e', 'out', '-']).status, 0);
   assert.throws(() => load(dynamic), error => error.diagnostic?.code === 'unsupported' && /fixed pattern/.test(error.message));
+});
+
+test('deferred logical predicates compose scalar fields and comparisons like official CUE', () => {
+  const cases = [
+    ['{enabled!: bool, paused!: bool, allowed: enabled && !paused}', [
+      {enabled:true,paused:false}, {enabled:true,paused:false,allowed:true},
+      {enabled:true,paused:true,allowed:true}, {enabled:false,paused:false,allowed:false},
+    ]],
+    ['{score!: int, min!: int, name!: string, allowed: (score >= min) && (name =~ "^int-")}', [
+      {score:5,min:4,name:'int-api'}, {score:5,min:4,name:'int-api',allowed:true},
+      {score:5,min:4,name:'public',allowed:false}, {score:1,min:4,name:'int-api',allowed:true},
+    ]],
+    ['{enabled: *true | bool, rows!: [...{score!: int, allowed!: enabled && (score >= 3)}]}', [
+      {enabled:true,rows:[{score:3,allowed:true},{score:2,allowed:false}]},
+      {enabled:false,rows:[{score:3,allowed:false},{score:2,allowed:false}]},
+      {enabled:true,rows:[{score:3,allowed:false},{score:2,allowed:true}]},
+      {rows:[{score:3}]},
+    ]],
+    ['{left!: bool, right!: bool, tail!: bool, decision: !left || right && tail}', [
+      {left:false,right:false,tail:false}, {left:true,right:true,tail:true,decision:true},
+      {left:true,right:true,tail:false,decision:true},
+    ]],
+    ['{source?: bool, decision?: true || source}', [
+      {}, {decision:true}, {source:false,decision:true}, {source:false,decision:false},
+    ]],
+    ['{source!: string, decision: true || source}', [
+      {source:'unused'}, {source:'unused',decision:true}, {source:'unused',decision:false},
+    ]],
+    ['{source!: string, decision: false || source}', [{source:'invalid',decision:false}]],
+    ['{source!: bool, decision: source || [1]}', [
+      {source:true}, {source:true,decision:true}, {source:false,decision:true},
+    ]],
+    ['{source!: bool, decision: source || _|_}', [{source:true,decision:true}]],
+    ['{source!: bool, decision: source && (true || "unused")}', [
+      {source:true}, {source:false,decision:false}, {source:false,decision:true},
+    ]],
+    ['{policy!: {enabled!: bool}, data!: {[string]: bool}, decision?: policy.enabled && !data.paused}', [
+      {policy:{enabled:true},data:{paused:false},decision:true},
+      {policy:{enabled:false},data:{paused:false},decision:false},
+      {policy:{enabled:false},data:{},decision:false}, {policy:{enabled:false},data:{}},
+    ]],
+  ];
+
+  for (const [shape, inputs] of cases) {
+    const source = '#D: ' + shape;
+    const program = load(source);
+    const validator = program.compile('#D');
+    for (const input of inputs) {
+      const unified = source + '\nout: #D & ' + JSON.stringify(input);
+      const official = reference(unified, ['export', '-e', 'out', '-']);
+      const completed = program.complete('#D', input);
+      assert.equal(completed.ok, official.status === 0, unified + '\n' + official.stderr);
+      const authored = load(unified).evaluate('out');
+      assert.equal(authored.ok, completed.ok, unified);
+      const checked = validator.validate(input);
+      assert.equal(validator.check(input), checked.ok, unified);
+      if (!completed.ok) {
+        assert.equal(checked.ok, false, unified);
+        continue;
+      }
+
+      const expected = JSON.parse(official.stdout);
+      assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected, unified);
+      assert.deepEqual(JSON.parse(JSON.stringify(authored.value)), expected, unified);
+      assert.equal(validator.check(completed.value), true, unified);
+      if (checked.ok) assert.deepEqual(input, expected, unified);
+      else assert.notDeepEqual(input, expected, unified);
+    }
+  }
 });

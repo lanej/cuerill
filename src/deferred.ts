@@ -1,9 +1,10 @@
-import { runComparison, scalarSource } from "./comparison.js";
-import type { ComparisonOperand, ComparisonTermPlan } from "./comparison.js";
+import { scalarSource } from "./comparison.js";
+import type { ComparisonOperand } from "./comparison.js";
 import { arithmeticResult, concreteArithmeticOperand, runArithmetic } from "./arithmetic-plan.js";
 import type { ArithmeticInput } from "./arithmetic-plan.js";
 import { CueError, fail, limits, present } from "./ast.js";
 import type { ErrorCode, Path, Span } from "./ast.js";
+import { mapPredicateOperands, runPredicate } from "./predicate.js";
 import { dispatchKey } from "./discriminator.js";
 import { listLengthRange } from "./list-length.js";
 import { stringOrderWork } from "./ordering.js";
@@ -21,7 +22,7 @@ import {
   viable,
 } from "./value.js";
 import type {
-  ComparisonReference,
+  PredicateReference,
   ComputationReference,
   Atom,
   BoundReference,
@@ -411,8 +412,8 @@ class DeferredFields {
       }
 
       try {
-        if (reference.operation === "comparison") {
-          const { constraint, pending } = this.comparison(frame, reference, path);
+        if (reference.operation === "predicate") {
+          const { constraint, pending } = this.predicate(frame, reference, path);
           value = meet(value, constraint, this.budget, path.length);
           if (pending) live.push(pending);
 
@@ -453,16 +454,17 @@ class DeferredFields {
     };
   }
 
-  private comparison(
+  private predicate(
     frame: StructFrame,
-    reference: ComparisonReference,
+    reference: PredicateReference,
     path: Path,
-  ): { constraint: Choice; pending?: ComparisonReference } {
+  ): { constraint: Choice; pending?: PredicateReference } {
     const { span } = reference;
+    const reads = new Set<PathReference>();
     const resolve = (operand: ComparisonOperand): ComparisonOperand => {
       if (!scalarSource(operand)) return operand;
 
-      const located = this.source(frame, operand, path, "comparison");
+      const located = this.source(frame, operand, path, "predicate");
       const candidates = this.requireConcrete
         ? located.value.branches
         : presentOperandBranches(located.value, (units) => {
@@ -473,7 +475,7 @@ class DeferredFields {
       if (first === undefined) return undefined;
 
       if (candidates.some((item) => item.kind !== "scalar")) {
-        return reject("unsupported", "A deferred CUE comparison requires scalar operands", path, [operand.span]);
+        return reject("unsupported", "A deferred CUE predicate requires scalar operands", path, [operand.span]);
       }
 
       if (
@@ -493,34 +495,26 @@ class DeferredFields {
         return first.literal;
       }
 
-      if (this.requireConcrete) return operand;
+      if (this.requireConcrete) {
+        reads.add(operand);
+        return operand;
+      }
 
-      return reject("incomplete", "A deferred CUE comparison needs a concrete scalar operand", path, [operand.span]);
+      return reject("incomplete", "A deferred CUE predicate needs a concrete scalar operand", path, [operand.span]);
     };
     const original = reference.plan;
-    this.budget.consume(span, 1 + original.terms.length);
-    const first = resolve(original.first);
-    let terms: ComparisonTermPlan[] | undefined;
-    for (const [index, term] of original.terms.entries()) {
-      if (!("right" in term)) continue;
-
-      const right = resolve(term.right);
-      if (right === term.right) continue;
-
-      terms ??= [...original.terms];
-      terms[index] = { ...term, right };
-    }
-
-    const plan = first === original.first && terms === undefined ? original : { first, terms: terms ?? original.terms };
+    const plan = mapPredicateOperands(original, resolve, (source, units) => {
+      this.budget.consume(source, units);
+    });
     const sources = [span];
-    if (scalarSource(plan.first) || plan.terms.some((term) => "right" in term && scalarSource(term.right))) {
+    if (reads.size > 0) {
       return {
         constraint: choice({ kind: "scalar", type: "bool", sources }),
         pending: plan === original ? reference : { ...reference, plan },
       };
     }
 
-    const result = runComparison(plan, () => fail("reference", "Unexpected CUE comparison source", span), this.budget);
+    const result = runPredicate(plan, () => fail("reference", "Unexpected CUE predicate source", span), this.budget);
 
     return {
       constraint:
@@ -765,7 +759,7 @@ class DeferredFields {
     frame: StructFrame,
     reference: DirectReference,
     destination: Path,
-    preparePath?: "alias" | "arithmetic" | "length" | "comparison",
+    preparePath?: "alias" | "arithmetic" | "length" | "predicate",
   ): Source {
     const { scope, span, name } = reference;
     let owner = frame;
@@ -785,7 +779,7 @@ class DeferredFields {
     }
 
     const prepareSelector =
-      this.requireConcrete && (preparePath === "alias" || preparePath === "length" || preparePath === "comparison");
+      this.requireConcrete && (preparePath === "alias" || preparePath === "length" || preparePath === "predicate");
     const acceptShape = this.requireConcrete && (preparePath !== undefined || isBoundReference(reference));
     const acceptRequired = this.requireConcrete && (scope !== undefined || reference.operation === "length");
     const available = (field: FieldValue | undefined): field is FieldValue =>
