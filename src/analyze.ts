@@ -30,7 +30,7 @@ import type {
 import { builtinLength, builtinOperand, fixedLength, incompatibleElementKinds } from "./builtins.js";
 import { compare, equalityOperator, matchOperator, regexComparison } from "./comparison.js";
 import type { ComparisonOperand, ComparisonTermPlan } from "./comparison.js";
-import { checkComprehension, checkDeclarations, checkNames } from "./comprehension.js";
+import { checkComprehension, checkDeclarations, checkNames, hasExplicitClose } from "./comprehension.js";
 import { conditionalDomain, conditionalGuard, finiteLabel, oppositeBound, partitionGuard, reverseBound, stringLabelDomain } from "./conditional.js";
 import type { FiniteLabel, GuardPartition, PartitionTest } from "./conditional.js";
 import { concreteOperand } from "./concrete.js";
@@ -39,9 +39,11 @@ import { predeclaredType } from "./predeclared.js";
 import type { PredicatePlan } from "./predicate.js";
 import { hasCapturedDefinitions, inspectNestedDefinition, resolveCloseFields } from "./deferred.js";
 import { checkJsonSchemaBeforeData } from "./json-validation.js";
+import { isFinalValidationBudget } from "./final-validation.js";
 import { evaluate } from "./evaluate.js";
 import {
   compileLabelPattern,
+  labelPartition,
   labelPatternSource,
   labelRegexWork,
   labelSteps,
@@ -323,7 +325,10 @@ export type ImportBinding = { readonly spec: ImportDeclaration } & (
 export type FileImports = ReadonlyMap<string, ImportBinding>;
 
 export class AnalysisContext {
-  constructor(readonly budget = new Budget()) {}
+  constructor(
+    readonly budget = new Budget(),
+    readonly sharedComprehensionClosure = false,
+  ) {}
 
   readonly closed = new WeakMap<Choice, Choice>();
   /** Named embeddings can recombine a shape before inherited recursive closure. */
@@ -2060,8 +2065,84 @@ class Analyzer {
     };
   }
 
-  private fieldComprehension(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
+  private fieldComprehension(
+    expr: Expr,
+    scope: Scope,
+    references: FieldReference[],
+    destinationFields?: ReadonlySet<string>,
+  ): Choice | undefined {
     if (scope.parent === undefined || (expr.kind !== "comprehensionList" && expr.kind !== "struct")) return undefined;
+
+    if (
+      expr.kind === "struct" &&
+      expr.declarations.length > 1 &&
+      expr.declarations.some((declaration) => declaration.kind === "comprehension")
+    ) {
+      const deferred: FieldReference[] = [];
+      const authored: Declaration[] = [];
+      const local = new Set<string>();
+      for (const declaration of expr.declarations) {
+        this.budget.consume(declaration.span);
+        if (declaration.kind === "field" && !declaration.quoted) local.add(declaration.name);
+      }
+
+      for (const declaration of expr.declarations) {
+        this.budget.consume(declaration.span);
+        if (
+          declaration.kind !== "comprehension" ||
+          this.fieldComprehension({ ...expr, declarations: [declaration] }, scope, deferred, local) === undefined
+        ) {
+          authored.push(declaration);
+        }
+      }
+
+      if (deferred.length === 0) return undefined;
+
+      if (
+        authored.some(
+          (declaration) =>
+            declaration.kind !== "field" &&
+            declaration.kind !== "pattern" &&
+            declaration.kind !== "ellipsis" &&
+            declaration.kind !== "comprehension",
+        )
+      ) {
+        fail(
+          "unsupported",
+          "A deferred CUE map comprehension needs ordinary fields and patterns in its destination",
+          expr.span,
+        );
+      }
+
+      for (const declaration of authored) {
+        if (declaration.kind !== "comprehension") continue;
+
+        checkComprehension(
+          declaration,
+          (name, span, use) => {
+            if (use === false || predeclaredType(name) !== undefined) return false;
+
+            fail("unsupported", "A colocated CUE comprehension needs a static source", span);
+          },
+          this.budget,
+        );
+      }
+
+      const destination =
+        authored.length > 0
+          ? this.expr({ ...expr, declarations: authored }, scope.closed, scope)
+          : choice({ kind: "scalar", type: "any", sources: [expr.span] });
+      if (this.containsStruct(destination, true)) {
+        fail(
+          "unsupported",
+          "A deferred CUE map cannot share an explicit close() with colocated declarations",
+          expr.span,
+        );
+      }
+
+      references.push(...deferred);
+      return destination;
+    }
 
     const items = expr.kind === "comprehensionList" ? expr.prefix : expr.declarations;
     const node = items[0];
@@ -2071,6 +2152,8 @@ class Analyzer {
     }
 
     const input = first.source;
+    if (destinationFields?.has(input.name) === true) return undefined;
+
     const source = this.scopedReference(input, scope);
     if (source === undefined || node?.kind !== "comprehension") return undefined;
 
@@ -2088,28 +2171,56 @@ class Analyzer {
     if (shape === "struct") {
       // A map from source keys has unique output labels regardless of source iteration order.
       const field = node.body.kind === "struct" ? node.body.declarations[0] : undefined;
-      const key = field?.kind === "dynamicField" && field.label.kind === "interpolation"
-        ? field.label.parts.filter((part) => part !== "")
-        : [];
+      const key =
+        field?.kind === "dynamicField" && field.label.kind === "interpolation"
+          ? field.label.parts.filter((part) => part !== "")
+          : [];
       const label = key[0];
-      if (node.body.kind !== "struct" || node.body.declarations.length !== 1 || key.length !== 1 ||
-        first.key === undefined || first.key === "_" || typeof label !== "object" || label.kind !== "reference" ||
-        label.name !== first.key || label.selectors !== undefined || node.clauses.slice(1).some((clause) => clause.kind !== "if")) {
+      if (
+        node.body.kind !== "struct" ||
+        node.body.declarations.length !== 1 ||
+        key.length !== 1 ||
+        first.key === undefined ||
+        first.key === "_" ||
+        typeof label !== "object" ||
+        label.kind !== "reference" ||
+        label.name !== first.key ||
+        label.selectors !== undefined ||
+        node.clauses.slice(1).some((clause) => clause.kind !== "if")
+      ) {
         fail("unsupported", "A deferred CUE map comprehension must generate one field per source key", expr.span);
+      }
+
+      if (destinationFields !== undefined && hasExplicitClose(node.body, this.budget)) {
+        fail(
+          "unsupported",
+          "A deferred CUE map cannot share an explicit close() with colocated declarations",
+          node.body.span,
+        );
       }
     }
 
     const imports = this.imports;
-    checkNames(expr, (name, span) => {
-      const owner = this.findLexicalScope(scope, name, span);
-      if (owner === undefined) return false;
+    checkNames(
+      expr,
+      (name, span, use) => {
+        if (use === false) return this.visibleLet(scope, name, span) === undefined ? false : "let";
 
-      const binding = this.imports.get(span.file)?.get(name);
-      const sourceUse = name === input.name && span.start === input.span.start && span.file === input.span.file;
-      if (sourceUse || (owner === this.importScope && binding !== undefined && "standard" in binding)) return true;
+        if (destinationFields?.has(name) === true) {
+          fail("unsupported", "A deferred CUE comprehension cannot read its destination fields", span);
+        }
 
-      fail("unsupported", "A deferred CUE comprehension can only capture its iteration source", span);
-    }, this.budget);
+        const owner = this.findLexicalScope(scope, name, span);
+        if (owner === undefined) return false;
+
+        const binding = this.imports.get(span.file)?.get(name);
+        const sourceUse = name === input.name && span.start === input.span.start && span.file === input.span.file;
+        if (sourceUse || (owner === this.importScope && binding !== undefined && "standard" in binding)) return true;
+
+        fail("unsupported", "A deferred CUE comprehension can only capture its iteration source", span);
+      },
+      this.budget,
+    );
 
     this.deferred = true;
     this.referencedScopes.add(source.scope);
@@ -2118,36 +2229,71 @@ class Analyzer {
       span: expr.span,
       plan: {
         shape,
-        steps: [{
-          source,
-          expand(value, closure, destination, budget) {
-            const closed = closure !== "open";
-            const replay = new Analyzer([], expr.span, imports, new AnalysisContext(budget));
-            const atom = value.branches[0];
-            const iterationValue = atom?.kind === "struct" && value.branches.length === 1
-              ? choice({ ...atom, authoredFieldOrder: true })
-              : value;
-            const locals = new Map([[input.name, () => iterationValue]]);
-            const receiver = { ...fieldScope([], closed, replay.root), locals };
-            const result = replay.expr(expr, closed, receiver);
-            if ((destination !== undefined || closure === "deferred") && !replay.plainComprehensionDestination(result, 0)) {
-              fail("unsupported", "A generated CUE shape needs branch-local evaluation before sharing closure", expr.span);
-            }
-
-            let combined = result;
-            if (destination !== undefined) {
-              const retain = budget.retainScalarDefaultGroups;
-              budget.retainScalarDefaultGroups = true;
-              try {
-                combined = replay.meet(destination, result);
-              } finally {
-                budget.retainScalarDefaultGroups = retain;
+        steps: [
+          {
+            source,
+            expand(value, closure, destination, budget) {
+              const closed = closure !== "open";
+              const replay = new Analyzer(
+                [],
+                expr.span,
+                imports,
+                new AnalysisContext(budget, destination !== undefined),
+              );
+              const atom = value.branches[0];
+              const iterationValue =
+                atom?.kind === "struct" && value.branches.length === 1
+                  ? choice({ ...atom, authoredFieldOrder: true })
+                  : value;
+              const locals = new Map([[input.name, () => iterationValue]]);
+              const receiver = { ...fieldScope([], closed, replay.root), locals };
+              const result = replay.expr(expr, closed, receiver);
+              if (destinationFields !== undefined && replay.containsStruct(result, true)) {
+                fail(
+                  "unsupported",
+                  "A deferred CUE map cannot share an explicit close() with colocated declarations",
+                  expr.span,
+                );
               }
-            }
 
-            return closure === "apply" ? replay.close(combined, 0) : combined;
+              if (
+                (destination !== undefined || closure === "deferred") &&
+                !replay.plainComprehensionDestination(result, 0)
+              ) {
+                fail(
+                  "unsupported",
+                  "A generated CUE shape needs branch-local evaluation before sharing closure",
+                  expr.span,
+                );
+              }
+
+              let combined = result;
+              if (destination !== undefined) {
+                if (
+                  isFinalValidationBudget(budget) &&
+                  destination.branches.some((branch) => branch.kind === "struct" && branch.labelRules !== undefined) &&
+                  replay.containsStruct(result, true)
+                ) {
+                  fail(
+                    "unsupported",
+                    "CUE JSON Final needs shared closure for an explicitly closed selective comprehension",
+                    expr.span,
+                  );
+                }
+
+                const retain = budget.retainScalarDefaultGroups;
+                budget.retainScalarDefaultGroups = true;
+                try {
+                  combined = replay.meet(destination, result);
+                } finally {
+                  budget.retainScalarDefaultGroups = retain;
+                }
+              }
+
+              return closure === "apply" ? replay.close(combined, 0) : combined;
+            },
           },
-        }],
+        ],
       },
     });
 
@@ -5584,6 +5730,10 @@ class Analyzer {
         }
       }
       if (overlaps) {
+        if (this.context.sharedComprehensionClosure) {
+          return this.closeComprehensionPatterns([...byMatcher.values()], remaining, depth, span);
+        }
+
         fail("unsupported", "Overlapping structural label patterns under recursive closure are unsupported", span);
       }
 
@@ -5593,6 +5743,57 @@ class Analyzer {
     return {
       pattern: remaining && this.close(remaining, depth + 1),
       labelRules: [...byMatcher.values()].map((rule) => ({ ...rule, value: this.close(rule.value, depth + 1) })),
+    };
+  }
+
+  private closeComprehensionPatterns(
+    rules: readonly LabelRule[],
+    universal: Choice | undefined,
+    depth: number,
+    span: Span,
+  ): Patterns {
+    const catchAll = rules.find((rule) => rule.matcher.kind === "all");
+    const base = universal ?? catchAll?.value;
+    const selective = rules.filter((rule) => rule.matcher.kind !== "all");
+    const combinations = 2 ** selective.length;
+    if (combinations > limits.alternatives) {
+      fail("limit", "CUE comprehension destination exceeds the label partition limit", span);
+    }
+
+    const matchers = selective.map((rule) => rule.matcher);
+    const closed: LabelRule[] = [];
+    for (let index = 0; index < combinations; index++) {
+      if (index === 0 && base === undefined) continue;
+
+      this.budget.consume(span, 1 + selective.length);
+      const included = selective.map((_, position) => (index & (1 << position)) !== 0);
+      const matcher = labelPartition(matchers, included, span, (at, units) => {
+        this.budget.consume(at, units);
+      });
+      if (matcher === undefined) continue;
+
+      let value = base;
+      this.budget.consume(span, catchAll?.bindings?.size ?? 0);
+      const bindings = new Set(catchAll?.bindings);
+      for (const [position, rule] of selective.entries()) {
+        if (included[position] !== true) continue;
+
+        value = value === undefined ? rule.value : this.meet(value, rule.value, true);
+        this.budget.consume(span, rule.bindings?.size ?? 0);
+        for (const binding of rule.bindings ?? []) bindings.add(binding);
+      }
+
+      // Unify the constraints for a key while their structures still share recursive closure.
+      closed.push({
+        matcher,
+        value: this.close(present(value), depth + 1),
+        ...(bindings.size === 0 ? {} : { bindings }),
+      });
+    }
+
+    return {
+      pattern: base === undefined ? undefined : choice({ kind: "scalar", type: "any", sources: base.sources }),
+      labelRules: closed,
     };
   }
 
@@ -5727,37 +5928,75 @@ class Analyzer {
     return result;
   }
 
-  private plainComprehensionDestination(value: Choice, depth: number): boolean {
+  private plainComprehensionDestination(value: Choice, depth: number, bindings?: ReadonlySet<symbol>): boolean {
     const span = present(value.sources[0]);
     this.budget.consume(span, 1 + value.branches.length);
     if (depth > limits.depth) fail("limit", "CUE comprehension destination exceeds the nesting limit", span);
 
-    if (value.groupedDefaultMarks === true || value.unresolvedDefaults === true || value.conjoinedDefaults !== undefined) {
+    if (
+      value.groupedDefaultMarks === true ||
+      value.unresolvedDefaults === true ||
+      value.conjoinedDefaults !== undefined
+    ) {
       return false;
     }
 
     if (value.branches.every((branch) => branch.kind === "scalar")) {
-      return value.branches.every((branch) => branch.labelTerms === undefined);
+      return value.branches.every((branch) => {
+        if (branch.labelTerms === undefined) return true;
+
+        if (bindings === undefined || value.branches.length !== 1) return false;
+
+        for (const term of branch.labelTerms) {
+          this.budget.consume(span);
+          if (typeof term === "symbol") {
+            if (!bindings.has(term)) return false;
+          } else {
+            this.budget.consume(span, term.length);
+            if (term.some((part) => typeof part === "symbol" && !bindings.has(part))) return false;
+          }
+        }
+
+        return true;
+      });
     }
 
     const atom = value.branches[0];
     if (value.branches.length !== 1 || !atom) return false;
 
-    const plain = (child: Choice) => this.plainComprehensionDestination(child, depth + 1);
+    const plain = (child: Choice) => this.plainComprehensionDestination(child, depth + 1, bindings);
     if (atom.kind === "list") {
-      return inheritsListClosure(atom) && !hasListTests(atom) && atom.sliceOrigin === undefined &&
-        atom.prefix.every(plain) && (atom.rest === undefined || plain(atom.rest));
+      return (
+        inheritsListClosure(atom) &&
+        !hasListTests(atom) &&
+        atom.sliceOrigin === undefined &&
+        atom.prefix.every(plain) &&
+        (atom.rest === undefined || plain(atom.rest))
+      );
     }
 
     if (
-      atom.kind !== "struct" || atom.definitions !== undefined || atom.lexicalScopes !== undefined ||
-      atom.conditionalGuards !== undefined || atom.deferredConditionalFields === true || atom.labelRules !== undefined
+      atom.kind !== "struct" ||
+      atom.definitions !== undefined ||
+      atom.lexicalScopes !== undefined ||
+      atom.conditionalGuards !== undefined ||
+      atom.deferredConditionalFields === true
     ) {
       return false;
     }
 
     for (const field of atom.fields.values()) {
       if (field.references !== undefined || field.defaultedGuard !== undefined || !plain(field.value)) return false;
+    }
+
+    for (const rule of atom.labelRules ?? []) {
+      if (rule.bindings === undefined) {
+        if (!plain(rule.value)) return false;
+      } else {
+        this.budget.consume(span, rule.bindings.size + (bindings?.size ?? 0));
+        const visible = bindings === undefined ? rule.bindings : new Set([...bindings, ...rule.bindings]);
+        if (!this.plainComprehensionDestination(rule.value, depth + 1, visible)) return false;
+      }
     }
 
     return atom.pattern === undefined || plain(atom.pattern);

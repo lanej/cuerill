@@ -3921,6 +3921,108 @@ test('joint ordered conditional fields apply the same branches as official CUE a
     error.diagnostic?.code === 'limit' && /conditional field alternatives/.test(error.message));
 });
 
+test('selective comprehension destinations share closure across matching patterns', () => {
+  const generator = String.raw`for k,n in items if n > 0 {"\(k)":{value:n}}`;
+  const declarations = '[=~"^a"]:{enabled:*true|bool}, [=~"-blue$"]:{tag!:string}';
+  const types = '#Rule:{items!:{[string]:int},out:';
+  const cases = [
+    [
+      [
+        '{'+generator+'} & {'+declarations+'}',
+        '{'+declarations+'} & {'+generator+'}',
+        '{'+generator+', '+declarations+'}',
+        '{'+declarations+', '+generator+'}',
+      ],
+      [
+        {items:{}},
+        {items:{'api-red':1,'worker-red':2}},
+        {items:{'api-blue':2},out:{'api-blue':{enabled:false,tag:'public'}}},
+        {items:{'api-blue':2}},
+        {items:{'api-blue':2},out:{'api-blue':{tag:'public',extra:1}}},
+        {items:{'api-blue':2},out:{'api-blue':{value:3,tag:'public'}}},
+        {items:{'api-blue':0},out:{'api-blue':{tag:'external'}}},
+        {items:{'api-red':2},out:{'worker-red':{tag:'closed'}}},
+      ],
+    ],
+    [
+      ['{[string]:{base?:"shared"}, [=~"^a"]:{named?:bool}, '+generator+'}'],
+      [
+        {items:{apple:2},out:{apple:{base:'shared',named:true},banana:{base:'shared'}}},
+        {items:{apple:2},out:{apple:{unknown:1}}},
+        {items:{apple:2},out:{banana:{named:true}}},
+        {items:{},out:{apple:{base:'shared',named:true}}},
+        {items:{apple:2},out:{apple:{base:'wrong'}}},
+      ],
+    ],
+    [
+      ['{[=~"^a"]:{info:{kind:"api"}}, [!~"^a"]:{info:{kind:"other"}}, '+generator+'}'],
+      [{items:{apple:2,banana:3}}, {items:{apple:2},out:{apple:{info:{kind:'other'}}}}, {items:{}}],
+    ],
+  ];
+  for (const [destinations,inputs] of cases) for (const destination of destinations) {
+    const schema = types+destination+'}';
+    const program = load(schema);
+    const validator = program.compile('#Rule');
+    for (const input of inputs) {
+      const document = JSON.stringify(input);
+      const source = schema+'\nx:#Rule & '+document;
+      const official = reference(source,['export','-e','x','-']);
+      const valid = official.status === 0;
+      const authored = load(source).evaluate('x');
+      const completed = program.complete('#Rule',input);
+      assert.equal(authored.ok,valid,source);
+      assert.equal(completed.ok,valid,source);
+      const output = valid ? JSON.parse(official.stdout) : input;
+      if (valid) {
+        assert.deepEqual(JSON.parse(JSON.stringify(authored.value)),output,source);
+        assert.deepEqual(JSON.parse(JSON.stringify(completed.value)),output,source);
+      }
+      assert.equal(validator.check(output),valid,source);
+      assert.equal(validator.validate(output).ok,valid,source);
+
+      const final = 'import "encoding/json"\n'+schema+'\nx:json.Validate('+JSON.stringify(document)+',#Rule)';
+      const checked = reference(final,['export','-e','x','-']);
+      assert.equal(load(final).evaluate('x').ok,checked.status === 0,final);
+    }
+  }
+
+  const staticGenerator = String.raw`for k,n in {apple:5} {"\(k)":{other:n}}`;
+  const selectiveBinding = String.raw`[k = =~"^a"]:{key:k}, [j = =~"e$"]:{suffix:"label-\(j)"}`;
+  for (const declarations of [
+    [staticGenerator,generator,selectiveBinding,'if true {fallback:{value:0}}'],
+    [selectiveBinding,generator,staticGenerator],
+  ]) {
+    const schema = types+'{'+declarations.join(',')+'}}';
+    const program = load(schema);
+    const validator = program.compile('#Rule');
+    for (const input of [{items:{apple:2}},{items:{},out:{apple:{key:'other'}}},{items:{banana:5}}]) {
+      const source = schema+'\nx:#Rule & '+JSON.stringify(input);
+      const official = reference(source,['export','-e','x','-']);
+      const completed = program.complete('#Rule',input);
+      assert.equal(completed.ok,official.status === 0,source);
+      const output = completed.ok ? JSON.parse(official.stdout) : input;
+      if (completed.ok) assert.deepEqual(JSON.parse(JSON.stringify(completed.value)),output,source);
+      assert.equal(validator.check(output),completed.ok,source);
+      assert.equal(validator.validate(output).ok,completed.ok,source);
+    }
+  }
+
+  const colocatedClose = types+String.raw`{for k,n in items {"\(k)":close({v:n})}, [=~"^a"]:{tag:"api"}}`+'}';
+  assert.equal(reference(colocatedClose+'\nx:#Rule & {items:{apple:2}}',['export','-e','x','-']).status,0);
+  assert.throws(() => load(colocatedClose),error =>
+    error.diagnostic?.code === 'unsupported' && /colocated declarations/.test(error.message));
+
+  const tooMany = Array.from({length:8},(_,i) => '[=~"^a.*'+i+'"]:{extra?:int}').join(',');
+  const bounded = load(types+'{'+generator+','+tooMany+'}}');
+  assert.equal(bounded.complete('#Rule',{items:{apple:1}}).error.code,'limit');
+
+  const explicit = types+String.raw`{for k,n in items if n > 0 {"\(k)":close({v:n})}} & {[=~"^a"]:{tag!:string}}`+'}';
+  const data = {items:{apple:2},out:{apple:{v:2,tag:'public'}}};
+  const final = 'import "encoding/json"\n'+explicit+'\nx:json.Validate('+JSON.stringify(JSON.stringify(data))+',#Rule)';
+  assert.equal(reference(final,['export','-e','x','-']).status,0,final);
+  assert.throws(() => load(final),error => error.diagnostic?.code === 'unsupported',final);
+});
+
 test('deferred comprehensions share inherited closure with authored destination fields', () => {
   const cases = [
     [
@@ -4088,13 +4190,18 @@ test('compiled selectors can read fields from a jointly closed comprehension', (
   assert.ok(model.types('#Rule').runtimeOnly.includes('comprehension expansion'));
 });
 
-test('comprehension closure reports unresolved destination rules explicitly', () => {
+test('selective comprehension validation reports the destination and its source', () => {
   const schema = String.raw`#Rule:{items!:{[string]:int},out:{for k,n in items {"\(k)":{v:n}}} & {[=~"^a"]:{z?:int}}}`;
-  const input = {items:{a:1}};
-  assert.equal(reference(schema + '\nx:#Rule & ' + JSON.stringify(input), ['export','-e','x','-']).status, 0);
-  const program = load(schema);
-  assert.equal(program.complete('#Rule', input).error.code, 'unsupported');
-  assert.throws(() => program.compile('#Rule'), error => error.diagnostic?.code === 'unsupported');
+  const input = {items:{a:1},out:{a:{v:1,z:'invalid'}}};
+  const official = reference(schema+'\nx:#Rule & '+JSON.stringify(input),['export','-e','x','-']);
+  assert.notEqual(official.status,0);
+  const program = load([{file:'routes.cue',text:schema}]);
+  const validator = program.compile('#Rule');
+  const result = validator.validate(input);
+  assert.equal(validator.check(input),false);
+  assert.equal(result.ok,false);
+  assert.deepEqual(result.error.path,['out','a','z']);
+  assert.ok(result.error.sources.some(({file})=>file === 'routes.cue'));
 });
 
 test('deferred comprehension work is bounded and skipped bodies still resolve names', () => {
