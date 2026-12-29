@@ -13,6 +13,7 @@ export type Primitive = "string" | "number" | "int" | "float" | "bool" | "_";
 export type ArithmeticOperator = "+" | "-" | "*" | "/";
 export type IntegerOperator = "div" | "mod" | "quo" | "rem";
 export type Bound = "<" | "<=" | ">" | ">=";
+export type ComparisonOperator = Bound | "==" | "!=" | "=~" | "!~";
 export type Presence = "regular" | "required" | "optional";
 
 interface Located {
@@ -40,6 +41,11 @@ export interface ArithmeticTerm extends Located {
   readonly value: Expr;
 }
 
+export interface ComparisonTerm extends Located {
+  readonly op: ComparisonOperator;
+  readonly value: Expr;
+}
+
 export type Expr = Located &
   (
     | { readonly kind: "literal"; readonly value: Scalar; readonly decimal?: true; readonly numberText?: string }
@@ -49,6 +55,7 @@ export type Expr = Located &
     | { readonly kind: "reference"; readonly name: string; readonly selectors?: readonly Selector[] }
     | { readonly kind: "selection"; readonly value: Expr; readonly selectors: readonly Selector[] }
     | { readonly kind: "bound"; readonly op: Bound; readonly value: number | Expr }
+    | { readonly kind: "comparison"; readonly first: Expr; readonly terms: readonly ComparisonTerm[] }
     | { readonly kind: "arithmetic"; readonly first: Expr; readonly terms: readonly ArithmeticTerm[] }
     | {
         readonly kind: "integerArithmetic";

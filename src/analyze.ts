@@ -2,6 +2,7 @@ import { arithmeticText, calculate, calculateInteger, exactNumber, negate, round
 import type { ExactNumber } from "./arithmetic.js";
 import { fail, limits, present } from "./ast.js";
 import type { CueFile, Declaration, Expr, FieldSelector, Selector, SliceSelector, Span } from "./ast.js";
+import { comparable, compare } from "./comparison.js";
 import { evaluate } from "./evaluate.js";
 import { compileLabelPattern, labelPatternSource, labelSteps, literalLabels, testLabel } from "./label.js";
 import { compileRegex } from "./regex.js";
@@ -13,6 +14,7 @@ import {
   joinSources,
   labelConstraint,
   meet,
+  operandBranches,
   viable,
   withPresence,
 } from "./value.js";
@@ -469,7 +471,7 @@ class Analyzer {
     role: "index" | "arithmetic operand" | "bound" | "interpolation operand" | "regex operand",
   ): Constraint | undefined {
     const value = this.operandValue(expr, scope);
-    const candidates = this.selectionDefaults(value) ? present(value.defaults) : value.branches;
+    const candidates = operandBranches(value);
     for (const candidate of candidates) {
       const size = candidate.kind === "scalar" && typeof candidate.literal === "string" ? candidate.literal.length : 0;
       this.budget.consume(expr.span, 1 + Math.ceil(size / 32));
@@ -531,15 +533,6 @@ class Analyzer {
     }
 
     return this.expr(expr, scope.closed, scope);
-  }
-
-  private selectionDefaults(value: Choice): boolean {
-    return (
-      value.defaults !== undefined &&
-      value.defaults.length > 0 &&
-      value.unresolvedDefaults !== true &&
-      value.patternDefaults !== "ambiguous"
-    );
   }
 
   private selectorField(selector: ResolvedSelector): FieldSelector | undefined {
@@ -727,10 +720,7 @@ class Analyzer {
 
       const bracket = "key" in selector;
       const label = this.selectorField(selector);
-      const candidates =
-        context !== "live" && this.selectionDefaults(field.value)
-          ? present(field.value.defaults)
-          : field.value.branches;
+      const candidates = context === "live" ? field.value.branches : operandBranches(field.value);
       const atom = candidates[0];
       if (field.presence !== "regular" || field.references !== undefined || candidates.length !== 1 || !atom) {
         fail("unsupported", "A CUE selector requires an unambiguous regular value", span);
@@ -1330,6 +1320,21 @@ class Analyzer {
         }
 
         return typeof value === "number" ? choice(bound(expr.op, value, expr.span)) : { branches: [], sources };
+      }
+      case "comparison": {
+        let left = comparable(this.operandValue(expr.first, scope), this.budget, expr.first.span);
+        let result: boolean | undefined;
+        let leftLiteralBottom = expr.first.kind === "bottom";
+        for (const { op, value, span } of expr.terms) {
+          const right = comparable(this.operandValue(value, scope), this.budget, value.span);
+          result = compare(op, left, right, leftLiteralBottom || value.kind === "bottom", this.budget, span);
+          left = result === undefined ? undefined : { kind: "scalar", type: "bool", literal: result, sources: [span] };
+          leftLiteralBottom = false;
+        }
+
+        return result === undefined
+          ? { branches: [], sources }
+          : choice({ kind: "scalar", type: "bool", literal: result, sources });
       }
       case "sign":
       case "integerArithmetic":

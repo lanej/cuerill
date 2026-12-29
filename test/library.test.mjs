@@ -932,3 +932,17 @@ test('arithmetic AST retains operator coordinates and bounds numeric and string 
     assert.throws(() => load(text), (error) => error.diagnostic?.code === 'limit', text.slice(0, 80));
   }
 });
+
+test('comparison parsing retains operator spans and analysis bounds repeated operand work', () => {
+  const source = 'x: 1 + 2 <= 3 == true';
+  const comparison = parse(source, 'comparisons.cue').declarations[0].value;
+  assert.equal(comparison.kind, 'comparison');
+  assert.equal(comparison.first.kind, 'arithmetic');
+  assert.deepEqual(comparison.terms.map(({ op, span }) => [op, source.slice(span.start, span.end), span.column]),
+    [['<=', '<=', 10], ['==', '==', 15]]);
+
+  const long = 'a'.repeat(100_000);
+  const comparisons = Array.from({ length: 100 }, (_, index) => `x${index}: text == text`).join('\n');
+  assert.throws(() => load(`text: "${long}"\n${comparisons}`), (error) =>
+    error instanceof CueError && error.diagnostic.code === 'limit');
+});

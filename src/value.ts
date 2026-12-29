@@ -93,6 +93,15 @@ export function choice(atom: Atom): Choice {
   return { branches: [atom], sources: atom.sources };
 }
 
+export function operandBranches(value: Choice): readonly Atom[] {
+  return value.defaults !== undefined &&
+    value.defaults.length > 0 &&
+    value.unresolvedDefaults !== true &&
+    value.patternDefaults !== "ambiguous"
+    ? value.defaults
+    : value.branches;
+}
+
 export function isNumber(value: unknown): value is number {
   return (
     typeof value === "number" && Number.isFinite(value) && (!Number.isInteger(value) || Number.isSafeInteger(value))
