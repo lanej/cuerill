@@ -213,6 +213,8 @@ export interface NestedDefinitions {
 export interface Struct extends Located, NestedDefinitions {
   readonly kind: "struct";
   readonly fields: ReadonlyMap<string, FieldValue>;
+  /** A required boolean narrowed for conditional fields still needs a concrete value from data. */
+  readonly conditionalGuard?: string;
   readonly lexicalScopes?: ReadonlySet<symbol>;
   readonly pattern: Choice | undefined;
   readonly labelRules?: readonly LabelRule[];
@@ -729,6 +731,8 @@ function structMeet(
   depth: number,
   patternContext: boolean,
 ): Struct | undefined {
+  const guard = a.conditionalGuard ?? b.conditionalGuard;
+  const pendingGuard = guard === undefined ? undefined : meetConditionalGuard(guard, a, b, present(sources[0]));
   const fields = new Map<string, FieldValue>();
   const selective = a.labelRules !== undefined || b.labelRules !== undefined;
   for (const key of new Set([...a.fields.keys(), ...b.fields.keys()])) {
@@ -799,6 +803,7 @@ function structMeet(
     fields,
     pattern,
     closed: a.closed || b.closed,
+    ...(pendingGuard === undefined ? {} : { conditionalGuard: pendingGuard }),
     ...(a.recursivelyClosed || b.recursivelyClosed ? { recursivelyClosed: true } : {}),
     sources,
     ...nested,
@@ -820,6 +825,34 @@ function structMeet(
     labelRules: [...(a.labelRules ?? []), ...(b.labelRules ?? [])],
     labelClosures: [...leftClosures, ...rightClosures],
   };
+}
+
+function meetConditionalGuard(name: string, a: Struct, b: Struct, span: Span): string | undefined {
+  if (a.conditionalGuard !== undefined && b.conditionalGuard !== undefined) {
+    if (a.conditionalGuard !== b.conditionalGuard) {
+      fail("unsupported", "Combining structs with different unresolved CUE guards is unsupported", span);
+    }
+
+    return name;
+  }
+
+  const field = (a.conditionalGuard === undefined ? a : b).fields.get(name);
+  if (field === undefined || field.presence !== "regular") return name;
+
+  const atom = field.value.branches[0];
+  if (
+    field.references !== undefined ||
+    field.value.branches.length > 1 ||
+    (atom?.kind === "scalar" && (atom.type === "bool" || atom.type === "any") && !("literal" in atom))
+  ) {
+    fail(
+      "unsupported",
+      "A CUE conditional field guard requires a concrete supplied value",
+      present(field.value.sources[0]),
+    );
+  }
+
+  return undefined;
 }
 
 function listMeet(

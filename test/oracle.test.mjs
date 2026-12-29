@@ -2030,6 +2030,108 @@ test('struct comprehensions preserve closed definitions and authored field patte
   assert.equal(projected.properties.metric2.minimum, 2);
 });
 
+test('required boolean guards expand conditional fields after data arrives', () => {
+  const schema = `
+#Service: {
+  enabled!: bool
+  if enabled {
+    port!: int & >0
+    mode: *"auto" | string
+  }
+  if !enabled { reason?: string }
+}
+`;
+  const program = load(schema);
+  const { check } = program.compile('#Service');
+  for (const input of [
+    { enabled: true, port: 80 },
+    { enabled: true, port: 80, mode: 'custom' },
+    { enabled: true, port: 0 },
+    { enabled: true },
+    { enabled: false },
+    { enabled: false, reason: 'paused' },
+    { enabled: false, port: 80 },
+    { enabled: false, reason: 1 },
+    { enabled: 'true', port: 80 },
+    { port: 80 },
+  ]) {
+    const data = JSON.stringify(input);
+    const source = schema + '\nresult: #Service & ' + data;
+    const official = reference(source, ['export', '-e', 'result', '-']);
+    const completed = program.complete('#Service', input);
+    const authored = load(source).evaluate('result');
+    assert.equal(completed.ok, official.status === 0, data + '\n' + official.stderr);
+    assert.equal(authored.ok, completed.ok, data);
+    if (!completed.ok) {
+      assert.equal(check(input), false, data);
+      continue;
+    }
+
+    const expected = JSON.parse(official.stdout);
+    assert.deepEqual({ ...completed.value }, expected, data);
+    assert.deepEqual(JSON.parse(load(source).exportJson('result')), expected, data);
+    assert.equal(check(expected), true, data);
+    assert.equal(check(input), !Object.hasOwn(expected, 'mode') || Object.hasOwn(input, 'mode'), data);
+  }
+
+  const declarations = program.types('#Service').declaration;
+  assert.match(declarations, /"enabled": false; "reason"\?: string/);
+  assert.match(declarations, /"enabled": true; .*"port": number/);
+  const projected = program.jsonSchema('#Service');
+  assert.deepEqual(projected.anyOf.map((branch) => branch.required), [
+    ['enabled'],
+    ['enabled', 'mode', 'port'],
+  ]);
+  assert.deepEqual(projected.anyOf.map((branch) => branch.properties.enabled.const), [false, true]);
+});
+
+test('conditional fields follow open and nested struct semantics against CUE', () => {
+  for (const source of [
+    'x: {enabled!: bool, if enabled {port!: int}} & {enabled: false, port: "allowed"}',
+    'x: {enabled!: bool, if enabled {port!: int}} & {enabled: true, port: 80}',
+    'x: {enabled!: bool, if enabled {port: _|_}} & {enabled: false}',
+    'x: {enabled!: bool, if enabled {port: _|_}} & {enabled: true}',
+    'x: {enabled!: bool, port?: int, if enabled {port!: >0}} & {enabled: true, port: 80}',
+    '#Item: {enabled!: bool, if enabled {port!: int}}\nx: [...#Item] & [{enabled:true,port:80},{enabled:false}]',
+  ]) {
+    const official = reference(source, ['export', '-e', 'x', '-']);
+    const program = load(source);
+    assert.equal(program.evaluate('x').ok, official.status === 0, source + '\n' + official.stderr);
+    if (official.status === 0) {
+      assert.deepEqual(JSON.parse(program.exportJson('x')), JSON.parse(official.stdout), source);
+    }
+  }
+});
+
+test('conditional fields reject live guards outside the required boolean subset', () => {
+  for (const schema of [
+    '#D: {enabled: bool, if enabled {port!: int}}',
+    '#D: {enabled?: bool, if enabled {port!: int}}',
+    '#D: {enabled!: bool, if enabled {enabled: true}}',
+    '#D: {enabled!: bool, admin!: bool, if enabled {port!: int}, if admin {key!: string}}',
+  ]) {
+    assert.throws(() => load(schema), (error) => error instanceof CueError && error.diagnostic.code === 'unsupported', schema);
+  }
+  assert.throws(
+    () => load('#D: {enabled!: bool, if enabled {port: missing}}'),
+    (error) => error instanceof CueError && error.diagnostic.code === 'reference',
+  );
+});
+
+test('conditional fields cannot infer a guard from an authored incomplete bool', () => {
+  const schema = '#D: {enabled!: bool, if enabled {port!: int}}\n';
+  for (const [guard, exports] of [['bool', false], ['true | false', false], ['*false | bool', true]]) {
+    const source = schema + 'config: #D & {enabled: ' + guard + '}';
+    const official = reference(source, ['export', '-e', 'config', '-']);
+    assert.equal(official.status === 0, exports, official.stderr);
+    assert.throws(() => load(source), (error) => error instanceof CueError && error.diagnostic.code === 'unsupported', source);
+  }
+  const source = schema + 'config: #D & {enabled: bool, port: 80}';
+  const official = reference(source, ['export', '-e', 'config', '-']);
+  assert.match(official.stderr, /incomplete bool/);
+  assert.throws(() => load(source), (error) => error instanceof CueError && error.diagnostic.code === 'unsupported');
+});
+
 test('struct comprehension checks inactive names and rejects unresolved expansion explicitly', () => {
   for (const source of [
     'x: {if false {a: missing}}',

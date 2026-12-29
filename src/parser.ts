@@ -294,7 +294,7 @@ class Parser {
 
   private declaration(): Declaration {
     const start = this.peek().text;
-    if ((start === "for" || start === "if") && !this.isComprehensionField()) {
+    if ((start === "for" || start === "if") && this.peek().value === undefined) {
       return this.comprehension();
     }
 
