@@ -424,6 +424,8 @@ export interface Struct extends Located, NestedDefinitions {
   readonly hasEllipsis?: true;
   readonly authoredFieldOrder?: true;
   readonly recursivelyClosed?: true;
+  /** Preserve missing-key behavior for generated results during JSON Final. */
+  readonly generatedStruct?: true;
 }
 
 export interface List extends Located {
@@ -1350,6 +1352,7 @@ function structMeet(
     ...(pendingGuards === undefined ? {} : { conditionalGuards: pendingGuards }),
     ...(a.deferredConditionalFields || b.deferredConditionalFields ? { deferredConditionalFields: true } : {}),
     ...(a.recursivelyClosed || b.recursivelyClosed ? { recursivelyClosed: true } : {}),
+    ...(a.generatedStruct || b.generatedStruct ? { generatedStruct: true } : {}),
     sources,
     ...nested,
     ...(scopes ? { lexicalScopes: scopes } : {}),
