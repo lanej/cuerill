@@ -383,11 +383,7 @@ export function conditionalGuardDefault({ domain, regular }: ConditionalGuard, b
     : undefined;
 }
 
-export function activateConditionalGuards(
-  atom: Atom,
-  budget: Budget,
-  guardValue: "selected" | "domain" = "selected",
-): Atom | undefined {
+export function activateConditionalGuards(atom: Atom, budget: Budget): Atom | undefined {
   if (atom.kind !== "struct" || atom.conditionalGuards === undefined) return atom;
 
   const { conditionalGuards, ...resolved } = atom;
@@ -407,9 +403,7 @@ export function activateConditionalGuards(
       pending = new Map(conditionalGuards);
     }
 
-    fields.set(name, guardValue === "domain"
-      ? { ...field, presence: "regular", value: guard.domain }
-      : { ...field, presence: "regular", defaultedGuard: guard.domain });
+    fields.set(name, { ...field, presence: "regular", defaultedGuard: guard.domain });
     present(pending).delete(name);
   }
 

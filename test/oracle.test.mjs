@@ -1212,6 +1212,60 @@ test('close() materializes default-selected fields in authored disjunctions whil
   }
 });
 
+test('close() materializes live fields from an authored disjunction and preserves nested local reads', () => {
+  const cases = [
+    ['*{mode:*"a"|"b", if mode=="a" {alias:mode, computed:"p-"+mode}} | {fallback:true}', [
+      {}, {mode:'b'}, {mode:'b',alias:'b'}, {computed:'p-b'}, {mode:'b',computed:'p-a'},
+    ]],
+    ['*{base:*1|2, total:base+1, count:len("ok"), limit!:>=base} | {fallback:true}', [
+      {}, {base:2}, {base:2,total:2}, {base:2,total:3}, {limit:0},
+    ]],
+    ['*{outer:*1|2, nested:{local:*3|4, localTotal:local+1, captured:outer+1, limit?:>=outer}} | {fallback:true}', [
+      {}, {outer:2,nested:{local:4}}, {outer:2,nested:{local:4,localTotal:5,captured:2}},
+      {outer:2,nested:{local:4,localTotal:4}}, {outer:2,nested:{limit:1}},
+    ]],
+    ['*{mode:*"a"|"b", if mode=="a" {nested:{inner:*"x"|"y",("g-"+inner):mode}}} | {fallback:true}', [
+      {}, {mode:'b',nested:{inner:'y'}}, {mode:'b',nested:{inner:'y','g-y':'b'}},
+    ]],
+    ['*{mode:*"a"|"b", if mode=="a" {items:[{alias:mode, label:"p-"+mode}]}} | {fallback:true}', [
+      {}, {mode:'b'}, {mode:'b',items:[{alias:'b'}]}, {mode:'b',items:[{label:'p-b'}]},
+    ]],
+    ['{base:1,total:base+1} | {base:1,total:2}', [{}, {base:2}, {total:3}]],
+  ];
+  for (const [shape, inputs] of cases) {
+    const schema = '#D: close(' + shape + ')';
+    const model = load(schema);
+    const validator = model.compile('#D');
+    for (const input of inputs) {
+      const source = schema + '\nx: #D & ' + JSON.stringify(input);
+      const expected = reference(source, ['export', '-e', 'x', '-']);
+      const result = model.complete('#D', input);
+      assert.equal(result.ok, expected.status === 0, source + '\n' + expected.stderr);
+      assert.equal(load(source).evaluate('x').ok, result.ok, source);
+      if (result.ok) {
+        const exported = JSON.parse(expected.stdout);
+        assert.deepEqual(JSON.parse(JSON.stringify(result.value)), exported, source);
+        assert.deepEqual(JSON.parse(load(source).exportJson('x')), exported, source);
+        assert.equal(validator.check(exported), true, source);
+      }
+      assert.equal(validator.check(input), validator.validate(input).ok, source);
+    }
+  }
+});
+
+test('close() reports inputs that would require reselecting a materialized disjunction arm', () => {
+  const cases = [
+    ['x: close(*{a!:int,b:a+1}|{fallback:true}) & {a:2}', /materialization after unification/],
+    ['x: close(*{a:*1|2,nested:{b:*2|3,c:a+b}}|{fallback:true}) & {nested:{b:3}}', /local and captured operands/],
+  ];
+  for (const [source, diagnostic] of cases) {
+    const expected = reference(source, ['export', '-e', 'x', '-']);
+    assert.equal(expected.status, 0, source + '\n' + expected.stderr);
+    assert.throws(() => load(source), error =>
+      error.diagnostic?.code === 'unsupported' && diagnostic.test(error.message), source);
+  }
+});
+
 test('close() shares generated field closure across completion, compiled checks, and projections', async () => {
   const schema = `
 #Config: close({
