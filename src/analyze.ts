@@ -57,6 +57,7 @@ import { callJson, jsonMember, validateJson } from "./stdlib-json.js";
 import { callList, callMatchN } from "./stdlib-list.js";
 import { callStrings, scalarStringCall } from "./stdlib-strings.js";
 import { classifyCallArgument, unresolvedCallArgument } from "./call-argument.js";
+import { isNestedScalarCall } from "./scalar-call.js";
 import type { ScalarCallArgument, NestedScalarCall } from "./scalar-call.js";
 import { callTime, durationConversion, timeMember } from "./stdlib-time.js";
 import { authoredUniqueness, keyStability } from "./list-equality.js";
@@ -2367,16 +2368,21 @@ class Analyzer {
       (expr.kind !== "arithmetic" &&
         expr.kind !== "integerArithmetic" &&
         expr.kind !== "sign" &&
-        !(order !== undefined && expr.kind === "builtin" && expr.name === "len"))
+        !(order !== undefined && ((expr.kind === "builtin" && expr.name === "len") || expr.kind === "call")))
     ) {
       return undefined;
     }
 
-    const arithmetic = this.arithmeticPlan(expr, scope, (node) => this.deferredOperand(node, scope));
+    const arithmetic = this.arithmeticPlan(expr, scope, (node) => this.deferredOperand(node, scope), (node) => {
+      if (node.kind !== "call") return undefined;
+
+      const candidate = this.scalarCallRead(node, scope, 0);
+      return isNestedScalarCall(candidate) ? candidate : undefined;
+    });
     if (!arithmetic) return undefined;
 
     const { plan, reads } = arithmetic;
-    if (reads.length === 0) {
+    if (reads.length === 0 && !plan.some((step) => step.kind === "call")) {
       const staticResult = runArithmetic(
         plan,
         () => fail("reference", "Unexpected CUE arithmetic source", expr.span),
@@ -2410,6 +2416,7 @@ class Analyzer {
     expr: Expr,
     scope: Scope,
     read: (node: Expr) => OperandReference | undefined,
+    readCall?: (node: Expr) => NestedScalarCall | undefined,
   ): { plan: ArithmeticStep[]; reads: OperandReference[] } | undefined {
     const plan: ArithmeticStep[] = [];
     const reads: OperandReference[] = [];
@@ -2446,6 +2453,12 @@ class Analyzer {
         if (source !== undefined) {
           reads.push(source);
           plan.push({ kind: "read", reference: source, span });
+          return true;
+        }
+
+        const call = readCall?.(node);
+        if (call !== undefined) {
+          plan.push({ kind: "call", call, span });
           return true;
         }
 

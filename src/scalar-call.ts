@@ -42,8 +42,8 @@ export interface NestedScalarCall {
 
 export type ScalarCallArgument = CallArgument | NestedScalarCall;
 
-export function isNestedScalarCall(argument: ScalarCallArgument): argument is NestedScalarCall {
-  return typeof argument === "object" && "kind" in argument;
+export function isNestedScalarCall(argument: unknown): argument is NestedScalarCall {
+  return typeof argument === "object" && argument !== null && "kind" in argument && argument.kind === "call";
 }
 
 export function visitScalarCallSources(
@@ -80,24 +80,32 @@ export function resolveScalarArguments(
     const kind = present(call.parameters[index + offset]);
     if (!isNestedScalarCall(arg)) return read(arg, kind);
 
-    const operands = resolveScalarArguments(arg.arguments, arg.call, 0, arg.span, budget, read, final);
-    if (operands.includes(undefined)) return undefined;
-
-    if (final && operands.includes(unresolvedCallArgument)) return unresolvedCallArgument;
-
-    // An invalid invocation is a failed subexpression, rather than a concrete
-    // value of the wrong kind passed to the outer call.
-    if (operands.includes(invalidCallArgument)) return undefined;
-
-    if (operands.some((operand) => typeof operand === "symbol")) {
-      return final ? unresolvedCallArgument : pendingCallArgument;
-    }
-
-    if (!concreteScalarArguments(operands)) return { ...arg, arguments: operands };
-
-    const value = arg.call.run(operands, arg.span, budget);
-    if (value === undefined) return undefined;
+    const value = resolveScalarInvocation(arg, budget, read, final);
+    if (value === undefined || typeof value === "symbol" || isNestedScalarCall(value)) return value;
 
     return classifyCallArgument(kind, { kind: "scalar", type: arg.call.result, literal: value, sources: [arg.span] });
   });
+}
+
+export function resolveScalarInvocation(
+  invocation: NestedScalarCall,
+  budget: Budget,
+  read: (source: OperandReference, kind: CallArgumentKind) => CallArgument,
+  final: boolean,
+): Scalar | NestedScalarCall | typeof unresolvedCallArgument | typeof pendingCallArgument | undefined {
+  const { arguments: args, call, span } = invocation;
+  const operands = resolveScalarArguments(args, call, 0, span, budget, read, final);
+  if (operands.includes(undefined)) return undefined;
+
+  if (final && operands.includes(unresolvedCallArgument)) return unresolvedCallArgument;
+
+  // An invalid invocation is a failed subexpression, rather than a concrete
+  // value of the wrong kind passed to the outer expression.
+  if (operands.includes(invalidCallArgument)) return undefined;
+
+  if (operands.some((operand) => typeof operand === "symbol")) {
+    return final ? unresolvedCallArgument : pendingCallArgument;
+  }
+
+  return concreteScalarArguments(operands) ? call.run(operands, span, budget) : { ...invocation, arguments: operands };
 }

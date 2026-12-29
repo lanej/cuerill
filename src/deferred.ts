@@ -19,6 +19,7 @@ import {
   invalidArithmeticOperand,
   runArithmetic,
   runFinalArithmetic,
+  scalarArithmeticOperand,
 } from "./arithmetic-plan.js";
 import type { ArithmeticExpression, ArithmeticInput, ArithmeticStep, ArithmeticValue, FinalArithmeticInput } from "./arithmetic-plan.js";
 import { CueError, fail, limits, present } from "./ast.js";
@@ -33,7 +34,14 @@ import {
   unresolvedCallArgument,
 } from "./call-argument.js";
 import type { CallArgument, CallArgumentKind } from "./call-argument.js";
-import { concreteScalarArguments, resolveScalarArguments, visitScalarCallSources } from "./scalar-call.js";
+import {
+  concreteScalarArguments,
+  isNestedScalarCall,
+  resolveScalarArguments,
+  resolveScalarInvocation,
+  visitScalarCallSources,
+} from "./scalar-call.js";
+import type { NestedScalarCall } from "./scalar-call.js";
 import { createStringTest } from "./stdlib-strings.js";
 import { RegexCompileError } from "./re2-syntax.js";
 import { listMembershipConstraint } from "./list-equality.js";
@@ -365,6 +373,12 @@ class DeferredFields {
       for (const step of plan) {
         this.budget.consume(step.span);
         if (step.kind === "read") inspectPath(step.reference);
+
+        if (step.kind === "call") {
+          visitScalarCallSources(step.call.arguments, () => {
+            this.budget.consume(step.span);
+          }, inspectPath);
+        }
       }
     };
     const inspectPath = (ref: PathReference) => {
@@ -1077,11 +1091,17 @@ class DeferredFields {
         const computedBound = operator !== undefined;
         const regex = operator !== undefined && matchOperator(operator);
         const result = this.finalValidation
-          ? runFinalArithmetic(reference.plan, (source) => this.finalArithmeticInput(frame, source, path), this.budget)
+          ? runFinalArithmetic(
+              reference.plan,
+              (source) => this.finalArithmeticInput(frame, source, path),
+              this.budget,
+              (call) => this.finalArithmeticCall(frame, call, path),
+            )
           : runArithmetic(
               reference.plan,
               (source) => this.arithmeticInput(frame, source, path, computedBound),
               this.budget,
+              (call) => this.arithmeticCall(frame, call, path),
             );
         if (result === incompleteArithmetic) {
           waiting = true;
@@ -1231,17 +1251,9 @@ class DeferredFields {
     const pendingType = validator === undefined ? "any" : "string";
     const sources = [span];
     const bottom: Choice = { branches: [], sources };
-    const args = resolveScalarArguments(plan.arguments, plan.call, offset, span, this.budget, (source, kind) => {
-      try {
-        return this.callArgument(frame, source, path, kind);
-      } catch (error) {
-        if (this.finalValidation && error instanceof CueError && error.diagnostic.code === "incomplete") {
-          return unresolvedCallArgument;
-        }
-
-        throw error;
-      }
-    }, this.finalValidation);
+    const args = resolveScalarArguments(plan.arguments, plan.call, offset, span, this.budget,
+      (source, kind) => this.scalarCallArgument(frame, source, path, kind), this.finalValidation,
+    );
     if (args.includes(undefined)) return { constraint: bottom };
 
     // CUE waits for unresolved expressions before checking parameter kinds.
@@ -1290,6 +1302,40 @@ class DeferredFields {
     return {
       constraint: value === undefined ? bottom : choice({ kind: "scalar", type: plan.call.result, literal: value, sources }),
     };
+  }
+
+  private finalArithmeticCall(frame: StructFrame, call: NestedScalarCall, path: Path): FinalArithmeticInput | undefined {
+    const value = resolveScalarInvocation(call, this.budget, (source, kind) => this.scalarCallArgument(frame, source, path, kind), true);
+    if (typeof value === "symbol" || isNestedScalarCall(value)) return incompleteArithmetic;
+
+    return scalarArithmeticOperand(value);
+  }
+
+  private arithmeticCall(frame: StructFrame, call: NestedScalarCall, path: Path): ArithmeticInput | undefined {
+    const value = resolveScalarInvocation(call, this.budget, (source, kind) => this.callArgument(frame, source, path, kind), false);
+    if (isNestedScalarCall(value)) {
+      if (call.call.result === "bool") return undefined;
+
+      return { input: call.call.result === "int" ? "number" : "string" };
+    }
+
+    if (typeof value === "symbol") {
+      return reject("incomplete", "CUE arithmetic needs a concrete scalar call result", path, [call.span]);
+    }
+
+    return scalarArithmeticOperand(value);
+  }
+
+  private scalarCallArgument(frame: StructFrame, source: OperandReference, path: Path, kind: CallArgumentKind): CallArgument {
+    try {
+      return this.callArgument(frame, source, path, kind);
+    } catch (error) {
+      if (this.finalValidation && error instanceof CueError && error.diagnostic.code === "incomplete") {
+        return unresolvedCallArgument;
+      }
+
+      throw error;
+    }
   }
 
   private callArgument(
