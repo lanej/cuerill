@@ -143,7 +143,9 @@ export function generate(
   function noteFieldReferences(field: FieldValue, depth: number): void {
     for (const reference of field.references ?? []) {
       consume(field.value, depth);
-      if (reference.operation === "listValidator") {
+      if (reference.operation === "stringList") {
+        runtimeOnly.add("string list equality");
+      } else if (reference.operation === "listValidator") {
         runtimeOnly.add(reference.plan.operator === "Contains" ? "required list members" : "list length bounds");
       } else if (reference.operation === "listSlice") {
         runtimeOnly.add("list slice equality");

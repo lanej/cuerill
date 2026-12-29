@@ -177,6 +177,15 @@ export interface ListSliceReference {
   readonly needsListClosure?: true;
 }
 
+export interface StringListReference {
+  readonly operation: "stringList";
+  readonly span: Span;
+  readonly plan: {
+    readonly name: "Split" | "Runes";
+    readonly arguments: readonly ScalarCallArgument[];
+  };
+}
+
 export type ComputationReference =
   | ArithmeticReference
   | InterpolationReference
@@ -185,7 +194,8 @@ export type ComputationReference =
   | ListValidatorReference
   | JsonDecodeReference
   | JsonMarshalReference
-  | ListSliceReference;
+  | ListSliceReference
+  | StringListReference;
 export type FieldReference = DirectReference | ComputationReference;
 
 export function isComputationReference(reference: FieldReference): reference is ComputationReference {
@@ -197,7 +207,8 @@ export function isComputationReference(reference: FieldReference): reference is 
     reference.operation === "listValidator" ||
     reference.operation === "jsonDecode" ||
     reference.operation === "jsonMarshal" ||
-    reference.operation === "listSlice"
+    reference.operation === "listSlice" ||
+    reference.operation === "stringList"
   );
 }
 
@@ -328,6 +339,8 @@ export interface List extends Located {
   readonly contains?: readonly ListNeedle[];
   readonly matches?: readonly ListMatch[];
   readonly sliceOrigin?: { readonly span: Span; readonly writtenList: boolean };
+  /** Preserve definite index failures through aliases during JSON Final. */
+  readonly generatedStringList?: true;
 }
 
 export interface RecursiveDefinition {
@@ -1368,6 +1381,7 @@ function listMeet(
     ...(contains ? { contains } : {}),
     ...(matches ? { matches } : {}),
     ...(sliceOrigin ? { sliceOrigin } : {}),
+    ...(a.generatedStringList || b.generatedStringList ? { generatedStringList: true } : {}),
   };
 }
 

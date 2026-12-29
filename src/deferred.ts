@@ -46,7 +46,7 @@ import {
 } from "./scalar-call.js";
 import type { NestedScalarCall, ScalarArgumentReaders, ScalarCallArgument } from "./scalar-call.js";
 import { decodeJson, jsonDocumentValue } from "./json-document.js";
-import { createStringTest } from "./stdlib-strings.js";
+import { createStringTest, stringListItemType, stringListValue } from "./stdlib-strings.js";
 import { RegexCompileError } from "./re2-syntax.js";
 import { listMembershipConstraint } from "./list-equality.js";
 import { hasListTests } from "./list-constraints.js";
@@ -95,6 +95,7 @@ import type {
   LengthReference,
   ListValidatorReference,
   ListSliceReference,
+  StringListReference,
   OperandReference,
   ScalarCallReference,
   Struct,
@@ -421,7 +422,7 @@ class DeferredFields {
         const { operand } = ref.plan;
         if (arithmeticSource(operand)) inspectArithmetic(operand.steps);
         else inspectPath(operand);
-      } else if (ref.operation === "scalarCall") {
+      } else if (ref.operation === "scalarCall" || ref.operation === "stringList") {
         inspectScalarCall(ref.plan.arguments, ref.span);
       } else if (ref.operation === "listSlice") {
         inspectPath(ref.plan.source);
@@ -1024,7 +1025,7 @@ class DeferredFields {
     const meetConstraint = (constraint: Choice) => {
       value = meet(value, constraint, this.budget, path.length);
     };
-    if (this.finalValidation && hasListValidator) {
+    if (this.finalValidation && (hasListValidator || references.some((reference) => reference.operation === "stringList"))) {
       const fixed = value.branches.find(hasListTests);
       if (fixed?.kind === "list") {
         if (value.branches.length !== 1) {
@@ -1209,7 +1210,7 @@ class DeferredFields {
 
   private fieldComputation(
     frame: StructFrame,
-    reference: InterpolationReference | PredicateReference | ScalarCallReference | ListValidatorReference | JsonDecodeReference | JsonMarshalReference | ListSliceReference,
+    reference: InterpolationReference | PredicateReference | ScalarCallReference | ListValidatorReference | JsonDecodeReference | JsonMarshalReference | ListSliceReference | StringListReference,
     path: Path,
   ) {
     switch (reference.operation) {
@@ -1227,7 +1228,46 @@ class DeferredFields {
         return this.jsonMarshal(frame, reference, path);
       case "listSlice":
         return this.listSlice(frame, reference, path);
+      case "stringList":
+        return this.stringList(frame, reference, path);
     }
+  }
+
+  private stringList(
+    frame: StructFrame,
+    reference: StringListReference,
+    path: Path,
+  ): { constraint: Choice; pending?: StringListReference } {
+    const { span, plan } = reference;
+    const sources = [span];
+    const readers = this.scalarArgumentReaders(frame, path);
+    const args = plan.arguments.map((argument) =>
+      resolveScalarArgument(argument, "string", this.budget, readers, this.finalValidation),
+    );
+    const unknown = choice({ kind: "scalar", type: "any", sources });
+    if (args.includes(undefined)) return { constraint: { branches: [], sources } };
+
+    if (this.finalValidation && args.includes(unresolvedCallArgument)) return { constraint: unknown, pending: reference };
+
+    if (args.includes(invalidCallArgument)) return { constraint: { branches: [], sources } };
+
+    if (typeof args[0] === "string" && (plan.name === "Runes" || typeof args[1] === "string")) {
+      const separator = typeof args[1] === "string" ? args[1] : "";
+      return { constraint: stringListValue(plan.name, args[0], separator, sources, this.budget) };
+    }
+
+    if (this.finalValidation) return { constraint: unknown, pending: reference };
+
+    if (this.requireConcrete) {
+      const rest = choice({ kind: "scalar", type: stringListItemType(plan.name), sources });
+
+      return {
+        constraint: choice({ kind: "list", prefix: [], rest, sources }),
+        pending: reference,
+      };
+    }
+
+    return reject("incomplete", "CUE string list generation needs concrete strings", path, sources);
   }
 
   private listSlice(
@@ -3317,6 +3357,7 @@ class DeferredFields {
         this.finalValidation &&
         typeof next === "number" &&
         field.references?.some((ref) => ref.operation === "listValidator" && ref.plan.operator === "Contains") === true &&
+        !field.references.some((ref) => ref.operation === "stringList") &&
         field.value.branches.every((atom) => atom.kind !== "list" || atom.lengthBounds?.withoutShape === true)
       ) {
         const resolved = this.field(receiver, key, field);
@@ -3440,6 +3481,10 @@ class DeferredFields {
         } else if (atom.kind === "list" && typeof key === "number") {
           const [minimum, maximum] = listLengthRange(atom);
           const item = atom.prefix[key] ?? (acceptShape && key < maximum ? atom.rest : undefined);
+          if (item === undefined && this.finalValidation && atom.generatedStringList === true && key >= maximum) {
+            return reject("type", "CUE selects an out-of-range element of a generated string list", destination, [span]);
+          }
+
           if (item === undefined && projectionBeforeData !== undefined && (key < 0 || key >= maximum)) {
             return reject("type", `A named CUE schema selects a missing ${projectionBeforeData} index before unification`, destination, [span]);
           }

@@ -55,7 +55,7 @@ import { marshalJson } from "./json-marshal.js";
 import type { FieldOrders } from "./json-marshal.js";
 import { callJson, jsonMember, validateJson } from "./stdlib-json.js";
 import { callList, callMatchN } from "./stdlib-list.js";
-import { callStrings, scalarStringCall } from "./stdlib-strings.js";
+import { callStrings, isStringListFunction, scalarStringCall } from "./stdlib-strings.js";
 import { classifyCallArgument, unresolvedCallArgument } from "./call-argument.js";
 import { isNestedScalarCall } from "./scalar-call.js";
 import type { ScalarCallArgument, NestedScalarCall } from "./scalar-call.js";
@@ -1442,6 +1442,7 @@ class Analyzer {
       this.fieldPredicate(value, scope, references) ??
       this.fieldInterpolation(value, scope, references) ??
       this.fieldScalarCall(value, scope, owner, references) ??
+      this.fieldStringList(value, scope, references) ??
       this.fieldJsonDecode(value, scope, references) ??
       this.fieldJsonMarshal(value, scope, references) ??
       this.fieldListSlice(value, scope, references, explicitSliceList) ??
@@ -1473,9 +1474,9 @@ class Analyzer {
       });
       if (
         (grouping.prunedListTest || (grouping.hasFixedListTest && grouping.listAlternatives > result.branches.length)) &&
-        references.some((reference) => reference.operation === "listValidator")
+        references.some((reference) => reference.operation === "listValidator" || reference.operation === "stringList")
       ) {
-        fail("unsupported", "A fixed CUE list test pruned an alternative before a live list validator could resolve", expr.span);
+        fail("unsupported", "A fixed CUE list test pruned an alternative before a live list computation could resolve", expr.span);
       }
 
       if (references.some((reference) => reference.operation === "jsonDecode")) {
@@ -1829,6 +1830,31 @@ class Analyzer {
     this.registerArithmeticScopes([operand]);
     this.deferred = true;
     references.push({ operation: "jsonMarshal", span: expr.span, plan: { operand, stream: name === "MarshalStream" } });
+    return choice({ kind: "scalar", type: "any", sources: [expr.span] });
+  }
+
+  private fieldStringList(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
+    if (expr.kind !== "call" || scope.parent === undefined) return undefined;
+
+    const name = this.standardMember(expr.callee, scope, "strings");
+    if (!isStringListFunction(name) || expr.arguments.length !== (name === "Split" ? 2 : 1)) return undefined;
+
+    const reads = expr.arguments.map((argument) => this.scalarCallRead(argument, scope, 0));
+    if (reads.every((read) => read === undefined)) return undefined;
+
+    const args = expr.arguments.map((argument, index): ScalarCallArgument => {
+      const read = reads[index];
+      if (read !== undefined) return read;
+
+      const value = this.operandValue(argument, scope, true);
+      if (value.branches.length === 0) return undefined;
+
+      const atom = builtinOperand(value, this.budget, argument.span);
+      return atom === undefined ? unresolvedCallArgument : classifyCallArgument("string", atom);
+    });
+
+    this.deferred = true;
+    references.push({ operation: "stringList", span: expr.span, plan: { name, arguments: args } });
     return choice({ kind: "scalar", type: "any", sources: [expr.span] });
   }
 
@@ -3064,6 +3090,7 @@ class Analyzer {
       value.kind === "interpolation" ||
       (value.kind === "call" &&
         (this.scalarFunction(value, lexical) !== undefined || this.listValidatorOperator(value, lexical) !== undefined ||
+          isStringListFunction(this.standardMember(value.callee, lexical, "strings")) ||
           ["Unmarshal", "UnmarshalStream", "Marshal", "MarshalStream"].some((name) => this.standardMember(value.callee, lexical, "encoding/json") === name))) ||
       (value.kind === "builtin" && value.name === "len");
     if (!canLower) return undefined;
