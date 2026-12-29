@@ -344,29 +344,45 @@ function readFieldSelectors(
 function readIndexedAlias(
   input: Record<string, unknown>,
   reference: AliasReference,
-  key: unknown,
   fuel: Fuel,
   level: number,
+  limit: string,
 ): unknown {
-  const index = present(reference.index);
-  if (key === fieldWorkLimit || key === missingFieldSource) return key;
+  const depth = level + 1;
+  let selected = readFieldSource(input, reference, fuel, depth);
+  for (const step of present(reference.indexPath)) {
+    if (selected === missingFieldSource || selected === fieldWorkLimit) return selected;
 
-  if (typeof key !== "string" && (typeof key !== "number" || !Number.isSafeInteger(key) || key < 0)) {
-    return invalidFieldIndex;
+    let key: unknown = step;
+    if (typeof step === "object") {
+      if ("plan" in step) {
+        const budget = new Budget((units) => {
+          fuel.remaining -= units;
+          if (fuel.remaining < 0) fail("limit", limit, step.span);
+        });
+        const read = fieldOperandReader(input, fuel, level, "index", limit);
+        key = arithmeticIndexKey(runArithmetic(step.plan, (source) => scalarArithmeticOperand(read(source)), budget));
+      } else {
+        key = readFieldSource(input, step, fuel, depth);
+      }
+    }
+
+    if (key === fieldWorkLimit || key === missingFieldSource) return key;
+
+    if (typeof key !== "string" && (typeof key !== "number" || !Number.isSafeInteger(key) || key < 0)) {
+      return invalidFieldIndex;
+    }
+
+    if (typeof step === "object" && typeof key === "string") {
+      fuel.remaining -= Math.ceil(key.length / 32);
+      if (!string(key, fuel)) return fuel.text < 0 ? fieldWorkLimit : invalidFieldIndex;
+    }
+
+    if (!spend(fuel, depth)) return fieldWorkLimit;
+
+    selected = readFieldKey(selected, key);
   }
-
-  if (typeof key === "string") {
-    fuel.remaining -= Math.ceil(key.length / 32);
-    if (!string(key, fuel)) return fuel.text < 0 ? fieldWorkLimit : invalidFieldIndex;
-  }
-
-  if (!spend(fuel, level)) return fieldWorkLimit;
-
-  const container = readFieldSource(input, reference, fuel, level);
-  if (container === fieldWorkLimit || container === missingFieldSource) return container;
-
-  const selected = readFieldKey(container, key);
-  return selected === missingFieldSource ? selected : readFieldSelectors(selected, index.suffix, fuel, level);
+  return selected;
 }
 
 function withLexicalScopes(shape: Compiled, atom: Struct, scopes: ReadonlySet<symbol>): Compiled {
@@ -618,32 +634,16 @@ function withFieldRules(
       }
 
       let boundary: unknown;
-      if (reference.operation === undefined && reference.index !== undefined) {
-        const indexKey = reference.index.key;
-        let value: unknown;
-        if ("plan" in indexKey) {
-          const budget = new Budget((units) => {
-            fuel.remaining -= units;
-            if (fuel.remaining < 0) fail("limit", limit, indexKey.span);
-          });
-          const read = fieldOperandReader(input, fuel, level, "index", limit);
-          try {
-            const result = runArithmetic(indexKey.plan, (source) => scalarArithmeticOperand(read(source)), budget);
-            value = arithmeticIndexKey(result);
-          } catch (error) {
-            if (!(error instanceof CueError)) throw error;
+      try {
+        boundary = reference.operation === undefined && reference.indexPath !== undefined
+          ? readIndexedAlias(input, reference, fuel, level, limit)
+          : readFieldSource(input, reference, fuel, level + 1);
+      } catch (error) {
+        if (!(error instanceof CueError)) throw error;
 
-            if (error.diagnostic.code === "limit") fuel.remaining = -1;
+        if (error.diagnostic.code === "limit") fuel.remaining = -1;
 
-            return { key, reference, code: error.diagnostic.code, message: error.diagnostic.message };
-          }
-        } else {
-          value = readFieldSource(input, indexKey, fuel, level + 1);
-        }
-
-        boundary = readIndexedAlias(input, reference, value, fuel, level + 1);
-      } else {
-        boundary = readFieldSource(input, reference, fuel, level + 1);
+        return { key, reference, code: error.diagnostic.code, message: error.diagnostic.message };
       }
 
       if (boundary === invalidFieldIndex) {
@@ -1162,10 +1162,13 @@ class Compiler {
               this.liveScopes.add(reference.scope);
             }
 
-            if (reference.operation === undefined && reference.index !== undefined) {
-              const { key: indexKey } = reference.index;
-              if ("plan" in indexKey) this.registerArithmeticScopes(indexKey.plan);
-              else if (indexKey.scope !== undefined) this.liveScopes.add(indexKey.scope);
+            if (reference.operation === undefined && reference.indexPath !== undefined) {
+              for (const step of reference.indexPath) {
+                if (typeof step !== "object") continue;
+
+                if ("plan" in step) this.registerArithmeticScopes(step.plan);
+                else if (step.scope !== undefined) this.liveScopes.add(step.scope);
+              }
 
               this.remaining -= fieldReferenceSteps(reference) - 1;
             }

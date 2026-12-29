@@ -83,7 +83,7 @@ import type {
   AliasReference,
   FieldReference,
   LengthReference,
-  LiveIndex,
+  IndexedStep,
   OperandReference,
   RecursiveDefinition,
   Struct,
@@ -1503,47 +1503,58 @@ class Analyzer {
     references: FieldReference[],
     allowPackageReceiver: boolean,
   ): Choice | undefined {
-    const indexes = expr.selectors?.filter(
-      (selector): selector is IndexSelector =>
-        "index" in selector &&
-        (selector.index.kind === "reference" ||
-          selector.index.kind === "arithmetic" ||
-          selector.index.kind === "integerArithmetic" ||
-          selector.index.kind === "sign" ||
-          (selector.index.kind === "builtin" && selector.index.name === "len")),
-    );
-    if (indexes?.length !== 1) return undefined;
+    const indexes = new Map<IndexSelector, IndexedStep>();
+    const reads: OperandReference[] = [];
+    for (const selector of expr.selectors ?? []) {
+      if (!("index" in selector)) continue;
 
-    const selector = present(indexes[0]);
-    const operand = selector.index;
-    const arithmetic = operand.kind === "reference"
-      ? undefined
-      : this.arithmeticPlan(operand, scope, (node) => this.deferredOperand(node, scope));
-    let key: LiveIndex["key"] | undefined;
-    if (operand.kind === "reference") key = this.deferredOperand(operand, scope);
-    else if (arithmetic && arithmetic.reads.length > 0) key = { plan: arithmetic.plan, span: operand.span };
+      const operand = selector.index;
+      if (operand.kind === "reference") {
+        const key = this.deferredOperand(operand, scope);
+        if (key !== undefined) {
+          indexes.set(selector, key);
+          reads.push(key);
+          continue;
+        }
+      } else if (
+        operand.kind === "arithmetic" || operand.kind === "integerArithmetic" || operand.kind === "sign" ||
+        (operand.kind === "builtin" && operand.name === "len")
+      ) {
+        const arithmetic = this.arithmeticPlan(operand, scope, (node) => this.deferredOperand(node, scope));
+        if (arithmetic && arithmetic.reads.length > 0) {
+          indexes.set(selector, { plan: arithmetic.plan, span: operand.span });
+          reads.push(...arithmetic.reads);
+          continue;
+        }
+      } else {
+        continue;
+      }
 
-    if (key === undefined) {
       const resolved = this.resolveSelector(selector, scope);
       if (!("key" in resolved) || resolved.key === undefined) return undefined;
 
-      const value = resolved.key;
-      const selectors = expr.selectors?.map(
-        (part): Selector =>
-          part === selector ? { span: part.span, index: { kind: "literal", value, span: selector.index.span } } : part,
-      );
+      indexes.set(selector, resolved.key);
+    }
+
+    if (indexes.size === 0) return undefined;
+
+    if (reads.length === 0) {
+      const selectors = expr.selectors?.map((part): Selector => {
+        const key = "index" in part ? indexes.get(part) : undefined;
+        if (typeof key !== "string" && typeof key !== "number") return part;
+
+        return { span: part.span, index: { kind: "literal", value: key, span: part.span } };
+      });
       if (!selectors) return undefined;
 
       return this.fieldAlias({ ...expr, selectors }, scope, references, allowPackageReceiver);
     }
 
-    const source = this.scopedReference(expr, scope, false, { selector, key });
+    const source = this.scopedReference(expr, scope, false, indexes);
     if (source === undefined) return undefined;
 
     this.referencedScopes.add(source.scope);
-    if ("plan" in key) this.registerArithmeticScopes(present(arithmetic).reads);
-    else if (key.scope !== undefined) this.referencedScopes.add(key.scope);
-
+    this.registerArithmeticScopes(reads);
     this.deferred = true;
     references.push(source);
     return choice({ kind: "scalar", type: "any", sources: [expr.span] });
@@ -1853,7 +1864,7 @@ class Analyzer {
     expr: Reference,
     destination: Scope,
     allowPackageSelf = true,
-    indexed?: { readonly selector: IndexSelector; readonly key: LiveIndex["key"] },
+    indexed?: ReadonlyMap<IndexSelector, IndexedStep>,
   ): (AliasReference & { readonly scope: symbol }) | undefined {
     if (expr.name.startsWith("#")) return undefined;
 
@@ -1878,28 +1889,28 @@ class Analyzer {
     // References to independent package values keep their original meaning.
     if (anchor === this.root) return undefined;
 
-    let split: number | undefined;
+    const indexPath: IndexedStep[] = [];
     for (const selector of expr.selectors ?? []) {
       this.budget.consume(selector.span);
-      if (indexed?.selector === selector) {
-        if (parts.length === 0) return undefined;
-
-        split = parts.length;
-      } else if ("name" in selector && !selector.definition) {
-        parts.push(selector.name);
-      } else if ("index" in selector && selector.index.kind === "literal") {
-        const { value, decimal } = selector.index;
-        if (
-          typeof value === "string" ||
-          (typeof value === "number" && decimal !== true && Number.isSafeInteger(value) && value >= 0)
-        ) {
-          parts.push(value);
-        } else {
-          return undefined;
+      let step: IndexedStep | undefined;
+      if ("name" in selector && !selector.definition) {
+        step = selector.name;
+      } else if ("index" in selector) {
+        step = indexed?.get(selector);
+        if (step === undefined && selector.index.kind === "literal") {
+          const { value, decimal } = selector.index;
+          if (typeof value === "string" ||
+            (typeof value === "number" && decimal !== true && Number.isSafeInteger(value) && value >= 0)
+          ) {
+            step = value;
+          }
         }
-      } else {
-        return undefined;
       }
+
+      if (step === undefined) return undefined;
+
+      if (typeof step === "object" || indexPath.length > 0) indexPath.push(step);
+      else parts.push(step);
     }
 
     const name = parts[0];
@@ -1909,8 +1920,8 @@ class Analyzer {
           name,
           span: expr.span,
           scope: anchor.token,
-          selectors: parts.slice(1, split),
-          ...(indexed && split !== undefined ? { index: { key: indexed.key, suffix: parts.slice(split) } } : {}),
+          selectors: parts.slice(1),
+          ...(indexPath.length > 0 ? { indexPath } : {}),
         }
       : undefined;
   }

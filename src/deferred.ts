@@ -37,6 +37,8 @@ import {
 import type {
   PredicateReference,
   PathReference,
+  IndexKey,
+  IndexedStep,
   ComputationReference,
   AliasReference,
   Atom,
@@ -63,7 +65,7 @@ interface PendingIndex {
 const pendingIndexKey = Symbol("pending CUE index key");
 
 class IndexedProof {
-  readonly suffixes = new Map<string | number, IndexedProof>();
+  readonly suffixes = new Map<string | number | typeof pendingIndexKey, IndexedProof>();
   inspected = false;
   value: Choice | undefined;
 }
@@ -1120,7 +1122,7 @@ class DeferredFields {
 
     if (reference.operation === "length") return this.length(frame, field, reference, path);
 
-    const indexed = reference.operation === undefined && reference.index !== undefined;
+    const indexed = reference.operation === undefined && reference.indexPath !== undefined;
     const selection = indexed ? this.indexedAlias(frame, reference, path) : reference;
 
     if (selection === undefined) return { presence: field.presence, value: { branches: [], sources: [span] } };
@@ -1347,12 +1349,47 @@ class DeferredFields {
     reference: AliasReference,
     path: Path,
   ): AliasReference | PendingIndex | undefined {
-    const index = present(reference.index);
-    const { span } = index.key;
+    const prefix = [...(reference.selectors ?? [])];
+    let tail: IndexedStep[] | undefined;
+    for (const step of present(reference.indexPath)) {
+      const key = typeof step === "object" ? this.indexKey(frame, step, path) : step;
+      if (key === undefined) return undefined;
+
+      if (key === pendingIndexKey) {
+        (tail ??= []).push(step);
+      } else if (tail) {
+        tail.push(key);
+      } else {
+        prefix.push(key);
+      }
+    }
+
+    const selected = { ...reference, selectors: prefix };
+    if (tail === undefined) return selected;
+
+    const receiver = this.source(frame, selected, path, "indexReceiver");
+    if (receiver.projected !== true) this.checkIndexedReceivers(receiver.value, path, reference.span);
+
+    if (receiver.value.branches.length === 0) return undefined;
+
+    const suffix = tail.slice(1);
+    const shapes = receiver.value.branches.map((container) =>
+      this.inspectIndexedReceiver(container, suffix, path, reference.span),
+    );
+    const value = this.uniformIndexedChoice(shapes, reference.span);
+    return value === undefined ? { pending: true } : { pending: true, value };
+  }
+
+  private indexKey(
+    frame: StructFrame,
+    operand: IndexKey,
+    path: Path,
+  ): string | number | typeof pendingIndexKey | undefined {
+    const { span } = operand;
     let key: string | number | typeof pendingIndexKey | undefined;
-    if ("plan" in index.key) {
+    if ("plan" in operand) {
       try {
-        const result = runArithmetic(index.key.plan, (source) => this.arithmeticInput(frame, source, path), this.budget);
+        const result = runArithmetic(operand.plan, (source) => this.arithmeticInput(frame, source, path), this.budget);
         key = typeof result === "object" && "input" in result ? pendingIndexKey : arithmeticIndexKey(result);
       } catch (error) {
         if (error instanceof CueError && error.diagnostic.path.length === 0) {
@@ -1362,31 +1399,16 @@ class DeferredFields {
         throw error;
       }
     } else {
-      key = this.directIndexKey(frame, index.key, path);
+      key = this.directIndexKey(frame, operand, path);
     }
 
-    if (key === undefined) return undefined;
-
-    if (key !== pendingIndexKey) {
-      if (typeof key === "string") this.budget.consume(span, Math.ceil(key.length / 32));
-
-      return { ...reference, selectors: [...(reference.selectors ?? []), key, ...index.suffix] };
-    }
-
-    if (!this.requireConcrete) {
+    if (key === pendingIndexKey && !this.requireConcrete) {
       return reject("incomplete", "A live CUE index needs a concrete key", path, [span]);
     }
 
-    const receiver = this.source(frame, reference, path, "indexReceiver");
-    if (receiver.projected !== true) this.checkIndexedReceivers(receiver.value, path, reference.span);
+    if (typeof key === "string") this.budget.consume(span, Math.ceil(key.length / 32));
 
-    if (receiver.value.branches.length === 0) return undefined;
-
-    const shapes = receiver.value.branches.map((container) =>
-      this.inspectIndexedReceiver(container, index.suffix, path, reference.span),
-    );
-    const value = this.uniformIndexedChoice(shapes, reference.span);
-    return value === undefined ? { pending: true } : { pending: true, value };
+    return key;
   }
 
   private directIndexKey(
@@ -1469,7 +1491,7 @@ class DeferredFields {
 
   private inspectIndexedReceiver(
     container: Atom,
-    suffix: readonly (string | number)[],
+    suffix: readonly IndexedStep[],
     path: Path,
     span: Span,
   ): Choice | undefined {
@@ -1486,7 +1508,8 @@ class DeferredFields {
       depths.set(path.length, proof);
     }
 
-    for (const key of suffix) {
+    for (const step of suffix) {
+      const key = typeof step === "object" ? pendingIndexKey : step;
       this.budget.consume(span, typeof key === "string" ? 1 + Math.ceil(key.length / 32) : 1);
       let tail: IndexedProof | undefined = proof.suffixes.get(key);
       if (!tail) {
@@ -1507,7 +1530,7 @@ class DeferredFields {
 
   private proveIndexedShape(
     container: Atom,
-    suffix: readonly (string | number)[],
+    suffix: readonly IndexedStep[],
     path: Path,
     span: Span,
   ): Choice | undefined {
@@ -1562,7 +1585,7 @@ class DeferredFields {
 
   private inspectIndexedSuffix(
     source: Choice,
-    suffix: readonly (string | number)[],
+    suffix: readonly IndexedStep[],
     path: Path,
     span: Span,
   ): Choice | undefined {
@@ -1580,6 +1603,13 @@ class DeferredFields {
       }
 
       const atom: Atom | undefined = current.branches[0];
+      if (typeof key === "object") {
+        if (atom === undefined) return undefined;
+
+        const selected = this.inspectIndexedReceiver(atom, suffix.slice(index + 1), path, span);
+        return provable ? selected : undefined;
+      }
+
       if (atom?.kind === "struct" && typeof key === "string") {
         const field = atom.fields.get(key);
         if (field?.references !== undefined || atom.labelRules !== undefined) provable = false;

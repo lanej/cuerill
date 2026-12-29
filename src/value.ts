@@ -86,15 +86,13 @@ export interface PathReference {
   readonly selectors?: readonly (string | number)[];
 }
 
-export interface LiveIndex {
-  readonly key: PathReference | { readonly plan: readonly ArithmeticStep[]; readonly span: Span };
-  readonly suffix: readonly (string | number)[];
-}
+export type IndexKey = PathReference | { readonly plan: readonly ArithmeticStep[]; readonly span: Span };
+export type IndexedStep = string | number | IndexKey;
 
 export type AliasReference = PathReference & {
   readonly operation?: undefined;
   readonly packageReceiver?: true;
-  readonly index?: LiveIndex;
+  readonly indexPath?: readonly IndexedStep[];
   readonly copiesStruct?: true;
   readonly checkStructCopy?: true;
   readonly closedDestination?: true;
@@ -149,10 +147,13 @@ export function fieldReferenceSteps(reference: FieldReference): number {
   if (isComputationReference(reference)) return 1;
 
   const steps = 1 + (reference.selectors?.length ?? 0);
-  if (reference.operation !== undefined || reference.index === undefined) return steps;
+  if (reference.operation !== undefined || reference.indexPath === undefined) return steps;
 
-  const { key, suffix } = reference.index;
-  return steps + 1 + suffix.length + ("plan" in key ? key.plan.length : (key.selectors?.length ?? 0));
+  return reference.indexPath.reduce<number>((count, step) => {
+    if (typeof step !== "object") return count + 1;
+
+    return count + 1 + ("plan" in step ? step.plan.length : (step.selectors?.length ?? 0));
+  }, steps);
 }
 
 export function sameFieldReference(left: FieldReference, right: FieldReference): boolean {
@@ -170,7 +171,7 @@ export function sameFieldReference(left: FieldReference, right: FieldReference):
     samePathReference(left, right) &&
     (left.operation !== undefined ||
       right.operation !== undefined ||
-      (left.packageReceiver === right.packageReceiver && sameLiveIndex(left.index, right.index)))
+      (left.packageReceiver === right.packageReceiver && sameIndexPath(left.indexPath, right.indexPath)))
   );
 }
 
@@ -183,16 +184,17 @@ function samePathReference(left: PathReference, right: PathReference): boolean {
   );
 }
 
-function sameLiveIndex(left: LiveIndex | undefined, right: LiveIndex | undefined): boolean {
+function sameIndexPath(left: readonly IndexedStep[] | undefined, right: readonly IndexedStep[] | undefined): boolean {
   if (left === undefined || right === undefined) return left === right;
 
-  return (
-    ("plan" in left.key
-      ? "plan" in right.key && left.key.plan === right.key.plan
-      : !("plan" in right.key) && samePathReference(left.key, right.key)) &&
-    left.suffix.length === right.suffix.length &&
-    left.suffix.every((part, index) => part === right.suffix[index])
-  );
+  return left.length === right.length && left.every((step, index) => {
+    const other = right[index];
+    if (typeof step !== "object" || typeof other !== "object") return step === other;
+
+    if ("plan" in step) return "plan" in other && step.plan === other.plan;
+
+    return !("plan" in other) && samePathReference(step, other);
+  });
 }
 
 export interface FieldValue {
