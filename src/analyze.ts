@@ -1,5 +1,5 @@
 import { fail, limits, present } from "./ast.js";
-import type { CueFile, Declaration, Expr, FieldSelector, IndexSelector, Selector, Span } from "./ast.js";
+import type { CueFile, Declaration, Expr, FieldSelector, Selector, SliceSelector, Span } from "./ast.js";
 import { evaluate } from "./evaluate.js";
 import { compileLabelPattern, labelPatternSource, labelSteps, literalLabels, testLabel } from "./label.js";
 import { compileRegex } from "./regex.js";
@@ -14,7 +14,7 @@ import {
   viable,
   withPresence,
 } from "./value.js";
-import type { Atom, Choice, FieldValue, LabelRule, SiblingReference, Struct } from "./value.js";
+import type { Atom, Choice, Constraint, FieldValue, LabelRule, SiblingReference, Struct } from "./value.js";
 
 type FieldDecl = Extract<Declaration, { kind: "field" }>;
 type DynamicFieldDecl = Extract<Declaration, { kind: "dynamicField" }>;
@@ -23,7 +23,15 @@ type DefDecl = Extract<Declaration, { kind: "definition" | "embedding" }>;
 type StructExpr = Extract<Expr, { kind: "struct" }>;
 type Reference = Extract<Expr, { kind: "reference" }>;
 type Binding = readonly Declaration[];
-type ResolvedSelector = FieldSelector | { readonly key: string | number | undefined; readonly span: Span };
+interface ResolvedSlice {
+  readonly range: readonly [start: number, end: number | undefined] | undefined;
+  readonly span: Span;
+}
+type ResolvedSelector =
+  | FieldSelector
+  | { readonly key: string | number | undefined; readonly span: Span }
+  | ResolvedSlice;
+type SelectionContext = "live" | "definition" | "inline";
 
 interface Scope {
   readonly parent: Scope | undefined;
@@ -412,7 +420,9 @@ class Analyzer {
       return undefined;
     }
 
-    return this.selectorField(this.resolveSelector(present(selectors[0]), scope));
+    const selector = present(selectors[0]);
+
+    return "kind" in selector ? undefined : this.selectorField(this.resolveSelector(selector, scope));
   }
 
   private resolveSelector(selector: Selector, scope: Scope): ResolvedSelector {
@@ -420,11 +430,37 @@ class Analyzer {
       return selector;
     }
 
-    return { key: this.indexKey(selector, scope), span: selector.span };
+    if ("kind" in selector) {
+      return this.resolveSlice(selector, scope);
+    }
+
+    const value = this.indexLiteral(selector.index, scope);
+    const key = typeof value?.literal === "string" ? value.literal : this.nonnegativeInteger(value);
+
+    return { key, span: selector.span };
   }
 
-  private indexKey(selector: IndexSelector, scope: Scope): string | number | undefined {
-    const { index } = selector;
+  private resolveSlice(selector: SliceSelector, scope: Scope): ResolvedSlice {
+    const bound = (expression: Expr): number | undefined => {
+      const value = this.indexLiteral(expression, scope);
+      if (value?.type === "float") {
+        fail("unsupported", "Floating-point CUE slice bounds are unsupported", expression.span);
+      }
+
+      return this.nonnegativeInteger(value);
+    };
+    const start = selector.start ? bound(selector.start) : 0;
+    const end = selector.end && bound(selector.end);
+    const valid = start !== undefined && (selector.end === undefined || end !== undefined);
+
+    return { range: valid ? [start, end] : undefined, span: selector.span };
+  }
+
+  private nonnegativeInteger(value: Constraint | undefined): number | undefined {
+    return value?.type === "int" && typeof value.literal === "number" && value.literal >= 0 ? value.literal : undefined;
+  }
+
+  private indexLiteral(index: Expr, scope: Scope): Constraint | undefined {
     const value = this.indexValue(index, scope);
     const candidates = this.selectionDefaults(value) ? present(value.defaults) : value.branches;
     for (const candidate of candidates) {
@@ -458,15 +494,7 @@ class Analyzer {
       fail("unsupported", "A CUE index must resolve to a single concrete key", index.span);
     }
 
-    if (typeof first.literal === "string") {
-      return first.literal;
-    }
-
-    if (first.type === "int" && typeof first.literal === "number" && first.literal >= 0) {
-      return first.literal;
-    }
-
-    return undefined;
+    return first;
   }
 
   private indexValue(index: Expr, scope: Scope): Choice {
@@ -500,7 +528,9 @@ class Analyzer {
       return selector;
     }
 
-    return typeof selector.key === "string" ? { name: selector.key, span: selector.span } : undefined;
+    return "key" in selector && typeof selector.key === "string"
+      ? { name: selector.key, span: selector.span }
+      : undefined;
   }
 
   private listItem(expr: Expr, closed: boolean, scope: Scope): Choice {
@@ -663,7 +693,8 @@ class Analyzer {
     initial: FieldValue,
     selectors: readonly ResolvedSelector[],
     start: number,
-    context: "live" | "definition" | "inline" = "live",
+    context: SelectionContext = "live",
+    writtenList = false,
   ): FieldValue {
     let field = initial;
     let impossibleParent: Span | undefined;
@@ -690,6 +721,12 @@ class Analyzer {
         impossibleParent ??= span;
       }
 
+      if ("range" in selector) {
+        field = { presence: "regular", value: this.slice(atom, selector, context, writtenList) };
+        continue;
+      }
+
+      writtenList = false;
       if (bracket && typeof selector.key === "number" && atom.kind === "list") {
         const item = atom.prefix[selector.key];
         if (!item && atom.rest && context === "live") {
@@ -730,6 +767,39 @@ class Analyzer {
     }
 
     return field;
+  }
+
+  private slice(atom: Atom, selector: ResolvedSlice, context: SelectionContext, writtenList: boolean): Choice {
+    const { range, span } = selector;
+    const sources = joinSources([span], atom.sources);
+    if (atom.kind !== "list" || range === undefined) {
+      return { branches: [], sources };
+    }
+
+    const [start, requestedEnd] = range;
+    if (requestedEnd !== undefined && start > requestedEnd) {
+      return { branches: [], sources };
+    }
+
+    const length = atom.prefix.length;
+    if (context === "live" && atom.rest && (requestedEnd === undefined || requestedEnd > length)) {
+      fail("unsupported", "Slicing a live open list requires a fixed end within its known prefix", span);
+    }
+
+    const end = requestedEnd ?? length;
+    if (start > end || end > length) {
+      return { branches: [], sources };
+    }
+
+    this.budget.consume(span, end - start);
+
+    return choice({
+      kind: "list",
+      prefix: atom.prefix.slice(start, end),
+      rest: undefined,
+      sources,
+      sliceOrigin: { span, writtenList },
+    });
   }
 
   private closeSelection(field: FieldValue): FieldValue {
@@ -828,7 +898,9 @@ class Analyzer {
     const atom = field.value.branches[0];
     const concreteScalar = atom?.kind === "scalar" && "literal" in atom;
     const singleStruct = allowStruct && selectors === undefined && atom?.kind === "struct";
-    const indexed = selectors?.some((selector) => "key" in selector) === true;
+    const indexed = selectors?.some((selector) => !("name" in selector)) === true;
+    const last = selectors?.at(-1);
+    const definitionSlice = name.startsWith("#") && last !== undefined && "range" in last && atom?.kind === "list";
     const fixedIndex =
       indexed &&
       !concreteScalar &&
@@ -843,12 +915,12 @@ class Analyzer {
       field.presence !== "regular" ||
       field.references !== undefined ||
       field.value.branches.length !== 1 ||
-      (!concreteScalar && !singleStruct && !fixedIndex)
+      (!concreteScalar && !singleStruct && !definitionSlice && !fixedIndex)
     ) {
       fail(
         "unsupported",
         indexed
-          ? "An indexed CUE reference must resolve to a concrete scalar or fixed composite"
+          ? "A CUE bracket reference must resolve to a concrete scalar or fixed composite"
           : "A CUE field reference must resolve to a concrete regular scalar",
         span,
       );
@@ -933,6 +1005,23 @@ class Analyzer {
     return result;
   }
 
+  private checkSliceClosure(value: Choice, depth: number): void {
+    for (const branch of value.branches) {
+      this.budget.consume(present(branch.sources[0]));
+      if (
+        branch.kind === "list" &&
+        branch.sliceOrigin &&
+        (depth !== 0 || (!branch.sliceOrigin.writtenList && branch.prefix.length !== 0))
+      ) {
+        fail(
+          "unsupported",
+          "Closing a list supplied only by a slice requires deferred closure",
+          branch.sliceOrigin.span,
+        );
+      }
+    }
+  }
+
   private closeStruct(expr: Extract<Expr, { kind: "close" }>, closed: boolean, scope: Scope, owner?: Binding): Choice {
     if (this.findLexicalScope(scope, "close", expr.span)) {
       fail("unsupported", "Cannot call a field that shadows the close builtin", expr.span);
@@ -955,6 +1044,17 @@ class Analyzer {
         "close() requires a single struct from literals, conjunctions, or package field references",
         expr.span,
       );
+    }
+
+    for (const field of atom.fields.values()) {
+      this.checkSliceClosure(field.value, 1);
+    }
+    if (atom.pattern) {
+      this.checkSliceClosure(atom.pattern, 1);
+    }
+
+    for (const rule of atom.labelRules ?? []) {
+      this.checkSliceClosure(rule.value, 1);
     }
 
     const result = this.structOperand(closeLabels({ ...atom, sources: joinSources([expr.span], atom.sources) }));
@@ -1026,6 +1126,7 @@ class Analyzer {
       return value;
     }
 
+    this.checkSliceClosure(value, depth);
     const existing = this.closed.get(value);
     if (existing) {
       return existing;
@@ -1093,7 +1194,13 @@ class Analyzer {
       case "selection": {
         const receiver = this.expr(expr.value, closed, scope);
         const selectors = expr.selectors.map((selector) => this.resolveSelector(selector, scope));
-        const field = this.select({ presence: "regular", value: receiver }, selectors, 0, "inline");
+        const field = this.select(
+          { presence: "regular", value: receiver },
+          selectors,
+          0,
+          "inline",
+          expr.value.kind === "list",
+        );
         if (field.presence !== "regular" || field.references !== undefined) {
           fail("unsupported", "A CUE selection must resolve to a regular value", expr.span);
         }

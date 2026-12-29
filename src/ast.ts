@@ -25,7 +25,13 @@ export interface IndexSelector extends Located {
   readonly index: Expr;
 }
 
-export type Selector = FieldSelector | IndexSelector;
+export interface SliceSelector extends Located {
+  readonly kind: "slice";
+  readonly start: Expr | undefined;
+  readonly end: Expr | undefined;
+}
+
+export type Selector = FieldSelector | IndexSelector | SliceSelector;
 
 export type Expr = Located &
   (

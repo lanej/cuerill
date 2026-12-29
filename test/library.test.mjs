@@ -893,3 +893,15 @@ test('bracket selection retains index source spans and rejects unresolved or cyc
     assert.throws(() => load(source), CueError, source);
   }
 });
+
+test('list slices retain bound locations and charge copied prefix elements', () => {
+  const source = 'x: items[1:][0]';
+  const [field] = parse(source, 'slice.cue').declarations;
+  const [slice] = field.value.selectors;
+  assert.equal(slice.kind, 'slice');
+  assert.equal(source.slice(slice.span.start, slice.span.end), '[1:]');
+  assert.equal(source.slice(slice.start.span.start, slice.start.span.end), '1');
+  assert.equal(slice.end, undefined);
+  const large = '#L: [' + '1,'.repeat(5_000) + ']\nx: #L' + '[:]'.repeat(70);
+  assert.throws(() => load(large), (error) => error.diagnostic?.code === 'limit');
+});

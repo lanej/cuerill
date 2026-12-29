@@ -1300,3 +1300,101 @@ test('index selections drive generated contracts and share scalar sibling comple
   assert.equal(done.ok, true);
   assert.deepEqual(JSON.parse(JSON.stringify(done.value)), JSON.parse(oracle.stdout));
 });
+
+test('list slices agree with CUE on bounds, open prefixes, and composition', () => {
+  for (const [source, valid] of [
+    ['x: [0, 1, 2][1:2]', true],
+    ['x: [1, 2][:]', true],
+    ['x: [1, 2][2:]', true],
+    ['x: [1, 2][2:2]', true],
+    ['x: [1, 2][3:]', false],
+    ['x: [1, 2][1:3]', false],
+    ['x: [1, 2][2:1] | [9]', true],
+    ['x: [1, 2][-1:2] | [9]', true],
+    ['x: [1, 2]["0":2] | [9]', true],
+    ['x: "abc"[1:2] | [9]', true],
+    ['x: {a: 1}[0:1] | [9]', true],
+    ['x: [1, 2][1:2:2]', false],
+    ['x: [1, 2][1:2,]', false],
+    ['x: [1, 2][:\n]', true],
+    ['x: [1, 2][:1\n]', false],
+    ['x: [1, 2][1\n:2]', true],
+    ['x: [1, 2][1:\n2]', true],
+    ['x: [1, ...int][:]', true],
+    ['x: [1, ...int][1:]', true],
+    ['x: [1, ...int][:2]', false],
+    ['x: [1, ...int][1:1]', true],
+    ['x: [1, ...int][:] & [1, 2]', false],
+    ['a: [1, ...int]\nx: a[:1] & [1]', true],
+    ['a: [1, ...int]\nx: a[:1] & [1, 2]', false],
+    ['a: [1, ...int]\nx: a[:1][0]', true],
+    ['#A: [1, ...int]\nx: #A[1:]', true],
+    ['#A: [1, ...int]\nx: #A[:2] | [9]', true],
+    ['#A: [1, ...int]\nx: #A[:1] & [1]', true],
+    ['#A: [int, 2]\nx: #A[:1] & [7]', true],
+    ['#A: [int, 2]\n#H: #A[:1] & [7]\nx: #H & [7]', true],
+    ['#D: {a: [int, 2], b: #D["a"][:1] & [7]}\nx: #D & {a: [8, 2]}', true],
+    ['x: [1, _|_, 2][2:]', true],
+    ['a: [1, _|_, 2]\nx: a[2:]', false],
+    ['k: *1 | int\nx: [1, 2][k:]', true],
+    ['x: [1, 2][1 | 1:]', true],
+    ['x: [{b: 1}, {b: 2}][0x1:1Ki] | [9]', true],
+    ['x: [{b: 1}, {b: 2}, {b: 3}][1:][:1][0].b', true],
+    ['#H: [1, 2][:1]\nx: #H & [1]', true],
+    ['#H: [1, 2][:1]\nx: #H & [1, 2]', false],
+    ['#D: [1, 2]\n#H: {a: #D[:1] & [_]}\nx: #H & {a: [1]}', true],
+    ['x: close({inner: {a: [1, 2][:1]}}) & {inner: {a: [1], extra: 2}}', true],
+    ['#D: [1, 2]\n#H: #D[:1][0]\nx: #H & 1', true],
+  ]) {
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    assert.equal(oracle.status === 0, valid, source + '\n' + oracle.stderr);
+    if (valid) {
+      assert.deepEqual(JSON.parse(load(source).exportJson('x')), JSON.parse(oracle.stdout), source);
+    } else {
+      assert.throws(() => load(source).exportJson('x'), CueError, source);
+    }
+  }
+});
+
+test('list slice shapes agree with CUE completion and generated contracts', async () => {
+  const { default: Ajv2020 } = await import('ajv/dist/2020.js');
+  const source = '#Window: [int, string, bool, ...number][1:]\n#D: {window!: #Window & [..._], fallback: [1, 2, 3][:2] & [1, 2]}';
+  const model = load(source);
+  const validator = model.compile('#D');
+  const projected = new Ajv2020({ strict: true, ownProperties: true }).compile(model.jsonSchema('#D'));
+  assert.match(model.types('#D').declaration, /"window": \[string, boolean\]/);
+  for (const [input, valid] of [
+    [{ window: ['ok', true] }, true], [{ window: ['ok', false], fallback: [1, 2] }, true],
+    [{ window: ['ok'] }, false], [{ window: ['ok', true, 2] }, false], [{ window: [true, 'ok'] }, false],
+    [{ window: ['ok', false], fallback: [1, 3] }, false], [{ window: ['ok', true], extra: 1 }, false],
+  ]) {
+    const data = JSON.stringify(input);
+    const oracle = reference(source + '\nx: #D & ' + data, ['export', '-e', 'x', '-']);
+    assert.equal(oracle.status === 0, valid, data + '\n' + oracle.stderr);
+    const completion = model.complete('#D', input);
+    assert.equal(completion.ok, valid, data);
+    const result = completion.ok ? JSON.parse(JSON.stringify(completion.value)) : input;
+    if (completion.ok) assert.deepEqual(result, JSON.parse(oracle.stdout), data);
+    assert.equal(validator.check(result), valid, data);
+    assert.equal(validator.validate(result).ok, valid, data);
+    assert.equal(projected(result), valid, data);
+  }
+});
+
+test('list slices with unsupported deferred bounds or closure fail explicitly', () => {
+  for (const [source, oracleAccepts] of [
+    ['x: [1, 2][0.0:2]', true],
+    ['x: [1, 2][1.0:1.0] | [9]', true],
+    ['config: {a: [1, ...int], s: a[:]}\nx: config & {a: [1, 2]}', true],
+    ['#D: [1, 2]\n#H: #D[:1]\nx: #H & [1]', false],
+    ['#H: {a: [1, 2][:1]}\nx: #H & {a: [1]}', false],
+    ['#H: {a: [1][:0]}\nx: #H & {a: []}', false],
+    ['#L: [1, 2][:1]\n#H: {a: #L}\nx: #H & {a: [1]}', false],
+    ['#H: {a: #L}\n#L: [1, 2][:1]\nx: #H & {a: [1]}', false],
+    ['x: close({a: [1, 2][:1]}) & {a: [1]}', false],
+  ]) {
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    assert.equal(oracle.status === 0, oracleAccepts, source + '\n' + oracle.stderr);
+    assert.throws(() => load(source), (error) => error.diagnostic?.code === 'unsupported', source);
+  }
+});

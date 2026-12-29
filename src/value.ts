@@ -72,6 +72,7 @@ export interface List extends Located {
   readonly kind: "list";
   readonly prefix: readonly Choice[];
   readonly rest: Choice | undefined;
+  readonly sliceOrigin?: { readonly span: Span; readonly writtenList: boolean };
 }
 
 export type Atom = Constraint | Struct | List;
@@ -411,7 +412,11 @@ function listMeet(
     prefix.push(item);
   }
   const rest = a.rest && b.rest ? meet(a.rest, b.rest, budget, depth + 1, patternContext) : undefined;
-  return { kind: "list", prefix, rest, sources };
+  // A list conjunct supplies explicit list structure. Two slice-only
+  // conjuncts still need CUE's deferred closure when moved into a definition.
+  const sliceOrigin = a.sliceOrigin && b.sliceOrigin && (a.sliceOrigin.writtenList ? a.sliceOrigin : b.sliceOrigin);
+
+  return { kind: "list", prefix, rest, sources, ...(sliceOrigin ? { sliceOrigin } : {}) };
 }
 
 export function joinSources(a: readonly Span[], b: readonly Span[]): readonly Span[] {
