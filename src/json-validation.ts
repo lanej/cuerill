@@ -58,8 +58,22 @@ function checkFinalValidatorGroups(schema: Choice, budget: Budget, seen = new We
         }
 
         if (
+          field.references.some(
+            (reference) => reference.operation === "jsonDecode" && reference.plan.independentShape === true,
+          )
+        ) {
+          fail(
+            "unsupported",
+            "CUE JSON validation needs deferred closure for a live decoder unified with an independent struct schema",
+            present(field.value.sources[0]),
+          );
+        }
+
+        if (
           field.value.branches.some((branch) => branch.kind === "scalar" && branch.stringTests !== undefined) &&
           field.references.some((reference) => {
+            if (reference.operation === "jsonDecode") return true;
+
             if (reference.operation === "scalarCall") {
               return (
                 reference.plan.call?.module === "time" ||

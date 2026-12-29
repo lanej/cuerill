@@ -92,18 +92,27 @@ export function resolveScalarArguments(
 ): ScalarCallArgument[] {
   return args.map((arg, index) => {
     budget.consume(span);
-    if (typeof arg !== "object") return arg;
-
-    const kind = present(call.parameters[index + offset]);
-    if (arithmeticSource(arg)) return readers.arithmetic(arg, kind);
-
-    if (!isNestedScalarCall(arg)) return readers.read(arg, kind);
-
-    const value = resolveScalarInvocation(arg, budget, readers, final);
-    if (value === undefined || typeof value === "symbol" || isNestedScalarCall(value)) return value;
-
-    return classifyCallArgument(kind, { kind: "scalar", type: arg.call.result, literal: value, sources: [arg.span] });
+    return resolveScalarArgument(arg, present(call.parameters[index + offset]), budget, readers, final);
   });
+}
+
+export function resolveScalarArgument(
+  arg: ScalarCallArgument,
+  kind: CallArgumentKind,
+  budget: Budget,
+  readers: ScalarArgumentReaders,
+  final: boolean,
+): ScalarCallArgument {
+  if (typeof arg !== "object") return arg;
+
+  if (arithmeticSource(arg)) return readers.arithmetic(arg, kind);
+
+  if (!isNestedScalarCall(arg)) return readers.read(arg, kind);
+
+  const value = resolveScalarInvocation(arg, budget, readers, final);
+  if (value === undefined || typeof value === "symbol" || isNestedScalarCall(value)) return value;
+
+  return classifyCallArgument(kind, { kind: "scalar", type: arg.call.result, literal: value, sources: [arg.span] });
 }
 
 export function resolveScalarInvocation(

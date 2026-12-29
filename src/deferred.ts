@@ -38,11 +38,13 @@ import {
   arithmeticCallArgument,
   concreteScalarArguments,
   isNestedScalarCall,
+  resolveScalarArgument,
   resolveScalarArguments,
   resolveScalarInvocation,
   visitScalarCallSources,
 } from "./scalar-call.js";
 import type { NestedScalarCall, ScalarArgumentReaders, ScalarCallArgument } from "./scalar-call.js";
+import { decodeJson, jsonDocumentValue } from "./json-document.js";
 import { createStringTest } from "./stdlib-strings.js";
 import { RegexCompileError } from "./re2-syntax.js";
 import { listMembershipConstraint } from "./list-equality.js";
@@ -86,6 +88,7 @@ import type {
   FieldReference,
   FieldValue,
   InterpolationReference,
+  JsonDecodeReference,
   Kind,
   LengthReference,
   ListValidatorReference,
@@ -416,6 +419,8 @@ class DeferredFields {
         else inspectPath(operand);
       } else if (ref.operation === "scalarCall") {
         inspectScalarCall(ref.plan.arguments, ref.span);
+      } else if (ref.operation === "jsonDecode") {
+        inspectScalarCall([ref.plan.argument], ref.span);
       } else if (ref.operation === "predicate") {
         mapPredicateOperands(ref.plan, (operand) => {
           if (arithmeticSource(operand)) inspectArithmetic(operand.steps);
@@ -844,7 +849,8 @@ class DeferredFields {
       }
 
       if (this.requireConcrete && this.untagged.length > 0 && liveValue) {
-        const composite = result.value.branches.some((atom) => atom.kind !== "scalar");
+        const composite = references.some((item) => item.operation === "jsonDecode") ||
+          result.value.branches.some((atom) => atom.kind !== "scalar");
         this.checkAlternativeCoverage(path, reference.span, composite);
       }
 
@@ -980,6 +986,13 @@ class DeferredFields {
     references: readonly FieldReference[],
     path: Path,
   ): FieldValue {
+    if (
+      references.filter((reference) => reference.operation === "jsonDecode").length > 1 &&
+      this.copyUsesRecursiveClosure(frame, present(field.value.sources[0]))
+    ) {
+      return reject("unsupported", "Multiple live CUE JSON decoders need shared recursive closure", path, field.value.sources);
+    }
+
     let value = field.value;
     let waiting = false;
     const live: FieldReference[] = [];
@@ -1058,6 +1071,11 @@ class DeferredFields {
         if (reference.operation !== "arithmetic") {
           const result = this.scalarComputation(frame, reference, path);
           const { constraint, pending } = result;
+          if (this.finalValidation && pending?.operation === "jsonDecode" && pending.closed === true &&
+            this.needsPendingJsonClosure(value, span)) {
+            return reject("unsupported", "CUE JSON final validation needs nested closure for a pending decoder", path, [span]);
+          }
+
           const atom = constraint.branches[0];
           const validator = reference.operation === "listValidator" ||
             (reference.operation === "scalarCall" && reference.plan.validator !== undefined);
@@ -1177,7 +1195,7 @@ class DeferredFields {
 
   private scalarComputation(
     frame: StructFrame,
-    reference: InterpolationReference | PredicateReference | ScalarCallReference | ListValidatorReference,
+    reference: InterpolationReference | PredicateReference | ScalarCallReference | ListValidatorReference | JsonDecodeReference,
     path: Path,
   ) {
     switch (reference.operation) {
@@ -1189,7 +1207,62 @@ class DeferredFields {
         return this.scalarCall(frame, reference, path);
       case "listValidator":
         return this.listValidator(frame, reference, path);
+      case "jsonDecode":
+        return this.jsonDecode(frame, reference, path);
     }
+  }
+
+  private needsPendingJsonClosure(value: Choice, span: Span, depth = 0): boolean {
+    this.budget.consume(span);
+    if (depth > limits.depth) fail("limit", "CUE JSON decoding nesting limit exceeded", span);
+
+    return value.branches.some((atom) => {
+      this.budget.consume(span);
+      if (atom.kind === "struct") {
+        if (depth > 0) return true;
+
+        for (const field of atom.fields.values()) {
+          if (this.needsPendingJsonClosure(field.value, span, depth + 1)) return true;
+        }
+      } else if (atom.kind === "list") {
+        if (depth > 0 && atom.prefix.length > 0) return true;
+
+        return atom.prefix.some((item) => this.needsPendingJsonClosure(item, span, depth + 1)) ||
+          (atom.rest !== undefined && this.needsPendingJsonClosure(atom.rest, span, depth + 1));
+      }
+
+      return atom.kind === "recursive";
+    });
+  }
+
+  private jsonDecode(
+    frame: StructFrame,
+    reference: JsonDecodeReference,
+    path: Path,
+  ): { constraint: Choice; pending?: JsonDecodeReference } {
+    const { span, plan: { argument, stream, independentShape } } = reference;
+    const sources = [span];
+    const closed = independentShape !== true && this.copyUsesRecursiveClosure(frame, span);
+    const input = resolveScalarArgument(argument, "jsonText", this.budget, this.scalarArgumentReaders(frame, path), this.finalValidation);
+    if (typeof input === "string") {
+      return {
+        constraint: decodeJson(input, stream, span, this.budget, (document) =>
+          jsonDocumentValue(document, this.budget, path.length, { closed })),
+      };
+    }
+
+    if (input === undefined || input === invalidCallArgument || typeof input === "number" || typeof input === "bigint") {
+      return { constraint: { branches: [], sources } };
+    }
+
+    if (!this.requireConcrete && !this.finalValidation) {
+      return reject("incomplete", "CUE JSON decoding needs a concrete string or UTF-8 bytes", path, sources);
+    }
+
+    return {
+      constraint: choice({ kind: "scalar", type: "any", sources }),
+      pending: { ...reference, ...(closed ? { closed: true } : {}) },
+    };
   }
 
   private listValidator(
@@ -1387,7 +1460,7 @@ class DeferredFields {
 
       if (value === undefined) return undefined;
 
-      if (kind === "string") return invalidCallArgument;
+      if (kind === "string" || kind === "jsonText") return invalidCallArgument;
 
       return value === "live" ? operand : value;
     }
@@ -2951,10 +3024,20 @@ class DeferredFields {
 
     const selectors = reference.selectors ?? [];
     let pendingFinal = false;
+    let decodedBeforeData = false;
     const recordPending = () => {
       pendingFinal = true;
     };
     const read = (receiver: StructFrame, key: string, field: FieldValue, next?: string | number): Choice => {
+      if (next !== undefined && (this.requireConcrete || this.inspectNamedConstraints) &&
+        field.references?.some((ref) => ref.operation === "jsonDecode") === true) {
+        if (this.requireConcrete && field.value.branches.some((atom) => atom.kind === "scalar" && atom.type === "any")) {
+          return reject("unsupported", "A compiled CUE selector needs a known decoded JSON shape", destination, [span]);
+        }
+
+        decodedBeforeData ||= this.inspectNamedConstraints;
+      }
+
       if (
         this.finalValidation &&
         typeof next === "number" &&
@@ -3044,6 +3127,10 @@ class DeferredFields {
 
             if (prepareSelector || projecting) field = this.patternSource(atom, key, path.length, span);
           }
+          if (field === undefined && decodedBeforeData && !permitsLabel(atom, key, this.budget)) {
+            return reject("type", "A named CUE schema selects a missing decoded JSON field before unification", destination, [span]);
+          }
+
           if (!available(field)) return unavailable(`CUE field ${key} has no supplied value`);
 
           mayBeAbsent ||= field.presence === "optional";
@@ -3051,6 +3138,10 @@ class DeferredFields {
         } else if (atom.kind === "list" && typeof key === "number") {
           const [minimum, maximum] = listLengthRange(atom);
           const item = atom.prefix[key] ?? (acceptShape && key < maximum ? atom.rest : undefined);
+          if (item === undefined && decodedBeforeData && (key < 0 || key >= maximum)) {
+            return reject("type", "A named CUE schema selects a missing decoded JSON index before unification", destination, [span]);
+          }
+
           if (item === undefined && (prepareSelector || projecting || preparePath === "bound" || preparePath === "membership") && key >= maximum) {
             return { value: { branches: [], sources: [span] }, path: [...path, key], parent, mayBeAbsent: true };
           }

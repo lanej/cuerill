@@ -1305,6 +1305,15 @@ class Analyzer {
       scope.comprehensions?.generatedPatterns,
       scope.comprehensions?.embeddedClosure,
     );
+    if (
+      scope.closed &&
+      (result.value !== value || (scope.groups.get(name)?.length ?? 0) > 1 || generated !== undefined) &&
+      references.some((reference) => reference.operation === "jsonDecode") &&
+      this.containsStruct(result.value, false)
+    ) {
+      fail("unsupported", "Live CUE JSON decoding with overlapping struct fields needs shared recursive closure", present(value.sources[0]));
+    }
+
     const marked = this.markClosedAliasDestination(result);
     scope.fields.set(name, marked);
     return marked;
@@ -1431,6 +1440,7 @@ class Analyzer {
       this.fieldPredicate(value, scope, references) ??
       this.fieldInterpolation(value, scope, references) ??
       this.fieldScalarCall(value, scope, owner, references) ??
+      this.fieldJsonDecode(value, scope, references) ??
       this.fieldListValidator(value, scope, references) ??
       this.fieldLength(value, scope, references) ??
       this.fieldAlias(value, scope, references, allowPackageReceiver);
@@ -1439,9 +1449,14 @@ class Analyzer {
       this.budget.consume(expr.span);
 
       const grouping = { listAlternatives: 0, hasFixedListTest: false, prunedListTest: false };
+      const jsonClosureOperands: Choice[] = [];
       const result = this.conjunction(expr.values, (value) => {
         const candidate = this.liveLetExpression(value, scope) ?? value;
         const constraint = operand(candidate) ?? this.expr(value, scope.closed, scope, owner);
+        if (scope.closed && !(candidate.kind === "reference" && isDefinitionName(candidate.name))) {
+          jsonClosureOperands.push(constraint);
+        }
+
         if (constraint.branches.length > 1 && constraint.branches.some((branch) => branch.kind === "list")) {
           grouping.listAlternatives = Math.max(grouping.listAlternatives, constraint.branches.length);
         }
@@ -1457,6 +1472,20 @@ class Analyzer {
         references.some((reference) => reference.operation === "listValidator")
       ) {
         fail("unsupported", "A fixed CUE list test pruned an alternative before a live list validator could resolve", expr.span);
+      }
+
+      if (references.some((reference) => reference.operation === "jsonDecode")) {
+        if (jsonClosureOperands.some((operand) => this.containsStruct(operand, false))) {
+          fail("unsupported", "Live CUE JSON decoding with an inline struct needs shared recursive closure", expr.span);
+        }
+
+        if (this.containsStruct(result, false)) {
+          for (const [index, reference] of references.entries()) {
+            if (reference.operation === "jsonDecode") {
+              references[index] = { ...reference, plan: { ...reference.plan, independentShape: true as const } };
+            }
+          }
+        }
       }
 
       return result;
@@ -1645,7 +1674,7 @@ class Analyzer {
     return choice({ kind: "scalar", type: "any", sources: [expr.span] });
   }
 
-  private standardMember(callee: Expr, scope: Scope, module: "list" | "strings" | "time") {
+  private standardMember(callee: Expr, scope: Scope, module: "encoding/json" | "list" | "strings" | "time") {
     if (
       callee.kind !== "reference" ||
       callee.selectors?.length !== 1 ||
@@ -1721,6 +1750,20 @@ class Analyzer {
     this.deferred = true;
     references.push({ operation: "listValidator", span: expr.span, plan: { operator, operand } });
 
+    return choice({ kind: "scalar", type: "any", sources: [expr.span] });
+  }
+
+  private fieldJsonDecode(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
+    if (expr.kind !== "call" || scope.parent === undefined || expr.arguments.length !== 1) return undefined;
+
+    const name = this.standardMember(expr.callee, scope, "encoding/json");
+    if (name !== "Unmarshal" && name !== "UnmarshalStream") return undefined;
+
+    const argument = this.scalarCallRead(present(expr.arguments[0]), scope, 0);
+    if (argument === undefined) return undefined;
+
+    this.deferred = true;
+    references.push({ operation: "jsonDecode", span: expr.span, plan: { argument, stream: name === "UnmarshalStream" } });
     return choice({ kind: "scalar", type: "any", sources: [expr.span] });
   }
 
@@ -2941,7 +2984,8 @@ class Analyzer {
       value.kind === "logicalOr" ||
       value.kind === "interpolation" ||
       (value.kind === "call" &&
-        (this.scalarFunction(value, lexical) !== undefined || this.listValidatorOperator(value, lexical) !== undefined)) ||
+        (this.scalarFunction(value, lexical) !== undefined || this.listValidatorOperator(value, lexical) !== undefined ||
+          ["Unmarshal", "UnmarshalStream"].some((name) => this.standardMember(value.callee, lexical, "encoding/json") === name))) ||
       (value.kind === "builtin" && value.name === "len");
     if (!canLower) return undefined;
 

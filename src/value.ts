@@ -2,7 +2,7 @@ import { isHiddenFieldKey, memberName } from "./field-name.js";
 import { CueBytes } from "./bytes.js";
 import type { InterpolationPart } from "./interpolation.js";
 import type { PredicatePlan } from "./predicate.js";
-import type { ScalarCallPlan } from "./scalar-call.js";
+import type { ScalarCallArgument, ScalarCallPlan } from "./scalar-call.js";
 import type { ArithmeticExpression, ArithmeticStep } from "./arithmetic-plan.js";
 import { fail, limits, present } from "./ast.js";
 import type { Bound, Presence, RegexOperator, Scalar, Span } from "./ast.js";
@@ -147,12 +147,24 @@ export interface ListValidatorReference {
   };
 }
 
+export interface JsonDecodeReference {
+  readonly operation: "jsonDecode";
+  readonly span: Span;
+  readonly plan: {
+    readonly argument: ScalarCallArgument;
+    readonly stream: boolean;
+    readonly independentShape?: true;
+  };
+  readonly closed?: true;
+}
+
 export type ComputationReference =
   | ArithmeticReference
   | InterpolationReference
   | PredicateReference
   | ScalarCallReference
-  | ListValidatorReference;
+  | ListValidatorReference
+  | JsonDecodeReference;
 export type FieldReference = DirectReference | ComputationReference;
 
 export function isComputationReference(reference: FieldReference): reference is ComputationReference {
@@ -161,7 +173,8 @@ export function isComputationReference(reference: FieldReference): reference is 
     reference.operation === "interpolation" ||
     reference.operation === "predicate" ||
     reference.operation === "scalarCall" ||
-    reference.operation === "listValidator"
+    reference.operation === "listValidator" ||
+    reference.operation === "jsonDecode"
   );
 }
 
