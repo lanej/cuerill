@@ -1,6 +1,6 @@
 import { present } from "./ast.js";
 import type { Scalar, Span } from "./ast.js";
-import { runComparison, scalarSource } from "./comparison.js";
+import { resolveComparisonOperand, runComparison } from "./comparison.js";
 import type { ComparisonOperand, ComparisonPlan, ComparisonTermPlan } from "./comparison.js";
 import type { Budget, OperandReference } from "./value.js";
 
@@ -32,7 +32,7 @@ export function runPredicate(
     budget.consume(node.span);
     switch (node.kind) {
       case "operand":
-        return scalarSource(node.value) ? read(node.value) : node.value;
+        return resolveComparisonOperand(node.value, read, budget);
       case "comparison":
         return runComparison(node.comparison, read, budget);
       case "not": {

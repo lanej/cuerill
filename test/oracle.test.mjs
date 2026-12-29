@@ -5850,3 +5850,90 @@ test('deferred logical predicates compose scalar fields and comparisons like off
     }
   }
 });
+
+test('deferred comparison arithmetic agrees with official CUE across completion and validation', () => {
+  const cases = [
+    ['{price!: number, quantity!: int, budget!: number, valid: price * quantity <= budget}', [
+      {price:1.25,quantity:4,budget:5}, {price:1.25,quantity:4,budget:5,valid:true},
+      {price:1.25,quantity:5,budget:5,valid:false}, {price:1.25,quantity:5,budget:5,valid:true},
+    ]],
+    ['{left!: number, right!: number, valid: left + 0.1 == right / 10}', [
+      {left:0.2,right:3}, {left:0.2,right:3,valid:true}, {left:0.2,right:3,valid:false},
+      {left:0.2,right:4,valid:false},
+    ]],
+    ['{enabled!: bool, limits!: {min!: int}, rows!: [...{values!: [...int], shift!: int, valid: enabled && len(values) - shift >= limits.min}]}', [
+      {enabled:true,limits:{min:1},rows:[{values:[1,2],shift:1},{values:[1],shift:1}]},
+      {enabled:true,limits:{min:1},rows:[{values:[1,2],shift:1,valid:true},{values:[1],shift:1,valid:false}]},
+      {enabled:false,limits:{min:1},rows:[{values:[1,2],shift:1,valid:false}]},
+      {enabled:true,limits:{min:1},rows:[{values:[1,2],shift:1,valid:false}]},
+    ]],
+    ['{base?: 1, valid?: true || (-base < 0)}', [
+      {}, {valid:true}, {base:1}, {base:1,valid:true}, {base:1,valid:false},
+    ]],
+    ['{n!: int, valid: mod(n, 3) == 2}', [
+      {n:-1}, {n:-1,valid:true}, {n:-1,valid:false}, {n:3,valid:false},
+    ]],
+    ['{prefix!: string, suffix!: string, valid: prefix + suffix =~ "^é[0-9]+$"}', [
+      {prefix:'é',suffix:'12'}, {prefix:'é',suffix:'12',valid:true},
+      {prefix:'e',suffix:'12',valid:false}, {prefix:'é',suffix:'-2',valid:true},
+    ]],
+    ['{n!: int, d!: int, valid?: true || n / d > 1}', [
+      {n:0,d:0}, {n:0,d:0,valid:true}, {n:1,d:2,valid:true},
+    ]],
+    ['{mode: *"full" | "compact", offset: *1 | 2, max!: int, valid: offset + 1 <= max && mode == "full"}', [
+      {max:2}, {mode:'full',offset:1,max:2,valid:true},
+      {mode:'compact',offset:2,max:2,valid:false}, {mode:'full',offset:2,max:2,valid:true},
+    ]],
+  ];
+  for (const [shape, inputs] of cases) {
+    const source = '#D: ' + shape;
+    const program = load(source);
+    const validator = program.compile('#D');
+    for (const input of inputs) {
+      const unified = source + '\nout: #D & ' + JSON.stringify(input);
+      const official = reference(unified, ['export', '-e', 'out', '-']);
+      const completed = program.complete('#D', input);
+      const authored = load(unified).evaluate('out');
+      const checked = validator.validate(input);
+      assert.equal(completed.ok, official.status === 0, unified + '\n' + official.stderr);
+      assert.equal(authored.ok, completed.ok, unified);
+      assert.equal(validator.check(input), checked.ok, unified);
+      if (!completed.ok) {
+        assert.equal(checked.ok, false, unified);
+        continue;
+      }
+
+      const expected = JSON.parse(official.stdout);
+      assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected, unified);
+      assert.deepEqual(JSON.parse(JSON.stringify(authored.value)), expected, unified);
+      assert.equal(validator.check(completed.value), true, unified);
+      if (checked.ok) assert.deepEqual(input, expected, unified);
+      else assert.notDeepEqual(input, expected, unified);
+    }
+  }
+});
+
+test('string repetition in arithmetic comparisons fails explicitly', () => {
+  for (const expression of ['text * 0', '0 * text']) {
+    const source = '#D: {text!: string, valid: ' + expression + ' == ""}';
+    const official = reference(source + '\nout: #D & {text: "foo"}', ['export', '-e', 'out', '-']);
+    assert.equal(official.status, 0, official.stderr);
+    assert.equal(JSON.parse(official.stdout).valid, true);
+
+    const program = load(source);
+    assert.throws(() => program.compile('#D'), error => error.diagnostic?.code === 'unsupported' &&
+      /string repetition/.test(error.message));
+    assert.equal(program.complete('#D', {text:'foo'}).error.code, 'unsupported');
+  }
+});
+
+test('invalid repetition counts still eliminate disjunction branches', () => {
+  for (const expression of ['"a" * 1.0', '(-1) * "a"']) {
+    const source = 'x: (' + expression + ') | "fallback"';
+    const official = reference(source, ['export', '-e', 'x', '-']);
+    assert.equal(official.status, 0, official.stderr);
+    const value = load(source).evaluate('x');
+    assert.equal(value.ok, true);
+    assert.equal(value.value, JSON.parse(official.stdout));
+  }
+});

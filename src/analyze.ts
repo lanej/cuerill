@@ -964,6 +964,14 @@ class Analyzer {
         live = detect(node.value, depth + 1);
       } else if (!comparisonOperand && (node.kind === "logicalAnd" || node.kind === "logicalOr")) {
         for (const value of node.values) live = detect(value, depth + 1) || live;
+      } else if (comparisonOperand && node.kind === "sign") {
+        live = detect(node.value, depth + 1, true);
+      } else if (comparisonOperand && node.kind === "integerArithmetic") {
+        live = detect(node.left, depth + 1, true);
+        live = detect(node.right, depth + 1, true) || live;
+      } else if (comparisonOperand && node.kind === "arithmetic") {
+        live = detect(node.first, depth + 1, true);
+        for (const { value } of node.terms) live = detect(value, depth + 1, true) || live;
       } else {
         const source = this.deferredOperand(node, scope);
         if (source !== undefined) {
@@ -984,6 +992,15 @@ class Analyzer {
         if (source.scope !== undefined) this.referencedScopes.add(source.scope);
 
         return source;
+      }
+
+      if (scalarOnly && liveNodes.has(node)) {
+        const arithmetic = this.arithmeticPlan(node, scope, (value) => sources.get(value));
+        if (!arithmetic) fail("unsupported", "A deferred CUE comparison needs valid arithmetic", node.span);
+
+        this.registerArithmeticScopes(arithmetic.reads);
+
+        return { kind: "arithmetic", steps: arithmetic.plan, span: node.span };
       }
 
       const literal = concreteOperand(this.operandValue(node, scope), this.budget, node.span);
@@ -1040,6 +1057,40 @@ class Analyzer {
       return undefined;
     }
 
+    const arithmetic = this.arithmeticPlan(expr, scope, (node) => this.deferredOperand(node, scope));
+    if (!arithmetic) return undefined;
+
+    const { plan, reads } = arithmetic;
+    if (reads.length === 0) {
+      const staticResult = runArithmetic(
+        plan,
+        () => fail("reference", "Unexpected CUE arithmetic source", expr.span),
+        this.budget,
+      );
+      if (typeof staticResult === "object" && "input" in staticResult) return undefined;
+
+      return staticResult === undefined
+        ? { branches: [], sources: [expr.span] }
+        : choice(arithmeticResult(staticResult, expr.span));
+    }
+
+    this.registerArithmeticScopes(reads);
+    this.deferred = true;
+    references.push({ operation: "arithmetic", plan, span: expr.span });
+    return choice({ kind: "scalar", type: "any", sources: [expr.span] });
+  }
+
+  private registerArithmeticScopes(reads: readonly OperandReference[]): void {
+    for (const read of reads) {
+      if (read.scope !== undefined) this.referencedScopes.add(read.scope);
+    }
+  }
+
+  private arithmeticPlan(
+    expr: Expr,
+    scope: Scope,
+    read: (node: Expr) => OperandReference | undefined,
+  ): { plan: ArithmeticStep[]; reads: OperandReference[] } | undefined {
     const plan: ArithmeticStep[] = [];
     const reads: OperandReference[] = [];
     const append = (node: Expr, depth: number): boolean => {
@@ -1068,7 +1119,7 @@ class Analyzer {
           plan.push({ kind: "binary", op: term.op, span: term.span });
         }
       } else {
-        const source = this.deferredOperand(node, scope);
+        const source = read(node);
         if (source !== undefined) {
           reads.push(source);
           plan.push({ kind: "read", reference: source, span });
@@ -1084,28 +1135,7 @@ class Analyzer {
       return true;
     };
 
-    if (!append(expr, 0)) return undefined;
-
-    if (reads.length === 0) {
-      const staticResult = runArithmetic(
-        plan,
-        () => fail("reference", "Unexpected CUE arithmetic source", expr.span),
-        this.budget,
-      );
-      if (typeof staticResult === "object" && "input" in staticResult) return undefined;
-
-      return staticResult === undefined
-        ? { branches: [], sources: [expr.span] }
-        : choice(arithmeticResult(staticResult, expr.span));
-    }
-
-    for (const read of reads) {
-      if (read.scope !== undefined) this.referencedScopes.add(read.scope);
-    }
-
-    this.deferred = true;
-    references.push({ operation: "arithmetic", plan, span: expr.span });
-    return choice({ kind: "scalar", type: "any", sources: [expr.span] });
+    return append(expr, 0) ? { plan, reads } : undefined;
   }
 
   private fieldBound(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
