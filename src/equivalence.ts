@@ -241,14 +241,17 @@ export function sameAlternative(
     right.kind !== "struct" ||
     left.closed !== right.closed ||
     left.hasEllipsis !== right.hasEllipsis ||
-    left.conditionalGuard?.name !== right.conditionalGuard?.name ||
-    left.conditionalGuard?.regular !== right.conditionalGuard?.regular ||
-    !sameChild(left.conditionalGuard?.domain, right.conditionalGuard?.domain) ||
+    left.conditionalGuards?.size !== right.conditionalGuards?.size ||
     left.deferredConditionalFields !== right.deferredConditionalFields ||
     left.fields.size !== right.fields.size ||
     !sameDefinitions(left, right, sameChild)
   ) {
     return false;
+  }
+
+  for (const [name, guard] of left.conditionalGuards ?? []) {
+    const other = right.conditionalGuards?.get(name);
+    if (other?.regular !== guard.regular || !sameChild(guard.domain, other.domain)) return false;
   }
 
   if (mode !== "declaredFields" && !sameChild(left.pattern, right.pattern)) return false;

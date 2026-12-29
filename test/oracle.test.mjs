@@ -2883,7 +2883,6 @@ test('conditional fields reject live guards outside the finite discriminator sub
     '#D: {kind: string, if kind == "tcp" {port!: int}}',
     '#D: {kind: *"tcp" | string, if kind == "tcp" {port!: int}}',
     '#D: {enabled!: bool, if enabled {enabled: true}}',
-    '#D: {enabled!: bool, admin!: bool, if enabled {port!: int}, if admin {key!: string}}',
   ]) {
     assert.throws(() => load(schema), (error) => error instanceof CueError && error.diagnostic.code === 'unsupported', schema);
   }
@@ -3108,10 +3107,159 @@ test('selectors and builtin reads cannot observe a conditional arm before its re
   assert.deepEqual(JSON.parse(load(source).exportJson('x')), JSON.parse(official.stdout));
 });
 
+test('multiple finite conditional fields match CUE across receivers and projections', async () => {
+  const cases = [
+    ['{enabled!:bool, mode!:"batch"|"interactive", if enabled {token!:string}, if enabled && mode == "batch" {queue:*"default"|string}}', [
+      [{enabled:true,mode:'batch',token:'t',queue:'priority'}, true],
+      [{enabled:true,mode:'batch',token:'t'}, false],
+      [{enabled:true,mode:'interactive',token:'t'}, true],
+      [{enabled:true,mode:'interactive'}, false],
+      [{enabled:false,mode:'batch'}, true],
+      [{enabled:false,mode:'batch',queue:'inactive'}, false],
+      [{mode:'batch',token:'t',queue:'provided'}, false],
+    ]],
+    ['{enabled!:bool, admin!:bool, if enabled {port!:int}, if admin {key!:string}, if enabled == admin {match:"same"}}', [
+      [{enabled:false,admin:false,match:'same'}, true],
+      [{enabled:true,admin:true,port:80,key:'k',match:'same'}, true],
+      [{enabled:true,admin:false,port:80}, true],
+      [{enabled:false,admin:true,key:'k'}, true],
+      [{enabled:true,admin:true,port:80,key:'k',match:'different'}, false],
+      [{enabled:true,admin:false,port:80,match:'same'}, false],
+    ]],
+    ['{enabled!:bool, mode!:"batch"|"interactive", if !(enabled && mode != "interactive") || false {note:"safe"}}', [
+      [{enabled:false,mode:'batch',note:'safe'}, true],
+      [{enabled:true,mode:'interactive',note:'safe'}, true],
+      [{enabled:true,mode:'batch'}, true],
+      [{enabled:true,mode:'batch',note:'safe'}, false],
+    ]],
+    ['({a:bool,if a {one:1}}) & ({b:bool,if b {two:2}})', [
+      [{a:true,b:true,one:1,two:2}, true], [{a:false,b:true,two:2}, true],
+      [{a:true,b:false,one:1}, true], [{a:false,b:false}, true],
+      [{a:false,b:true,one:1,two:2}, false], [{a:false,b:true}, false],
+    ]],
+    ['{x!: bool, y!: bool, if x {value:1}, if y {value:2}}', [
+      [{x:false,y:false}, true], [{x:true,y:false,value:1}, true], [{x:false,y:true,value:2}, true],
+      [{x:true,y:true,value:1}, false], [{x:true,y:true,value:2}, false],
+    ]],
+    ['{a!:bool, b:true, if a && b {result:2}}', [
+      [{a:true,b:true,result:2}, true], [{a:true,result:2}, false], [{a:false,b:true}, true],
+      [{a:false,b:true,result:2}, false], [{a:true,b:false,result:2}, false],
+    ]],
+    ['{a!:bool, b!:true, if a && b {result:2}}', [
+      [{a:true,b:true,result:2}, true], [{a:true,result:2}, false], [{a:false,b:true}, true],
+    ]],
+  ];
+  const { default: Ajv2020 } = await import('ajv/dist/2020.js');
+  for (const [shape, inputs] of cases) {
+    const schema = '#D: ' + shape;
+    const model = load(schema);
+    const validator = model.compile('#D');
+    const checkJson = new Ajv2020({ strict: false, ownProperties: true }).compile(model.jsonSchema('#D'));
+    for (const [input, valid] of inputs) {
+      const source = schema + '\nx: #D & ' + JSON.stringify(input);
+      const official = reference(source, ['export', '-e', 'x', '-']);
+      const completed = model.complete('#D', input);
+      assert.equal(completed.ok, official.status === 0, source + '\n' + official.stderr);
+      if (completed.ok) {
+        const output = JSON.parse(official.stdout);
+        assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), output, source);
+        assert.deepEqual(JSON.parse(load(source).exportJson('x')), output, source);
+        assert.equal(validator.check(output), true, source);
+        assert.equal(checkJson(output), true, source);
+        if (valid) assert.deepEqual(output, input, source);
+      }
+
+      assert.equal(validator.check(input), valid, source);
+      assert.equal(validator.validate(input).ok, valid, source);
+      assert.equal(checkJson(input), valid, source);
+    }
+  }
+
+  const model = load('#D:{a!:bool, b!:bool, if a && b {payload!:int}}');
+  assert.match(model.types('#D').declaration, /"a": true; "b": true; "payload": number/);
+});
+
+test('each conditional discriminator needs its own supplied value or surviving default', () => {
+  const schemas = [
+    ['#D:{enabled:*true|bool, mode:*"batch"|"interactive", if enabled && mode=="batch" {queue:"default"}}', [
+      {}, {enabled:false}, {mode:'interactive'}, {queue:'default'}, {enabled:false,queue:'default'}, {mode:'interactive',queue:'default'},
+    ]],
+    ['#D:{a:*true|bool,b:bool,if a || b {result:1}}', [
+      {}, {a:true}, {a:false}, {b:false}, {b:true}, {result:1}, {b:false,result:1},
+    ]],
+    ['#D:{a!:*true|bool,b:*true|bool,if a && b {result:1}}', [
+      {}, {b:true}, {a:false}, {a:true}, {a:true,b:false}, {result:1},
+    ]],
+    ['#D:{enabled:*true|bool,mode:*"batch"|"interactive",if enabled && mode=="batch" {port!:int},if mode=="interactive" {shell:"zsh"}}', [
+      {}, {port:80}, {enabled:false}, {mode:'interactive'}, {mode:'interactive',port:80},
+    ]],
+  ];
+  for (const [schema, inputs] of schemas) {
+    const model = load(schema);
+    for (const input of inputs) {
+      const source = schema + '\nx: #D & ' + JSON.stringify(input);
+      const official = reference(source, ['export', '-e', 'x', '-']);
+      const result = model.complete('#D', input);
+      assert.equal(result.ok, official.status === 0, source + '\n' + official.stderr);
+      if (result.ok) {
+        const expected = JSON.parse(official.stdout);
+        assert.deepEqual(JSON.parse(JSON.stringify(result.value)), expected, source);
+        assert.deepEqual(JSON.parse(load(source).exportJson('x')), expected, source);
+        assert.equal(model.compile('#D').check(expected), true, source);
+      }
+    }
+  }
+
+  const schema = '#D:{a:"x"|"y",b:"m"|"n",if a=="x" && b=="m" {p:1}}';
+  for (const constraint of ['{a:"x"|"z", b:"m"|"q"}', '{a:"x", b:"m"}', '{a:"x", b:string, p:1}', '{a:"x", p:1}']) {
+    const source = schema + '\nx: #D & ' + constraint;
+    const official = reference(source, ['export', '-e', 'x', '-']);
+    const model = load(source);
+    assert.equal(model.evaluate('x').ok, official.status === 0, source + '\n' + official.stderr);
+    if (official.status === 0) assert.deepEqual(JSON.parse(model.exportJson('x')), JSON.parse(official.stdout), source);
+  }
+});
+
+test('JSON validation checks direct conditional guards before applying data', () => {
+  const shapes = [
+    ['{a!:bool,b!:bool,if a && b {value:1}}', [
+      {a:true,b:true,value:1}, {a:false,b:true}, {a:true,b:false},
+    ]],
+    ['{a:*true|bool,b:*true|bool,if a && b {value:1}}', [
+      {}, {a:true,b:true,value:1}, {a:true,b:true}, {a:false,b:true}, {a:false,b:true,value:1},
+    ]],
+    ['{item?: {a!:bool,b!:bool,if a && b {value:1}}}', [
+      {}, {item:{a:false,b:true}}, {item:{a:false,b:true,value:1}},
+    ]],
+  ];
+  for (const [shape, rows] of shapes) {
+    const schema = 'import "encoding/json"\n#D: ' + shape + '\n#Wrap: {doc!:json.Validate(#D)}';
+    const model = load(schema);
+    const validator = model.compile('#Wrap');
+    for (const row of rows) {
+      const input = {doc:JSON.stringify(row)};
+      const source = schema + '\nx: #Wrap & ' + JSON.stringify(input);
+      const official = reference(source, ['export', '-e', 'x', '-']);
+      const valid = official.status === 0;
+      assert.equal(model.complete('#Wrap', input).ok, valid, source + '\n' + official.stderr);
+      assert.equal(validator.check(input), valid, source);
+      const result = validator.validate(input);
+      assert.equal(result.ok, valid, source);
+      if (shape.startsWith('{a!:bool')) assert.equal(result.error.code, 'unsupported', source);
+    }
+  }
+});
+
 test('finite conditional fields bound discriminator expansion', () => {
   const values = Array.from({ length: 129 }, (_, n) => JSON.stringify('variant-' + n)).join(' | ');
   const schema = '#D: {kind: ' + values + ', if kind == "variant-0" {p!: int}}';
   assert.throws(() => load(schema), (error) => error instanceof CueError && error.diagnostic.code === 'limit');
+
+  const names = Array.from({ length: 8 }, (_, n) => 'flag' + n);
+  const guards = names.map(name => name + '!:bool');
+  const conditions = names.map(name => 'if ' + name + ' {' + name + 'value:true}');
+  assert.throws(() => load('#D:{' + [...guards, ...conditions].join(',') + '}'),
+    (error) => error.diagnostic?.code === 'limit' && /conditional field alternatives/.test(error.message));
 });
 
 test('struct comprehension checks inactive names and rejects unresolved expansion explicitly', () => {

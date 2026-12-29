@@ -89,7 +89,7 @@ export function fixedLength(atom: Atom | undefined, span: Span, budget: Budget):
       !atom.closed ||
       atom.pattern !== undefined ||
       atom.labelRules !== undefined ||
-      atom.conditionalGuard !== undefined ||
+      atom.conditionalGuards !== undefined ||
       atom.deferredConditionalFields === true
     ) {
       return false;

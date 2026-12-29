@@ -23,29 +23,37 @@ function literal(expr: Expr): Literal | undefined {
 }
 
 export function conditionalDomain(expr: Expr, budget: Budget): readonly Literal[] | undefined {
-  if (expr.kind === "primitive" && expr.type === "bool") {
-    return [false, true].map((value) => ({ kind: "literal", value, span: expr.span }));
-  }
-
   const values = new Map<Scalar, Literal>();
+  const add = (member: Literal): void => {
+    values.set(member.value, member);
+    if (values.size > limits.alternatives) fail("limit", "Too many CUE conditional field alternatives", member.span);
+  };
   const collect = (term: Expr): boolean => {
     budget.consume(term.span);
     if (term.kind === "or") return term.values.every(collect);
 
-    const member = literal(term.kind === "default" ? term.value : term);
+    const value = term.kind === "default" ? term.value : term;
+    if (value.kind === "primitive" && value.type === "bool") {
+      add({ kind: "literal", value: false, span: value.span });
+      add({ kind: "literal", value: true, span: value.span });
+
+      return true;
+    }
+
+    const member = literal(value);
     if (member === undefined) return false;
 
-    values.set(member.value, member);
-    if (values.size > limits.alternatives) fail("limit", "Too many CUE conditional field alternatives", term.span);
+    add(member);
 
     return true;
   };
-  return collect(expr) && values.size > 1 ? [...values.values()] : undefined;
+
+  return collect(expr) && values.size > 0 ? [...values.values()] : undefined;
 }
 
 interface Guard {
-  readonly name: string;
-  test(value: Scalar): boolean | undefined;
+  readonly names: ReadonlySet<string>;
+  test(values: ReadonlyMap<string, Scalar>): boolean | undefined;
 }
 
 function fieldName(expr: Expr): string | undefined {
@@ -56,7 +64,20 @@ export function conditionalGuard(expr: Expr, budget: Budget): Guard | undefined 
   budget.consume(expr.span);
   const name = fieldName(expr);
   if (name !== undefined) {
-    return { name, test: (value) => (typeof value === "boolean" ? value : undefined) };
+    return {
+      names: new Set([name]),
+      test: (values) => {
+        const value = values.get(name);
+
+        return typeof value === "boolean" ? value : undefined;
+      },
+    };
+  }
+
+  if (expr.kind === "literal" && typeof expr.value === "boolean") {
+    const value = expr.value;
+
+    return { names: new Set(), test: () => value };
   }
 
   if (expr.kind === "not") {
@@ -64,10 +85,11 @@ export function conditionalGuard(expr: Expr, budget: Budget): Guard | undefined 
     if (inner === undefined) return undefined;
 
     return {
-      name: inner.name,
-      test: (value) => {
+      names: inner.names,
+      test: (values) => {
         budget.consume(expr.span);
-        const result = inner.test(value);
+        const result = inner.test(values);
+
         return result === undefined ? undefined : !result;
       },
     };
@@ -78,15 +100,26 @@ export function conditionalGuard(expr: Expr, budget: Budget): Guard | undefined 
     if (op !== "==" && op !== "!=") return undefined;
 
     const leftName = fieldName(expr.first);
-    const reference = leftName ?? fieldName(right);
-    const operand = literal(leftName === undefined ? expr.first : right);
-    if (reference === undefined || operand === undefined) return undefined;
+    const rightName = fieldName(right);
+    const leftLiteral = leftName === undefined ? literal(expr.first) : undefined;
+    const rightLiteral = rightName === undefined ? literal(right) : undefined;
+    if ((leftName === undefined && leftLiteral === undefined) || (rightName === undefined && rightLiteral === undefined)) {
+      return undefined;
+    }
+
+    const names = new Set<string>();
+    if (leftName !== undefined) names.add(leftName);
+
+    if (rightName !== undefined) names.add(rightName);
 
     return {
-      name: reference,
-      test: (value) => {
+      names,
+      test: (values) => {
         budget.consume(expr.span);
-        return compareScalar(op, value, operand.value, budget, expr.span);
+        const a = leftName === undefined ? leftLiteral?.value : values.get(leftName);
+        const b = rightName === undefined ? rightLiteral?.value : values.get(rightName);
+
+        return a === undefined || b === undefined ? undefined : compareScalar(op, a, b, budget, expr.span);
       },
     };
   }
@@ -94,9 +127,15 @@ export function conditionalGuard(expr: Expr, budget: Budget): Guard | undefined 
   if (expr.kind === "logicalAnd" || expr.kind === "logicalOr") {
     const kind = expr.kind;
     const terms: Guard[] = [];
+    const names = new Set<string>();
     for (const value of expr.values) {
       const term = conditionalGuard(value, budget);
-      if (term === undefined || (terms[0] && terms[0].name !== term.name)) return undefined;
+      if (term === undefined) return undefined;
+
+      for (const name of term.names) {
+        budget.consume(value.span);
+        names.add(name);
+      }
 
       terms.push(term);
     }
@@ -105,12 +144,12 @@ export function conditionalGuard(expr: Expr, budget: Budget): Guard | undefined 
     if (first === undefined) return undefined;
 
     return {
-      name: first.name,
-      test: (value) => {
+      names,
+      test: (values) => {
         budget.consume(expr.span);
-        let result = first.test(value);
+        let result = first.test(values);
         for (const term of rest) {
-          result = combineLogical(kind, result, term.test(value));
+          result = combineLogical(kind, result, term.test(values));
         }
 
         return result;
