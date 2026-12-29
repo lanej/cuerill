@@ -6107,6 +6107,81 @@ config: {
   assert.equal(exact.evaluate('a.#N').value, 2);
 });
 
+test('qualified nested definitions resolve live fields independently on every use', () => {
+  const schema = String.raw`
+#API:{
+  namespace:{
+    #Job:{
+      n: *2 | int
+      doubled: n*2
+      text: "\(n)"
+      next?: #Job
+    }
+    job!: #Job
+  }
+}
+#Alias:#API.namespace.#Job
+`;
+  const program = load(schema);
+  for (const [selection, inputs] of [
+    ['#API.namespace.#Job', [{}, {n:4,next:{n:5}}, {n:4,doubled:5}, {next:{extra:true}}]],
+    ['#Alias', [{}, {n:4,next:{n:5}}, {next:{n:4,doubled:5}}]],
+    ['#API', [{namespace:{job:{}}}, {namespace:{job:{n:4,next:{n:5}}}}, {namespace:{job:{n:4,doubled:5}}}]],
+  ]) {
+    const compiled = program.compile(selection);
+    for (const input of inputs) {
+      const source = schema + '\nx: ' + selection + ' & ' + JSON.stringify(input);
+      const oracle = reference(source, ['export','-e','x','-']);
+      const result = program.complete(selection, input);
+      assert.equal(result.ok, oracle.status === 0, source + '\n' + oracle.stderr);
+      if (!result.ok) continue;
+
+      const expected = JSON.parse(oracle.stdout);
+      assert.deepEqual(JSON.parse(JSON.stringify(result.value)), expected, source);
+      assert.deepEqual(JSON.parse(load(source).exportJson('x')), expected, source);
+      assert.equal(compiled.check(expected), true);
+      assert.equal(compiled.validate(expected).ok, true);
+    }
+  }
+
+  const type = program.types('#API.namespace.#Job');
+  assert.match(type.declaration, /^export type Job = /);
+  assert.match(type.declaration, /"next"\?: Job/);
+  assert.ok(type.runtimeOnly.includes('computed field equality'));
+  assert.throws(() => program.jsonSchema('#API.namespace.#Job'), error => error.diagnostic?.code === 'unsupported');
+});
+
+test('hidden live definitions preserve incompleteness and reject definite conflicts', () => {
+  for (const body of [
+    'n:int, doubled:n*2',
+    'n:2|3, doubled:n*2, doubled:5',
+    'n:*2|int, doubled:n*2, doubled:4',
+    'n:*2|int, doubled:n*2, doubled:5',
+    'n:*0|int, quotient:1/n',
+    'n:int, count:len(n)',
+    'label:string, count:len(label)',
+    'n:*2|int, doubled!:n*2, doubled!:5',
+    'n:*2|int, doubled?:n*2, doubled?:5',
+  ]) {
+    const source = '#API:{#Job:{' + body + '},version:1}';
+    const oracle = reference(source + '\nx:#API', ['export','-e','x','-']);
+    const program = load(source);
+    assert.equal(program.evaluate('#API').ok, oracle.status === 0, source + '\n' + oracle.stderr);
+    assert.equal(program.complete('#API', {}).ok, oracle.status === 0, source);
+    assert.equal(program.compile('#API').check({version:1}), oracle.status === 0, source);
+  }
+
+  const scoped = '#API:{n!:int,#Job:{doubled:n*2},job!:#Job}';
+  const oracle = reference(scoped + '\nx:#API & {n:2, job:{}}', ['export','-e','x','-']);
+  assert.equal(oracle.status, 0, oracle.stderr);
+  assert.throws(() => load(scoped), error => error.diagnostic?.code === 'unsupported');
+
+  const refined = '#API:{#Job:{n:*2|int, doubled:n*2},v:1}\nx:#API & {#Job:{n:3}}';
+  const refinedOracle = reference(refined, ['export','-e','x','-']);
+  assert.equal(refinedOracle.status, 0, refinedOracle.stderr);
+  assert.throws(() => load(refined), error => error.diagnostic?.code === 'unsupported');
+});
+
 test('inconsistent nested definitions reject invisible configurations in all projections', async () => {
   const source = '#Bad: {inner: {#T: 1 & 2}, ready: true}\nx: #Bad';
   const oracle = reference(source);

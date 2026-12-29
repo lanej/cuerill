@@ -28,6 +28,7 @@ import { concreteOperand } from "./concrete.js";
 import { booleanValue, combineLogical } from "./predicate.js";
 import type { PredicatePlan } from "./predicate.js";
 import { sameAlternative } from "./equivalence.js";
+import { inspectNestedDefinition } from "./deferred.js";
 import { evaluate } from "./evaluate.js";
 import {
   compileLabelPattern,
@@ -63,6 +64,7 @@ import {
   joinSources,
   labelConstraint,
   meet,
+  liveNestedDefinitions,
   presentOperandBranches,
   requireResolvedConditionalFields,
   sameFieldReference,
@@ -476,6 +478,9 @@ class Analyzer {
         result = this.meet(result, this.expr(declaration.value, true, scope, declarations));
       }
       result = this.close(result, 0);
+      const nestedLive = scope.parent !== undefined && this.deferred && this.containsDeferredValues(result);
+      if (nestedLive) result = inspectNestedDefinition(result, this.budget);
+
       if (recursive !== undefined) {
         if (result.branches.length !== 1 || result.branches[0]?.kind !== "struct") {
           fail("unsupported", "A recursive CUE definition needs a single struct body", span);
@@ -501,11 +506,9 @@ class Analyzer {
         result = definition;
       }
 
-      if (scope.parent !== undefined && this.deferred && this.containsDeferredValues(result)) {
-        fail("unsupported", "Deferred field references inside nested CUE definitions are unsupported", span);
-      }
-
       this.context.hasNestedDefinitions ||= scope.parent !== undefined;
+      if (nestedLive) liveNestedDefinitions.add(result);
+
       scope.definitions.set(name, result);
       return result;
     });
