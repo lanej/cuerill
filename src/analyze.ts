@@ -50,6 +50,10 @@ type ResolvedSelector =
   | { readonly key: string | number | undefined; readonly span: Span }
   | ResolvedSlice;
 type SelectionContext = "live" | "definition" | "inline";
+interface EmbeddingClosure {
+  readonly sources: readonly Span[];
+  readonly recursive: boolean;
+}
 
 interface Scope {
   readonly parent: Scope | undefined;
@@ -66,6 +70,7 @@ interface Scope {
     fields: ReadonlyMap<string, readonly FieldValue[]> | undefined;
     reads: Set<string> | undefined;
     failure: readonly Span[] | undefined;
+    embeddedClosure?: EmbeddingClosure;
     generatedPatterns?: readonly Patterns[];
     resolvedPatterns?: Patterns;
   };
@@ -167,6 +172,10 @@ class Analyzer {
   private readonly checkedComprehensions = new WeakSet<Expr>();
   private readonly patterns = new WeakMap<Scope, Patterns>();
   private readonly directStructs = new WeakSet<Struct>();
+  private readonly recursiveClosure = new WeakSet<Struct>();
+  private readonly shallowDefinitions = new WeakSet<Choice>();
+  private readonly composedPatternClosure = new WeakSet<Struct>();
+  private readonly closedConjunctions = new WeakSet<Choice>();
   private readonly beforePattern = new WeakMap<FieldValue, Choice>();
   private readonly definitions = new Map<string, Choice>();
   private readonly defDecls: Map<string, DefDecl[]>;
@@ -247,6 +256,18 @@ class Analyzer {
         result = this.meet(result, this.expr(declaration.value, true, this.root, declarations));
       }
       result = this.close(result, 0);
+      if (this.shallowClosed.has(result)) {
+        // The same close() value can also be used directly, where it stays shallow.
+        const definition = { ...result };
+        this.shallowClosed.add(definition);
+        this.shallowDefinitions.add(definition);
+        if (this.closedConjunctions.has(result)) {
+          this.closedConjunctions.add(definition);
+        }
+
+        result = definition;
+      }
+
       this.definitions.set(name, result);
       return result;
     });
@@ -458,6 +479,10 @@ class Analyzer {
         presence = withPresence(presence, contribution.presence);
         // An embedded choice may hide the order of several marked conjuncts from this merge.
         const groupedDefaults = originalGroupedDefaults || contribution.value.disjunctiveConjuncts?.marked === true;
+        if (scope.comprehensions?.embeddedClosure) {
+          this.checkEmbeddedOverlap(value, contribution.value);
+        }
+
         value = this.meet(value, contribution.value, groupedDefaults);
         for (const reference of contribution.references ?? []) {
           this.budget.consume(reference.span);
@@ -475,6 +500,7 @@ class Analyzer {
       field,
       this.authoredPatterns(scope),
       scope.comprehensions?.generatedPatterns,
+      scope.comprehensions?.embeddedClosure,
     );
     scope.fields.set(name, result);
     return result;
@@ -485,11 +511,28 @@ class Analyzer {
     field: FieldValue,
     authored: Patterns | undefined,
     generated?: readonly Patterns[],
+    embeddedClosure?: EmbeddingClosure,
   ): FieldValue {
     const constraint = this.fieldPattern(name, authored);
     let value = field.value;
+    const meetPattern = (match: Choice) => {
+      if (embeddedClosure) {
+        this.checkEmbeddedOverlap(value, match);
+        if (embeddedClosure.recursive && this.isWildcard(match) && this.listContainsStruct(value)) {
+          fail(
+            "unsupported",
+            "A wildcard pattern on an embedded CUE list requires deferred closure",
+            present(match.sources[0]),
+          );
+        }
+      }
+
+      value = this.meet(value, match, true);
+    };
     if (!generated) {
-      value = constraint ? this.meet(value, constraint, true) : value;
+      if (constraint) {
+        meetPattern(constraint);
+      }
     } else {
       const preferred: Choice[] = [];
       const apply = (match: Choice) => {
@@ -501,7 +544,7 @@ class Analyzer {
         ) {
           preferred.push(match);
         } else {
-          value = this.meet(value, match, true);
+          meetPattern(match);
         }
       };
       if (constraint) {
@@ -524,7 +567,7 @@ class Analyzer {
       const lostFieldDefault = hadFieldDefault && (value.defaults?.length ?? 0) === 0;
       const competingPatterns = preferred.length > 1 || (preferred[0]?.disjunctiveConjuncts?.count ?? 0) > 1;
       for (const match of preferred) {
-        value = this.meet(value, match, true);
+        meetPattern(match);
       }
 
       if (lostFieldDefault && competingPatterns && value.branches.length > 1) {
@@ -1125,6 +1168,111 @@ class Analyzer {
     return field.value;
   }
 
+  private containsStruct(value: Choice, closedOnly: boolean, depth = 0): boolean {
+    const span = present(value.sources[0]);
+    this.budget.consume(span);
+    if (depth > limits.depth) {
+      fail("limit", "CUE embedding nesting limit exceeded", span);
+    }
+
+    for (const atom of value.branches) {
+      this.budget.consume(present(atom.sources[0]));
+      if (atom.kind === "struct") {
+        if (
+          !closedOnly ||
+          atom.closed ||
+          (atom.pattern !== undefined && this.containsStruct(atom.pattern, closedOnly, depth + 1))
+        ) {
+          return true;
+        }
+
+        for (const field of atom.fields.values()) {
+          if (this.containsStruct(field.value, closedOnly, depth + 1)) {
+            return true;
+          }
+        }
+
+        for (const rule of atom.labelRules ?? []) {
+          if (this.containsStruct(rule.value, closedOnly, depth + 1)) {
+            return true;
+          }
+        }
+      }
+
+      if (
+        atom.kind === "list" &&
+        (atom.prefix.some((item) => this.containsStruct(item, closedOnly, depth + 1)) ||
+          (atom.rest !== undefined && this.containsStruct(atom.rest, closedOnly, depth + 1)))
+      ) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  private checkEmbeddedOverlap(left: Choice, right: Choice): void {
+    const composite = (value: Choice) => value.branches.some((atom) => atom.kind !== "scalar");
+    if (composite(left) && composite(right) && (this.containsStruct(left, true) || this.containsStruct(right, true))) {
+      fail("unsupported", "Combining embedded closed subfields requires shared CUE closure", present(right.sources[0]));
+    }
+  }
+
+  private isWildcard(value: Choice): boolean {
+    const atom = value.branches[0];
+    return value.branches.length === 1 && atom?.kind === "scalar" && atom.type === "any";
+  }
+
+  private listContainsStruct(value: Choice): boolean {
+    return value.branches.some(
+      (atom) =>
+        atom.kind === "list" &&
+        (atom.prefix.some((item) => this.containsStruct(item, false)) ||
+          (atom.rest !== undefined && this.containsStruct(atom.rest, false))),
+    );
+  }
+
+  private checkEmbeddedPatternOverlap(
+    authored: Patterns | undefined,
+    generated: readonly Patterns[],
+    recursive: boolean,
+  ): void {
+    let wildcard: Choice | undefined;
+    const structural: Choice[] = [];
+    for (const group of [authored, ...generated]) {
+      if (!group) {
+        continue;
+      }
+
+      for (const pattern of [group.pattern, ...Array.from(group.labelRules ?? [], (rule) => rule.value)]) {
+        if (pattern) {
+          this.budget.consume(present(pattern.sources[0]), 1 + pattern.branches.length);
+          if (pattern.branches.some((atom) => atom.kind !== "scalar")) {
+            structural.push(pattern);
+          } else if (this.isWildcard(pattern)) {
+            wildcard = pattern;
+          }
+        }
+      }
+    }
+
+    if (recursive && wildcard && structural.some((value) => this.listContainsStruct(value))) {
+      fail(
+        "unsupported",
+        "Wildcard patterns on embedded CUE lists require deferred closure",
+        present(wildcard.sources[0]),
+      );
+    }
+
+    if (structural.length > 1 && structural.some((value) => this.containsStruct(value, true))) {
+      fail(
+        "unsupported",
+        "Combining embedded structural label rules requires shared CUE closure",
+        present(present(structural[0]).sources[0]),
+      );
+    }
+  }
+
   private materializeComprehensions(scope: Scope): void {
     const state = scope.comprehensions;
     if (!state || state.fields !== undefined || state.reads !== undefined || state.failure !== undefined) {
@@ -1152,11 +1300,13 @@ class Analyzer {
     const fields = new Map<string, FieldValue[]>();
     const generatedPatterns: Patterns[] = [];
     const reads = new Set<string>();
+    let closureSources: readonly Span[] | undefined;
+    let recursive = false;
     state.reads = reads;
     try {
       for (const node of state.declarations) {
         const yielded: Struct[] = [];
-        const expanded = this.comprehension(node, scope, scope.closed, (value) => {
+        const collect = (value: Choice) => {
           if (value.branches.length === 0) {
             state.failure ??= value.sources;
             return false;
@@ -1167,12 +1317,13 @@ class Analyzer {
             fail("unsupported", "A CUE struct comprehension must yield an unambiguous struct", node.body.span);
           }
 
-          if (atom.closed) {
-            fail("unsupported", "A CUE struct comprehension cannot yet embed a closed struct", node.body.span);
-          }
-
           yielded.push(atom);
           return true;
+        };
+        const expanded = this.comprehension(node, scope, scope.closed, (body, bodyScope) => {
+          const expressions = body.kind === "embeddingGroup" ? body.values : [body];
+
+          return expressions.every((expr) => collect(this.embeddingValue(expr, bodyScope, true)));
         });
         if (!expanded) {
           state.failure ??= [node.span];
@@ -1180,6 +1331,15 @@ class Analyzer {
         }
 
         for (const atom of yielded) {
+          if (atom.closed) {
+            if (this.composedPatternClosure.has(atom)) {
+              fail("unsupported", "Embedding intersecting CUE label closures is unsupported", node.body.span);
+            }
+
+            closureSources = joinSources(closureSources ?? [], atom.sources);
+            recursive ||= this.recursiveClosure.has(atom);
+          }
+
           if (atom.pattern || atom.labelRules) {
             this.budget.consume(node.span, 1 + (atom.labelRules?.length ?? 0));
             generatedPatterns.push({
@@ -1198,6 +1358,10 @@ class Analyzer {
                 "A composed CUE comprehension body cannot contribute a field constrained by its own patterns",
                 node.body.span,
               );
+            }
+
+            if (atom.closed && field.references !== undefined) {
+              fail("unsupported", "A closed embedding with deferred CUE references is unsupported", node.body.span);
             }
 
             const raw = hasPatterns ? this.beforePattern.get(field) : undefined;
@@ -1223,6 +1387,11 @@ class Analyzer {
             );
           }
         }
+      }
+
+      if (closureSources) {
+        this.checkEmbeddedPatternOverlap(this.authoredPatterns(scope), generatedPatterns, recursive);
+        state.embeddedClosure = { sources: closureSources, recursive };
       }
 
       if (generatedPatterns.length > 0) {
@@ -1358,8 +1527,21 @@ class Analyzer {
       sources: [span],
       ...(authoredFieldOrder ? { authoredFieldOrder: true } : {}),
     };
-    this.directStructs.add(atom);
-    return atom;
+    const embeddedClosure = scope.comprehensions?.embeddedClosure;
+    if (!embeddedClosure) {
+      this.directStructs.add(atom);
+      return atom;
+    }
+
+    const sourced = { ...atom, sources: joinSources(atom.sources, embeddedClosure.sources) };
+    // Package fields share declarations for lookup without inheriting one value's closure.
+    if (embeddedClosure.recursive && scope.parent !== undefined) {
+      return this.closeStructAtom(sourced, 0);
+    }
+
+    const result = closeLabels(sourced);
+    this.directStructs.add(result);
+    return result;
   }
 
   private *conjuncts(expressions: readonly Expr[]): Generator<Expr> {
@@ -1386,6 +1568,28 @@ class Analyzer {
 
     if (this.shallowClosed.has(left) || this.shallowClosed.has(right)) {
       this.shallowClosed.add(result);
+    }
+
+    if (this.closedConjunctions.has(left) || this.closedConjunctions.has(right)) {
+      this.closedConjunctions.add(result);
+    }
+
+    const merged = result.branches[0];
+    const a = left.branches[0];
+    const b = right.branches[0];
+    if (result.branches.length === 1 && merged?.kind === "struct" && a?.kind === "struct" && b?.kind === "struct") {
+      if (this.recursiveClosure.has(a) || this.recursiveClosure.has(b)) {
+        this.recursiveClosure.add(merged);
+      }
+
+      if (
+        this.composedPatternClosure.has(a) ||
+        this.composedPatternClosure.has(b) ||
+        (a.closed && (b.pattern !== undefined || b.labelRules !== undefined)) ||
+        (b.closed && (a.pattern !== undefined || a.labelRules !== undefined))
+      ) {
+        this.composedPatternClosure.add(merged);
+      }
     }
 
     return result;
@@ -1443,8 +1647,25 @@ class Analyzer {
       this.checkSliceClosure(rule.value, 1);
     }
 
-    const result = this.structOperand(closeLabels({ ...atom, sources: joinSources([expr.span], atom.sources) }));
+    const closedAtom = closeLabels({ ...atom, sources: joinSources([expr.span], atom.sources) });
+    if (this.directStructs.has(atom)) {
+      this.directStructs.add(closedAtom);
+    }
+
+    if (this.recursiveClosure.has(atom)) {
+      this.recursiveClosure.add(closedAtom);
+    }
+
+    if (this.composedPatternClosure.has(atom)) {
+      this.composedPatternClosure.add(closedAtom);
+    }
+
+    const result = this.structOperand(closedAtom);
     this.shallowClosed.add(result);
+    if (this.closedConjunctions.has(value)) {
+      this.closedConjunctions.add(result);
+    }
+
     return result;
   }
 
@@ -1522,13 +1743,7 @@ class Analyzer {
     for (const atom of value.branches) {
       let closed: Atom = atom;
       if (atom.kind === "struct") {
-        const fields = new Map<string, FieldValue>();
-        for (const [name, field] of atom.fields) {
-          fields.set(name, { ...field, value: this.close(field.value, depth + 1) });
-        }
-        const labelRules = this.closeLabelRules(atom, depth);
-        const pattern = atom.pattern && this.close(atom.pattern, depth + 1);
-        closed = closeLabels({ ...atom, fields, pattern, ...(labelRules ? { labelRules } : {}) });
+        closed = this.closeStructAtom(atom, depth);
       }
 
       if (atom.kind === "list") {
@@ -1545,8 +1760,28 @@ class Analyzer {
       ...(value.defaults ? { defaults: value.defaults.map((atom) => present(mapped.get(atom))) } : {}),
       ...(value.lastMarked ? { lastMarked: value.lastMarked.map((atom) => present(mapped.get(atom))) } : {}),
     };
+    if (this.closedConjunctions.has(value)) {
+      this.closedConjunctions.add(result);
+    }
+
     this.closed.set(value, result);
     this.closed.set(result, result);
+    return result;
+  }
+
+  private closeStructAtom(atom: Struct, depth: number): Struct {
+    const fields = new Map<string, FieldValue>();
+    for (const [name, field] of atom.fields) {
+      fields.set(name, { ...field, value: this.close(field.value, depth + 1) });
+    }
+    const labelRules = this.closeLabelRules(atom, depth);
+    const pattern = atom.pattern && this.close(atom.pattern, depth + 1);
+    const result = closeLabels({ ...atom, fields, pattern, ...(labelRules ? { labelRules } : {}) });
+    this.recursiveClosure.add(result);
+    if (this.composedPatternClosure.has(atom)) {
+      this.composedPatternClosure.add(result);
+    }
+
     return result;
   }
 
@@ -1749,13 +1984,13 @@ class Analyzer {
     node: Comprehension,
     scope: Scope,
     closed: boolean,
-    yieldValue: (value: Choice) => boolean,
+    yieldValue: (body: Expr, scope: Scope) => boolean,
     index = 0,
   ): boolean {
     const clause = node.clauses[index];
     this.budget.consume(clause?.span ?? node.body.span);
     if (!clause) {
-      return yieldValue(this.expr(node.body, closed, scope));
+      return yieldValue(node.body, scope);
     }
 
     return this.resolve(clause, "comprehension clause", clause.span, () => {
@@ -1828,6 +2063,50 @@ class Analyzer {
 
       return true;
     });
+  }
+
+  private conjunction(expressions: readonly Expr[], evaluateOperand: (operand: Expr) => Choice): Choice {
+    let result: Choice | undefined;
+    let needsClosure = false;
+    for (const operand of this.conjuncts(expressions)) {
+      const value = evaluateOperand(operand);
+      needsClosure ||= value.branches.some((atom) => atom.kind === "struct" && atom.closed);
+      result = result ? this.meet(result, value) : value;
+    }
+
+    const choice = present(result);
+    if (needsClosure) {
+      this.closedConjunctions.add(choice);
+    }
+
+    return choice;
+  }
+
+  private embeddingValue(expr: Expr, scope: Scope, receivingStruct: boolean): Choice {
+    if (receivingStruct && expr.kind === "and") {
+      return this.conjunction(expr.values, (operand) => {
+        const value = this.expr(operand, scope.closed, scope);
+        if (
+          this.closedConjunctions.has(value) ||
+          value.branches.some((atom) => atom.kind === "struct" && atom.closed)
+        ) {
+          fail("unsupported", "A closed CUE embedding inside a conjunctive body requires shared closure", operand.span);
+        }
+
+        return value;
+      });
+    }
+
+    const value = this.expr(expr, scope.closed, scope);
+    if (receivingStruct && this.closedConjunctions.has(value)) {
+      fail("unsupported", "A closed CUE embedding inside a conjunctive body requires shared closure", expr.span);
+    }
+
+    const atom = value.branches[0];
+
+    return this.shallowDefinitions.has(value) && value.branches.length === 1 && atom?.kind === "struct"
+      ? choice(this.closeStructAtom(atom, 0))
+      : value;
   }
 
   private expr(expr: Expr, closed: boolean, scope: Scope, owner?: Binding, allowStructReference = false): Choice {
@@ -1968,7 +2247,8 @@ class Analyzer {
           if (item.kind !== "comprehension") {
             prefix.push(this.listItem(item, closed, scope));
           } else if (
-            !this.comprehension(item, scope, closed, (value) => {
+            !this.comprehension(item, scope, closed, (body, bodyScope) => {
+              const value = this.embeddingValue(body, bodyScope, false);
               prefix.push(value);
 
               return true;
@@ -1994,19 +2274,22 @@ class Analyzer {
         });
       case "default":
         return fail("unsupported", "Default markers must be immediate disjunction alternatives", expr.span);
-      case "and": {
-        const conjuncts = this.conjuncts(expr.values);
-        const first = conjuncts.next();
-        if (first.done === true) {
-          return fail("syntax", "Expected a CUE conjunct", expr.span);
-        }
+      case "embeddingGroup": {
+        let result = this.expr(present(expr.values[0]), closed, scope);
+        for (const operand of expr.values.slice(1)) {
+          const value = this.expr(operand, closed, scope);
+          if ([result, value].some((choice) => choice.branches.some((atom) => atom.kind === "struct" && atom.closed))) {
+            fail("unsupported", "Multiple closed CUE embeddings in a list comprehension are unsupported", expr.span);
+          }
 
-        let result = this.expr(first.value, closed, scope, owner, allowStructReference);
-        for (const operand of conjuncts) {
-          result = this.meet(result, this.expr(operand, closed, scope, owner, allowStructReference));
+          result = this.meet(result, value);
         }
         return result;
       }
+      case "and":
+        return this.conjunction(expr.values, (operand) =>
+          this.expr(operand, closed, scope, owner, allowStructReference),
+        );
       case "or": {
         const branches: Atom[] = [];
         const defaults: Atom[] = [];
@@ -2016,10 +2299,14 @@ class Analyzer {
         let patternDefaults: Choice["patternDefaults"];
         let conjunctCount = 0;
         let markedConjunct = false;
+        let needsClosure = false;
+        let embedsShallowDefinition = false;
         for (const operand of expr.values) {
           const marked = operand.kind === "default";
           const value = this.expr(marked ? operand.value : operand, closed, scope);
           const surviving = value.branches.filter((atom) => viable(atom, this.budget));
+          needsClosure ||= this.closedConjunctions.has(value);
+          embedsShallowDefinition ||= surviving.length > 0 && this.shallowDefinitions.has(value);
           branches.push(...surviving);
           const inherited = marked || !hasMarks ? this.inheritedDefaults(value, operand.span) : undefined;
           unresolved ||= surviving.length > 0 && value.unresolvedDefaults === true;
@@ -2049,7 +2336,7 @@ class Analyzer {
           }
         }
 
-        return {
+        const result: Choice = {
           branches,
           sources,
           ...(defaults.length > 0 ? { defaults } : {}),
@@ -2060,6 +2347,15 @@ class Analyzer {
             ? { disjunctiveConjuncts: { count: conjunctCount, marked: markedConjunct || defaults.length > 0 } }
             : {}),
         };
+        if (needsClosure) {
+          this.closedConjunctions.add(result);
+        }
+
+        if (embedsShallowDefinition && branches.length === 1) {
+          this.shallowDefinitions.add(result);
+        }
+
+        return result;
       }
     }
   }

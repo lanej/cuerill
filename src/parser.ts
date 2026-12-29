@@ -786,7 +786,9 @@ class Parser {
       fail("unsupported", "Mixing fields and embedded expressions in a CUE comprehension body is unsupported", range);
     }
 
-    return embeddings.length === 1 ? present(embeddings[0]) : { kind: "and", values: embeddings, span: range };
+    return embeddings.length === 1
+      ? present(embeddings[0])
+      : { kind: "embeddingGroup", values: embeddings, span: range };
   }
 
   private isComprehensionField(): boolean {

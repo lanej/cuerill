@@ -2049,7 +2049,6 @@ test('struct comprehension checks inactive names and rejects unresolved expansio
     'x: {flag: true, if flag {flag: false}}',
     'x: {a: int, if true {a: 1}, if a > 0 {b: 2}}',
     'x: {if true {1}}',
-    'x: {if true {close({a:1})}, b:2}',
     'name: "known"\nx: {(name):1, if true {a:2}}',
   ]) {
     assert.throws(() => load(source), (error) => error instanceof CueError && error.diagnostic.code === 'unsupported', source);
@@ -2301,4 +2300,176 @@ test('repeated generated defaults cannot replace an eliminated field default amb
   const official = reference(single);
   assert.equal(official.status, 0, official.stderr);
   assert.deepEqual(JSON.parse(load(single).exportJson()), JSON.parse(official.stdout));
+});
+
+test('closed comprehension embeddings join fields in the receiver and constrain later conjuncts', () => {
+  const cases = [
+    'if true {close({a:1})}, b:2',
+    '#A: {a:1}, if true {#A}, b:2',
+    'x: {if true {close({a:1})}, b:2}',
+    'x: {if true {close({a:1})}, if true {b:2}}',
+    '#A: {a:1}, x: {if true {#A, close({b:2})}}',
+    '#A: {a:1}, x: {if true {#A}, if true {close({b:2})}}',
+    'x: {if true {close({a:1})}} & {b:2}',
+    'x: {if true {close({a:1})}} & {if true {close({b:2})}}',
+    'x: {if false {close({a:1})}} & {b:2}',
+    String.raw`x: {for n in [1,2] {close({("item\(n)"): n})}, b:3}`,
+    'x: {if true {close({a:1, n:{x:1}})}, n:{y:2}}',
+    'x: {if true {close({a:1, n:{x:1}})}} & {n:{y:2}}',
+    '#A: {n:{x:1}}, x: {if true {#A}} & {n:{y:2}}',
+  ];
+  for (const source of cases) {
+    const official = reference(source);
+    const program = load(source);
+    assert.equal(program.evaluate().ok, official.status === 0, source + '\n' + official.stderr);
+    if (official.status === 0) {
+      assert.deepEqual(JSON.parse(program.exportJson()), JSON.parse(official.stdout), source);
+    }
+  }
+});
+
+test('closed comprehension embeddings agree in completion, compiled validation and schema projections', async () => {
+  const cases = [
+    [
+      'x',
+      'x: {if true {close({n!: {a!: int}, mode: *"ready" | string})}, sibling!: bool}',
+      [
+        [{ n: { a: 1 }, sibling: true }, true],
+        [{ n: { a: 1, extra: true }, sibling: true }, true],
+        [{ n: { a: 1 }, sibling: true, extra: true }, false],
+        [{ n: { a: "wrong" }, sibling: true }, false],
+        [{ n: {} }, false],
+      ],
+    ],
+    [
+      'x',
+      '#Body: {n!: {a!: int}, mode: *"ready" | string, [=~"^p-"]: int}\nx: {if true {#Body}, [=~"^q-"]: bool}',
+      [
+        [{ n: { a: 1 }, 'p-1': 2, 'q-1': true }, true],
+        [{ n: { a: 1, extra: true } }, false],
+        [{ n: { a: 1 }, 'p-1': false }, false],
+        [{ n: { a: 1 }, 'q-1': 2 }, false],
+        [{ n: { a: 1 }, extra: true }, false],
+      ],
+    ],
+    [
+      'x',
+      '#Body: {a!: int, mode: *"ready" | string}\nx: {if true {#Body}, n: {a!: int}}',
+      [
+        [{ a: 1, n: { a: 1 } }, true],
+        [{ a: 1, n: { a: 1, extra: true } }, false],
+      ],
+    ],
+    [
+      'x',
+      '#Body: close({n!: {a!: int}, mode: *"ready" | string})\nx: {if true let body = #Body {body}, sibling!: {b!: int}}',
+      [
+        [{ n: { a: 1 }, sibling: { b: 2 } }, true],
+        [{ n: { a: 1, extra: true }, sibling: { b: 2 } }, false],
+        [{ n: { a: 1 }, sibling: { b: 2, extra: true } }, false],
+      ],
+    ],
+    [
+      'x',
+      '#Body: close({n!: {a!: int}, mode: *"ready" | string})\nx: {for body in [#Body] {body}}',
+      [
+        [{ n: { a: 1 } }, true],
+        [{ n: { a: 1, extra: true } }, false],
+      ],
+    ],
+    [
+      'x',
+      '#Body: close({n!: {a!: int}, mode: *"ready" | string})\nx: {if true {#Body | _|_}}',
+      [
+        [{ n: { a: 1 } }, true],
+        [{ n: { a: 1, extra: true } }, false],
+      ],
+    ],
+    [
+      '#Receiver',
+      '#Receiver: {if true {close({n!: {a!: int}, mode: *"ready" | string})}, [=~"^p-"]: int}',
+      [
+        [{ n: { a: 1 }, 'p-1': 2 }, true],
+        [{ n: { a: 1, extra: true } }, false],
+        [{ n: { a: 1 }, extra: true }, false],
+      ],
+    ],
+    [
+      'x',
+      'x: {if true {close({a!: int, mode: *"ready" | string})}, [=~"^p-"]: int}',
+      [
+        [{ a: 1, 'p-1': 1 }, true],
+        [{ a: 1, 'p-1': true }, false],
+        [{ a: 1, extra: true }, false],
+        [{ 'p-1': 1 }, false],
+      ],
+    ],
+  ];
+
+  const { default: Ajv2020 } = await import('ajv/dist/2020.js');
+  const ajv = new Ajv2020({ strict: true, ownProperties: true });
+  for (const [name, schema, inputs] of cases) {
+    const model = load(schema);
+    const { check } = model.compile(name);
+    const projection = ajv.compile(model.jsonSchema(name));
+    assert.match(model.types(name).declaration, /"mode": "ready" \| string/);
+    for (const [input, expected] of inputs) {
+      const source = schema + '\nresult: ' + name + ' & ' + JSON.stringify(input);
+      const official = reference(source, ['export', '-e', 'result', '-']);
+      const label = source + '\n' + official.stderr;
+      assert.equal(official.status === 0, expected, label);
+      const completed = model.complete(name, input);
+      assert.equal(completed.ok, expected, label);
+      assert.equal(check({ ...input, mode: 'ready' }), expected, label);
+      assert.equal(projection({ ...input, mode: 'ready' }), expected, label);
+      if (completed.ok) assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), JSON.parse(official.stdout), label);
+    }
+  }
+});
+
+test('closed comprehension compositions that need shared or intersecting closures fail explicitly', () => {
+  const cases = [
+    '#A: {n:{x:1}}, x: {if true {#A}, n:{y:2}}',
+    'x: {if true {close({a:1}) & {b:2}}, b:2}',
+    '#A: {[=~"^[ab]"]: int}, #B: {[=~"^[bc]"]: int}, x: {if true {#A & #B}}',
+    '#A: {[string]: {a:int}}, x: {if true {#A}, [=~"^p"]: {b:int}}',
+    '#A: {n:[{a:1}]}, x: {if true {#A}, ["n"]:_}, out:x & {n:[{b:2}]}',
+    '#A: {[string]:[{a:1}]}, x: {if true {#A}, [string]:_}, out:x & {n:[{b:2}]}',
+    '#A: {a:1}, x: [if true {#A, close({b:2})}]',
+    '#A: close({n:{a:1}}), x: {if true let body = (#A & _) {body}}',
+    '#A: close({n:{a:1}}), x: {for body in [(#A & _)] {body}}',
+    '#A: close({n:{a:1}}), x: {if true let body = ((#A & _) | _|_) {body}}',
+  ];
+  for (const source of cases) {
+    const official = reference(source);
+    assert.equal(official.status, 0, source + '\n' + official.stderr);
+    assert.throws(() => load(source), (error) => error instanceof CueError && error.diagnostic.code === 'unsupported', source);
+  }
+});
+
+test('package comprehension closure preserves an independent package field', () => {
+  const schema = '#Body: {marker: 1, generated: {n: 1}}\nif true {#Body}\nscope: {profile: {a: 1}}';
+  const program = load(schema);
+  const input = { profile: { extra: 1 } };
+  const official = reference(schema + '\nresult: scope & ' + JSON.stringify(input), ['export', '-e', 'result', '-']);
+  assert.equal(official.status, 0, official.stderr);
+  const expected = JSON.parse(official.stdout);
+  const completed = program.complete('scope', input);
+  assert.equal(completed.ok, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected);
+  assert.equal(program.compile('scope').check(expected), true);
+  assert.equal(program.complete('generated', { extra: 1 }).ok, false);
+});
+
+test('list comprehension embeddings of definitions and close() preserve their distinct closure', () => {
+  for (const [source, expected] of [
+    ['#A: close({n:{a:1}})\nx: [if true {#A}] & [{n:{b:2}}]', false],
+    ['x: [if true {close({n:{a:1}})}] & [{n:{b:2}}]', true],
+  ]) {
+    const official = reference(source, ['export', '-e', 'x', '-']);
+    assert.equal(official.status === 0, expected, source + '\n' + official.stderr);
+    const result = load(source).evaluate('x');
+    assert.equal(result.ok, expected, source);
+    if (result.ok) assert.deepEqual(JSON.parse(JSON.stringify(result.value)), JSON.parse(official.stdout), source);
+  }
 });

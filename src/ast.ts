@@ -83,7 +83,7 @@ export type Expr = Located &
     | { readonly kind: "logicalAnd" | "logicalOr"; readonly values: readonly Expr[] }
     | { readonly kind: "sign"; readonly op: "+" | "-"; readonly value: Expr }
     | { readonly kind: "regex"; readonly pattern: string | Expr }
-    | { readonly kind: "and" | "or"; readonly values: readonly Expr[] }
+    | { readonly kind: "and" | "or" | "embeddingGroup"; readonly values: readonly Expr[] }
     | { readonly kind: "default"; readonly value: Expr }
     | { readonly kind: "close"; readonly value: Expr }
     | { readonly kind: "struct"; readonly declarations: readonly Declaration[] }

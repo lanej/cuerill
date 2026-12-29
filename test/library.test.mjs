@@ -1000,3 +1000,10 @@ test('generated pattern matching consumes the shared semantic work budget', () =
   assert.throws(() => load(conflicting), (error) =>
     error instanceof CueError && error.diagnostic.code === 'limit' && /semantic work/.test(error.message));
 });
+
+test('closed comprehension embeddings consume the shared expansion budget', () => {
+  const items = Array(60).fill('1').join(',');
+  const source = `x: {for a in [${items}] for b in [${items}] for c in [${items}] {close({first: a, second: b, third: c})}}`;
+  assert.throws(() => load(source), (error) =>
+    error instanceof CueError && error.diagnostic.code === 'limit' && /semantic work/.test(error.message));
+});
