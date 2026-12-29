@@ -21,10 +21,12 @@ Cuerill currently implements a subset of CUE **v0.17.0**. An unversioned source 
 
 - An ordinary standalone file can put `@version(v0.17.0)` ahead of its package clause or first declaration. The parsed AST retains the declaration and source span.
 - Supply `load(source, { languageVersion: "v0.17.0" })` to set the fallback for files without version declarations or module metadata.
-- A host that has read a package’s module manifest can pass `moduleLanguageVersion: { version: "v0.17.0", span }`. The optional span points to the declaration in the manifest. A file in a module that declares a language version cannot also declare `@version`, even when the versions match.
+- A host that has read a package’s module manifest can pass `moduleLanguageVersion: { version: "v0.17.0", span }`. The optional span points to the declaration in the manifest. A file in a module that declares a language version cannot also declare `@version`, even when the versions match. The conflict diagnostic includes the file declaration first and the manifest declaration second when its span is available.
 - Return `{ sources, moduleLanguageVersion }` from `resolveImport` to convey an imported package’s own module language version. Existing resolvers can still return the source array directly. The same fallback applies to imported files without either declaration.
 
 Effective versions other than v0.17.0 produce an `unsupported` diagnostic during loading, before any configuration or validator is returned. File and module declarations take precedence over the fallback. Package version selection applies to evaluation, completion, compiled validation, and projections.
+
+`loadModule()` checks version attributes in discovered file preambles before applying build tags or selecting a named package. This includes test and tool files and a misplaced attribute immediately after the package clause. Attributes later in the body of an unselected file are outside this check.
 
 ## Loading imported packages
 

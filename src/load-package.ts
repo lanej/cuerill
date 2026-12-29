@@ -1,6 +1,6 @@
 import { analyze, AnalysisContext } from "./analyze.js";
 import type { FileImports, ImportBinding, ProgramModel } from "./analyze.js";
-import { fail, limits, present } from "./ast.js";
+import { CueError, fail, limits, present } from "./ast.js";
 import type { CueFile, ImportDeclaration, Span } from "./ast.js";
 import { parse } from "./parser.js";
 
@@ -77,6 +77,15 @@ function supportedVersion(version: string, span: Span): CueLanguageVersion {
   return version;
 }
 
+export function conflictingFileVersion(file: Span, module: ModuleLanguageVersion): never {
+  throw new CueError({
+    code: "conflict",
+    message: `A CUE file with @version cannot belong to a module that declares language version ${JSON.stringify(module.version)}`,
+    path: [],
+    sources: module.span === undefined ? [file] : [file, module.span],
+  });
+}
+
 function packageVersion(
   files: readonly CueFile[],
   fallback: string,
@@ -86,11 +95,7 @@ function packageVersion(
   if (moduleVersion !== undefined) {
     for (const file of files) {
       if (file.languageVersion !== undefined) {
-        fail(
-          "conflict",
-          "A CUE file with @version cannot belong to a module that declares a language version",
-          file.languageVersion.span,
-        );
+        conflictingFileVersion(file.languageVersion.span, moduleVersion);
       }
     }
 

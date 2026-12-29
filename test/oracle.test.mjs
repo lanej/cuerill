@@ -16426,6 +16426,18 @@ test('standalone version metadata selects older semantics in the official v0.18 
     assert.match(changed.stderr, /field not allowed/);
     assert.throws(() => load('@version(v0.18.0)\n' + source), err => err.diagnostic?.code === 'unsupported');
 
+    for (const [expression, kinds] of [
+      ['x: float & (10/5)', /mismatched types float and int/],
+      ['import "list"\nx: int & list.Sum([1.5,2.5])', /mismatched types int and float/],
+    ]) {
+      const older = reference(expression, ['export', '-e', 'x', '-']);
+      const newer = run('@version(v0.17.0)\n' + expression, ['-e','x']);
+      assert.equal(older.status, 0, older.stderr);
+      assert.notEqual(newer.status, 0);
+      assert.match(newer.stderr, kinds);
+      assert.deepEqual(JSON.parse(load('@version(v0.17.0)\n' + expression).exportJson('x')), JSON.parse(older.stdout));
+    }
+
     mkdirSync(join(directory, 'cue.mod'));
     writeFileSync(join(directory, 'cue.mod/module.cue'), 'module: "example.test/app@v0"\nlanguage: version: "v0.17.0"');
     writeFileSync(join(directory, 'app.cue'), source);
@@ -16441,6 +16453,54 @@ test('standalone version metadata selects older semantics in the official v0.18 
     assert.throws(() => load('@version(v0.17.0)\n' + source, opts), err => err.diagnostic?.code === 'conflict');
   } finally {
     rmSync(directory, {recursive:true,force:true});
+  }
+});
+
+test('version conflicts in module peers agree with official CUE before file selection', {skip: !versionOracle}, () => {
+  const directory = mkdtempSync(join(tmpdir(), 'cuerill-module-version-'));
+  const manifest = 'module:"example.test/app@v0"\nlanguage: version:"v0.17.0"';
+  const main = 'package app\nx:1';
+  try {
+    mkdirSync(join(directory,'cue.mod'));
+    writeFileSync(join(directory,'cue.mod/module.cue'),manifest);
+    writeFileSync(join(directory,'main.cue'),main);
+    const misplaced = /@version must be the first file attribute/;
+    for (const [file, preamble, line, code, diagnostic] of [
+      ['peer.cue','@version(v0.17.0)\n@if(prod)\npackage other',1,'conflict',/@version.*module/],
+      ['peer.cue','@version(v0.18.0)\n@ignore()\npackage other',1,'conflict',/@version.*module/],
+      ['peer.cue','@version(v0.17.0)\npackage other',1,'conflict',/@version.*module/],
+      ['peer.cue','@version(foo)\n@ignore()\npackage other',1,'syntax',/invalid @version attribute/],
+      ['peer.cue','@if(prod)\n@version(v0.17.0)\npackage other',2,'syntax',misplaced],
+      ['peer.cue','@if(prod)\npackage other\n@version(v0.17.0)',3,'syntax',misplaced],
+      ['peer.cue','@version(v0.17.0)\npackage other\n@version(v0.17.0)',3,'syntax',misplaced],
+      ['peer.cue','@version(v0.17.0)\n@version(v0.17.0)\npackage other',2,'syntax',/repeated @version attribute/],
+      ['peer.cue','@version(foo)\n@version(v0.17.0)\npackage other',1,'syntax',/invalid @version attribute/],
+      ['peer_test.cue','package other\n@version(v0.17.0)',2,'syntax',misplaced],
+      ['peer_tool.cue','@version(v0.17.0)\npackage other',1,'conflict',/@version.*module/],
+    ]) {
+      const peer = preamble + '\ny:2';
+      writeFileSync(join(directory,file),peer);
+      const result = spawnSync(versionOracle,['export','.:app'],{
+        cwd:directory,encoding:'utf8',timeout:10000,
+      });
+      rmSync(join(directory,file));
+      if (result.error) throw result.error;
+      assert.notEqual(result.status,0,preamble);
+      assert.match(result.stderr,diagnostic);
+      assert.ok(result.stderr.includes(file + ':' + line + ':1'),result.stderr);
+      const files = {'cue.mod/module.cue':manifest,'main.cue':main,[file]:peer};
+      assert.throws(() => loadModule({
+        readFile: path => files[path],
+        listFiles: path => path === '.' ? ['main.cue',file] : undefined,
+      },{packageName:'app'}), error => {
+        assert.equal(error.diagnostic?.code,code);
+        const [source] = error.diagnostic.sources;
+        assert.deepEqual([source.file,source.line,source.column],[file,line,1]);
+        return true;
+      },preamble);
+    }
+  } finally {
+    rmSync(directory,{recursive:true,force:true});
   }
 });
 
