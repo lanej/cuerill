@@ -1,3 +1,4 @@
+import type { NumericReducer } from "./stdlib-list-numeric.js";
 import { isHiddenFieldKey, memberName } from "./field-name.js";
 import { CueBytes } from "./bytes.js";
 import type { InterpolationPart } from "./interpolation.js";
@@ -201,6 +202,12 @@ export interface StringJoinReference {
   };
 }
 
+export interface NumericReductionReference {
+  readonly operation: "numericReduction";
+  readonly span: Span;
+  readonly plan: { readonly name: NumericReducer; readonly source: AliasReference };
+}
+
 export type ComputationReference =
   | ArithmeticReference
   | InterpolationReference
@@ -211,7 +218,8 @@ export type ComputationReference =
   | JsonMarshalReference
   | ListSliceReference
   | StringListReference
-  | StringJoinReference;
+  | StringJoinReference
+  | NumericReductionReference;
 export type FieldReference = DirectReference | ComputationReference;
 
 export function isComputationReference(reference: FieldReference): reference is ComputationReference {
@@ -225,7 +233,8 @@ export function isComputationReference(reference: FieldReference): reference is 
     reference.operation === "jsonMarshal" ||
     reference.operation === "listSlice" ||
     reference.operation === "stringList" ||
-    reference.operation === "stringJoin"
+    reference.operation === "stringJoin" ||
+    reference.operation === "numericReduction"
   );
 }
 
