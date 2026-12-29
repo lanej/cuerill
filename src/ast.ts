@@ -133,6 +133,7 @@ export type Declaration = Located &
         readonly hiddenPresence?: Exclude<Presence, "regular">;
       }
     | { readonly kind: "embedding"; readonly name: string; readonly value: Expr }
+    | { readonly kind: "fileEmbedding"; readonly value: Expr }
     | {
         readonly kind: "pattern";
         readonly label: LabelPattern;

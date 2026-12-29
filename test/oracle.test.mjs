@@ -378,6 +378,108 @@ test('JSON text validation resolves deferred hidden aliases from authored schema
   }
 });
 
+test('file embeddings manifest concrete scalar and list roots with official CUE', () => {
+  const cases = [
+    '[1, 2]', '1', 'null', "'abc'", '"hello"', 'true', '*2 | int',
+    'package _\n1', 'package p\n[1, 2]',
+    '#List: [1, ...int]\n#List\n[1, 2]',
+    'let v = 2\nv', 'import "strings"\nstrings.Join(["a", "b"], "-")',
+    '1\n1', '1\n2', '1\n_|_', 'int', '[1, 2]\n{}', '{}\n[1, 2]',
+    '[1, 2]\n#D: {a: 1}', '[1, 2]\n#D: 1 & 2',
+    '[1, 2]\n_v: 1', '[1, 2]\n_v: 1 & 2', '[1, 2]\n_v!: int',
+    '[1, 2]\n_v?: _|_', '[1, 2]\na?: 1', '[1, 2]\na!: 1', '[1, 2]\na: 1',
+    '[string]: int\n1', '[1, 2]\nfor k in [] {(k): 1}', '[1, 2]\nif true {}',
+  ];
+  for (const source of cases) {
+    const oracle = reference(source);
+    const model = load(source);
+    assert.equal(model.evaluate().ok, oracle.status === 0, source + '\n' + oracle.stderr);
+    if (oracle.status === 0) assert.deepEqual(JSON.parse(model.exportJson()), JSON.parse(oracle.stdout), source);
+  }
+  const named = load('[1, 2]\n#Element: uint8');
+  assert.equal(named.compile('#Element').check(255), true);
+  assert.equal(named.compile('#Element').check(256), false);
+});
+
+test('file struct embeddings preserve lexical visibility, closure, patterns and named fields', () => {
+  const cases = [
+    '{a: 1}\nb: 2',
+    'a: 1\n{b: a+1}',
+    '#A: {x: 1}\n#A\ny: 2',
+    '#A: {x: {a: 1}}\n#A\nx: {b: 2}',
+    '#A: {record: {id: 1}}\n#A\nrecord: {extra: 2}\ny: record & {third: 3}',
+    'close({a: 1})\nb: 2',
+    'close({record: {id: 1}})\nrecord: {extra: 2}\ny: record & {third: 3}',
+    '{a: 1}\na: *2 | int\nb: a',
+    '{a: 1, child: {p: 1}}\n{a: 1, child: {q: 2}}',
+    'let f = {tag: "x"}\n*{tag: "y"} | f',
+    '(1 | {a: 2})\na: 2',
+    '({a: 1} | [2])\na?: 2',
+    '({a: 1} | *[2])\na?: 2',
+    '#R: {[string]: int}\n#R\na: 1',
+    '#R: {[string]: int}\n#R\na: "no"',
+    '#R: {x: 1}\n(#R | 1)\nx: 1\ny: 2',
+    '{a: 1}\nfor k in ["b"] {(k): 2}',
+    '{_p: 1}\n_p: 2',
+  ];
+  for (const source of cases) {
+    const oracle = reference(source);
+    const model = load(source);
+    assert.equal(model.evaluate().ok, oracle.status === 0, source + '\n' + oracle.stderr);
+    if (oracle.status === 0) assert.deepEqual(JSON.parse(model.exportJson()), JSON.parse(oracle.stdout), source);
+  }
+  for (const source of ['{a: 1}\nb: a+1', '#A: {x: 1}\n#A\ny: x+2']) {
+    assert.notEqual(reference(source).status, 0, source);
+    assert.throws(() => load(source), error => error.diagnostic?.code === 'reference', source);
+  }
+  assert.equal(load('{a: 1}').evaluate('a').value, 1);
+  assert.equal(load('1 | {a: 2}\na: 2').evaluate('a').value, 2);
+  assert.throws(() => load('({a: 1} | {a: 2})\na: *2 | int\nb: a'), error => error.diagnostic?.code === 'unsupported');
+});
+
+test('file embeddings compose across package files and imports can select the root value', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'cuerill-file-embedding-oracle-'));
+  const packages = {
+    listdata: [
+      {file: 'listdata/first.cue', text: 'package listdata\n#List: [1, ...int]\n#List'},
+      {file: 'listdata/second.cue', text: 'package listdata\n[1, 2]'},
+    ],
+    objectdata: [
+      {file: 'objectdata/first.cue', text: 'package objectdata\n{record: {id: 1}}'},
+      {file: 'objectdata/second.cue', text: 'package objectdata\n_extra: 5\nvisible: _extra'},
+    ],
+  };
+  try {
+    for (const subdir of ['cue.mod', ...Object.keys(packages)]) mkdirSync(join(directory, subdir));
+    writeFileSync(join(directory, 'cue.mod/module.cue'), 'module: "example.test/root@v0"\nlanguage: version: "v0.17.0"');
+    for (const {file, text} of Object.values(packages).flat()) writeFileSync(join(directory, file), text);
+    for (const inputs of Object.values(packages)) {
+      const oracle = spawnSync(cue, ['export', ...inputs.map(({file}) => file)], {cwd: directory, encoding: 'utf8', timeout: 10_000});
+      if (oracle.error) throw oracle.error;
+      assert.equal(oracle.status, 0, oracle.stderr);
+      assert.deepEqual(JSON.parse(load(inputs).exportJson()), JSON.parse(oracle.stdout));
+    }
+    for (const body of [
+      'import "example.test/root/listdata"\nlistdata',
+      'import "example.test/root/listdata"\nfirst: listdata[0]\nwhole: listdata',
+      'import "example.test/root/objectdata"\nobjectdata\nadded: 6',
+      'import "example.test/root/objectdata"\nroot: objectdata & {record: {new: 2}, _extra: 9}',
+      'import "example.test/root/objectdata"\nx: objectdata.record.id',
+    ]) {
+      const text = 'package app\n' + body;
+      const file = 'app.cue';
+      writeFileSync(join(directory, file), text);
+      const oracle = spawnSync(cue, ['export', file], {cwd: directory, encoding: 'utf8', timeout: 10_000});
+      if (oracle.error) throw oracle.error;
+      const model = load([{file, text}], {resolveImport: ({packageName}) => packages[packageName]});
+      assert.equal(oracle.status, 0, text + '\n' + oracle.stderr);
+      assert.deepEqual(JSON.parse(model.exportJson()), JSON.parse(oracle.stdout), text);
+    }
+  } finally {
+    rmSync(directory, {recursive: true, force: true});
+  }
+});
+
 test('predeclared integer ranges and reserved aliases match official CUE at exact boundaries', () => {
   const cases = [
     ['uint', ['0', '-1', '1.0', '9007199254740993']],

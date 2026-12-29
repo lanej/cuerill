@@ -236,11 +236,12 @@ class Parser {
     let packageName: string | undefined;
     if (this.accept("package")) {
       const name = this.take();
-      if (!identifier.test(name.text)) {
+      if (name.text !== "_" && !identifier.test(name.text)) {
         fail("syntax", "Expected package name", name.span);
       }
 
-      packageName = name.text;
+      if (name.text !== "_") packageName = name.text;
+
       this.separator("");
     }
 
@@ -303,7 +304,14 @@ class Parser {
   private declarations(end: string): Declaration[] {
     const declarations: Declaration[] = [];
     while (this.peek().text !== end) {
-      declarations.push(this.declaration());
+      if (end === "" && !this.startsDeclaration()) {
+        const start = this.peek().span;
+        const value = this.expression();
+        declarations.push({ kind: "fileEmbedding", value, span: this.span(start) });
+      } else {
+        declarations.push(this.declaration());
+      }
+
       this.separator(end);
     }
     if (end !== "") {
@@ -950,14 +958,7 @@ class Parser {
     const declarations: Declaration[] = [];
     const embeddings: Expr[] = [];
     while (this.peek().text !== "}") {
-      const token = this.peek();
-      if (
-        token.text === "for" ||
-        token.text === "if" ||
-        token.text === "let" ||
-        token.text === "..." ||
-        this.isComprehensionField()
-      ) {
+      if (this.startsDeclaration()) {
         declarations.push(this.declaration());
       } else {
         embeddings.push(this.expression());
@@ -981,8 +982,10 @@ class Parser {
       : { kind: "embeddingGroup", values: embeddings, span: range };
   }
 
-  private isComprehensionField(): boolean {
+  private startsDeclaration(): boolean {
     const first = this.peek().text;
+    if (first === "for" || first === "if" || first === "let" || first === "...") return true;
+
     if (first === "[" || first === "(") {
       let depth = 0;
       for (let offset = 0; ; offset++) {
