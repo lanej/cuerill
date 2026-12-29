@@ -102,6 +102,7 @@ import type {
   StringJoinInput,
   NumericReductionReference,
   ListTransformReference,
+  ListTransformStep,
   ComputationReference,
   OperandReference,
   ScalarCallReference,
@@ -443,7 +444,12 @@ class DeferredFields {
         const { source } = ref.plan;
         if (!("branches" in source)) inspectPath(source);
 
-        if (ref.operation === "listTransform") inspectScalarCall(ref.plan.arguments, ref.span);
+        if (ref.operation === "listTransform") {
+          for (const step of ref.plan.steps) {
+            this.budget.consume(step.span);
+            inspectScalarCall(step.arguments, step.span);
+          }
+        }
       } else if (ref.operation === "listSlice") {
         inspectPath(ref.plan.source);
         for (const bound of [ref.plan.start, ref.plan.end]) {
@@ -1275,24 +1281,83 @@ class DeferredFields {
   ): { constraint: Choice; pending?: ListTransformReference } {
     const { span, plan } = reference;
     const sources = [span];
-    const unknown = choice({ kind: "scalar", type: "any", sources });
     const bottom = { constraint: { branches: [], sources } };
     const incomplete = () => {
-      if (this.finalValidation) return { constraint: unknown, pending: reference };
+      if (this.finalValidation) {
+        return { constraint: choice({ kind: "scalar", type: "any", sources }), pending: reference };
+      }
 
       return reject("incomplete", "A live CUE list transform needs a list and integer arguments", path, sources);
     };
 
-    const readers = this.scalarArgumentReaders(frame, path);
-    let source: Source;
-    let args: ScalarCallArgument[];
     try {
-      source = "branches" in plan.source
+      const source: Source = "branches" in plan.source
         ? { value: plan.source, path, parent: frame, mayBeAbsent: false }
         : this.source(frame, plan.source, path, "listTransform");
-      args = plan.arguments.map((argument) =>
-        resolveScalarArgument(argument, "int", this.budget, readers, this.finalValidation),
-      );
+      const readers = this.scalarArgumentReaders(frame, path);
+      const readArguments = (step: ListTransformStep) => {
+        this.budget.consume(step.span);
+
+        return step.arguments.map((argument) =>
+          resolveScalarArgument(argument, "int", this.budget, readers, this.finalValidation),
+        );
+      };
+
+      // A failed argument expression remains an error even if an earlier
+      // transform cannot yet produce its list.
+      const finalArguments = this.finalValidation ? plan.steps.map(readArguments) : undefined;
+      if (finalArguments?.some((args) => args.includes(undefined)) === true) return bottom;
+
+      let result = source.value;
+      for (const [index, step] of plan.steps.entries()) {
+        const args = finalArguments?.[index] ?? readArguments(step);
+        if (this.requireConcrete) {
+          const stepSources = [step.span];
+          const rest = step.name === "SortStrings"
+            ? choice({ kind: "scalar", type: "string", sources: stepSources })
+            : this.listTransformItemType(step, result) ?? choice({ kind: "scalar", type: "any", sources: stepSources });
+          result = choice({ kind: "list", prefix: [], rest, sources: stepSources });
+          continue;
+        }
+
+        if (result.branches.length === 0 || args.includes(undefined)) return bottom;
+
+        if ((index === 0 && (source.pendingIndex || source.pendingFinal)) || args.includes(unresolvedCallArgument)) {
+          return incomplete();
+        }
+
+        if (args.includes(invalidCallArgument)) return bottom;
+
+        if (step.name === "FlattenN" && !args.every((argument) => typeof argument === "number")) return incomplete();
+
+        if (index === 0) {
+          if (source.mayBeAbsent) return incomplete();
+
+          result = this.resolve(result, source.path, source.parent, source.path.length);
+          if (result.branches.length === 0) return bottom;
+        }
+
+        const list = builtinOperand(result, this.budget, step.span);
+        if (list === undefined || (list.kind === "scalar" && list.type === "any")) return incomplete();
+
+        if (this.finalValidation && step.name === "FlattenN" && list.kind === "scalar" && list.literal === undefined) {
+          return incomplete();
+        }
+
+        if (list.kind !== "list") return bottom;
+
+        if (!args.every((argument) => typeof argument === "number")) return incomplete();
+
+        const output = transformLiveList(step.name, list, args[0], args[1], step.span, this.budget, this.finalValidation);
+        if (output === pendingCallArgument) return incomplete();
+
+        if (output === undefined) return bottom;
+
+        checkListTransformOutput(output, step.span, this.budget);
+        result = output;
+      }
+
+      return this.requireConcrete ? { constraint: result, pending: reference } : { constraint: result };
     } catch (error) {
       if (error instanceof CueError && error.diagnostic.code === "cycle") {
         return reject("unsupported", "A cyclic CUE list transform needs a supplied-value fixpoint", path, sources);
@@ -1302,49 +1367,9 @@ class DeferredFields {
 
       throw error;
     }
-
-    if (this.requireConcrete) {
-      const rest = plan.name === "SortStrings"
-        ? choice({ kind: "scalar", type: "string", sources })
-        : this.listTransformItemType(reference, source.value) ?? unknown;
-      return { constraint: choice({ kind: "list", prefix: [], rest, sources }), pending: reference };
-    }
-
-    if (source.value.branches.length === 0 || args.includes(undefined)) return bottom;
-
-    if (source.pendingIndex || source.pendingFinal || args.includes(unresolvedCallArgument)) return incomplete();
-
-    if (args.includes(invalidCallArgument)) return bottom;
-
-    if (plan.name === "FlattenN" && !args.every((argument) => typeof argument === "number")) return incomplete();
-
-    if (source.mayBeAbsent) return incomplete();
-
-    const materialized = this.resolve(source.value, source.path, source.parent, source.path.length);
-    if (materialized.branches.length === 0) return bottom;
-
-    const list = builtinOperand(materialized, this.budget, span);
-    if (list === undefined || (list.kind === "scalar" && list.type === "any")) return incomplete();
-
-    if (this.finalValidation && plan.name === "FlattenN" && list.kind === "scalar" && list.literal === undefined) {
-      return incomplete();
-    }
-
-    if (list.kind !== "list") return bottom;
-
-    if (!args.every((argument) => typeof argument === "number")) return incomplete();
-
-    const result = transformLiveList(plan.name, list, args[0], args[1], span, this.budget, this.finalValidation);
-    if (result === pendingCallArgument) return incomplete();
-
-    if (result === undefined) return bottom;
-
-    checkListTransformOutput(result, span, this.budget);
-    return { constraint: result };
   }
 
-  private listTransformItemType(reference: ListTransformReference, value: Choice): Choice | undefined {
-    const { span, plan: { name } } = reference;
+  private listTransformItemType({ name, span }: ListTransformStep, value: Choice): Choice | undefined {
     if (name === "FlattenN") return undefined;
 
     const items = new Set<Atom>();

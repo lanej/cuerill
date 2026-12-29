@@ -106,6 +106,7 @@ import type {
   StringJoinInput,
   StringListReference,
   LengthReference,
+  ListTransformReference,
   IndexedStep,
   IndexKey,
   OperandReference,
@@ -1807,21 +1808,14 @@ class Analyzer {
   }
 
   private fieldListTransform(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
-    if (expr.kind !== "call" || scope.parent === undefined) return undefined;
-
-    const name = this.standardMember(expr.callee, scope, "list");
-    if (!isListTransform(name) || expr.arguments.length !== listTransformArity(name)) return undefined;
+    if (scope.parent === undefined) return undefined;
 
     try {
-      const argument = present(expr.arguments[0]);
-      const source = this.liveListSource(argument, scope);
-      const operands = expr.arguments.slice(1);
-      const reads = operands.map((item) => this.scalarCallRead(item, scope, 0));
-      if (source === undefined && reads.every((read) => read === undefined)) return undefined;
+      const plan = this.listTransformPlan(expr, scope, 0);
+      if (plan === undefined) return undefined;
 
-      const args = operands.map((item, index) => reads[index] ?? this.fixedCallArgument(item, scope, "int"));
       this.deferred = true;
-      references.push({ operation: "listTransform", span: expr.span, plan: { name, source: source ?? this.operandValue(argument, scope, true), arguments: args } });
+      references.push({ operation: "listTransform", span: expr.span, plan });
       return choice({ kind: "scalar", type: "any", sources: [expr.span] });
     } catch (error) {
       if (error instanceof CueError && error.diagnostic.code === "cycle") {
@@ -1830,6 +1824,31 @@ class Analyzer {
 
       throw error;
     }
+  }
+
+  private listTransformPlan(expr: Expr, scope: Scope, depth: number): ListTransformReference["plan"] | undefined {
+    if (expr.kind !== "call") return undefined;
+
+    const name = this.standardMember(expr.callee, scope, "list");
+    if (!isListTransform(name) || expr.arguments.length !== listTransformArity(name)) return undefined;
+
+    if (depth > limits.depth) fail("limit", "CUE list transform exceeds the nesting limit", expr.span);
+
+    this.budget.consume(expr.span);
+    const argument = present(expr.arguments[0]);
+    const candidate = this.liveLetExpression(argument, scope) ?? argument;
+    const nested = this.listTransformPlan(candidate, scope, depth + 1);
+    const source = nested?.source ?? this.liveListSource(candidate, scope);
+    const operands = expr.arguments.slice(1);
+    const reads = operands.map((item) => this.scalarCallRead(item, scope, 0));
+    if (source === undefined && reads.every((read) => read === undefined)) return undefined;
+
+    const args = operands.map((item, index) => reads[index] ?? this.fixedCallArgument(item, scope, "int"));
+
+    return {
+      source: source ?? this.operandValue(argument, scope, true),
+      steps: [...(nested?.steps ?? []), { name, span: expr.span, arguments: args }],
+    };
   }
 
   private fieldListSlice(
