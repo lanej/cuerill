@@ -27,6 +27,7 @@ import { sameAlternative } from "./equivalence.js";
 import { discriminator, guardDiscriminator } from "./discriminator.js";
 import {
   classifyStringArgument,
+  createStringTest,
   invalidStringArgument,
   pendingStringArgument,
   runScalarStringCall,
@@ -954,18 +955,39 @@ class DeferredFields {
     let value = field.value;
     let waiting = false;
     const live: FieldReference[] = [];
-    const hasComputedBound = references.some(
+    const hasStringValidator = references.some(
+      (reference) => reference.operation === "stringCall" && reference.plan.validator !== undefined,
+    );
+    const combinesWithBounds = hasStringValidator || references.some(
       (reference) => reference.operation === "arithmetic" && reference.bound !== undefined,
     );
+    // An unresolved conjunct can prevent evaluation of a built-in validator.
+    // Preserve proved kinds and native bounds before applying its string test.
+    const provisional = this.finalValidation && hasStringValidator && references.length > 1;
+    const refinements: ((subject: Choice) => Choice)[] = [];
+    let unsettled = false;
+    const meetConstraint = (constraint: Choice) => {
+      value = meet(value, constraint, this.budget, path.length);
+    };
+    const refinement = (type: Kind, span: Span, apply: (subject: Choice) => Choice) => {
+      if (provisional) {
+        meetConstraint(choice({ kind: "scalar", type, sources: [span] }));
+        refinements.push(apply);
+      } else {
+        value = apply(value);
+      }
+    };
     for (const reference of references) {
       const { span } = reference;
       if (!isComputationReference(reference)) {
-        if (hasComputedBound && isBoundReference(reference)) {
+        if (combinesWithBounds && isBoundReference(reference)) {
           const resolved = this.bounds(frame, { ...field, value }, [reference], path);
           value = resolved.value;
           if (resolved.references !== undefined) live.push(...resolved.references);
 
-          waiting ||= this.pendingFinalFields?.has(resolved) === true;
+          const incomplete = this.pendingFinalFields?.has(resolved) === true;
+          waiting ||= incomplete;
+          unsettled ||= incomplete;
 
           continue;
         }
@@ -980,11 +1002,29 @@ class DeferredFields {
 
       try {
         if (reference.operation !== "arithmetic") {
-          const { constraint, pending } = this.scalarComputation(frame, reference, path);
-          value = meet(value, constraint, this.budget, path.length);
+          const result = this.scalarComputation(frame, reference, path);
+          const { constraint, pending } = result;
+          const atom = constraint.branches[0];
+          if (reference.operation === "stringCall" && reference.plan.validator !== undefined && atom?.kind === "scalar") {
+            if ("abstractOnly" in result) {
+              meetConstraint(constraint);
+              const abstract = value.branches.filter((branch) => branch.kind === "scalar" && !("literal" in branch));
+              value = replaceBranches(value, abstract, new Map(abstract.map((branch) => [branch, branch])), this.budget);
+            } else {
+              refinement(atom.type, span, (subject) => meet(subject, constraint, this.budget, path.length));
+            }
+          } else {
+            meetConstraint(constraint);
+          }
+
+          unsettled ||= "unsettled" in result;
           if (pending) {
-            if (this.finalValidation) waiting = true;
-            else live.push(pending);
+            if (this.finalValidation) {
+              waiting = true;
+              unsettled ||= reference.operation !== "stringCall" || reference.plan.validator === undefined;
+            } else {
+              live.push(pending);
+            }
           }
 
           continue;
@@ -1002,6 +1042,7 @@ class DeferredFields {
             );
         if (result === incompleteArithmetic) {
           waiting = true;
+          unsettled = true;
           continue;
         }
 
@@ -1019,7 +1060,7 @@ class DeferredFields {
           const constraint = operator === undefined
             ? arithmeticResult(result, span)
             : bound(operator, typeof result === "string" || result instanceof CueBytes ? result : authoredNumber(result), span);
-          value = meet(value, choice(constraint), this.budget, path.length);
+          meetConstraint(choice(constraint));
         }
       } catch (error) {
         if (
@@ -1035,6 +1076,18 @@ class DeferredFields {
           throw new RegexCompileError({ ...error.diagnostic, path: diagnosticPath(path) });
         }
 
+        if (error instanceof CueError && error.diagnostic.path.length === 0) {
+          return reject(error.diagnostic.code, error.diagnostic.message, path, error.diagnostic.sources);
+        }
+
+        throw error;
+      }
+    }
+
+    if (!unsettled) {
+      try {
+        for (const apply of refinements) value = apply(value);
+      } catch (error) {
         if (error instanceof CueError && error.diagnostic.path.length === 0) {
           return reject(error.diagnostic.code, error.diagnostic.message, path, error.diagnostic.sources);
         }
@@ -1071,8 +1124,13 @@ class DeferredFields {
     frame: StructFrame,
     reference: StringCallReference,
     path: Path,
-  ): { constraint: Choice; pending?: StringCallReference } {
+  ): { constraint: Choice; pending?: StringCallReference; abstractOnly?: true; unsettled?: true } {
     const { span, plan } = reference;
+    if (plan.fixed !== undefined) return { constraint: plan.fixed };
+
+    const { validator } = plan;
+    const offset = validator === undefined ? 0 : 1;
+    const pendingType = validator === undefined ? "any" : "string";
     const sources = [span];
     const bottom: Choice = { branches: [], sources };
     const args = plan.arguments.map((operand, index) => {
@@ -1080,7 +1138,7 @@ class DeferredFields {
       if (typeof operand !== "object") return operand;
 
       try {
-        return this.stringArgument(frame, operand, path, present(plan.call.parameters[index]));
+        return this.stringArgument(frame, operand, path, present(plan.call.parameters[index + offset]));
       } catch (error) {
         if (this.finalValidation && error instanceof CueError && error.diagnostic.code === "incomplete") {
           return unresolvedStringArgument;
@@ -1094,10 +1152,16 @@ class DeferredFields {
     // CUE waits for unresolved expressions before checking parameter kinds.
     // A plain typed value still exposes its kind while it is incomplete.
     if (this.finalValidation && args.includes(unresolvedStringArgument)) {
-      return { constraint: choice({ kind: "scalar", type: "any", sources }), pending: reference };
+      return { constraint: choice({ kind: "scalar", type: "any", sources }), pending: reference, unsettled: true };
     }
 
-    if (args.includes(invalidStringArgument)) return { constraint: bottom };
+    if (args.includes(invalidStringArgument)) {
+      if (validator === undefined || !this.finalValidation) return { constraint: bottom };
+
+      // A partial call produces a string constraint before its argument is
+      // checked against a concrete subject.
+      return { constraint: choice({ kind: "scalar", type: "string", sources }), abstractOnly: true };
+    }
 
     if (args.some((arg) => typeof arg === "symbol")) {
       if (this.requireConcrete) {
@@ -1108,13 +1172,22 @@ class DeferredFields {
         return reject("incomplete", "A CUE strings call needs a concrete argument", path, sources);
       }
 
-      return { constraint: choice({ kind: "scalar", type: "any", sources }), pending: reference };
+      return { constraint: choice({ kind: "scalar", type: pendingType, sources }), pending: reference };
     }
 
     if (!args.every((arg) => typeof arg === "string" || typeof arg === "number")) {
-      const constraint = choice({ kind: "scalar", type: this.finalValidation ? "any" : plan.call.result, sources });
+      const type = validator === undefined && !this.finalValidation ? plan.call.result : pendingType;
+      const constraint = choice({ kind: "scalar", type, sources });
 
-      return { constraint, pending: { ...reference, plan: { call: plan.call, arguments: args } } };
+      return { constraint, pending: { ...reference, plan: { ...plan, arguments: args } } };
+    }
+
+    if (validator !== undefined) {
+      const test = createStringTest(validator, args[0]);
+
+      return {
+        constraint: test === undefined ? bottom : choice({ kind: "scalar", type: "string", sources, stringTests: [test] }),
+      };
     }
 
     const value = runScalarStringCall(plan.call, args, span, this.budget);

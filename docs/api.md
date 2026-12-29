@@ -89,7 +89,7 @@ parts: strings.Split("one,two", ",")
 
 The supported concrete calls also include trimming, conversion to code points, joining, repeating, replacing, counting, and indexing. `Index` and `LastIndex` return UTF-8 byte offsets. Output size and analysis work are bounded. See the [compatibility matrix](compatibility.md) for supported names.
 
-Full scalar-returning calls also accept values supplied later to struct fields. For example, `#Input: {raw!: string, name: strings.TrimSpace(raw)}` derives a name during completion, and compiled validation checks that the supplied name matches. Arguments can use lexical fields, supported selectors, or supported `len` calls. JSON Schema projects resolved results and rejects live string calls. Partial validators and calls taking or returning a list require resolved arguments.
+Full scalar-returning calls also accept values supplied later to struct fields. For example, `#Input: {raw!: string, name: strings.TrimSpace(raw)}` derives a name during completion, and compiled validation checks that the supplied name matches. Arguments can use lexical fields, supported selectors, or supported `len` calls. For a constraint, use a partial call such as `#Input: {prefix!: string, name!: strings.HasPrefix(prefix)}`. Evaluation and completion use the resolved prefix to constrain `name`, and compiled validation checks each input against its own prefix. TypeScript projects the string type and records the live constraint in `runtimeOnly`. JSON Schema projects resolved results and fixed constraints. Calls taking or returning a list require resolved arguments.
 
 ## Calendar dates and timestamps
 

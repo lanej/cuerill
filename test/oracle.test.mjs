@@ -11969,3 +11969,196 @@ test('JSON Final handles partial strings calls, argument kinds, and intrinsic de
     }
   }
 });
+
+test('field-supplied string validators share evaluation, completion, and compiled validation', () => {
+  const cases = [
+    ['prefix!:string, name!:s.HasPrefix(prefix)', [
+      {prefix: 'π', name: 'πapp'}, {prefix: 'π', name: 'app'}, {prefix: '', name: ''},
+      {prefix: 'a', name: 1}, {name: 'app'}, {prefix: 'a'},
+    ]],
+    ['opts!: {suffix!:string}, nested!: {name!: s.HasSuffix(opts.suffix)}', [
+      {opts: {suffix: '🙂'}, nested: {name: 'ok🙂'}}, {opts: {suffix: '🙂'}, nested: {name: 'ok'}},
+    ]],
+    ['key!:string, patterns!: {[string]:string}, name!:s.Contains(patterns[key])', [
+      {key: 'k', patterns: {k: '😀'}, name: 'a😀b'}, {key: 'k', patterns: {k: '😀'}, name: 'abc'},
+      {key: 'missing', patterns: {k: 'a'}, name: 'a'},
+    ]],
+    ['parts!: [...string], let Minimum = s.MinRunes(len(parts)), name!: Minimum', [
+      {parts: ['a','b'], name: 'é😀'}, {parts: ['a','b'], name: '😀'},
+    ]],
+    ['max!:int, name!: s.MaxRunes(max)', [
+      {max: 2, name: 'e\u0301'}, {max: 1, name: 'e\u0301'}, {max: -1, name: ''},
+    ]],
+    ['prefix: *"api-"|string, name: (*"api-app" | string) & s.HasPrefix(prefix)', [
+      {}, {name: 'api-b'}, {name: 'wrong'}, {prefix: 'host-', name: 'host-b'},
+    ]],
+    ['prefix?:string, name?:s.HasPrefix(prefix)', [
+      {}, {prefix: 'a'}, {name: 'a'}, {prefix: 'a', name: 'a'},
+    ]],
+    ['min!:string, prefix!:string, name!: >=min & s.HasPrefix(prefix) & s.HasSuffix("z")', [
+      {min: 'ab', prefix: 'a', name: 'acz'}, {min: 'ab', prefix: 'a', name: 'aaz'},
+      {min: 'ab', prefix: 'a', name: 'bcz'}, {min: 'ab', prefix: 'a', name: 'aca'},
+    ]],
+  ];
+  for (const [fields, inputs] of cases) {
+    const schema = 'import s "strings"\n#Rule: {' + fields + '}';
+    const program = load(schema);
+    const validator = program.compile('#Rule');
+    const types = program.types('#Rule');
+    assert.match(types.declaration, /"name"\??:.*string/);
+    assert.ok(types.runtimeOnly.includes('computed string constraints'));
+    assert.throws(() => program.jsonSchema('#Rule'), error => error.diagnostic?.code === 'unsupported');
+    for (const input of inputs) {
+      const source = schema + '\nx:#Rule & ' + JSON.stringify(input);
+      const official = reference(source, ['export', '-e', 'x', '-']);
+      const expected = official.status === 0;
+      const evaluated = load(source).evaluate('x');
+      const result = program.complete('#Rule', input);
+      assert.equal(evaluated.ok, expected, source + '\n' + official.stderr);
+      assert.equal(result.ok, expected, source);
+      const concrete = expected ? JSON.parse(official.stdout) : input;
+      if (expected) {
+        assert.deepEqual(JSON.parse(JSON.stringify(evaluated.value)), concrete, source);
+        assert.deepEqual(JSON.parse(JSON.stringify(result.value)), concrete, source);
+      }
+
+      assert.equal(validator.check(concrete), expected, source + '\n' + JSON.stringify(validator.validate(concrete)));
+      assert.equal(validator.validate(concrete).ok, expected, source);
+    }
+  }
+});
+
+test('JSON Final preserves the type of partial strings validators before checking a concrete value', () => {
+  const cases = [
+    ['p:string, name:strings.HasPrefix(p)', [
+      ['{}', true], ['{"name":8}', false], ['{"name":"x"}', true], ['{"p":"a"}', true],
+      ['{"p":"a","name":"abc"}', true], ['{"p":"a","name":"bad"}', false],
+    ]],
+    ['p?:string, name?:strings.HasPrefix(p)', [
+      ['{}', true], ['{"name":8}', true], ['{"name":"x"}', true], ['{"p":"a","name":8}', false],
+    ]],
+    ['p:string|int, name:strings.HasPrefix(p)', [
+      ['{"name":8}', true], ['{"p":1}', true], ['{"p":1,"name":"abc"}', false],
+    ]],
+    ['p:int, name:strings.HasPrefix(p)', [
+      ['{}', true], ['{"name":8}', false], ['{"name":"x"}', false], ['{"p":1}', true],
+    ]],
+    ['p:1, name:strings.HasPrefix(p)', [['{}', true], ['{"name":"x"}', false]]],
+    ['max:number, name:strings.MaxRunes(max)', [
+      ['{"max":1.0}', true], ['{"max":1.0,"name":"a"}', false],
+      ['{"max":1,"name":"😀"}', true], ['{"max":-1,"name":""}', false],
+    ]],
+    ['p:*"a"|string, name!:"b" & strings.HasPrefix(p)', [['{"p":"b","name":"b"}', false]]],
+    ['p:*"a"|string, name?:"b" & strings.HasPrefix(p)', [['{"p":"b","name":"b"}', true]]],
+  ];
+  for (const [fields, casesForSchema] of cases) {
+    const schema = 'import ("strings"\n"encoding/json")\n#Rule: {' + fields + '}\n#Doc:{text!:json.Validate(#Rule)}';
+    const program = load(schema);
+    const compiled = program.compile('#Doc');
+    for (const [text, valid] of casesForSchema) {
+      const input = {text};
+      const source = schema + '\nx:#Doc & ' + JSON.stringify(input);
+      const official = reference(source, ['export', '-e', 'x', '-']);
+      assert.equal(official.status === 0, valid, source + '\n' + official.stderr);
+      assert.equal(program.complete('#Doc', input).ok, valid, source);
+      assert.equal(compiled.check(input), valid, source);
+      assert.equal(compiled.validate(input).ok, valid, source);
+    }
+  }
+});
+
+test('JSON Final leaves string validator conjunctions provisional until expressions resolve', () => {
+  const cases = [
+    ['p?:string,n?:int,name:strings.HasPrefix(p) & strings.MinRunes(n)', [
+      ['{"p":"a","name":"b"}', true], ['{"p":"a","n":1,"name":"b"}', false],
+      ['{"p":"a","name":2}', false], ['{"name":2}', true],
+      ['{"n":2,"name":"b"}', true], ['{"p":"b","n":1,"name":"b"}', true],
+    ]],
+    ['p:string,n:int,name:strings.HasPrefix(p) & strings.MinRunes(n)', [
+      ['{"p":"a","name":"b"}', false], ['{"p":"a","name":"a"}', true], ['{"name":2}', false],
+    ]],
+    ['n?:int,name:strings.HasPrefix("a") & strings.MinRunes(n)', [
+      ['{"name":"b"}', true], ['{"name":2}', false], ['{"name":"b","n":1}', false],
+    ]],
+    ['n?:int,name:strings.HasPrefix("a"),name:strings.MinRunes(n)', [
+      ['{"name":"b"}', true], ['{"name":"b","n":1}', false],
+    ]],
+    ['p?:string,n?:string,name:strings.HasPrefix(p) & >=n', [
+      ['{"name":"b","p":"a"}', true], ['{"name":"b","n":"c"}', false], ['{"name":"b","p":"a","n":"a"}', false],
+    ]],
+    ['p?:string,n?:string,name:strings.HasPrefix(p) & >=(n+"x")', [
+      ['{"name":"b","p":"a"}', true], ['{"name":"b","n":"c"}', false], ['{"name":"b","p":"a","n":"a"}', false],
+    ]],
+    ['p?:string,n?:string,name:strings.HasPrefix(p) & =~n', [
+      ['{"name":"b","p":"a"}', true], ['{"name":"b","n":"^a"}', false], ['{"name":"b","p":"a","n":"a"}', false],
+    ]],
+    ['p?:string,name:strings.HasPrefix(p) & =~"^a"', [['{"name":"b"}', false], ['{"name":"a"}', true]]],
+    ['p?:string,name:strings.HasPrefix(p) & >"c"', [['{"name":"b"}', false], ['{"name":"d"}', true]]],
+    ['n?:int,name:strings.HasPrefix("a") & strings.MinRunes(n) & "b"', [
+      ['{"name":"b"}', true], ['{"name":"x"}', false],
+    ]],
+    ['p:string|int,n:number,name:strings.HasPrefix(p) & strings.MinRunes(n)', [
+      ['{"n":1.0,"name":"b"}', false], ['{"n":1.0}', true], ['{"n":1,"name":"b"}', true],
+    ]],
+    ['p:string,q:string,name:strings.HasPrefix(p) & strings.TrimSpace(q)', [
+      ['{"p":"a","name":"b"}', true], ['{"p":"a","q":"b","name":"b"}', false],
+    ]],
+    [String.raw`p:string,q:string,name:strings.HasPrefix(p) & "\(q)"`, [
+      ['{"p":"a","name":"b"}', true], ['{"p":"a","q":"b","name":"b"}', false],
+    ]],
+    ['p:string,q:string,name:strings.HasPrefix(p) & (q=="x")', [
+      ['{"p":"a","name":"b"}', true], ['{"p":"a","q":"b","name":"b"}', false],
+    ]],
+  ];
+  for (const [fields, inputs] of cases) {
+    const schema = 'import ("strings"\n"encoding/json")\n#Rule: {' + fields + '}\n#Doc:{text!:json.Validate(#Rule)}';
+    const program = load(schema);
+    const compiled = program.compile('#Doc');
+    for (const [text, valid] of inputs) {
+      const input = {text};
+      const source = schema + '\nx:#Doc & ' + JSON.stringify(input);
+      const expected = reference(source, ['export', '-e', 'x', '-']);
+      assert.equal(expected.status === 0, valid, source + '\n' + expected.stderr);
+      assert.equal(program.complete('#Doc', input).ok, valid, source);
+      assert.equal(compiled.check(input), valid, source);
+    }
+  }
+});
+
+test('string tests retain provenance across independently authored struct conjuncts', () => {
+  for (const shape of [
+    '{name:strings.HasPrefix("a")} & {n?:int,name:strings.MinRunes(n)}',
+    '{n?:int,name:strings.MinRunes(n)} & {name:strings.HasPrefix("a")}',
+  ]) {
+    const schema = 'import ("strings"\n"encoding/json")\n#Rule: ' + shape + '\n#Doc:{text!:json.Validate(#Rule)}';
+    const program = load(schema);
+    const compiled = program.compile('#Doc');
+    for (const [text, valid] of [
+      ['{"name":"b"}', true], ['{"name":"b","n":1}', false], ['{"name":"a","n":1}', true],
+    ]) {
+      const data = {text};
+      const source = schema + '\nx:#Doc & ' + JSON.stringify(data);
+      const official = reference(source, ['export', '-e', 'x', '-']);
+      assert.equal(official.status === 0, valid, source + '\n' + official.stderr);
+      assert.equal(program.complete('#Doc', data).ok, valid, source);
+      assert.equal(compiled.check(data), valid, source);
+    }
+  }
+});
+
+test('JSON Final reports validator groups requiring unmodeled branch-local checks', () => {
+  const cases = [
+    ['({name:strings.HasPrefix("a")} & {name:"b"}) & {n?:int,name:strings.MinRunes(n)}', '{}'],
+    ['{n?:int,name:strings.HasPrefix("a") & strings.MinRunes(n) & =~"c"}', '{"name":"b"}'],
+    ['{name:strings.HasPrefix("a") & =~"c"} & {n?:int,name:strings.MinRunes(n)}', '{"name":"b"}'],
+  ];
+  for (const [shape, text] of cases) {
+    for (const argument of [shape, '#Rule']) {
+      const source = 'import ("strings"\n"encoding/json")\n#Rule:' + shape +
+        '\nx:json.Validate(' + JSON.stringify(text) + ',' + argument + ')';
+      const official = reference(source, ['export', '-e', 'x', '-']);
+      assert.equal(official.status, 0, source + '\n' + official.stderr);
+      assert.throws(() => load(source), error => error.diagnostic?.code === 'unsupported', source);
+    }
+  }
+});

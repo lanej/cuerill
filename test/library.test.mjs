@@ -1781,3 +1781,22 @@ test('live string calls charge their output and report the associated field', ()
     assert.ok(outcome.error.sources.some(source => source.file === 'strings.cue'));
   }
 });
+
+test('live strings validators use the shared work budget and field diagnostics', () => {
+  const source = 'import "strings"\n#Rule: {part!:string, name!:strings.Contains(part)}';
+  const program = load([{file: 'pattern.cue', text: source}]);
+  const validator = program.compile('#Rule');
+  assert.equal(validator.check({part: 'é', name: 'xéy'}), true);
+  const wrong = validator.validate({part: 'é', name: 'xy'});
+  assert.equal(wrong.error.code, 'conflict');
+  assert.deepEqual(wrong.error.path, ['name']);
+  assert.equal(wrong.error.sources[0].file, 'pattern.cue');
+
+  const data = {part: 'a'.repeat(2048), name: 'a'.repeat(4096)};
+  assert.equal(validator.check(data), false);
+  for (const result of [validator.validate(data), program.complete('#Rule', data)]) {
+    assert.equal(result.ok, false);
+    assert.equal(result.error.code, 'limit');
+    assert.deepEqual(result.error.path, ['name']);
+  }
+});

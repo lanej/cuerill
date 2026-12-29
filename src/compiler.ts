@@ -18,7 +18,7 @@ import type { LabelMatcher } from "./label.js";
 import { satisfiesOrder, stringOrder, stringOrderWork } from "./ordering.js";
 import { listLengthRange } from "./list-length.js";
 import { dataStringOrder } from "./string-list-order.js";
-import { runScalarStringCall } from "./stdlib-strings.js";
+import { runScalarStringCall, runStringValidator } from "./stdlib-strings.js";
 import { regexConstraintsWork, regexWork, testRegex } from "./regex.js";
 import { stringTestsWork } from "./string-tests.js";
 import { dataMembership, dataUniqueness } from "./list-equality.js";
@@ -669,7 +669,9 @@ function checkFieldComputation(
       );
       if (expected !== undefined && actual === expected) return undefined;
     } else if (reference.operation === "stringCall") {
-      const { call, arguments: operands } = reference.plan;
+      const { call, validator, arguments: operands } = reference.plan;
+      if (call === undefined) fail("unsupported", "A fixed CUE string constraint must be resolved before compilation", reference.span);
+
       const args = operands.map((operand) => {
         budget.consume(reference.span);
 
@@ -677,6 +679,14 @@ function checkFieldComputation(
 
         return typeof operand === "symbol" ? undefined : operand;
       });
+      if (validator !== undefined) {
+        if (typeof actual === "string" && runStringValidator(validator, actual, args[0], reference.span, budget) === true) {
+          return undefined;
+        }
+
+        return { code: "conflict", message: "Value does not satisfy the computed CUE string constraint" };
+      }
+
       const expected = runScalarStringCall(call, args, reference.span, budget);
       if (expected !== undefined && expected === actual) return undefined;
     } else {
