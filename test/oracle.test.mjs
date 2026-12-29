@@ -7208,9 +7208,104 @@ test('data-dependent indexes agree with CUE during completion and compiled valid
   }
 });
 
+test('live indexes select tagged maps, lists and suffixes using supplied values', () => {
+  const schemas = [
+    [
+      '#D:{key!:string|int,route!:({kind:true,data!:{[string]:int}}|{kind:false,data!:[...string]}),selected?:route.data[key]}',
+      [
+        [{key:'x',route:{kind:true,data:{x:7}},selected:7}, true],
+        [{key:'x',route:{kind:true,data:{x:7}},selected:8}, false],
+        [{key:'missing',route:{kind:true,data:{x:7}},selected:7}, false],
+        [{key:'missing',route:{kind:true,data:{x:7}}}, true],
+        [{key:1,route:{kind:false,data:['x','y']},selected:'y'}, true],
+        [{key:1,route:{kind:false,data:['x','y']},selected:'x'}, false],
+        [{key:'1',route:{kind:false,data:['x','y']},selected:'y'}, false],
+        [{key:2,route:{kind:false,data:['x','y']},selected:'y'}, false],
+      ],
+    ],
+    [
+      '#D:{key!:string,data!:({tag:"east",port!:int}|{tag:"west",path!:string}),selected:data[key]}',
+      [
+        [{key:'port',data:{tag:'east',port:3}}, false],
+        [{key:'port',data:{tag:'east',port:3},selected:3}, true],
+        [{key:'path',data:{tag:'west',path:'/run'},selected:'/run'}, true],
+        [{key:'tag',data:{tag:'west',path:'/run'},selected:'west'}, true],
+        [{key:'port',data:{tag:'west',path:'/run'},selected:3}, false],
+      ],
+    ],
+    [
+      '#D:{key!:int,data!:[...({tag:1,details!:{value!:int}}|{tag:2,details!:{value!:string}})],selected:data[key].details.value}',
+      [
+        [{key:0,data:[{tag:1,details:{value:7}},{tag:2,details:{value:'x'}}],selected:7}, true],
+        [{key:1,data:[{tag:1,details:{value:7}},{tag:2,details:{value:'x'}}],selected:'x'}, true],
+        [{key:1,data:[{tag:1,details:{value:7}},{tag:2,details:{value:'x'}}],selected:7}, false],
+      ],
+    ],
+    [
+      '#D:{key!:"value",route!:({mode:1,value!:int|string}|{mode:2,value!:bool|null}),selected:route[key]}',
+      [
+        [{key:'value',route:{mode:1,value:'x'},selected:'x'}, true],
+        [{key:'value',route:{mode:2,value:null},selected:null}, true],
+        [{key:'value',route:{mode:2,value:false},selected:null}, false],
+      ],
+    ],
+  ];
+  for (const [schema, samples] of schemas) {
+    const program = load(schema);
+    const validator = program.compile('#D');
+    for (const [input, valid] of samples) {
+      const source = schema + '\nout:#D & ' + JSON.stringify(input);
+      const official = reference(source, ['export', '-e', 'out', '-']);
+      const completed = program.complete('#D', input);
+      assert.equal(completed.ok, official.status === 0, source + '\n' + official.stderr);
+      assert.equal(validator.check(input), valid, source);
+      const checked = validator.validate(input);
+      assert.equal(checked.ok, valid, source);
+      if (!checked.ok) assert.deepEqual(checked.error.path, ['selected'], source);
+      if (completed.ok) {
+        const expected = JSON.parse(official.stdout);
+        assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected, source);
+        assert.deepEqual(JSON.parse(load(source).exportJson('out')), expected, source);
+        assert.equal(validator.check(expected), true, source);
+      } else {
+        assert.equal(valid, false, source);
+      }
+    }
+  }
+});
+
+test('tagged live indexes transfer a uniform composite contract across variants', () => {
+  const schema = '#Target:{port!:int, note?:string}\n' +
+    '#D:{key!:string|int,route!:({kind:"map",data!:{[string]:#Target}}|' +
+    '{kind:"list",data!:[...#Target]}),selected:route.data[key]}';
+  const program = load(schema);
+  const validator = program.compile('#D');
+  assert.match(program.types('#D').declaration, /"selected": \{ "note"\?: string; "port": number \}/);
+  for (const [input, valid] of [
+    [{key:'x',route:{kind:'map',data:{x:{port:7}}},selected:{port:7,note:'copy'}}, true],
+    [{key:0,route:{kind:'list',data:[{port:7,note:'source'}]},selected:{port:7,note:'source'}}, true],
+    [{key:0,route:{kind:'list',data:[{port:7,note:'source'}]},selected:{port:7}}, false],
+    [{key:0,route:{kind:'list',data:[{port:7}]},selected:{port:8}}, false],
+  ]) {
+    const source = schema + '\nout:#D & ' + JSON.stringify(input);
+    const official = reference(source, ['export', '-e', 'out', '-']);
+    assert.equal(validator.check(input), valid, source);
+    assert.equal(validator.validate(input).ok, valid, source);
+    const result = program.complete('#D', input);
+    assert.equal(result.ok, official.status === 0, source + '\n' + official.stderr);
+    if (result.ok) {
+      assert.deepEqual(JSON.parse(JSON.stringify(result.value)), JSON.parse(official.stdout), source);
+      assert.equal(validator.check(result.value), true, source);
+    }
+  }
+});
+
 test('live indexed aliases reject unresolved receiver alternatives and unknown struct shapes', () => {
   const union = '#D: {key!: int, values!: [1] | [...int], selected: values[key]}';
   assert.throws(() => load(union).compile('#D'), error =>
+    error.diagnostic?.code === 'unsupported' && /unambiguous receiver/.test(error.message));
+  const nestedUnion = '#D:{key!:int,route!:({tag:1,data!:([1]|[...int])}|{tag:2,data!:[...int]}),selected:route.data[key]}';
+  assert.throws(() => load(nestedUnion).compile('#D'), error =>
     error.diagnostic?.code === 'unsupported' && /unambiguous receiver/.test(error.message));
 
   for (const [schema, data] of [
