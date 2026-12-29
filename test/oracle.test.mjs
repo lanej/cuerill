@@ -16651,15 +16651,20 @@ test('data-driven fields compose with layered definitions from a pinned module',
     assert.ok(types.runtimeOnly.includes('comprehension expansion'));
     assert.ok(types.runtimeOnly.includes('numeric bounds'));
 
+    const concrete = {
+      port:2048,items:[1],out:[2],settings:{},bias:3,tls:true,
+      routes:{https:{port:443,enabled:true}},
+    };
     for (const [data,valid] of [
       [{port:2048,items:[1,-2,3]},true],
       [{port:1024,items:[1,-2,3]},true],
       [{port:2048,items:[],tls:false},true],
-      [{port:1024,items:[],tls:true},false],
-      [{port:2048,items:[1],bias:2},false],
-      [{port:2048,items:[1],out:[3]},false],
-      [{port:2048,items:[],routes:{unknown:{port:443}}},false],
-      [{port:2048,items:[],extra:true},false],
+      [concrete,true],
+      [{...concrete,port:1024},false],
+      [{...concrete,bias:2},false],
+      [{...concrete,out:[3]},false],
+      [{...concrete,routes:{...concrete.routes,unknown:{port:443,enabled:true}}},false],
+      [{...concrete,extra:true},false],
       [{items:[]},false],
     ]) {
       const input = {services:{https:443,disabled:0},...data};
