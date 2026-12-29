@@ -12,12 +12,15 @@ import type { Choice } from "./value.js";
 
 export { CueError } from "./ast.js";
 export type {
+  ArithmeticOperator,
+  ArithmeticTerm,
   CueFile,
   Declaration,
   Diagnostic,
   Expr,
   FieldSelector,
   IndexSelector,
+  IntegerOperator,
   LabelPattern,
   Path,
   Selector,

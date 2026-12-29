@@ -75,6 +75,10 @@ Bracket selection reads a struct field by concrete string or a present list elem
 
 List slices use half-open bounds such as `items[1:3]`. Omitted bounds start at zero or end after the last present element. A slice produces a fixed-length list. A live open list needs an explicit end within its known prefix. A root definition can slice a literal list directly. When using that slice as a field in a closed schema, combine it with an explicit list constraint such as `#Window & [..._]`. Slice-only fields that require deferred closure fail explicitly.
 
+## Arithmetic
+
+Concrete operands can use unary signs, numeric `+`, `-`, `*`, and `/`, integer `div`, `mod`, `quo`, and `rem`, and string concatenation with `+`. Use parentheses for calculated numeric bounds such as `>= (base * 2)`. Arithmetic keeps CUE's integer and float kinds and rejects numbers that would require rounding. Ordinary fields that need later input to resolve an operand are unsupported.
+
 ## Limits
 
 The default limits are 64 source files, 1,000,000 UTF-16 code units per package, 100,000 tokens per file, 96 levels of syntax and semantic nesting, 128 alternatives per disjunction or conjunction product, and 250,000 work units per semantic operation. Compiled validators bound traversal, including depth, total work and string input. Completion bounds input by depth, work, and an aggregate limit of 1,000,000 UTF-16 code units for keys and strings. The caller controls file discovery, JSON decoding and I/O budgets. Limits can reject configurations within the supported grammar.

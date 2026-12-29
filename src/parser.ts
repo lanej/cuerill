@@ -1,5 +1,17 @@
 import { fail, limits, present } from "./ast.js";
-import type { Bound, CueFile, Declaration, Expr, LabelPattern, Presence, Selector, Span } from "./ast.js";
+import type {
+  ArithmeticOperator,
+  ArithmeticTerm,
+  Bound,
+  CueFile,
+  Declaration,
+  Expr,
+  IntegerOperator,
+  LabelPattern,
+  Presence,
+  Selector,
+  Span,
+} from "./ast.js";
 import { parseNumeric } from "./numeric.js";
 import { scanString } from "./string.js";
 
@@ -13,7 +25,7 @@ interface Token {
 const identifier = /^[A-Za-z][A-Za-z_0-9]*$/;
 const definition = /^#[A-Za-z_][A-Za-z_0-9]*$/;
 const lexeme =
-  /[ \t\r\n]+|\/\/[^\r\n]*|_\|_|#[A-Za-z_][A-Za-z_0-9]*|[A-Za-z_][A-Za-z_0-9]*|-?(?:0(?:[xX][0-9a-fA-F_]*|[bo][\d_]*)|(?:\d[\d_]*(?:\.(?!\.)[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?[\d_]+|[KMGTP]i?)?)|\.\.\.|=~|!~|!=|>=|<=|<-|[{}[\]():,!?&|<>*.]/gy;
+  /[ \t\r\n]+|\/\/[^\r\n]*|_\|_|#[A-Za-z_][A-Za-z_0-9]*|[A-Za-z_][A-Za-z_0-9]*|(?:0(?:[xX][0-9a-fA-F_]*|[bo][\d_]*)|(?:\d[\d_]*(?:\.(?!\.)[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?[\d_]+|[KMGTP]i?)?)|\.\.\.|=~|!~|!=|>=|<=|<-|[{}[\]():,!?&|<>*+./-]/gy;
 
 function tokenize(source: string, file: string): Token[] {
   const tokens: Token[] = [];
@@ -44,7 +56,7 @@ function tokenize(source: string, file: string): Token[] {
         column += char.length;
       }
     }
-    if (!/^[ \t\r\n/]/.test(text)) {
+    if (!/^[ \t\r\n]/.test(text) && !text.startsWith("//")) {
       tokens.push({ text, span, endLine: line, ...(literal ? { value: literal.value } : {}) });
     }
 
@@ -229,7 +241,9 @@ class Parser {
       fail("limit", "CUE syntax nesting limit exceeded", this.peek().span);
     }
 
-    const expression = this.sequence("or", "|", () => this.sequence("and", "&", () => this.primary()));
+    const expression = this.sequence("or", "|", () =>
+      this.sequence("and", "&", () => this.arithmetic("+", "-", () => this.arithmetic("*", "/", () => this.unary()))),
+    );
     this.depth--;
     return expression;
   }
@@ -245,6 +259,45 @@ class Parser {
       values.push(read());
     }
     return values.length === 1 ? first : { kind, values, span: this.span(first.span) };
+  }
+
+  private arithmetic(firstOperator: ArithmeticOperator, secondOperator: ArithmeticOperator, read: () => Expr): Expr {
+    const first = read();
+    let terms: ArithmeticTerm[] | undefined;
+    while (this.peek().span.line === this.tokens[this.index - 1]?.endLine) {
+      const { text, span } = this.peek();
+      if (text !== firstOperator && text !== secondOperator) {
+        break;
+      }
+
+      this.take();
+      const value = read();
+      (terms ??= []).push({ op: text, value, span });
+    }
+
+    return terms ? { kind: "arithmetic", first, terms, span: this.span(first.span) } : first;
+  }
+
+  private unary(): Expr {
+    const { text, span } = this.peek();
+    if (text !== "+" && text !== "-") {
+      return this.primary();
+    }
+
+    if (++this.depth > limits.depth) {
+      fail("limit", "CUE syntax nesting limit exceeded", span);
+    }
+
+    this.take();
+    const operand = this.unary();
+    this.depth--;
+    if (operand.kind === "literal" && typeof operand.value === "number") {
+      const value = text === "-" && operand.value !== 0 ? -operand.value : operand.value;
+
+      return { ...operand, value, span: this.span(span) };
+    }
+
+    return { kind: "sign", op: text, value: operand, span: this.span(span) };
   }
 
   private labelExpression(): LabelPattern {
@@ -382,6 +435,11 @@ class Parser {
         this.expect(")");
         return { ...value, span: this.span(span) };
       }
+      case "div":
+      case "mod":
+      case "quo":
+      case "rem":
+        return this.integerOperation(text, span);
       case "close": {
         if (this.peek().span.line !== span.line || !this.accept("(")) {
           return { kind: "reference", name: text, span };
@@ -397,7 +455,13 @@ class Parser {
           fail("unsupported", "Repeated default marker", this.peek().span);
         }
 
-        const value = this.primary();
+        if (++this.depth > limits.depth) {
+          fail("limit", "CUE syntax nesting limit exceeded", span);
+        }
+
+        const value = this.unary();
+        this.depth--;
+
         return { kind: "default", value, span: this.span(span) };
       }
       case "int":
@@ -422,8 +486,14 @@ class Parser {
       case "<=":
       case ">":
       case ">=": {
-        const number = this.take();
-        const { value } = parseNumeric(number.text, number.span);
+        if (++this.depth > limits.depth) {
+          fail("limit", "CUE syntax nesting limit exceeded", span);
+        }
+
+        const operand = this.unary();
+        this.depth--;
+        const value = operand.kind === "literal" && typeof operand.value === "number" ? operand.value : operand;
+
         return { kind: "bound", op: text satisfies Bound, value, span: this.span(span) };
       }
       default:
@@ -435,7 +505,7 @@ class Parser {
           return { kind: "literal", value: token.value, span };
         }
 
-        if (/^-?(?:\d|\.\d)/.test(text)) {
+        if (/^(?:\d|\.\d)/.test(text)) {
           const { value, decimal } = parseNumeric(text, span);
 
           return { kind: "literal", value, span, ...(decimal ? { decimal: true } : {}) };
@@ -443,6 +513,19 @@ class Parser {
 
         fail("unsupported", `Unsupported CUE expression ${text}`, span);
     }
+  }
+  private integerOperation(op: IntegerOperator, span: Span): Expr {
+    if (this.peek().span.line !== span.line || !this.accept("(")) {
+      return { kind: "reference", name: op, span };
+    }
+
+    const left = this.expression();
+    this.separator(")");
+    const right = this.expression();
+    this.accept(",");
+    this.expect(")");
+
+    return { kind: "integerArithmetic", op, left, right, span: this.span(span) };
   }
 }
 

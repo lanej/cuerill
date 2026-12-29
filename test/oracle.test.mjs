@@ -1398,3 +1398,115 @@ test('list slices with unsupported deferred bounds or closure fail explicitly', 
     assert.throws(() => load(source), (error) => error.diagnostic?.code === 'unsupported', source);
   }
 });
+
+test('concrete arithmetic agrees with CUE precedence, kinds, defaults, and references', () => {
+  for (const [source, valid] of [
+    ['x: 1+2*3', true],
+    ['x: (1+2)*3', true],
+    ['x: 20/4*2', true],
+    ['x: 9-3-2', true],
+    ['x: --2 + +3', true],
+    ['x: 1--2', true],
+    ['x: 1/-2', true],
+    ['x: 1 +\n 2', true],
+    ['x: 4 / 2 // comment after division', true],
+    ['x: 0.1+0.2', true],
+    ['x: .3-0.1', true],
+    ['x: 1e-200*1e-100', true],
+    ['x: float & (1.5*2)', true],
+    ['x: int & (1.5*2)', false],
+    ['x: float & (6/3)', true],
+    ['x: int & (6/3)', false],
+    ['x: float & (0.1-0.1)', true],
+    ['x: int & (0.1-0.1)', false],
+    ['x: 1K-1Ki+0x10*0b10', true],
+    ['x: (9007199254740991 + 1) - 1', true],
+    ['x: (9007199254740991 * 2) - 9007199254740991', true],
+    ['x: (1e-320 * 1e-20) * 1e12 * 1e8', true],
+    ['x: (1/0) | 2', true],
+    ['x: 0/0', false],
+    ['x: 1+"bad" | 2', true],
+    ['x: [1]+[2] | 2', true],
+    ['x: (1|2)+1', false],
+    ['x: (*1|2)+1', true],
+    ['x: *1+2 | 4', false],
+    ['x: *(1+2) | 4', true],
+    ['x: *-(1+2) | 4', true],
+    ['x: (*"a"|string) + "β"', true],
+    ['rate: .3\nx: rate - .1', true],
+    ['base: 4\nx: {scale: 2, amount: base*scale}', true],
+    ['x: {key: "new", (key + "-name"): 2}', true],
+    ['x: [1, 2][2 - 1]', true],
+    ['x: [1, 2][0:(2-1)]', true],
+    ['x: 4 & >=(2*2)', true],
+    ['x: 3 & >=(2*2)', false],
+    ['x: 2 & >=(*1|int)', true],
+    ['x: <1+2', false],
+    ['x: >=(1/0) | 7', true],
+    ['x: >=(_|_) | 7', true],
+    ['x: >=true | 7', true],
+    ['x: [div(-5,3), div(5,-3), div(-5,-3), mod(-5,3), mod(5,-3), mod(-5,-3)]', true],
+    ['x: [quo(-5,3), quo(5,-3), rem(-5,3), rem(5,-3)]', true],
+    ['x: quo(8, 3,) + rem(5, 2)', true],
+    ['x: div(4\n2)', true],
+    ['x: quo(4\n\n2\n)', true],
+    ['x: div(1, 0) | 9', true],
+    ['x: mod(5.0, 2) | 9', true],
+    ['x: div(2)', false],
+    ['div: 4\nx: div + 1', true],
+  ]) {
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    assert.equal(oracle.status === 0, valid, source + '\n' + oracle.stderr);
+    if (valid) {
+      assert.deepEqual(JSON.parse(load(source).exportJson('x')), JSON.parse(oracle.stdout), source);
+    } else {
+      assert.throws(() => load(source).exportJson('x'), CueError, source);
+    }
+  }
+});
+
+test('arithmetic results agree across CUE completion, compiled validation, and JSON Schema', async () => {
+  const { default: Ajv2020 } = await import('ajv/dist/2020.js');
+  const source = '#Base: 5\n#D: {count!: int & >=(#Base * 2), tariff: 0.1 + 0.2, title: "batch" + "-a", slot: mod(8,3)}';
+  const model = load(source);
+  const compiled = model.compile('#D');
+  const projected = new Ajv2020({ strict: true, ownProperties: true }).compile(model.jsonSchema('#D'));
+  const declared = model.types('#D').declaration;
+  assert.match(declared, /"tariff": 0\.3/);
+  assert.match(declared, /"title": "batch-a"/);
+  assert.match(declared, /"slot": 2/);
+  for (const [input, valid] of [
+    [{count: 10}, true], [{count: 20, tariff: 0.3, title: 'batch-a', slot: 2}, true],
+    [{count: 9}, false], [{count: 10.5}, false], [{count: 10, tariff: 0.30000000000000004}, false],
+    [{count: 10, title: 'batch-b'}, false], [{count: 10, slot: 1}, false], [{count: 10, extra: true}, false],
+  ]) {
+    const data = JSON.stringify(input);
+    const oracle = reference(source + '\nx: #D & ' + data, ['export', '-e', 'x', '-']);
+    assert.equal(oracle.status === 0, valid, data + '\n' + oracle.stderr);
+    const completion = model.complete('#D', input);
+    assert.equal(completion.ok, valid, data);
+    const value = completion.ok ? JSON.parse(JSON.stringify(completion.value)) : input;
+    if (completion.ok) assert.deepEqual(value, JSON.parse(oracle.stdout), data);
+    assert.equal(compiled.check(value), valid, data);
+    assert.equal(compiled.validate(value).ok, valid, data);
+    assert.equal(projected(value), valid, data);
+  }
+});
+
+test('arithmetic requiring rounding, excess range, or late data fails explicitly', () => {
+  for (const source of [
+    'x: 1/3',
+    'x: (1/3)*3',
+    'x: 1+1e-40',
+    'x: (9007199254740991*9007199254740991*9007199254740991) - (9007199254740991*9007199254740991*9007199254740991+1)',
+    'x: 0.12345678901234567 + .7',
+    'x: 9007199254740991+1',
+    'x: 1e-320*1e-20',
+    'config: {count!: int, amount: count * 2}\nx: config & {count: 4}',
+    'div: 4\nx: div(3, 2) | 9',
+  ]) {
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    assert.equal(oracle.status, 0, source + '\n' + oracle.stderr);
+    assert.throws(() => load(source), (error) => error.diagnostic?.code === 'unsupported', source);
+  }
+});

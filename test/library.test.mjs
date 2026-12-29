@@ -905,3 +905,22 @@ test('list slices retain bound locations and charge copied prefix elements', () 
   const large = '#L: [' + '1,'.repeat(5_000) + ']\nx: #L' + '[:]'.repeat(70);
   assert.throws(() => load(large), (error) => error.diagnostic?.code === 'limit');
 });
+
+test('arithmetic AST retains operator coordinates and bounds numeric and string work', () => {
+  const source = 'x: -2 + 3*4';
+  const [field] = parse(source, 'arithmetic.cue').declarations;
+  assert.equal(field.value.kind, 'arithmetic');
+  assert.equal(field.value.first.value, -2);
+  const [sum] = field.value.terms;
+  assert.equal(source.slice(sum.span.start, sum.span.end), '+');
+  assert.equal(sum.span.file, 'arithmetic.cue');
+  assert.equal(sum.value.terms[0].op, '*');
+
+  for (const text of [
+    'x: ' + '1e-300*'.repeat(6) + '1',
+    'x: ' + '-'.repeat(100) + '1',
+    '#Part: ' + JSON.stringify('x'.repeat(25_000)) + '\nx: ' + '#Part + '.repeat(45) + '#Part',
+  ]) {
+    assert.throws(() => load(text), (error) => error.diagnostic?.code === 'limit', text.slice(0, 80));
+  }
+});
