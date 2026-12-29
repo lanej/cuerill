@@ -13,6 +13,7 @@ import type {
   SliceSelector,
   Span,
 } from "./ast.js";
+import { builtinLength, builtinOperand, fixedLength, incompatibleElementKinds } from "./builtins.js";
 import { compare } from "./comparison.js";
 import { checkComprehension, checkNames } from "./comprehension.js";
 import { concreteOperand } from "./concrete.js";
@@ -40,6 +41,12 @@ type PatternDecl = Extract<Declaration, { kind: "pattern" }>;
 type DefDecl = Extract<Declaration, { kind: "definition" | "embedding" }>;
 type StructExpr = Extract<Expr, { kind: "struct" }>;
 type Reference = Extract<Expr, { kind: "reference" }>;
+type BuiltinCall = Extract<Expr, { kind: "builtin" }>;
+interface Alternative {
+  readonly value: Choice;
+  readonly marked: boolean;
+  readonly span: Span;
+}
 type Binding = readonly Declaration[];
 type ArithmeticValue = ExactNumber | string;
 interface ResolvedSlice {
@@ -100,6 +107,10 @@ export interface ProgramModel {
   readonly definitions: ReadonlyMap<string, Choice>;
   readonly deferred: boolean;
   readonly fields: ReadonlyMap<string, FieldValue>;
+}
+
+function directAnd(expr: Expr): boolean {
+  return expr.kind === "builtin" && expr.name === "and";
 }
 
 function declarationsByName<T extends { readonly name: string }>(declarations: readonly T[]): Map<string, T[]> {
@@ -400,7 +411,7 @@ class Analyzer {
 
   private dynamicName(declaration: DynamicFieldDecl, scope: Scope): string {
     const { label } = declaration;
-    const value = this.expr(label, scope.closed, scope);
+    const value = directAnd(label) ? this.operandValue(label, scope) : this.expr(label, scope.closed, scope);
     for (const branch of value.branches) {
       if (branch.kind !== "scalar") {
         fail("unsupported", "A dynamic label must resolve to a concrete string", label.span);
@@ -531,7 +542,14 @@ class Analyzer {
     const references = [...(original.references ?? [])];
     if (generated && generated.length > 0) {
       const originalGroupedDefaults = original.value.disjunctiveConjuncts?.marked === true;
-      const seen = new Set(references.map((reference) => reference.name));
+      const seen = {
+        alias: new Set(
+          references.filter((reference) => reference.operation === undefined).map((reference) => reference.name),
+        ),
+        length: new Set(
+          references.filter((reference) => reference.operation === "length").map((reference) => reference.name),
+        ),
+      };
       for (const contribution of generated) {
         presence = withPresence(presence, contribution.presence);
         // An embedded choice may hide the order of several marked conjuncts from this merge.
@@ -543,8 +561,9 @@ class Analyzer {
         value = this.meet(value, contribution.value, groupedDefaults);
         for (const reference of contribution.references ?? []) {
           this.budget.consume(reference.span);
-          if (!seen.has(reference.name)) {
-            seen.add(reference.name);
+          const names = seen[reference.operation ?? "alias"];
+          if (!names.has(reference.name)) {
+            names.add(reference.name);
             references.push(reference);
           }
         }
@@ -648,6 +667,36 @@ class Analyzer {
     references: SiblingReference[],
   ): Choice {
     const expr = declaration.value;
+    if (
+      expr.kind === "builtin" &&
+      expr.name === "len" &&
+      expr.arguments.length === 1 &&
+      declaration.presence === "regular" &&
+      scope.parent !== undefined &&
+      !this.builtinShadowed(expr, scope)
+    ) {
+      const operand = expr.arguments[0];
+      // Qualified selectors can keep reading the original value after named completion.
+      const target =
+        operand?.kind === "reference" && operand.selectors === undefined ? this.sibling(operand, scope) : undefined;
+      if (target) {
+        const known = this.field(scope, target.name, target.span);
+        if (known.presence === "regular" && known.references === undefined) {
+          const source = builtinOperand(known.value, this.budget, expr.span);
+          if (
+            known.value.branches.length === 0 ||
+            (known.value.branches.length === 1 && fixedLength(source, expr.span, this.budget))
+          ) {
+            return builtinLength(source, expr.span, this.budget);
+          }
+        }
+
+        this.deferred = true;
+        references.push({ ...target, operation: "length", span: expr.span });
+        return choice({ kind: "scalar", type: "int", sources: [expr.span] });
+      }
+    }
+
     if (expr.kind === "reference" && declaration.presence === "regular" && scope.parent !== undefined) {
       const target = this.sibling(expr, scope);
       if (target) {
@@ -793,7 +842,10 @@ class Analyzer {
       }
     }
 
-    return this.expr(expr, scope.closed, scope);
+    const value = this.expr(expr, scope.closed, scope);
+    // CUE v0.17 materializes and() in a value position or conjunction,
+    // while an immediate concrete-operand lookup sees an incomplete result.
+    return directAnd(expr) ? { branches: [], sources: value.sources } : value;
   }
 
   private selectorField(selector: ResolvedSelector): FieldSelector | undefined {
@@ -991,10 +1043,12 @@ class Analyzer {
   ): FieldValue {
     let field = initial;
     let impossibleParent: Span | undefined;
+    let fromAlternative = false;
     const fromImport = context === "importedField" || context === "importedDefinition";
     for (let index = start; index < selectors.length; index++) {
       const selector = present(selectors[index]);
       const { span } = selector;
+      fromAlternative ||= field.value.fromAlternative === true;
       this.budget.consume(span);
       if ("name" in selector && selector.definition) {
         fail("unsupported", "Nested CUE definition selectors are unsupported", span);
@@ -1078,7 +1132,7 @@ class Analyzer {
       fail("unsupported", "Selecting through an impossible CUE struct is unsupported", impossibleParent);
     }
 
-    return field;
+    return fromAlternative ? { ...field, value: this.fromAlternative(field.value) } : field;
   }
 
   private slice(atom: Atom, selector: ResolvedSlice, context: SelectionContext, writtenList: boolean): Choice {
@@ -1813,13 +1867,21 @@ class Analyzer {
       return value;
     }
 
-    if (value.branches.every((atom) => atom.kind === "list" || (atom.kind === "scalar" && atom.type !== "any"))) {
+    const call = expr.value.kind === "builtin" ? expr.value.name : undefined;
+    const atom = call === "or" ? builtinOperand(value, this.budget, expr.value.span) : present(value.branches[0]);
+    // The pinned evaluator rejects a direct and() argument, but not a field alias of its result.
+    if (
+      call === "and" ||
+      (call === "or" && atom?.kind !== "struct") ||
+      value.branches.every((branch) => branch.kind === "list" || (branch.kind === "scalar" && branch.type !== "any"))
+    ) {
       return { branches: [], sources: joinSources([expr.span], value.sources) };
     }
 
-    const atom = present(value.branches[0]);
-
-    if (!this.context.structOperands.has(value) || value.branches.length !== 1 || atom.kind !== "struct") {
+    if (
+      atom?.kind !== "struct" ||
+      (call !== "or" && (!this.context.structOperands.has(value) || value.branches.length !== 1))
+    ) {
       fail(
         "unsupported",
         "close() requires a single struct from literals, conjunctions, or package field references",
@@ -2201,7 +2263,8 @@ class Analyzer {
         return this.comprehension(node, { ...fieldScope([], closed, scope), locals }, closed, yieldValue, index + 1);
       }
 
-      const candidates = operandBranches(this.iterationSource(clause.source, scope));
+      const sourceValue = this.iterationSource(clause.source, scope);
+      const candidates = operandBranches(sourceValue);
       const source = candidates[0];
       if (candidates.length > 1 || (source?.kind === "scalar" && !("literal" in source))) {
         fail("unsupported", "A CUE comprehension source requires one resolved list or struct", clause.source.span);
@@ -2225,7 +2288,8 @@ class Analyzer {
         }
 
         if (clause.name !== "_") {
-          locals.set(clause.name, () => value);
+          const binding = sourceValue.fromAlternative ? this.fromAlternative(value) : value;
+          locals.set(clause.name, () => binding);
         }
 
         return this.comprehension(node, { ...fieldScope([], closed, scope), locals }, closed, yieldValue, index + 1);
@@ -2258,10 +2322,21 @@ class Analyzer {
   }
 
   private conjunction(expressions: readonly Expr[], evaluateOperand: (operand: Expr) => Choice): Choice {
+    const conjuncts = this.conjuncts(expressions);
+    function* values() {
+      for (const operand of conjuncts) {
+        yield evaluateOperand(operand);
+      }
+    }
+
+    return this.foldConjunction(values());
+  }
+
+  private foldConjunction(values: Iterable<Choice>): Choice {
     let result: Choice | undefined;
     let needsClosure = false;
-    for (const operand of this.conjuncts(expressions)) {
-      const value = evaluateOperand(operand);
+    for (const value of values) {
+      this.budget.consume(present(value.sources[0]));
       needsClosure ||= value.branches.some((atom) => atom.kind === "struct" && atom.closed);
       result = result ? this.meet(result, value) : value;
     }
@@ -2310,6 +2385,97 @@ class Analyzer {
     return this.context.shallowDefinitions.has(value) && value.branches.length === 1 && atom?.kind === "struct"
       ? choice(this.closeStructAtom(atom, 0))
       : value;
+  }
+
+  private builtinShadowed(expr: BuiltinCall, scope: Scope): boolean {
+    return expr.predeclared !== true && this.findLexicalScope(scope, expr.name, expr.span) !== undefined;
+  }
+
+  private builtinArgument(name: BuiltinCall["name"], argument: Expr, scope: Scope, span: Span): Choice {
+    if (argument.kind === "reference" && argument.selectors === undefined && !argument.name.startsWith("#")) {
+      const origin = this.lexicalScope(scope, argument.name, argument.span);
+      if (origin !== this.root && origin !== this.importScope && origin.locals?.has(argument.name) !== true) {
+        const { presence, references, value } = this.field(origin, argument.name, argument.span);
+        if (presence === "regular" && references === undefined) {
+          if (value.branches.length === 0) {
+            return value;
+          }
+
+          const source = value.branches[0];
+          const fixed = name === "len" ? fixedLength(source, span, this.budget) : this.fixedProjection(value);
+          if (value.branches.length === 1 && fixed) {
+            return value;
+          }
+        }
+
+        fail("unsupported", `A CUE ${name} call on a live field requires deferred evaluation`, span);
+      }
+    }
+
+    return this.operandValue(argument, scope);
+  }
+
+  private builtin(expr: BuiltinCall, scope: Scope): Choice {
+    const { span, name } = expr;
+    const argument = expr.arguments[0];
+    const bottom: Choice = { branches: [], sources: [span] };
+    if (!argument || expr.arguments.length !== 1 || this.builtinShadowed(expr, scope)) {
+      for (const operand of expr.arguments) {
+        checkNames(
+          operand,
+          (name, at) =>
+            name.startsWith("#") ? this.defDecls.has(name) : this.findLexicalScope(scope, name, at) !== undefined,
+          this.budget,
+        );
+      }
+
+      return bottom;
+    }
+
+    const binding = this.builtinArgument(name, argument, scope, span);
+    const source = builtinOperand(binding, this.budget, span);
+    if (name === "len") {
+      return builtinLength(source, span, this.budget);
+    }
+
+    if (source?.kind !== "list") {
+      return bottom;
+    }
+
+    const first = source.prefix[0];
+    if (name === "and") {
+      if (!first) {
+        return choice({ kind: "scalar", type: "any", sources: [span] });
+      }
+
+      const result = source.prefix.length === 1 ? first : this.foldConjunction(source.prefix);
+      if (
+        binding.fromAlternative &&
+        result.branches.length === 0 &&
+        incompatibleElementKinds(source.prefix, span, this.budget)
+      ) {
+        fail(
+          "unsupported",
+          "A CUE and() fold with conflicting element kinds from or() requires deferred evaluation",
+          span,
+        );
+      }
+
+      return result;
+    }
+
+    return this.combineAlternatives(
+      source.prefix.map((value) => ({ value, marked: false, span })),
+      false,
+      [span],
+    );
+  }
+
+  private *disjuncts(expressions: readonly Expr[], closed: boolean, scope: Scope): Generator<Alternative> {
+    for (const operand of expressions) {
+      const marked = operand.kind === "default";
+      yield { marked, span: operand.span, value: this.expr(marked ? operand.value : operand, closed, scope) };
+    }
   }
 
   private expr(expr: Expr, closed: boolean, scope: Scope, owner?: Binding, allowStructReference = false): Choice {
@@ -2363,9 +2529,21 @@ class Analyzer {
         let left = concreteOperand(this.operandValue(expr.first, scope), this.budget, expr.first.span);
         let result: boolean | undefined;
         let leftLiteralBottom = expr.first.kind === "bottom";
+        let incomplete = directAnd(expr.first);
         for (const { op, value, span } of expr.terms) {
           const right = concreteOperand(this.operandValue(value, scope), this.budget, value.span);
-          result = compare(op, left, right, leftLiteralBottom || value.kind === "bottom", this.budget, span);
+          incomplete ||= directAnd(value);
+          if (incomplete && (leftLiteralBottom || value.kind === "bottom")) {
+            fail(
+              "unsupported",
+              "Comparing an incomplete CUE and() result with bottom requires deferred evaluation",
+              span,
+            );
+          }
+
+          result = incomplete
+            ? undefined
+            : compare(op, left, right, leftLiteralBottom || value.kind === "bottom", this.budget, span);
           left = result === undefined ? undefined : { kind: "scalar", type: "bool", literal: result, sources: [span] };
           leftLiteralBottom = false;
         }
@@ -2412,6 +2590,10 @@ class Analyzer {
       case "selection": {
         const receiver = this.expr(expr.value, closed, scope);
         const selectors = expr.selectors.map((selector) => this.resolveSelector(selector, scope));
+        if (directAnd(expr.value)) {
+          return { branches: [], sources: receiver.sources };
+        }
+
         const field = this.select(
           { presence: "regular", value: receiver },
           selectors,
@@ -2434,6 +2616,8 @@ class Analyzer {
       }
       case "close":
         return this.closeStruct(expr, closed, scope, owner);
+      case "builtin":
+        return this.builtin(expr, scope);
       case "comprehensionList": {
         if (!this.checkedComprehensions.has(expr)) {
           checkNames(
@@ -2493,81 +2677,111 @@ class Analyzer {
         return this.conjunction(expr.values, (operand) =>
           this.expr(operand, closed, scope, owner, allowStructReference),
         );
-      case "or": {
-        const branches: Atom[] = [];
-        const defaults: Atom[] = [];
-        const hasMarks = expr.values.some((operand) => operand.kind === "default");
-        let nested = false;
-        let unresolved = false;
-        let patternDefaults: Choice["patternDefaults"];
-        let conjunctCount = 0;
-        let markedConjunct = false;
-        let needsClosure = false;
-        let embedsShallowDefinition = false;
-        let importClosure: Choice["importClosure"];
-        for (const operand of expr.values) {
-          const marked = operand.kind === "default";
-          const value = this.expr(marked ? operand.value : operand, closed, scope);
-          const surviving = value.branches.filter((atom) => viable(atom, this.budget));
-          needsClosure ||= this.context.closedConjunctions.has(value);
-          embedsShallowDefinition ||= surviving.length > 0 && this.context.shallowDefinitions.has(value);
-          if (surviving.length > 0 && value.importClosure !== undefined) {
-            importClosure =
-              importClosure === undefined || importClosure === value.importClosure ? value.importClosure : "merged";
-          }
-
-          branches.push(...surviving);
-          const inherited = marked || !hasMarks ? this.inheritedDefaults(value, operand.span) : undefined;
-          unresolved ||= surviving.length > 0 && value.unresolvedDefaults === true;
-          if (surviving.length > 0 && value.disjunctiveConjuncts) {
-            conjunctCount = Math.max(conjunctCount, value.disjunctiveConjuncts.count);
-            markedConjunct ||= value.disjunctiveConjuncts.marked;
-          }
-
-          const state = value.patternDefaults;
-          if (
-            surviving.length > 0 &&
-            state !== undefined &&
-            (patternDefaults === undefined ||
-              state === "ambiguous" ||
-              (state === "marked" && patternDefaults === "unmarked"))
-          ) {
-            patternDefaults = state;
-          }
-
-          if (marked || (!hasMarks && inherited !== undefined)) {
-            nested ||= inherited !== undefined;
-            defaults.push(...(inherited ?? surviving).filter((atom) => surviving.includes(atom)));
-          }
-
-          if (branches.length > limits.alternatives) {
-            fail("limit", "Too many disjunction alternatives", expr.span);
-          }
-        }
-
-        const result: Choice = {
-          branches,
+      case "or":
+        return this.combineAlternatives(
+          this.disjuncts(expr.values, closed, scope),
+          expr.values.some((operand) => operand.kind === "default"),
           sources,
-          ...(defaults.length > 0 ? { defaults } : {}),
-          ...(nested ? { nestedDefaults: true } : {}),
-          ...(unresolved ? { unresolvedDefaults: true } : {}),
-          ...(patternDefaults !== undefined ? { patternDefaults } : {}),
-          ...(importClosure !== undefined ? { importClosure } : {}),
-          ...(conjunctCount > 1
-            ? { disjunctiveConjuncts: { count: conjunctCount, marked: markedConjunct || defaults.length > 0 } }
-            : {}),
-        };
-        if (needsClosure) {
-          this.context.closedConjunctions.add(result);
-        }
+        );
+    }
+  }
 
-        if (embedsShallowDefinition && branches.length === 1) {
-          this.context.shallowDefinitions.add(result);
-        }
+  private fromAlternative(value: Choice): Choice {
+    if (value.fromAlternative || value.branches.length === 0) {
+      return value;
+    }
 
-        return result;
+    const projected: Choice = { ...value, fromAlternative: true };
+    for (const metadata of [
+      this.context.structOperands,
+      this.context.shallowClosed,
+      this.context.shallowDefinitions,
+      this.context.closedConjunctions,
+    ]) {
+      if (metadata.has(value)) {
+        metadata.add(projected);
       }
     }
+
+    return projected;
+  }
+
+  private combineAlternatives(
+    alternatives: Iterable<Alternative>,
+    hasMarks: boolean,
+    sources: readonly Span[],
+  ): Choice {
+    const branches: Atom[] = [];
+    const defaults: Atom[] = [];
+    let nested = false;
+    let unresolved = false;
+    let patternDefaults: Choice["patternDefaults"];
+    let conjunctCount = 0;
+    let markedConjunct = false;
+    let needsClosure = false;
+    let embedsShallowDefinition = false;
+    let importClosure: Choice["importClosure"];
+    for (const { value, marked, span } of alternatives) {
+      this.budget.consume(span);
+      const surviving = value.branches.filter((atom) => viable(atom, this.budget));
+      needsClosure ||= this.context.closedConjunctions.has(value);
+      embedsShallowDefinition ||= surviving.length > 0 && this.context.shallowDefinitions.has(value);
+      if (surviving.length > 0 && value.importClosure !== undefined) {
+        importClosure =
+          importClosure === undefined || importClosure === value.importClosure ? value.importClosure : "merged";
+      }
+
+      branches.push(...surviving);
+      const inherited = marked || !hasMarks ? this.inheritedDefaults(value, span) : undefined;
+      unresolved ||= surviving.length > 0 && value.unresolvedDefaults === true;
+      if (surviving.length > 0 && value.disjunctiveConjuncts) {
+        conjunctCount = Math.max(conjunctCount, value.disjunctiveConjuncts.count);
+        markedConjunct ||= value.disjunctiveConjuncts.marked;
+      }
+
+      const state = value.patternDefaults;
+      if (
+        surviving.length > 0 &&
+        state !== undefined &&
+        (patternDefaults === undefined ||
+          state === "ambiguous" ||
+          (state === "marked" && patternDefaults === "unmarked"))
+      ) {
+        patternDefaults = state;
+      }
+
+      if (marked || (!hasMarks && inherited !== undefined)) {
+        nested ||= inherited !== undefined;
+        defaults.push(...(inherited ?? surviving).filter((atom) => surviving.includes(atom)));
+      }
+
+      if (branches.length > limits.alternatives) {
+        fail("limit", "Too many disjunction alternatives", span);
+      }
+    }
+
+    const result: Choice = {
+      branches,
+      sources,
+      fromAlternative: true,
+      ...(defaults.length > 0 ? { defaults } : {}),
+      ...(nested ? { nestedDefaults: true } : {}),
+      ...(unresolved ? { unresolvedDefaults: true } : {}),
+      ...(patternDefaults !== undefined ? { patternDefaults } : {}),
+      ...(importClosure !== undefined ? { importClosure } : {}),
+      ...(conjunctCount > 1
+        ? { disjunctiveConjuncts: { count: conjunctCount, marked: markedConjunct || defaults.length > 0 } }
+        : {}),
+    };
+    if (needsClosure) {
+      this.context.closedConjunctions.add(result);
+    }
+
+    if (embedsShallowDefinition && branches.length === 1) {
+      this.context.shallowDefinitions.add(result);
+    }
+
+    return result;
   }
 }
 

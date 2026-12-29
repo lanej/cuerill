@@ -1,5 +1,6 @@
 import { CueError, limits, present } from "./ast.js";
 import type { ErrorCode, Path, Span } from "./ast.js";
+import { builtinLength, builtinOperand, fixedLength } from "./builtins.js";
 import { Budget, meet, viable } from "./value.js";
 import type { Atom, Choice, FieldValue, Struct } from "./value.js";
 
@@ -96,7 +97,14 @@ class DeferredFields {
       active.add(name);
       let value = this.resolve(field.value, at, depth + active.size);
       if (reference) {
-        if (field.references.length !== 1 || value.branches.length > 1) {
+        this.budget.consume(reference.span, field.references.length);
+        const sameSource =
+          field.references.length === 1 ||
+          (reference.operation === "length" &&
+            field.references.every(
+              (other) => other.name === reference.name && other.operation === reference.operation,
+            ));
+        if (!sameSource || value.branches.length > 1) {
           return reject(
             "unsupported",
             "Deferred sibling references require a single source and no destination disjunction",
@@ -106,28 +114,51 @@ class DeferredFields {
         }
 
         const target = atom.fields.get(reference.name);
-        if (target === undefined || target.presence !== "regular") {
+        if (
+          target === undefined ||
+          (target.presence !== "regular" &&
+            !(this.requireConcrete && reference.operation === "length" && target.presence === "required"))
+        ) {
           return reject("incomplete", `CUE sibling field ${reference.name} has no supplied value`, at, [
             reference.span,
           ]);
         }
 
         const binding = resolveField(reference.name, target).value;
-        if (binding.branches.some((branch) => branch.kind !== "scalar")) {
-          return reject("unsupported", "Deferred sibling references require a scalar source", at, [reference.span]);
-        }
+        const span = reference.span;
+        if (reference.operation === "length") {
+          const source = builtinOperand(binding, this.budget, span);
+          if (
+            this.requireConcrete &&
+            binding.branches.length > 0 &&
+            (binding.branches.length !== 1 || !fixedLength(source, span, this.budget))
+          ) {
+            return reject(
+              "unsupported",
+              "A deferred CUE length needs a fixed size for compilation or type generation",
+              at,
+              [span],
+            );
+          }
 
-        const source = binding.branches[0];
-        if (this.requireConcrete && source && (binding.branches.length !== 1 || !("literal" in source))) {
-          return reject(
-            "unsupported",
-            "Deferred sibling references need a concrete source for compilation or type generation",
-            at,
-            [reference.span],
-          );
-        }
+          value = meet(builtinLength(source, span, this.budget), value, this.budget, depth);
+        } else {
+          if (binding.branches.some((branch) => branch.kind !== "scalar")) {
+            return reject("unsupported", "Deferred sibling references require a scalar source", at, [span]);
+          }
 
-        value = meet(binding, value, this.budget, depth);
+          const source = binding.branches[0];
+          if (this.requireConcrete && source && (binding.branches.length !== 1 || !("literal" in source))) {
+            return reject(
+              "unsupported",
+              "Deferred sibling references need a concrete source for compilation or type generation",
+              at,
+              [span],
+            );
+          }
+
+          value = meet(binding, value, this.budget, depth);
+        }
       }
 
       active.delete(name);

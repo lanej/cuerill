@@ -1069,3 +1069,15 @@ test('the import graph bounds source files, resolves cycles and diagnoses invali
   assert.throws(() => load(entry, { resolveImport: () => files }), catches('limit', 'source limit'));
   assert.throws(() => load('import "math"\nx: math.Pi'), catches('unsupported', 'standard-library package'));
 });
+
+test('builtin calls retain argument spans and bound string work', () => {
+  const declaration = parse('n: __len("é🙂",)', 'length.cue').declarations[0];
+  assert.equal(declaration.value.kind, 'builtin');
+  assert.equal(declaration.value.name, 'len');
+  assert.equal(declaration.value.predeclared, true);
+  assert.equal(declaration.value.arguments[0].span.file, 'length.cue');
+  assert.equal(declaration.value.arguments[0].span.column, 10);
+  const text = 'é'.repeat(126_000);
+  assert.throws(() => load(`a: "${text}"\nx: len(a)+len(a)`), (error) =>
+    error instanceof CueError && error.diagnostic.code === 'limit' && /semantic work/.test(error.message));
+});

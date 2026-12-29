@@ -150,7 +150,13 @@ class Exporter {
         if (
           other?.presence !== field.presence ||
           field.references?.length !== other.references?.length ||
-          !(field.references?.every((ref, index) => ref.name === other.references?.[index]?.name) ?? true) ||
+          !(
+            field.references?.every((ref, index) => {
+              const counterpart = present(present(other.references)[index]);
+
+              return ref.name === counterpart.name && ref.operation === counterpart.operation;
+            }) ?? true
+          ) ||
           !this.sameChoice(field.value, other.value, [...path, key])
         ) {
           return false;
