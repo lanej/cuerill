@@ -132,7 +132,12 @@ export function load(source: string | readonly Source[], options: LoadOptions = 
           fail("unsupported", "Type generation requires an identifier selection", present(value.sources[0]));
         }
 
-        return { name: label.replace(/^#/, ""), span: present(value.sources[0]), prepare: () => compileTime(value) };
+        return {
+          name: label.replace(/^#/, ""),
+          span: present(value.sources[0]),
+          value,
+          prepare: () => compileTime(value),
+        };
       });
       return generate(selections, options);
     },

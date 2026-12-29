@@ -30,6 +30,8 @@ function substituteLabel(
   const child = (nested: Choice): Choice => substituteLabel(nested, bindings, key, budget, depth + 1);
   const branches = value.branches.map((atom): Atom | undefined => {
     switch (atom.kind) {
+      case "recursive":
+        return atom;
       case "scalar": {
         if (atom.labelKeys === undefined) return atom;
 

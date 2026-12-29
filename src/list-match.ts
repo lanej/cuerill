@@ -51,6 +51,10 @@ function validFinal(value: Choice, budget: Budget, depth: number): boolean {
 
   return value.branches.some((atom) => {
     budget.consume(span);
+    if (atom.kind === "recursive") {
+      fail("unsupported", "list.MatchN cannot finalize an unresolved recursive CUE struct", span);
+    }
+
     if (atom.kind === "struct") {
       if (invalidDefinition(atom, budget, depth)) return false;
 

@@ -198,6 +198,90 @@ test('local references and static selectors agree with official CUE export', () 
   }
 });
 
+test('guarded recursive structs complete and validate finite trees like official CUE', async () => {
+  const schema = `
+#Node: {
+  name!: string
+  rank: *0 | int
+  children: [...#Node]
+  next?: #Node | null
+  branches?: {[string]: #Node}
+}
+#Envelope: {root!: #Node}
+`;
+  const program = load(schema);
+  const validator = program.compile('#Envelope');
+  const { default: Ajv2020 } = await import('ajv/dist/2020.js');
+  const projection = program.jsonSchema('#Envelope');
+  const checkJson = new Ajv2020({strict:false, ownProperties:true}).compile(projection);
+  assert.match(JSON.stringify(projection), /"\$ref":"#\/\$defs\/Recursive1"/);
+  assert.match(program.types('#Node').declaration, /export type Node = .*"children": \[\.\.\.\(Node\)\[\]\]/);
+  const projected = program.types(['#Envelope', '#Node']).declaration;
+  assert.match(projected, /export type Envelope/);
+  assert.match(projected, /export type Node/);
+  assert.equal((projected.match(/type Node =/g) ?? []).length, 1);
+  for (const root of [
+    {name:'a'},
+    {name:'a',children:[{name:'b'},{name:'c',rank:2,children:[{name:'d'}]}]},
+    {name:'a',next:{name:'b',next:null},branches:{east:{name:'c',branches:{deeper:{name:'d'}}}}},
+    {name:'a',children:[{name:'b',next:{name:'d',unexpected:true}}]},
+    {name:'a',children:[{rank:3}]},
+    {name:'a',branches:{invalid:{name:5}}},
+    {name:'a',next:[]},
+  ]) {
+    const input = {root};
+    const source = schema + '\nout: #Envelope & ' + JSON.stringify(input);
+    const official = reference(source, ['export', '-e', 'out', '-']);
+    const completed = program.complete('#Envelope', input);
+    assert.equal(completed.ok, official.status === 0, source + '\n' + official.stderr);
+    assert.equal(validator.check(input), validator.validate(input).ok, source);
+    assert.equal(validator.check(input), checkJson(input), source);
+    if (!completed.ok) continue;
+
+    const expected = JSON.parse(official.stdout);
+    assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected, source);
+    assert.deepEqual(JSON.parse(load(source).exportJson('out')), expected, source);
+    assert.equal(validator.check(expected), true, source);
+    assert.equal(checkJson(expected), true, source);
+  }
+});
+
+test('recursive definitions retain lexical identity, closure, and depth limits', async () => {
+  const schema = `
+#A: {#Node: {a!: int, next?: #Node}, root!: #Node}
+#B: {#Node: {b!: string, next?: #Node}, root!: #Node}
+#Both: {one!: #A, two!: #B}
+`;
+  const program = load(schema);
+  const validator = program.compile('#Both');
+  const { default: Ajv2020 } = await import('ajv/dist/2020.js');
+  const checkJson = new Ajv2020({strict:false, ownProperties:true}).compile(program.jsonSchema('#Both'));
+  const both = {one:{root:{a:1,next:{a:2}}},two:{root:{b:'root',next:{b:'leaf'}}}};
+  for (const [input, valid] of [[both, true], [{...both,two:{root:{b:'root',next:{a:1}}}}, false]]) {
+    const source = schema + '\nout:#Both & ' + JSON.stringify(input);
+    const official = reference(source, ['export','-e','out','-']);
+    assert.equal(official.status === 0, valid, source + '\n' + official.stderr);
+    assert.equal(validator.check(input), valid);
+    assert.equal(checkJson(input), valid);
+  }
+  assert.match(program.types('#Both').declaration, /type Node2 =/);
+
+  const node = load('#Node:{id!:int, next?:#Node}');
+  const recursive = node.compile('#Node');
+  let value = {id:1};
+  for (let index = 0; index < 110; index++) value = {id:index,next:value};
+  assert.equal(recursive.check(value), false);
+  assert.equal(recursive.validate(value).error.code, 'limit');
+  assert.equal(node.complete('#Node', value).error.code, 'limit');
+  const cyclic = {id:0};
+  cyclic.next = cyclic;
+  assert.equal(recursive.check(cyclic), false);
+  assert.equal(node.complete('#Node', cyclic).error.code, 'cycle');
+  assert.throws(() => load('#Node:{id!:int,next:#Node}'), (error) => error.diagnostic?.code === 'cycle');
+  assert.throws(() => load('#A:{next?:#B}\n#B:{next?:#A}'), (error) => error.diagnostic?.code === 'cycle');
+  assert.throws(() => load('#Node:{id!:int,next?:#Node,copy:id}'), (error) => error.diagnostic?.code === 'unsupported');
+});
+
 test('anchored scalar alias cycles share values and constraints across a receiver', () => {
   const cases = [
     ['a:b & int, b:c, c:a & >=0, doubled:a * 2', [
