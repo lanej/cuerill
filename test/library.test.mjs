@@ -2033,6 +2033,52 @@ test('module host leaves unused dependency snapshots unopened and checks module 
   })), error => error.diagnostic?.code === 'type');
 });
 
+test('local module overlays change pins through the host and validate replacements', () => {
+  const manifest = 'module:"example.test/app@v0"\nlanguage:version:"v0.17.0"\ndeps:"dep.test/lib@v1":v:"v1.0.0"';
+  const root = (local,body = 'import "dep.test/lib"\nout:lib.x') => moduleTree({
+    'cue.mod/module.cue': manifest,
+    'cue.mod/local-module.cue': local,
+    'app.cue': 'package app\n'+body,
+  });
+  const dep = (identity) => moduleTree({
+    'cue.mod/module.cue': 'module:'+JSON.stringify(identity)+'\nlanguage:version:"v0.17.0"',
+    'cue.mod/local-module.cue': 'this nested local override is ignored',
+    'lib.cue': 'package lib\nx:8',
+  });
+  const pin = root('deps:"dep.test/lib@v1":v:"v1.2.0"');
+  assert.equal(loadModule({...pin,resolveModule: req => {
+    assert.deepEqual(req,{module:'dep.test/lib@v1',version:'v1.2.0'});
+    return dep('dep.test/lib@v1');
+  }}).exportJson('out'),'8');
+
+  const replacement = 'deps:"dep.test/lib@v1":replaceWith:"../dep"';
+  assert.equal(loadModule(root(replacement,'out:1')).exportJson('out'),'1');
+  const malformed = () => moduleTree({'cue.mod/module.cue':'{'});
+  assert.equal(loadModule({...root(replacement,'out:1'),resolveLocalModule:malformed}).exportJson('out'),'1');
+  assert.throws(() => loadModule({...root(replacement),resolveLocalModule:malformed}),error =>
+    error.diagnostic?.code === 'syntax' && error.diagnostic.sources[0].file === '../dep/cue.mod/module.cue');
+  for (const directory of ['\\foo','\\\\server','\\\\server\\.share']) {
+    const invalid = 'deps:"dep.test/lib@v1":replaceWith:'+JSON.stringify(directory);
+    assert.throws(() => loadModule(root(invalid,'out:1')),error => error.diagnostic?.code === 'unsupported');
+  }
+  const unc = '\\\\server\\share';
+  const remoteDirectory = 'deps:"dep.test/lib@v1":replaceWith:'+JSON.stringify(unc);
+  assert.equal(loadModule({...root(remoteDirectory),resolveLocalModule: request => {
+    assert.equal(request.directory,unc);
+    return dep('dep.test/lib@v1');
+  }}).exportJson('out'),'8');
+  assert.throws(() => loadModule({...root(replacement,'out:1'),resolveLocalModule: () => dep('wrong.test/dep@v1')}),error =>
+    error.diagnostic?.code === 'conflict' && error.diagnostic.sources[0].file === '../dep/cue.mod/module.cue');
+
+  const local = root(replacement);
+  assert.equal(loadModule({...local,resolveLocalModule: request => {
+    assert.deepEqual(request,{module:'dep.test/lib@v1',directory:'../dep'});
+    return dep('dep.test/lib@v1');
+  },resolveModule: () => assert.fail('registry resolution must not bypass a local replacement')}).exportJson('out'),'8');
+  assert.throws(() => loadModule(root('deps:"dep.test/lib@v1": replaceWith:"alt.test/lib@v1.2.0"')),error =>
+    error.diagnostic?.code === 'unsupported' && error.diagnostic.sources[0].file === 'cue.mod/local-module.cue');
+});
+
 test('module lookup tries root pins before the transitive minimum version graph', () => {
   const common = value => moduleTree({
     'cue.mod/module.cue':'module:"dep.test/common@v1"\nlanguage: version:"v0.17.0"',
