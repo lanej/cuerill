@@ -141,9 +141,8 @@ test('quoted underscore labels remain data across compilation, completion and pr
   assert.doesNotMatch(recursive.types('#Root').declaration, /#Node/);
   assert.equal(recursive.compile('#Root').check({node: {value: 1, next: {value: 2}}}), true);
   for (const source of [
-    'x: {_p?: int, p: _p} & {_p: 2}', 'x: {_p!: int, p: _p} & {_p: 2}',
-    'x: {_p: *1 | int, p: _p} & {_p: 2}',
-    'x: {c: {_p: *1 | int}, b: c._p} & {c: {_p: 2}}',
+    'x: {_p?: int, p: *0 | _p} & {_p: 2}',
+    'x: {_#A?: {p: int}, v: _#A} & {_#A: {p: 1}}',
   ]) assert.throws(() => load(source), error => error.diagnostic?.code === 'unsupported', source);
 });
 
@@ -286,6 +285,97 @@ test('JSON marshaling and validation use official CUE hidden presence rules', ()
   const input = {payload: '{"_pin":2}'};
   assert.equal(model.compile('#D').check(input), false);
   assert.equal(model.complete('#D', input).ok, false);
+});
+
+test('deferred hidden aliases read authored conjuncts, scopes, and static selectors', () => {
+  const sources = [
+    'x: {_p?: int, p: _p} & {_p: 2}',
+    'x: {_p!: int, p: _p} & {_p: 2}',
+    'x: {_p: *1 | int, p: _p} & {_p: 2}',
+    'x: {_p: *1 | int, p: _p} & {_p: 2} & {p: 3}',
+    'x: {_p?: int, p?: _p}',
+    'x: {_p?: int, p: _p}',
+    'x: *{_p?: int, y: _p} | {y: 2}',
+    'x: *{_p!: int, y: _p} | {y: 2}',
+    'x: *{_p!: int, y: 1} | {y: 2}',
+    'x: {_p?: int, child: {p: _p}} & {_p: 2}',
+    'x: {_p?: int, p: x._p} & {_p: 2}',
+    'x: {_p?: [...int], p: _p} & {_p: [1, 2]}',
+    'x: {_p?: {a: int}, p: _p} & {_p: {a: 2, b: 3}}',
+    'x: {_p?: {child: {v: int}}, p: _p.child.v} & {_p: {child: {v: 2}}}',
+    'x: {c: {_p?: int, "_p": 3}, p: c._p} & {c: {_p: 2}}',
+    'x: {c: {_p: *1 | int}, p: c._p} & {c: {_p: 2}}',
+    'x: {_#A?: int, p: _#A} & {_#A: 2}',
+    'x: {_p?: int, _q?: int, p: _p & _q} & {_p: 2, _q: 2}',
+    'x: {_p?: int, _q?: int, p: _p & _q} & {_p: 2, _q: 3}',
+    'x: {_p?: int, p: _p} & {_p: int, p: _p} & {_p: 2}',
+    'x: {c: {_p: 3}, value: c._p}\ny: x.value',
+    'x: {_p: [1, 2], v: _p[0]}\ny: x.v',
+  ];
+  for (const source of sources) {
+    const oracle = reference(source);
+    const model = load(source);
+    const actual = model.evaluate();
+    assert.equal(actual.ok, oracle.status === 0, source + '\n' + oracle.stderr);
+    if (actual.ok) assert.deepEqual(JSON.parse(model.exportJson()), JSON.parse(oracle.stdout), source);
+  }
+
+  const missing = load('x: {_p?: int, out: _p} & {"_p": 2}').evaluate('x');
+  assert.equal(missing.error.code, 'incomplete');
+  assert.deepEqual(missing.error.path, ['out']);
+  assert.match(missing.error.message, /_p/);
+});
+
+test('deferred hidden alias contracts specialize without reading JavaScript private substitutes', () => {
+  const cases = [
+    ['{_p?: int, p: _p} & {_p: 2}', [{}, {p: 2}, {p: 3}, {_p: 2, p: 2}]],
+    ['{_p?: int, p?: _p}', [{}, {p: 2}, {_p: 2}]],
+    ['{_p?: int, child: {p: _p}} & {_p: 2}', [{}, {child: {p: 2}}, {child: {p: 3}}]],
+    ['{c: {_p?: int, "_p": 3}, p: c._p} & {c: {_p: 2}}', [{}, {p: 2, c: {_p: 3}}, {p: 3, c: {_p: 3}}, {p: 2, c: {_p: 2}}]],
+    ['{_p?: {a: 2}, p: _p} & {_p: {a: 2}}', [{}, {p: {a: 2}}, {p: {a: 2, b: 1}}]],
+    ['{_p?: [...int], p: _p} & {_p: [1, 2]}', [{}, {p: [1, 2]}, {p: [1, 3]}, {p: [1]}]],
+    ['*{_p?: int, y: _p} | {y: 2}', [{}, {y: 2}, {y: 1}]],
+  ];
+  for (const [expr, inputs] of cases) {
+    const schema = '#D: ' + expr;
+    const model = load(schema);
+    const validator = model.compile('#D');
+    for (const input of inputs) {
+      const source = schema + '\nx: #D & ' + JSON.stringify(input);
+      const oracle = reference(source, ['export', '-e', 'x', '-']);
+      const result = model.complete('#D', input);
+      const valid = oracle.status === 0;
+      assert.equal(result.ok, valid, source + '\n' + oracle.stderr);
+      if (result.ok) {
+        const expected = JSON.parse(oracle.stdout);
+        assert.deepEqual(JSON.parse(JSON.stringify(result.value)), expected, source);
+        assert.equal(validator.check(expected), true, source);
+      }
+      const completeInput = valid && Object.keys(JSON.parse(oracle.stdout)).length === Object.keys(input).length;
+      if (!valid || completeInput) {
+        assert.equal(validator.check(input), valid, source);
+        assert.equal(validator.validate(input).ok, valid, source);
+      }
+    }
+  }
+  const shaped = load('#D: {_p?: int, p: _p} & {_p: 2}');
+  assert.match(shaped.types('#D').declaration, /"p": 2/);
+  assert.equal(shaped.jsonSchema('#D').properties.p.const, 2);
+  const optionalReceiver = load('#D: {c?: {_p: 2}, p: c._p}');
+  assert.throws(() => optionalReceiver.compile('#D'), error => error.diagnostic?.code === 'unsupported');
+});
+
+test('JSON text validation resolves deferred hidden aliases from authored schemas', () => {
+  const schema = 'import "encoding/json"\n#Inner: {_pin!: int, value: _pin} & {_pin: 2}\n#D: {payload!: json.Validate(#Inner)}';
+  const model = load(schema);
+  const validator = model.compile('#D');
+  for (const payload of ['{"value":2}', '{"value":3}', '{"_pin":2,"value":2}', '{}']) {
+    const input = {payload};
+    const source = schema + '\nx: #D & ' + JSON.stringify(input);
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    assert.equal(validator.check(input), oracle.status === 0, source);
+    assert.equal(model.complete('#D', input).ok, oracle.status === 0, source);
+  }
 });
 
 test('predeclared integer ranges and reserved aliases match official CUE at exact boundaries', () => {

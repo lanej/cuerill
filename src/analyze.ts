@@ -1502,6 +1502,20 @@ class Analyzer {
   ): Choice | undefined {
     if (expr.kind !== "reference" || scope.parent === undefined) return undefined;
 
+    const readsHidden = isHiddenName(expr.name) ||
+      expr.selectors?.some((selector) => "name" in selector && selector.definition === true && isHiddenName(selector.name)) === true;
+    const privateAlias = readsHidden ? this.scopedReference(expr, scope, true, undefined, true) : undefined;
+    if (privateAlias?.hidden !== undefined) {
+      if (this.fixedHiddenAlias(expr, scope)) {
+        return this.reference(expr, scope);
+      }
+
+      this.deferred = true;
+      this.referencedScopes.add(privateAlias.scope);
+      references.push(privateAlias);
+      return choice({ kind: "scalar", type: "any", sources: [expr.span] });
+    }
+
     const packageReceiver =
       expr.selectors !== undefined && this.findLexicalScope(scope, expr.name, expr.span) === this.root;
     if (packageReceiver && !allowPackageReceiver) return undefined;
@@ -1562,6 +1576,47 @@ class Analyzer {
     }
 
     return value;
+  }
+
+  private fixedHiddenAlias(expr: Reference, scope: Scope): boolean {
+    const origin = this.lexicalScope(scope, expr.name, expr.span);
+    if (origin.hiddenConstraints?.has(expr.name) === true) return false;
+
+    if (expr.selectors === undefined) {
+      if (isDefinitionName(expr.name)) return true;
+
+      const value = this.definition(origin, expr.name, expr.span);
+      const atom = value.branches[0];
+      return value.branches.length === 1 && atom?.kind === "scalar" && "literal" in atom;
+    }
+
+    const group = isHiddenName(expr.name) ? origin.definitionGroups.get(expr.name) : origin.groups.get(expr.name);
+    const declaration = group?.length === 1 ? group[0] : undefined;
+    if (declaration?.kind === "field" && declaration.presence !== "regular") return false;
+
+    let value = declaration?.value;
+    for (const selector of expr.selectors) {
+      this.budget.consume(selector.span);
+      const label = "name" in selector ? selector : undefined;
+      const index = "index" in selector && selector.index.kind === "literal" ? selector.index.value : undefined;
+      if (value?.kind === "list" && typeof index === "number" && Number.isSafeInteger(index)) {
+        value = value.prefix[index];
+        continue;
+      }
+
+      const name = label?.name ?? (typeof index === "string" ? index : undefined);
+      if (value?.kind !== "struct" || name === undefined) return false;
+
+      this.budget.consume(selector.span, value.declarations.length);
+      const matches = value.declarations.filter((decl): decl is DefDecl | FieldDecl =>
+        label?.definition === true
+          ? decl.kind === "definition" && decl.name === name && decl.hiddenPresence === undefined
+          : decl.kind === "field" && decl.name === name && decl.presence === "regular",
+      );
+      value = matches.length === 1 ? present(matches[0]).value : undefined;
+    }
+
+    return value?.kind === "literal";
   }
 
   private markScalarCycle(scope: Scope, first: string): void {
@@ -2067,13 +2122,15 @@ class Analyzer {
     destination: Scope,
     allowPackageSelf = true,
     indexed?: ReadonlyMap<IndexSelector, IndexedStep>,
+    allowHidden = false,
   ): (AliasReference & { readonly scope: symbol }) | undefined {
-    if (isScopedName(expr.name)) return undefined;
+    const hiddenRoot = allowHidden && isHiddenName(expr.name);
+    if (isScopedName(expr.name) && !hiddenRoot) return undefined;
 
     const origin = this.findLexicalScope(destination, expr.name, expr.span);
     if (origin === undefined || (!allowPackageSelf && origin === this.root)) return undefined;
 
-    const group = origin.groups.get(expr.name);
+    const group = hiddenRoot ? origin.definitionGroups.get(expr.name) : origin.groups.get(expr.name);
     if (group === undefined) return undefined;
 
     // A self-qualified path follows the current instance of its authored declaration.
@@ -2081,7 +2138,7 @@ class Analyzer {
     const parts: (string | number)[] = [expr.name];
     for (let scope: Scope | undefined = destination; scope && scope !== origin; scope = scope.parent) {
       this.budget.consume(expr.span);
-      if (scope.owner === group && expr.selectors !== undefined) {
+      if (!hiddenRoot && scope.owner === group && expr.selectors !== undefined) {
         anchor = scope;
         parts.pop();
         break;
@@ -2091,11 +2148,15 @@ class Analyzer {
     // References to independent package values keep their original meaning.
     if (anchor === this.root) return undefined;
 
+    let hidden = hiddenRoot ? { key: this.definitionKey(expr.name), index: 0 } : undefined;
     const indexPath: IndexedStep[] = [];
     for (const selector of expr.selectors ?? []) {
       this.budget.consume(selector.span);
       let step: IndexedStep | undefined;
       if ("name" in selector && !selector.definition) {
+        step = selector.name;
+      } else if ("name" in selector && allowHidden && isHiddenName(selector.name) && hidden === undefined) {
+        hidden = { key: this.definitionKey(selector.name), index: parts.length };
         step = selector.name;
       } else if ("index" in selector) {
         step = indexed?.get(selector);
@@ -2123,6 +2184,7 @@ class Analyzer {
           span: expr.span,
           scope: anchor.token,
           selectors: parts.slice(1),
+          ...(hidden === undefined ? {} : { hidden }),
           ...(indexPath.length > 0 ? { indexPath } : {}),
         }
       : undefined;
