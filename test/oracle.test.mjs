@@ -4184,3 +4184,201 @@ test('invalid regexes and unimplemented RE2 syntax fail explicitly', () => {
       error instanceof CueError && error.diagnostic.code === 'unsupported', pattern);
   }
 });
+
+test('nested definitions have lexical scopes distinct from data labels and export fields', () => {
+  const cases = [
+    '#T: 1\nx: {out: #T, #T: 2, inner: { #T: 3, out: #T }}',
+    'x: {#N: int, out: #N, #N: 2}',
+    'x: {#N: *2 | int, out: #N}',
+    'x: {#N: policy, policy: 2, out: #N}',
+    'x: {#N: {field!: int}, value: 2}',
+    'x: {#N: 3, "#N":4, result: #N}\ny: [x.#N, x."#N", x["#N"]]',
+    'x: {"#A": {#B:5}}\ny: x["#A"].#B',
+    'x: {#A: int, #B: {#S: string}} & {#A: 2}\ny: [x.#A, x.#B.#S & "ok"]',
+    'x: {#A: 1} & {#B: 2}\ny: [x.#A, x.#B]',
+    'x: {#A: 2, y: x.#A}',
+    '#R: {#A: {#B: 2}, y: #R.#A.#B}\nx: #R',
+    '#R: {x: 2}\ny: #R & {#A: 3}\nz: y.#A',
+    'r: {#S:{x:1}, #S:{y:2}}\nx:r.#S',
+    '#R: {#S:{x:1}}\nx: #R & {#S:{y:2}}',
+    'x: close({x: 2}) & {#A: 3}\nz: x.#A',
+    '#R: {[string]: int, #Label: "tag"}\nx: #R & {(#R.#Label): 1}',
+    '#R: {#Item: {mode!: "on", options: {enabled: bool}}}\nx: #R.#Item & {mode:"on",options: {enabled: true}}',
+    '#R: {#Item: {mode!: "on", options: {enabled: bool}}}\nx: #R.#Item & {mode:"on",options: {enabled: true, other: true}}',
+    '#R: {#Meta: {#A: 3}, #Meta, x: 2}\nx: #R\ny: x.#A',
+    'x: {#Item: {a: int}, #Item, b: 2} & {a: 1}',
+    'x: [for n in [1,2] {{#Item:n, value:#Item}}]\ny: x[1].#Item',
+    'x: {for n in [1] {#Item: n}}\ny: x.#Item',
+    'x: len({#A: 1, "#A": 2, value: 3})',
+    'x: {#A: 3,a:2} == {#A: 4,a:2}',
+    'x: {#A: 1, field: true} | {#A: 2, field: true}',
+    'x: *{#A: 1, field: true} | {#A: 2, field: true}',
+    'x: {#A: 1 & 2, field: false} | {field: true}',
+    'x: {#A: {v: 1&2}}',
+    'x: {#A: 1} & {#A: 2}',
+    'x: {#A: _|_}',
+    'import "list"\nx: {#A: list.Contains(1) & [2]}',
+    'import "list"\nx: {#A: list.MinItems(1) & [...int]}',
+    'import "list"\nx: list.MatchN([{#T:1,a:2}],1,{#T:2,a:2})',
+  ];
+  for (const source of cases) {
+    const oracle = reference(source);
+    const actual = load(source).evaluate();
+    assert.equal(actual.ok, oracle.status === 0, source + '\n' + oracle.stderr);
+    if (actual.ok) assert.deepEqual(JSON.parse(JSON.stringify(actual.value)), JSON.parse(oracle.stdout), source);
+  }
+});
+
+test('qualified nested schema APIs preserve type names, hidden definitions and recursive closure', async () => {
+  const source = `
+#Package: {
+  #Settings: { mode!: "service", port: *80 | int, transport!: {id!: string} }
+  settings?: #Settings
+}
+config: {
+  #Settings: { host!: string }
+  "#Settings": "a separate data field"
+}
+"#Package.#Settings": "ordinary package data with punctuation"
+`.replace('\\n"#Package.#Settings": "ordinary package data with punctuation"', '');
+  const program = load(source);
+  const name = '#Package.#Settings';
+  const {default: Ajv2020} = await import('ajv/dist/2020.js');
+  const ajv = new Ajv2020({strict: true, ownProperties: true});
+  const projected = ajv.compile(program.jsonSchema(name));
+  const validator = program.compile(name);
+  for (const input of [
+    {mode: 'service', transport: {id:'http'}},
+    {mode: 'service', port: 81, transport: {id:'http'}},
+    {mode: 'service', port: 1.5, transport: {id:'http'}},
+    {mode: 'service', transport: {id:'http', timeout: 5}},
+    {mode: 'service', transport: {id:5}},
+    {mode: 'client', transport: {id:'http'}},
+    {mode: 'service', transport: {id:'http'}, '#Settings': 3},
+  ]) {
+    const oracle = reference(source + '\nx: ' + name + ' & ' + JSON.stringify(input), ['export','-e','x','-']);
+    const result = program.complete(name, input);
+    const label = JSON.stringify(input) + '\n' + oracle.stderr;
+    assert.equal(result.ok, oracle.status === 0, label);
+    if (result.ok) assert.deepEqual(JSON.parse(JSON.stringify(result.value)), JSON.parse(oracle.stdout), label);
+
+    const dense = {port:80, ...input};
+    assert.equal(validator.check(dense), result.ok, label);
+    assert.equal(validator.validate(dense).ok, result.ok, label);
+    assert.equal(projected(dense), result.ok, label);
+  }
+
+  const text = program.types(name).declaration;
+  assert.match(text, /^export type Settings = /);
+  assert.doesNotMatch(text, /#Package|#Settings/);
+  assert.throws(() => program.types([name, 'config.#Settings']), (error) =>
+    error.diagnostic?.code === 'unsupported' && /Duplicate generated type Settings/.test(error.message));
+  assert.equal(program.compile('config.#Settings').check({host: 'localhost'}), true);
+  assert.equal(program.evaluate('config').value['#Settings'], 'a separate data field');
+  const exact = load('a: {#N:1}\n"a.#N": 2');
+  assert.equal(exact.evaluate('a.#N').value, 2);
+});
+
+test('inconsistent nested definitions reject invisible configurations in all projections', async () => {
+  const source = '#Bad: {inner: {#T: 1 & 2}, ready: true}\nx: #Bad';
+  const oracle = reference(source);
+  assert.notEqual(oracle.status, 0);
+  assert.match(oracle.stderr, /#T/);
+  const program = load([{file:'nested.cue',text:source}]);
+  const data = {inner:{},ready:true};
+  const invalid = program.complete('#Bad', data);
+  assert.deepEqual(invalid.error.path, ['inner','#T']);
+  assert.equal(invalid.error.code, 'conflict');
+  assert.ok(invalid.error.sources.some(({file}) => file === 'nested.cue'));
+  const validator = program.compile('#Bad');
+  assert.equal(validator.check(data), false);
+  assert.deepEqual(validator.validate(data).error.path, ['inner','#T']);
+  assert.match(program.types('#Bad').declaration, /"inner": never/);
+  const {default: Ajv2020} = await import('ajv/dist/2020.js');
+  assert.equal(new Ajv2020({strict: true}).compile(program.jsonSchema('#Bad'))(data), false);
+});
+
+test('imported package namespaces retain reusable nested definitions', () => {
+  const fixture = importFixture();
+  const library = {
+    file: 'profile/nested.cue',
+    text: `package service
+#API: { #Request: { id!: string, body!: { count: int } }, #Version: 3 }
+namespace: { #Flag: bool, "#Flag": "data" }
+`,
+  };
+  writeFileSync(join(fixture.directory, library.file), library.text);
+  try {
+    for (const [expression, answer] of [
+      ['defs.#API.#Request & {id:"test",body:{count:2}}', {id:'test',body:{count:2}}],
+      ['defs.#API.#Request & {id:"test",body:{count:2,extra:true}}', undefined],
+      ['[defs.#API.#Version, defs.namespace.#Flag & true, defs.namespace."#Flag"]', [3,true,'data']],
+    ]) {
+      const files = [{file:'main.cue',text:`package root
+import defs "example.test/app/profile:service"
+x: ${expression}
+`}];
+      const program = load(files, {
+        resolveImport: (request) => {
+          const loaded = fixture.resolveImport(request);
+          return request.packageName === 'service' && loaded ? [...loaded, library] : loaded;
+        },
+      });
+      const oracle = fixture.exportRoot(files, 'x');
+      const actual = program.evaluate('x');
+      assert.equal(actual.ok, oracle.status === 0, expression + '\n' + oracle.stderr);
+      if (actual.ok) {
+        assert.deepEqual(JSON.parse(JSON.stringify(actual.value)), JSON.parse(oracle.stdout), expression);
+        assert.deepEqual(JSON.parse(JSON.stringify(actual.value)), answer, expression);
+      }
+    }
+  } finally {
+    rmSync(fixture.directory, {recursive:true,force:true});
+  }
+});
+
+test('nested definition cycles, missing names and refinements needing reevaluation are explicit', () => {
+  for (const [expression, code] of [
+    ['r: {#A: #B, #B: #A, value: 1}', 'cycle'],
+    ['r: {#A:2, "#A": 4}\nx: r.#B', 'reference'],
+    ['r: {#A:2}\nx: r."#A"', 'reference'],
+    ['r: {value:#A} & {#A: 2}', 'reference'],
+    ['r: {#A: *1|int, value: #A} & {#A:2}', 'unsupported'],
+  ]) {
+    assert.throws(() => load(expression), (error) => error.diagnostic?.code === code, expression);
+  }
+
+  const chain = Array.from({length:100}, (_,i) => '#Alias' + i + ': #Alias' + (i+1)).join(', ');
+  assert.throws(() => load('r: {' + chain + ', #Alias100: 1}'), (error) => error.diagnostic?.code === 'limit');
+});
+
+test('nested schema reevaluation and definition equality limits fail explicitly', () => {
+  const cases = [
+    'r: {a:{#A:*1|int}, b:a.#A} & {a:{#A:2}}',
+    'r: {a:[{#A:*1|int}], b:a[0].#A} & {a:[{#A:2}]}',
+    'r: {a:{#A:{#B:*1|int}}, b:a.#A.#B} & {a:{#A:{#B:2}}}',
+    'r: {a:{#A:*"one"|string}, (a.#A):3} & {a:{#A:"two"}}',
+    'import "list"\nx: *{#A:list.MinItems(1)&[...int]} | 9',
+    'import "list"\n#X: {#A:list.MinItems(1)&[...int]} | 9\nx:#X & {}',
+    'import "list"\nx: list.Contains([{#A:1,a:2}], {#A:2,a:2})',
+    'import "list"\nx: list.Contains([{#A:1,a:2}], {a:2})',
+    'r: {#S:{x:1}} & {#S:{y:2}}',
+    'import "list"\nx: (*{#A:[...int],v:1} | {#A:[1],v:2}) & {#A:list.MinItems(1)}',
+    'import "list"\n#R: *{#A:[...int],v:1} | {#A:[1],v:2}\nx: #R & {#A:list.MinItems(1)}',
+    'import "list"\nx: (*{v:1} | {v:2}) & {#A:list.MinItems(1)&[...int]}',
+    'import "list"\nx: (*{v:1} | {v:2}) & {child:{#A:list.MinItems(1)&[...int]},v:1}',
+    'r:close({#S:{x:1}}) & close({#S:{y:2}})\nx:r.#S',
+  ];
+  for (const source of cases) {
+    assert.throws(() => load(source), (error) => error.diagnostic?.code === 'unsupported', source);
+  }
+
+  const min = 'import "list"\nx: {#A:list.MinItems(1)&[...int]}';
+  const oracle = reference(min, ['export','-e','x','-']);
+  assert.equal(oracle.status, 0, oracle.stderr);
+  assert.equal(load(min).exportJson('x'), '{}');
+
+  const unequal = reference(cases[6], ['export','-e','x','-']);
+  assert.equal(unequal.status, 0, unequal.stderr);
+  assert.equal(JSON.parse(unequal.stdout), false);
+});

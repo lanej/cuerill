@@ -72,7 +72,7 @@ export function checkNames(expr: Expr, known: KnownName, budget: Budget, allowDe
       const fields = new Set<string>();
       for (const declaration of expr.declarations) {
         budget.consume(declaration.span);
-        if (declaration.kind === "field" && !declaration.quoted) {
+        if (declaration.kind === "definition" || (declaration.kind === "field" && !declaration.quoted)) {
           fields.add(declaration.name);
         }
       }
@@ -82,10 +82,6 @@ export function checkNames(expr: Expr, known: KnownName, budget: Budget, allowDe
         if (declaration.kind === "comprehension") {
           checkComprehension(declaration, inStruct, budget);
           continue;
-        }
-
-        if (declaration.kind === "definition") {
-          fail("unsupported", "Nested definitions are unsupported", declaration.span);
         }
 
         if (declaration.kind === "dynamicField") {

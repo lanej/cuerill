@@ -1,7 +1,7 @@
 import { fail, limits, present } from "./ast.js";
 import type { Span } from "./ast.js";
 import { violatesPresentListConstraints } from "./list-constraints.js";
-import { choice, meet } from "./value.js";
+import { choice, invalidDefinition, meet } from "./value.js";
 import type { Atom, Budget, Choice } from "./value.js";
 
 export interface ListMatch {
@@ -52,6 +52,8 @@ function validFinal(value: Choice, budget: Budget, depth: number): boolean {
   return value.branches.some((atom) => {
     budget.consume(span);
     if (atom.kind === "struct") {
+      if (invalidDefinition(atom, budget, depth)) return false;
+
       for (const field of atom.fields.values()) {
         budget.consume(span);
         if (field.references !== undefined && field.presence !== "optional") {

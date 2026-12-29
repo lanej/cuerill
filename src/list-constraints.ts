@@ -86,3 +86,38 @@ export function conflictsAtPresentListConstraints(
 
   return false;
 }
+
+/** A definition can be valid alone but have a pending validator that prunes an enclosing choice. */
+export function pendingDefinitionValidator(value: Choice, budget: Budget): boolean {
+  const span = present(value.sources[0]);
+  const spend = (units?: number) => {
+    budget.consume(span, units);
+  };
+
+  return value.branches.some(
+    (branch) =>
+      conflictsAtPresentListConstraints(branch, spend) && !conflictsAtPresentListConstraints(branch, spend, 0, true),
+  );
+}
+
+export function definitionNeedsBranchEvaluation(atom: Atom, budget: Budget, depth = 0): boolean {
+  if (atom.kind === "scalar") return false;
+
+  const span = present(atom.sources[0]);
+  budget.consume(span);
+  if (depth > limits.depth) fail("limit", "CUE nested definition depth limit exceeded", span);
+
+  const nested = (choice: Choice) =>
+    choice.branches.some((branch) => definitionNeedsBranchEvaluation(branch, budget, depth + 1));
+  if (atom.kind === "list") return atom.prefix.some(nested);
+
+  for (const definition of atom.definitions?.values() ?? []) {
+    if (pendingDefinitionValidator(definition, budget) || nested(definition)) return true;
+  }
+
+  for (const field of atom.fields.values()) {
+    if (field.presence !== "optional" && nested(field.value)) return true;
+  }
+
+  return false;
+}

@@ -6,7 +6,7 @@ import { authoredStringOrder } from "./string-list-order.js";
 import { sameStringTests } from "./string-tests.js";
 import { authoredMembership, authoredUniqueness, sameListNeedles } from "./list-equality.js";
 import { matchesList, sameListMatches } from "./list-match.js";
-import { Budget, presentOperandBranches } from "./value.js";
+import { Budget, invalidDefinition, presentOperandBranches, sameDefinitions } from "./value.js";
 import type { Atom, Choice, Limit } from "./value.js";
 
 export type Json = Scalar | Json[] | { [key: string]: Json };
@@ -166,6 +166,11 @@ class Exporter {
       if (
         left.closed !== right.closed ||
         left.fields.size !== right.fields.size ||
+        !sameDefinitions(left, right, (a, b) => {
+          if (--this.remaining < 0) throw issue("limit", "CUE export work limit exceeded", path, left.sources);
+
+          return this.sameChoice(a, b, path);
+        }) ||
         left.labelRules !== right.labelRules ||
         left.labelClosures !== right.labelClosures
       ) {
@@ -319,6 +324,17 @@ class Exporter {
         return atom.prefix.map((item, index) => this.fromChoice(item, [...path, index]));
       }
       case "struct": {
+        if (atom.definitions !== undefined) {
+          const budget = new Budget((units) => {
+            this.remaining -= units;
+            if (this.remaining < 0) throw issue("limit", "CUE export work limit exceeded", path, atom.sources);
+          });
+          const invalid = invalidDefinition(atom, budget, path.length);
+          if (invalid) {
+            throw issue("conflict", "Incompatible CUE definition", [...path, invalid[0]], invalid[1].sources);
+          }
+        }
+
         const entries: [string, Json][] = [];
         for (const [key, field] of atom.fields) {
           if (field.presence === "optional") {

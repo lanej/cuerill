@@ -35,7 +35,7 @@ import {
   literalLabels,
   testLabel,
 } from "./label.js";
-import { conflictsAtPresentListConstraints } from "./list-constraints.js";
+import { conflictsAtPresentListConstraints, definitionNeedsBranchEvaluation } from "./list-constraints.js";
 import { violatesPresentListLength } from "./list-length.js";
 import { compileRegex } from "./regex.js";
 import { callList, callMatchN } from "./stdlib-list.js";
@@ -46,6 +46,7 @@ import {
   Budget,
   choice,
   closeLabels,
+  combineDefinitions,
   joinSources,
   labelConstraint,
   meet,
@@ -53,12 +54,21 @@ import {
   viable,
   withPresence,
 } from "./value.js";
-import type { Atom, Choice, Constraint, FieldValue, LabelRule, SiblingReference, Struct } from "./value.js";
+import type {
+  Atom,
+  Choice,
+  Constraint,
+  FieldValue,
+  LabelRule,
+  NestedDefinitions,
+  SiblingReference,
+  Struct,
+} from "./value.js";
 
 type FieldDecl = Extract<Declaration, { kind: "field" }>;
 type DynamicFieldDecl = Extract<Declaration, { kind: "dynamicField" }>;
 type PatternDecl = Extract<Declaration, { kind: "pattern" }>;
-type DefDecl = Extract<Declaration, { kind: "definition" | "embedding" }>;
+type DefDecl = Extract<Declaration, { kind: "definition" }>;
 type StructExpr = Extract<Expr, { kind: "struct" }>;
 type Reference = Extract<Expr, { kind: "reference" }>;
 type BuiltinCall = Extract<Expr, { kind: "builtin" }>;
@@ -92,6 +102,9 @@ interface Scope {
   readonly names: ReadonlySet<string>;
   readonly hasEmbeddings: boolean;
   readonly fields: Map<string, FieldValue>;
+  readonly definitionGroups: ReadonlyMap<string, DefDecl[]>;
+  readonly definitions: Map<string, Choice>;
+  readonly definitionReads: Set<string>;
   readonly locals?: ReadonlyMap<string, () => Choice>;
   readonly comprehensions?: {
     readonly declarations: readonly Comprehension[];
@@ -99,6 +112,7 @@ interface Scope {
     reads: Set<string> | undefined;
     failure: readonly Span[] | undefined;
     embeddedClosure?: EmbeddingClosure;
+    nestedDefinitions?: NestedDefinitions;
     generatedPatterns?: readonly Patterns[];
     resolvedPatterns?: Patterns;
   };
@@ -117,6 +131,7 @@ interface Patterns {
 
 interface ProjectionCheck {
   readonly binding: Binding;
+  readonly definition?: true;
   readonly parent: Scope | undefined;
   readonly name: string;
   readonly span: Span;
@@ -180,6 +195,9 @@ function fieldScope(declarations: readonly Declaration[], closed: boolean, paren
     names: new Set(fields.filter((field) => !field.quoted).map((field) => field.name)),
     hasEmbeddings: declarations.some((declaration) => declaration.kind === "embedding"),
     fields: new Map(),
+    definitionGroups: declarationsByName(declarations.filter((declaration) => declaration.kind === "definition")),
+    definitions: new Map(),
+    definitionReads: new Set(),
     ...(comprehensions.length > 0
       ? {
           comprehensions: { declarations: comprehensions, fields: undefined, reads: undefined, failure: undefined },
@@ -209,6 +227,7 @@ export class AnalysisContext {
   readonly closedConjunctions = new WeakSet<Choice>();
   hasShallowDefinitionsOrClosedConjunctions = false;
   hasUniqueItems = false;
+  hasNestedDefinitions = false;
   readonly beforePattern = new WeakMap<FieldValue, Choice>();
 }
 
@@ -221,8 +240,6 @@ class Analyzer {
   private readonly scopes = new WeakMap<Scope, WeakMap<StructExpr, Scope>>();
   private readonly checkedComprehensions = new WeakSet<Expr>();
   private readonly patterns = new WeakMap<Scope, Patterns>();
-  private readonly definitions = new Map<string, Choice>();
-  private readonly defDecls: Map<string, DefDecl[]>;
   private readonly root: Scope;
   private readonly importScope = fieldScope([], false);
   private deferred = false;
@@ -234,7 +251,6 @@ class Analyzer {
     private readonly context: AnalysisContext,
   ) {
     this.budget = context.budget;
-    this.defDecls = declarationsByName(declarations.filter((d) => d.kind === "definition"));
     this.root = fieldScope(declarations, false);
   }
 
@@ -252,9 +268,7 @@ class Analyzer {
           return true;
         }
 
-        return name.startsWith("#")
-          ? this.defDecls.has(name)
-          : this.findLexicalScope(this.root, name, span) !== undefined;
+        return this.findLexicalScope(this.root, name, span) !== undefined;
       };
 
       for (const declaration of file.declarations) {
@@ -281,8 +295,8 @@ class Analyzer {
   model(): ProgramModel {
     this.materializeLabels(this.root);
     let invalidDefinition: Choice | undefined;
-    for (const [name, declarations] of this.defDecls) {
-      const value = this.definition(name, present(declarations[0]).span);
+    for (const [name, declarations] of this.root.definitionGroups) {
+      const value = this.definition(this.root, name, present(declarations[0]).span);
       if (!invalidDefinition && !this.hasValue(value)) {
         invalidDefinition = { branches: [], sources: value.sources };
       }
@@ -291,8 +305,8 @@ class Analyzer {
     // Package export validates definitions. A named selection can still be
     // evaluated independently, or use bottom to prune an alternative.
     const root = this.struct(this.declarations, this.root, this.span);
-    for (const { parent, name, span } of this.pendingProjections.values()) {
-      const value = parent ? parent.fields.get(name)?.value : this.definitions.get(name);
+    for (const { parent, definition, name, span } of this.pendingProjections.values()) {
+      const value = definition ? (parent ?? this.root).definitions.get(name) : parent?.fields.get(name)?.value;
       if (!value || !this.hasValue(value)) {
         fail("unsupported", "Selecting through an impossible or unresolved CUE struct is unsupported", span);
       }
@@ -305,7 +319,7 @@ class Analyzer {
           ? { branches: [], sources: this.root.comprehensions.failure }
           : choice(root)),
       fields: root.fields,
-      definitions: this.definitions,
+      definitions: root.definitions ?? this.root.definitions,
       deferred: this.deferred,
     };
   }
@@ -327,21 +341,21 @@ class Analyzer {
     }
   }
 
-  private definition(name: string, span: Span): Choice {
-    const cached = this.definitions.get(name);
+  private definition(scope: Scope, name: string, span: Span): Choice {
+    const cached = scope.definitions.get(name);
     if (cached) {
       return cached;
     }
 
-    const declarations = this.defDecls.get(name);
+    const declarations = scope.definitionGroups.get(name);
     if (!declarations) {
       fail("reference", `Unknown CUE definition ${name}`, span);
     }
 
     return this.resolve(declarations, name, span, () => {
-      let result = this.expr(present(declarations[0]).value, true, this.root, declarations);
+      let result = this.expr(present(declarations[0]).value, true, scope, declarations);
       for (const declaration of declarations.slice(1)) {
-        result = this.meet(result, this.expr(declaration.value, true, this.root, declarations));
+        result = this.meet(result, this.expr(declaration.value, true, scope, declarations));
       }
       result = this.close(result, 0);
       if (this.context.shallowClosed.has(result)) {
@@ -357,9 +371,41 @@ class Analyzer {
         result = definition;
       }
 
-      this.definitions.set(name, result);
+      if (scope.parent !== undefined && this.deferred && this.definitionNeedsDeferred(result)) {
+        fail("unsupported", "Deferred field references inside nested CUE definitions are unsupported", span);
+      }
+
+      this.context.hasNestedDefinitions ||= scope.parent !== undefined;
+      scope.definitions.set(name, result);
       return result;
     });
+  }
+
+  private definitionNeedsDeferred(value: Choice, seen = new WeakSet<Choice>(), depth = 0): boolean {
+    const span = present(value.sources[0]);
+    this.budget.consume(span);
+    if (depth > limits.depth) fail("limit", "CUE nested definition depth limit exceeded", span);
+
+    if (seen.has(value)) return false;
+
+    seen.add(value);
+    const check = (child: Choice) => this.definitionNeedsDeferred(child, seen, depth + 1);
+    for (const atom of value.branches) {
+      this.budget.consume(span);
+      if (atom.kind === "struct") {
+        for (const field of atom.fields.values()) {
+          if (field.references !== undefined || check(field.value)) return true;
+        }
+        if (atom.pattern && check(atom.pattern)) return true;
+
+        if (atom.labelRules?.some((rule) => check(rule.value)) === true) return true;
+      }
+
+      if (atom.kind === "list" && (atom.prefix.some(check) || (atom.rest !== undefined && check(atom.rest)))) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private pattern(scope: Scope): Patterns | undefined {
@@ -938,7 +984,7 @@ class Analyzer {
         return this.importScope;
       }
 
-      if (scope.names.has(name) || scope.locals?.has(name) === true) {
+      if (scope.names.has(name) || scope.definitionGroups.has(name) || scope.locals?.has(name) === true) {
         return scope;
       }
     }
@@ -946,7 +992,8 @@ class Analyzer {
   }
 
   private lexicalScope(start: Scope, name: string, span: Span): Scope {
-    return this.findLexicalScope(start, name, span) ?? fail("reference", `Unknown CUE field ${name}`, span);
+    const kind = name.startsWith("#") ? "definition" : "field";
+    return this.findLexicalScope(start, name, span) ?? fail("reference", `Unknown CUE ${kind} ${name}`, span);
   }
 
   private declaredChild(
@@ -968,13 +1015,14 @@ class Analyzer {
     }
 
     this.materializeLabels(scope);
-    if (scope.groups.has(label.name)) {
+    if (label.definition ? scope.definitionGroups.has(label.name) : scope.groups.has(label.name)) {
       this.budget.consume(label.span);
       return scope;
     }
 
     if (reportMissing && !scope.hasEmbeddings && !scope.dynamic?.reads) {
-      fail("reference", `Unknown CUE field ${label.name}`, label.span);
+      const kind = label.definition ? "definition" : "field";
+      fail("reference", `Unknown CUE ${kind} ${label.name}`, label.span);
     }
 
     return undefined;
@@ -992,13 +1040,15 @@ class Analyzer {
     let scope = owner;
     let label = { name, span };
     let selected: FieldValue | undefined;
+    let observeDefinitions = owner.parent !== undefined;
     let index = start;
     for (; index < selectors.length; index++) {
       this.materializeLabels(scope);
       const group = scope.groups.get(label.name);
-      if (!group || scope.fields.has(label.name) || scope.patterns.length > 0 || scope.comprehensions) {
-        break;
-      }
+      if (!group) break;
+
+      observeDefinitions ||= this.active.has(group);
+      if (scope.fields.has(label.name) || scope.patterns.length > 0 || scope.comprehensions) break;
 
       const next = present(selectors[index]);
       const declaration = group.length === 1 ? group[0] : undefined;
@@ -1012,7 +1062,7 @@ class Analyzer {
         break;
       }
 
-      const childLabel = this.selectorField(next);
+      const childLabel = "name" in next ? next : this.selectorField(next);
       const child = childLabel
         ? this.declaredChild(operand, scope, scope.closed, childLabel, group, "name" in next)
         : undefined;
@@ -1023,6 +1073,14 @@ class Analyzer {
       scope.dynamic?.reads?.add(label.name);
       pending.push({ binding: group, parent: scope, name: label.name, span: next.span });
       scope = child;
+      if (childLabel.definition) {
+        if (observeDefinitions) scope.definitionReads.add(childLabel.name);
+
+        selected = this.definitionField(scope, childLabel.name, childLabel.span, selectors, index + 1);
+        index = selectors.length;
+        break;
+      }
+
       label = childLabel;
     }
 
@@ -1032,9 +1090,9 @@ class Analyzer {
     }
 
     const source = selected ?? this.field(scope, label.name, label.span);
-    const field = inheritClosure
-      ? this.select(this.closeSelection(source), selectors, index, "definition")
-      : this.select(source, selectors, index);
+    const context = inheritClosure ? "definition" : "live";
+    const receiver = inheritClosure ? this.closeSelection(source) : source;
+    const field = this.select(receiver, selectors, index, context, false, observeDefinitions);
     if (field.value.branches.length > 0) {
       for (const projection of pending) {
         this.pendingProjections.set(projection.binding, projection);
@@ -1061,6 +1119,7 @@ class Analyzer {
     start: number,
     context: SelectionContext = "live",
     writtenList = false,
+    observeDefinitions = false,
   ): FieldValue {
     let field = initial;
     let impossibleParent: Span | undefined;
@@ -1071,10 +1130,6 @@ class Analyzer {
       const { span } = selector;
       foldMayDefer ||= field.value.foldMayDefer === true;
       this.budget.consume(span);
-      if ("name" in selector && selector.definition) {
-        fail("unsupported", "Nested CUE definition selectors are unsupported", span);
-      }
-
       if (field.presence === "regular" && field.value.branches.length === 0) {
         return field;
       }
@@ -1084,7 +1139,7 @@ class Analyzer {
       }
 
       const bracket = "key" in selector;
-      const label = this.selectorField(selector);
+      const label = "name" in selector ? selector : this.selectorField(selector);
       const candidates = context === "live" ? field.value.branches : this.presentOperands(field.value, span);
       const atom = candidates[0];
       if (fromImport && field.presence !== "regular") {
@@ -1125,10 +1180,20 @@ class Analyzer {
       }
 
       if (label && atom.kind === "struct") {
-        const next = atom.fields.get(label.name);
-        if (next) {
-          field = next;
-          continue;
+        if (label.definition) {
+          const definition = atom.definitions?.get(label.name);
+          if (definition !== undefined) {
+            if (observeDefinitions) atom.definitionReads?.add(label.name);
+
+            field = { presence: "regular", value: definition };
+            continue;
+          }
+        } else {
+          const next = atom.fields.get(label.name);
+          if (next) {
+            field = next;
+            continue;
+          }
         }
 
         if (impossibleParent) {
@@ -1136,7 +1201,8 @@ class Analyzer {
         }
 
         if (!bracket && !fromImport) {
-          fail("reference", `Unknown CUE field ${label.name}`, span);
+          const kind = label.definition ? "definition" : "field";
+          fail("reference", `Unknown CUE ${kind} ${label.name}`, span);
         }
 
         if (context === "live" && !atom.closed) {
@@ -1193,30 +1259,54 @@ class Analyzer {
     return { ...field, value: this.close(field.value, 1) };
   }
 
-  private definitionSelection(name: string, span: Span, path: readonly ResolvedSelector[]): FieldValue {
-    const cached = this.definitions.get(name);
+  private definitionField(
+    scope: Scope,
+    name: string,
+    span: Span,
+    path: readonly ResolvedSelector[],
+    start: number,
+  ): FieldValue {
+    if (start < path.length) return this.definitionSelection(scope, name, span, path, start);
+
+    return { presence: "regular", value: this.definition(scope, name, span) };
+  }
+
+  private definitionSelection(
+    origin: Scope,
+    name: string,
+    span: Span,
+    path: readonly ResolvedSelector[],
+    start = 0,
+  ): FieldValue {
+    const cached = origin.definitions.get(name);
     if (cached) {
-      return this.select({ presence: "regular", value: cached }, path, 0, "definition");
+      return this.select({ presence: "regular", value: cached }, path, start, "definition");
     }
 
-    const group = this.defDecls.get(name);
+    const group = origin.definitionGroups.get(name);
     const declaration = group?.length === 1 ? group[0] : undefined;
-    const first = present(path[0]);
-    const label = this.selectorField(first);
-    const item = this.declaredListItem(declaration?.value, first, this.root, true);
+    const first = present(path[start]);
+    const label = "name" in first ? first : this.selectorField(first);
+    const item = this.declaredListItem(declaration?.value, first, origin, true);
     let field: FieldValue | undefined;
     if (item) {
-      field = this.select(this.closeSelection(item), path, 1, "definition");
+      field = this.select(this.closeSelection(item), path, start + 1, "definition");
     } else if (label) {
-      const scope = this.declaredChild(declaration?.value, this.root, true, label, group, "name" in first);
+      const scope = this.declaredChild(declaration?.value, origin, true, label, group, "name" in first);
       if (scope) {
-        field = this.fieldSelection(scope, label.name, label.span, path, 1, true);
+        if (label.definition) {
+          if (group !== undefined && this.active.has(group)) scope.definitionReads.add(label.name);
+
+          field = this.definitionField(scope, label.name, label.span, path, start + 1);
+        } else {
+          field = this.fieldSelection(scope, label.name, label.span, path, start + 1, true);
+        }
       }
     }
 
     if (field && group) {
       if (field.value.branches.length > 0) {
-        this.pendingProjections.set(group, { binding: group, parent: undefined, name, span });
+        this.pendingProjections.set(group, { binding: group, definition: true, parent: origin, name, span });
       }
 
       return field;
@@ -1226,7 +1316,7 @@ class Analyzer {
       fail("unsupported", "Selecting from a CUE definition still being unified is unsupported", span);
     }
 
-    return this.select({ presence: "regular", value: this.definition(name, span) }, path, 0, "definition");
+    return this.select({ presence: "regular", value: this.definition(origin, name, span) }, path, start, "definition");
   }
 
   private fixedProjection(value: Choice, depth = 0): boolean {
@@ -1360,8 +1450,11 @@ class Analyzer {
   private reference(expr: Reference, scope: Scope, allowStruct = false): Choice {
     const { name, span } = expr;
     const selectors = expr.selectors?.map((selector) => this.resolveSelector(selector, scope));
+    const origin = this.lexicalScope(scope, name, span);
+    if (name.startsWith("#") && origin !== this.root) origin.definitionReads.add(name);
+
     if (name.startsWith("#") && selectors === undefined) {
-      const value = this.definition(name, span);
+      const value = this.definition(origin, name, span);
       if (value.importClosure === "view") {
         fail("unsupported", "A local alias of an imported shallow definition requires re-expansion", span);
       }
@@ -1372,9 +1465,8 @@ class Analyzer {
     let field: FieldValue;
     let packageField = false;
     if (name.startsWith("#")) {
-      field = this.definitionSelection(name, span, present(selectors));
+      field = this.definitionSelection(origin, name, span, present(selectors));
     } else {
-      const origin = this.lexicalScope(scope, name, span);
       if (origin === this.importScope) {
         const binding = present(this.imports.get(span.file)?.get(name));
         if ("standard" in binding) {
@@ -1406,6 +1498,15 @@ class Analyzer {
     }
 
     if (field.presence === "regular" && field.references === undefined && field.value.branches.length === 0) {
+      return field.value;
+    }
+
+    const finalSelector = selectors?.at(-1);
+    if (finalSelector && "name" in finalSelector && finalSelector.definition) {
+      if (field.references !== undefined || field.presence !== "regular") {
+        fail("unsupported", "A nested CUE definition selector needs a regular value", span);
+      }
+
       return field.value;
     }
 
@@ -1564,12 +1665,7 @@ class Analyzer {
     }
 
     for (const node of state.declarations) {
-      checkComprehension(
-        node,
-        (name, span) =>
-          name.startsWith("#") ? this.defDecls.has(name) : this.findLexicalScope(scope, name, span) !== undefined,
-        this.budget,
-      );
+      checkComprehension(node, (name, span) => this.findLexicalScope(scope, name, span) !== undefined, this.budget);
     }
 
     const fields = new Map<string, FieldValue[]>();
@@ -1577,6 +1673,7 @@ class Analyzer {
     const reads = new Set<string>();
     let closureSources: readonly Span[] | undefined;
     let recursive = false;
+    let nested: NestedDefinitions = {};
     state.reads = reads;
     try {
       for (const node of state.declarations) {
@@ -1606,6 +1703,8 @@ class Analyzer {
         }
 
         for (const atom of yielded) {
+          if (atom.definitions) nested = combineDefinitions(nested, atom, this.budget, 0, node.body.span);
+
           if (atom.closed) {
             if (this.context.composedPatternClosure.has(atom)) {
               fail("unsupported", "Embedding intersecting CUE label closures is unsupported", node.body.span);
@@ -1701,6 +1800,7 @@ class Analyzer {
       }
 
       state.fields = fields;
+      if (nested.definitions) state.nestedDefinitions = nested;
     } finally {
       state.reads = undefined;
     }
@@ -1747,21 +1847,27 @@ class Analyzer {
     this.materializeLabels(scope);
     const fields = new Map<string, FieldValue>();
     const patterns = this.pattern(scope);
-    for (const declaration of declarations) {
-      if (declaration.kind === "definition" && scope.parent !== undefined) {
-        fail("unsupported", "Nested definitions are unsupported", declaration.span);
-      }
+    const embeddedDefinitions: Struct[] = [];
+    for (const [name, group] of scope.definitionGroups) {
+      this.definition(scope, name, present(group[0]).span);
+    }
 
+    for (const declaration of declarations) {
       if (declaration.kind === "embedding") {
-        if (scope.parent === undefined || !scope.closed) {
+        const origin = this.lexicalScope(scope, declaration.name, declaration.span);
+        if (scope.parent === undefined || (!scope.closed && origin !== scope)) {
           fail("unsupported", "Embedding requires a closed struct definition", declaration.span);
         }
 
-        const value = this.definition(declaration.name, declaration.span);
+        if (origin.parent !== undefined) origin.definitionReads.add(declaration.name);
+
+        const value = this.definition(origin, declaration.name, declaration.span);
         const atom = value.branches[0];
         if (value.branches.length !== 1 || atom?.kind !== "struct" || atom.pattern || atom.labelRules) {
           fail("unsupported", "Embedding requires an unambiguous named struct with explicit fields", declaration.span);
         }
+
+        if (atom.definitions) embeddedDefinitions.push(atom);
 
         for (const [name, field] of atom.fields) {
           if (fields.has(name)) {
@@ -1795,9 +1901,18 @@ class Analyzer {
         declaration.kind !== "embedding" && declaration.kind !== "dynamicField" && declaration.kind !== "comprehension",
     );
 
+    let nested: NestedDefinitions =
+      scope.definitions.size > 0 ? { definitions: scope.definitions, definitionReads: scope.definitionReads } : {};
+    for (const embedded of embeddedDefinitions) nested = combineDefinitions(nested, embedded, this.budget, 0, span);
+
+    if (scope.comprehensions?.nestedDefinitions) {
+      nested = combineDefinitions(nested, scope.comprehensions.nestedDefinitions, this.budget, 0, span);
+    }
+
     const atom: Struct = {
       kind: "struct",
       fields,
+      ...nested,
       pattern: undefined,
       ...patterns,
       closed: false,
@@ -1805,6 +1920,10 @@ class Analyzer {
       ...(authoredFieldOrder ? { authoredFieldOrder: true } : {}),
     };
     const embeddedClosure = scope.comprehensions?.embeddedClosure;
+    if (!scope.closed && scope.hasEmbeddings && scope.parent !== undefined) {
+      return this.closeStructAtom(atom, 0);
+    }
+
     if (!embeddedClosure) {
       this.context.directStructs.add(atom);
       return atom;
@@ -2125,7 +2244,16 @@ class Analyzer {
     }
     const labelRules = this.closeLabelRules(atom, depth);
     const pattern = atom.pattern && this.close(atom.pattern, depth + 1);
-    const result = closeLabels({ ...atom, fields, pattern, ...(labelRules ? { labelRules } : {}) });
+    const definitions = atom.definitions;
+    if (definitions) this.budget.consume(present(atom.sources[0]), definitions.size);
+
+    const result = closeLabels({
+      ...atom,
+      fields,
+      pattern,
+      ...(definitions ? { recursivelyScopedDefinitions: new Set(definitions.keys()) } : {}),
+      ...(labelRules ? { labelRules } : {}),
+    });
     this.context.recursiveClosure.add(result);
     if (this.context.composedPatternClosure.has(atom)) {
       this.context.composedPatternClosure.add(result);
@@ -2592,12 +2720,7 @@ class Analyzer {
     const bottom: Choice = { branches: [], sources: [span] };
     if (!argument || expr.arguments.length !== 1 || this.builtinShadowed(expr, scope)) {
       for (const operand of expr.arguments) {
-        checkNames(
-          operand,
-          (name, at) =>
-            name.startsWith("#") ? this.defDecls.has(name) : this.findLexicalScope(scope, name, at) !== undefined,
-          this.budget,
-        );
+        checkNames(operand, (name, at) => this.findLexicalScope(scope, name, at) !== undefined, this.budget);
       }
 
       return bottom;
@@ -2802,12 +2925,7 @@ class Analyzer {
         return this.standardCall(expr, scope);
       case "comprehensionList": {
         if (!this.checkedComprehensions.has(expr)) {
-          checkNames(
-            expr,
-            (name, span) =>
-              name.startsWith("#") ? this.defDecls.has(name) : this.findLexicalScope(scope, name, span) !== undefined,
-            this.budget,
-          );
+          checkNames(expr, (name, span) => this.findLexicalScope(scope, name, span) !== undefined, this.budget);
           this.checkedComprehensions.add(expr);
         }
 
@@ -2908,6 +3026,17 @@ class Analyzer {
     for (const { value, marked, span } of alternatives) {
       this.budget.consume(span);
       const surviving = value.branches.filter((atom) => viable(atom, this.budget));
+      if (
+        this.context.hasNestedDefinitions &&
+        surviving.some((atom) => definitionNeedsBranchEvaluation(atom, this.budget))
+      ) {
+        fail(
+          "unsupported",
+          "An incomplete validator in a nested CUE definition requires branch-local evaluation",
+          span,
+        );
+      }
+
       needsClosure ||= this.context.closedConjunctions.has(value);
       embedsShallowDefinition ||= surviving.length > 0 && this.context.shallowDefinitions.has(value);
       if (surviving.length > 0 && value.importClosure !== undefined) {

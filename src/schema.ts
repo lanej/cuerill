@@ -19,7 +19,7 @@ import {
   permanentStringConflict,
   sortedListElements,
 } from "./string-list-order.js";
-import { Budget, choice as singleChoice } from "./value.js";
+import { Budget, choice as singleChoice, invalidDefinition } from "./value.js";
 import type { Atom, Choice } from "./value.js";
 
 type Schema = boolean | { [key: string]: Json };
@@ -268,6 +268,8 @@ export function generateSchema(value: Choice): { [key: string]: Json } {
         return result;
       }
       case "struct": {
+        if (invalidDefinition(input, budget, depth)) return false;
+
         const fields = [...input.fields].sort(([a], [b]) => {
           if (a < b) return -1;
 

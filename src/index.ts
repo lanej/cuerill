@@ -8,7 +8,8 @@ import type { LoadOptions, Source } from "./load-package.js";
 import { generate } from "./types.js";
 import { generateSchema } from "./schema.js";
 import type { TypeOptions } from "./types.js";
-import type { Choice } from "./value.js";
+import { Budget, viable } from "./value.js";
+import type { Atom, Choice } from "./value.js";
 
 export { CueError } from "./ast.js";
 export type {
@@ -40,19 +41,60 @@ export type { TypeOptions, TypeOutput } from "./types.js";
 
 export type { ImportRequest, LoadOptions, Source } from "./load-package.js";
 
+const qualifiedDefinition = /^(?:#?[A-Za-z_][A-Za-z0-9_]*\.)+#[A-Za-z_][A-Za-z0-9_]*$/;
+
+function nestedSelection(
+  root: Choice,
+  topLevel: (name: string) => Choice | undefined,
+  name: string,
+): Choice | undefined {
+  if (!qualifiedDefinition.test(name)) return undefined;
+
+  const segments = name.split(".", limits.depth + 1);
+  const span = present(root.sources[0]);
+  if (segments.length > limits.depth) fail("limit", "CUE selection path depth limit exceeded", span);
+
+  const budget = new Budget();
+  const seen = new WeakMap<Atom, boolean>();
+  let value = topLevel(present(segments[0]));
+  for (const segment of segments.slice(1)) {
+    if (value === undefined) return undefined;
+
+    const atom = value.branches[0];
+    if (value.branches.length !== 1 || atom?.kind !== "struct") {
+      fail("unsupported", "A nested CUE selection requires an unambiguous struct", present(value.sources[0]));
+    }
+
+    if (!viable(atom, budget, 0, seen)) {
+      fail("unsupported", "Selecting through an impossible CUE struct is unsupported", present(value.sources[0]));
+    }
+
+    if (segment.startsWith("#")) {
+      value = atom.definitions?.get(segment);
+    } else {
+      const field = atom.fields.get(segment);
+      value = field?.presence === "regular" && field.references === undefined ? field.value : undefined;
+    }
+  }
+  return value;
+}
+
 /** Parse and analyze a package and its imports using source text supplied by the host. */
 export function load(source: string | readonly Source[], options: LoadOptions = {}) {
   const program = loadPackage(source, options);
+  const topLevel = (name: string): Choice | undefined => {
+    if (name.startsWith("#")) return program.definitions.get(name);
+
+    const field = program.fields.get(name);
+    return field?.presence === "regular" ? field.value : undefined;
+  };
+
   const select = (name?: string): Choice => {
     if (name === undefined) {
       return program.root;
     }
 
-    const field = program.fields.get(name);
-    let value = program.definitions.get(name);
-    if (!name.startsWith("#") && field?.presence === "regular") {
-      value = field.value;
-    }
+    const value = topLevel(name) ?? nestedSelection(program.root, topLevel, name);
 
     if (!value) {
       fail("reference", `Unknown CUE selection ${name}`, present(program.root.sources[0]));
@@ -83,11 +125,13 @@ export function load(source: string | readonly Source[], options: LoadOptions = 
 
       const selections = names.map((name) => {
         const value = select(name);
-        if (!/^#?[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+        const label =
+          topLevel(name) === undefined && qualifiedDefinition.test(name) ? name.slice(name.lastIndexOf(".") + 1) : name;
+        if (!/^#?[A-Za-z_][A-Za-z0-9_]*$/.test(label)) {
           fail("unsupported", "Type generation requires an identifier selection", present(value.sources[0]));
         }
 
-        return { name: name.replace(/^#/, ""), span: present(value.sources[0]), prepare: () => compileTime(value) };
+        return { name: label.replace(/^#/, ""), span: present(value.sources[0]), prepare: () => compileTime(value) };
       });
       return generate(selections, options);
     },

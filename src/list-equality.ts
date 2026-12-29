@@ -79,8 +79,12 @@ class KeyWork {
 
   constructor(
     private readonly spend: Spend,
-    readonly membership = false,
+    readonly mode: "unique" | "membership" | "needle" = "unique",
   ) {}
+
+  get membership(): boolean {
+    return this.mode === "membership";
+  }
 
   charge(units: number, depth: number): boolean {
     if (this.exceeded || depth > limits.depth || !this.spend(units, depth)) {
@@ -255,6 +259,10 @@ function authoredComposite(
     return false;
   }
 
+  if (atom.definitions !== undefined && work.mode !== "unique") {
+    fail("unsupported", "list.Contains cannot compare values with nested CUE definitions", present(atom.sources[0]));
+  }
+
   const names: string[] = [];
   let final = atom.closed;
   for (const [label, field] of atom.fields) {
@@ -382,7 +390,7 @@ export function listNeedle(atom: Atom, span: Span, spend: Spend): ListNeedle {
   // The builtin requires a concrete scalar, but accepts a shaped list or struct.
   if (atom.kind === "scalar" && !("literal" in atom)) return { atom, text: undefined, concrete: false };
 
-  const work = new KeyWork(spend);
+  const work = new KeyWork(spend, "needle");
   const key: AuthoredParts = { parts: [], concrete: true };
   const stability = authoredKey({ branches: [atom], sources: atom.sources }, work, key, 0);
   if (work.exceeded) fail("limit", "CUE membership work limit exceeded", span);
@@ -441,7 +449,7 @@ function matchItems<T>(
 }
 
 export function authoredMembership(list: List, needles: readonly ListNeedle[], spend: Spend): Membership {
-  const work = new KeyWork(spend, true);
+  const work = new KeyWork(spend, "membership");
 
   return matchItems(list.prefix, needles, work, (item) => authoredItem(item, work, 0));
 }

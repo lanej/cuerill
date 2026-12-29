@@ -2,7 +2,11 @@ import { fail, limits, present } from "./ast.js";
 import type { Bound, Presence, Scalar, Span } from "./ast.js";
 import { labelRegexWork, labelSteps, testLabel } from "./label.js";
 import type { LabelMatcher } from "./label.js";
-import { conflictsAtPresentListConstraints } from "./list-constraints.js";
+import {
+  conflictsAtPresentListConstraints,
+  definitionNeedsBranchEvaluation,
+  pendingDefinitionValidator,
+} from "./list-constraints.js";
 import { intersectListLength, violatesPresentListLength } from "./list-length.js";
 import type { ListLength } from "./list-length.js";
 import { regexConstraintsWork } from "./regex.js";
@@ -79,7 +83,14 @@ export interface LabelClosure {
   readonly matchers: readonly LabelMatcher[];
 }
 
-export interface Struct extends Located {
+export interface NestedDefinitions {
+  readonly definitions?: ReadonlyMap<string, Choice>;
+  /** These definitions were read before a later conjunct could refine them. */
+  readonly definitionReads?: Set<string>;
+  readonly recursivelyScopedDefinitions?: ReadonlySet<string>;
+}
+
+export interface Struct extends Located, NestedDefinitions {
   readonly kind: "struct";
   readonly fields: ReadonlyMap<string, FieldValue>;
   readonly pattern: Choice | undefined;
@@ -375,6 +386,136 @@ function permitsLabel(atom: Struct, key: string, budget: Budget): boolean {
   return !atom.closed || atom.pattern !== undefined || atom.fields.has(key);
 }
 
+export function combineDefinitions(
+  a: NestedDefinitions,
+  b: NestedDefinitions,
+  budget: Budget,
+  depth: number,
+  span: Span,
+): NestedDefinitions {
+  const left = a.definitions;
+  const right = b.definitions;
+  if (!left || !right) {
+    const namespace = left ? a : b;
+    const definitions = left ?? right;
+
+    return definitions === undefined
+      ? {}
+      : {
+          definitions,
+          ...(namespace.definitionReads === undefined ? {} : { definitionReads: namespace.definitionReads }),
+          ...(namespace.recursivelyScopedDefinitions === undefined
+            ? {}
+            : { recursivelyScopedDefinitions: namespace.recursivelyScopedDefinitions }),
+        };
+  }
+
+  const fixedA = a.recursivelyScopedDefinitions;
+  const fixedB = b.recursivelyScopedDefinitions;
+  budget.consume(
+    span,
+    left.size +
+      right.size +
+      (a.definitionReads?.size ?? 0) +
+      (b.definitionReads?.size ?? 0) +
+      (fixedA?.size ?? 0) +
+      (fixedB?.size ?? 0),
+  );
+  const definitions = new Map(left);
+  const reads = new Set([...(a.definitionReads ?? []), ...(b.definitionReads ?? [])]);
+  const fixed = fixedA && fixedB ? new Set([...fixedA, ...fixedB]) : (fixedA ?? fixedB);
+  for (const [name, value] of right) {
+    const previous = definitions.get(name);
+    if (previous === undefined || previous === value) {
+      definitions.set(name, value);
+      continue;
+    }
+
+    const composite =
+      previous.branches.some((branch) => branch.kind !== "scalar") &&
+      value.branches.some((branch) => branch.kind !== "scalar");
+    if (composite && fixed?.has(name) !== true) {
+      fail("unsupported", `Combining the nested CUE definition ${name} requires shared closure`, span);
+    }
+
+    const joined = meet(previous, value, budget, depth + 1);
+    if (composite && pendingDefinitionValidator(joined, budget)) {
+      fail("unsupported", `Combining the nested CUE definition ${name} requires deferred validator evaluation`, span);
+    }
+
+    if (
+      joined.branches.length !== 0 &&
+      ((a.definitionReads?.has(name) === true && !preservesDefinition(previous, joined)) ||
+        (b.definitionReads?.has(name) === true && !preservesDefinition(value, joined)))
+    ) {
+      fail("unsupported", `Changing the referenced nested CUE definition ${name} requires reevaluation`, span);
+    }
+
+    definitions.set(name, joined);
+  }
+
+  return { definitions, definitionReads: reads, ...(fixed ? { recursivelyScopedDefinitions: fixed } : {}) };
+}
+
+export function sameDefinitions(left: Struct, right: Struct, same: (first: Choice, other: Choice) => boolean): boolean {
+  const a = left.definitions;
+  const b = right.definitions;
+  if (a === b) return true;
+
+  if (!a || !b || a.size !== b.size) return false;
+
+  for (const [name, value] of a) {
+    const other = b.get(name);
+    if (!other || !same(value, other)) return false;
+  }
+  return true;
+}
+
+function preservesDefinition(original: Choice, joined: Choice): boolean {
+  if (original === joined) return true;
+
+  const atom = original.branches[0];
+  const other = joined.branches[0];
+
+  return (
+    original.branches.length === 1 &&
+    joined.branches.length === 1 &&
+    atom?.kind === "scalar" &&
+    other?.kind === "scalar" &&
+    "literal" in atom &&
+    sameLiteral(other, atom) &&
+    atom.numberText === other.numberText
+  );
+}
+
+export function invalidDefinition(
+  struct: Struct,
+  budget: Budget,
+  depth: number,
+  memo?: WeakMap<Atom, boolean>,
+): [string, Choice] | undefined {
+  if (struct.definitions === undefined) return undefined;
+
+  const span = present(struct.sources[0]);
+  for (const entry of struct.definitions) {
+    budget.consume(span);
+    const possible = entry[1].branches.some(
+      (branch) =>
+        viable(branch, budget, depth + 1, memo) &&
+        !conflictsAtPresentListConstraints(
+          branch,
+          (units) => {
+            budget.consume(span, units);
+          },
+          depth + 1,
+          true,
+        ),
+    );
+    if (!possible) return entry;
+  }
+  return undefined;
+}
+
 function structMeet(
   a: Struct,
   b: Struct,
@@ -431,7 +572,9 @@ function structMeet(
     pattern = b.pattern;
   }
 
-  const result: Struct = { kind: "struct", fields, pattern, closed: a.closed || b.closed, sources };
+  const nested =
+    a.definitions || b.definitions ? combineDefinitions(a, b, budget, depth, present(sources[0])) : undefined;
+  const result: Struct = { kind: "struct", fields, pattern, closed: a.closed || b.closed, sources, ...nested };
   if (!selective) {
     return result;
   }
@@ -559,7 +702,10 @@ export function viable(atom: Atom, budget: Budget, depth = 0, memo?: WeakMap<Ato
 
   let possible = true;
   if (atom.kind === "struct") {
+    possible = invalidDefinition(atom, budget, depth, memo) === undefined;
     for (const field of atom.fields.values()) {
+      if (!possible) break;
+
       if (
         field.presence !== "optional" &&
         !field.value.branches.some((branch) => viable(branch, budget, depth + 1, memo))
@@ -649,6 +795,14 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPatter
       const result = meetAtom(left, right, budget, depth, patternContext);
       if (!result || (hasAlternatives && !viable(result, budget, depth))) {
         continue;
+      }
+
+      if (hasAlternatives && definitionNeedsBranchEvaluation(result, budget, depth)) {
+        fail(
+          "unsupported",
+          "A nested CUE definition introduced in a disjunction requires branch-local evaluation",
+          span,
+        );
       }
 
       // Keep each product separate when multiple pairs produce the same atom.
