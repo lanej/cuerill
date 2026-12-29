@@ -1,3 +1,4 @@
+import { sameStringLimit } from "./ordering.js";
 import { sameStringTests } from "./string-tests.js";
 import { fail, limits, present } from "./ast.js";
 import { sameListNeedles } from "./list-equality.js";
@@ -44,12 +45,16 @@ export function sameAlternative(
       return left.literal === right.literal;
     }
 
+    const spend = (units: number) => {
+      budget.consume(span, units);
+    };
+
     return (
       sameLimit(left.lower, right.lower) &&
       sameLimit(left.upper, right.upper) &&
-      sameStringTests(left.stringTests, right.stringTests, (units) => {
-        budget.consume(span, units);
-      }) &&
+      sameStringLimit(left.stringLower, right.stringLower, spend) &&
+      sameStringLimit(left.stringUpper, right.stringUpper, spend) &&
+      sameStringTests(left.stringTests, right.stringTests, spend) &&
       left.regex?.length === right.regex?.length &&
       (left.regex?.every(({ expression }, index) => {
         budget.consume(span, 1 + Math.ceil(expression.source.length / 32));

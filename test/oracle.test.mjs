@@ -4657,13 +4657,13 @@ test('sibling bounds narrow defaults after supplied values and keep live constra
 test('deferred numeric bounds fail explicitly for cyclic, nonnumeric, and incomplete sources', () => {
   const cases = [
     ['#Window: {start: >=end, end: <=start}', {}, 'cycle'],
-    ['#Window: {start: string, end: >=start}', {start: 'a', end: 'b'}, 'unsupported'],
+    ['#Window: {start: bool, end: >=start}', {start: true, end: true}, 'unsupported'],
     ['#Window: {start!: number, end: >=start}', {end: 2}, 'incomplete'],
     ['#Window: {start: 1|3, end: >=start}', {end: 2}, 'incomplete'],
   ];
   for (const [schema, input, code] of cases) {
     const oracle = reference(schema + '\nx: #Window & ' + JSON.stringify(input), ['export', '-e', 'x', '-']);
-    assert.equal(oracle.status === 0, code === 'unsupported', schema + ': ' + oracle.stderr);
+    assert.notEqual(oracle.status, 0, schema + ': ' + oracle.stderr);
     const native = load(schema).complete('#Window', input);
     assert.equal(native.ok, false, schema);
     assert.equal(native.error.code, code, schema);
@@ -4686,4 +4686,119 @@ test('a structural disjunction needs a selected branch before resolving sibling 
   const completed = model.complete('#Window', {start: 4, end: 1});
   assert.equal(completed.ok, true);
   assert.deepEqual({...completed.value}, JSON.parse(narrowed.stdout));
+});
+
+
+test('fixed string bounds follow CUE byte order and compose with other scalar constraints', () => {
+  const cases = [
+    ['#Bound: >"a" & <="b"', ['', 'a', 'aa', 'b', 'ba']],
+    ['#Bound: >"\uE000" & <="💡"', ['z', '\uE000', '𐀀', '💡', '🚀']],
+    ['#Bound: >="e\u0301" & <"é"', ['e', 'e\u0301', 'e\u0301x', 'é']],
+    ['#Bound: >="" & <"a"', ['', '\0', 'a']],
+    ['#Bound: (<"a" & >"b") | "fallback"', ['a', 'b', 'fallback']],
+    ['#Bound: string & >"ac" & =~"^a[a-z]+$"', ['ac', 'ad', 'a𐀀', 'bd']],
+    ['#Bound: >"a" & >="ac" & <="z" & <"af"', ['ab', 'ac', 'ae', 'af', 'z']],
+  ];
+  for (const [schema, values] of cases) {
+    const model = load(schema);
+    const validator = model.compile('#Bound');
+    for (const input of values) {
+      const source = schema + '\nx: #Bound & ' + JSON.stringify(input);
+      const official = reference(source, ['export', '-e', 'x', '-']);
+      assert.equal(validator.check(input), official.status === 0, source);
+      assert.equal(validator.validate(input).ok, official.status === 0, source);
+      const result = model.complete('#Bound', input);
+      assert.equal(result.ok, official.status === 0, source);
+      if (result.ok) assert.equal(result.value, JSON.parse(official.stdout));
+    }
+  }
+
+  for (const source of [
+    'x: (*"before" | "during" | "later") & >"c" & <="during"',
+    'x: {mode: *"dev"|"prod"|"stage", [string]: "prod"|"stage", ["mode"]: *"prod"|"stage", [string]: >="p"}',
+    'import "list"\nx: list.MatchN(["a","b"], 1, >"a")',
+  ]) {
+    const oracle = reference(source);
+    assert.equal(oracle.status, 0, oracle.stderr);
+    assert.deepEqual(JSON.parse(load(source).exportJson()), JSON.parse(oracle.stdout));
+  }
+});
+
+test('string sibling bounds agree with CUE across completion, validation, and independent occurrences', () => {
+  const cases = [
+    ['#Window: {start!: string, end!: >=start}', [
+      {start: '2026-12-25', end: '2026-12-27'}, {start: '2026-12-27', end: '2026-12-25'},
+      {start: '\uE000', end: '𐀀'}, {start: '𐀀', end: '\uE000'}, {start: '', end: ''},
+      {start: 'a', end: 1}, {start: 1, end: 'a'}, {end: 'b'},
+    ]],
+    ['#Window: {start?: "aa", end?: >start}', [
+      {}, {end: 'ab'}, {start: 'aa'}, {start: 'aa', end: 'aa'}, {start: 'aa', end: 'ab'},
+    ]],
+    ['#Window: {start!: string & <=end, end!: string & >=start}', [
+      {start: 'e\u0301', end: 'é'}, {start: 'é', end: 'e\u0301'}, {start: 'é', end: 'é'},
+    ]],
+    ['#Row: {min!: string, max!: string, value!: >=min & <max}\n#Window: {rows!: [...#Row]}', [
+      {rows: [{min: 'a', max: 'c', value: 'b'}, {min: '\uE000', max: '🚀', value: '𐀀'}]},
+      {rows: [{min: 'a', max: 'c', value: 'c'}]},
+    ]],
+  ];
+
+  for (const [schema, inputs] of cases) {
+    const model = load(schema);
+    const validator = model.compile('#Window');
+    for (const input of inputs) {
+      const source = schema + '\nx: #Window & ' + JSON.stringify(input);
+      const oracle = reference(source, ['export', '-e', 'x', '-']);
+      const result = model.complete('#Window', input);
+      assert.equal(result.ok, oracle.status === 0, source);
+      assert.equal(validator.check(input), oracle.status === 0, source);
+      assert.equal(validator.validate(input).ok, oracle.status === 0, source);
+      if (result.ok) assert.deepEqual(JSON.parse(JSON.stringify(result.value)), JSON.parse(oracle.stdout));
+    }
+  }
+
+  const source = '#Window: {start: *"a"|"c", end: (*"b"|"d") & >=start}';
+  const model = load(source);
+  for (const input of [{}, {start: 'c'}, {start: 'c', end: 'b'}]) {
+    const oracle = reference(source + '\nx: #Window & ' + JSON.stringify(input), ['export', '-e', 'x', '-']);
+    const completed = model.complete('#Window', input);
+    assert.equal(completed.ok, oracle.status === 0);
+    if (completed.ok) assert.deepEqual({...completed.value}, JSON.parse(oracle.stdout));
+  }
+  const invalid = model.compile('#Window').validate({start: 'c', end: 'b'});
+  assert.equal(invalid.ok, false);
+  assert.equal(invalid.error.code, 'conflict');
+  assert.deepEqual(invalid.error.path, ['end']);
+  assert.ok(invalid.error.sources.some(span => source.slice(span.start, span.end) === '>=start'));
+});
+
+test('string ordering bounds remain explicit in TypeScript and JSON Schema', () => {
+  const cases = [
+    ['#Bound: >"a"', 'string ordering bounds'],
+    ['#Bound: {min!: string, max!: >=min}', 'cross-field string bounds'],
+    ['#Bound: {[=~"^row"]: {min!: string, max!: >=min}}', 'cross-field string bounds'],
+    ['#Bound: {[=~"^row"]: >"a"}', 'string ordering bounds'],
+  ];
+  for (const [schema, marker] of cases) {
+    const model = load(schema);
+    assert.ok(model.types('#Bound').runtimeOnly.includes(marker), schema);
+    assert.throws(() => model.jsonSchema('#Bound'), (error) =>
+      error instanceof CueError && error.diagnostic.code === 'unsupported', schema);
+  }
+
+  const fixed = load('#Bound: "b" & >"a"');
+  assert.equal(fixed.jsonSchema('#Bound').const, 'b');
+  assert.doesNotMatch(fixed.types('#Bound').runtimeOnly.join(','), /string ordering/);
+});
+
+test('string bound equivalence accounts for unmaterialized field constraints', () => {
+  const different = 'x: {a: "b", z?: >"a"} | {a: "b", z?: <"a"}';
+  const distinct = load(different).evaluate('x');
+  assert.equal(distinct.ok, false);
+  assert.equal(distinct.error.code, 'unsupported');
+
+  const equivalent = 'x: {a: "b", z?: >"a" & >=""} | {a: "b", z?: >"a"}';
+  const oracle = reference(equivalent);
+  assert.equal(oracle.status, 0, oracle.stderr);
+  assert.deepEqual(JSON.parse(load(equivalent).exportJson()), JSON.parse(oracle.stdout));
 });

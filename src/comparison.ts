@@ -2,6 +2,7 @@ import { present } from "./ast.js";
 import type { ComparisonOperator, Span } from "./ast.js";
 import type { Concrete } from "./concrete.js";
 import { compileRegex, regexWork } from "./regex.js";
+import { satisfiesOrder, stringOrder } from "./ordering.js";
 import type { Budget } from "./value.js";
 
 export function equal(left: Concrete, right: Concrete, budget: Budget, span: Span, strictKind = false): boolean {
@@ -34,21 +35,6 @@ export function equal(left: Concrete, right: Concrete, budget: Budget, span: Spa
   }
 
   return true;
-}
-
-export function stringOrder(left: string, right: string): number {
-  // Well-formed strings have the same ordering in UTF-8 and by Unicode code point.
-  for (let index = 0; index < Math.min(left.length, right.length); ) {
-    const a = present(left.codePointAt(index));
-    const b = present(right.codePointAt(index));
-    if (a !== b) {
-      return a - b;
-    }
-
-    index += a > 0xffff ? 2 : 1;
-  }
-
-  return left.length - right.length;
 }
 
 export function compare(
@@ -96,14 +82,5 @@ export function compare(
     return undefined;
   }
 
-  switch (op) {
-    case "<":
-      return order < 0;
-    case "<=":
-      return order <= 0;
-    case ">":
-      return order > 0;
-    case ">=":
-      return order >= 0;
-  }
+  return satisfiesOrder(op, order);
 }

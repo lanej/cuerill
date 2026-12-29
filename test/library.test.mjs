@@ -125,10 +125,10 @@ test('unsupported syntax and bounded hostile inputs fail explicitly', () => {
 
 test('unification laws on bounded mixed scalar, disjunction, struct and list constraints', () => {
   const constraint = fc.constantFrom(
-    '_', '_|_', 'int', 'number', 'string', '>=0', '<10', '0', '1', '"a"', '(0|1|2)',
+    '_', '_|_', 'int', 'number', 'string', '>=0', '<10', '0', '1', '"a"', '(0|1|2)', '>="a"', '<"\uE000"', '>"\uE000"', '<="𐀀"',
     '{n?:int}', '{n:1}', '{p?:string}', '[...int]', '[1, ...int]', '[1,2]',
   );
-  const data = [0, 1, 2, 'a', 9, 10, null, {}, { n: 1 }, { n: 2 }, { p: 'a' }, [], [1], [1, 2], [2, 1]];
+  const data = [0, 1, 2, '', 'a', 'aa', '\uE000', '𐀀', 9, 10, null, {}, { n: 1 }, { n: 2 }, { p: 'a' }, [], [1], [1, 2], [2, 1]];
   const observations = expression => {
     let model;
     try {
@@ -1129,4 +1129,22 @@ test('compiled sibling bounds charge the same work in checks and diagnostics', (
   const failure = validator.validate(large);
   assert.equal(failure.ok, false);
   assert.equal(failure.error.code, 'limit');
+});
+
+
+test('live string bounds charge shared comparison work to compiled checks and diagnostics', () => {
+  const bounds = Array(330).fill('>=start').join(' & ');
+  const schema = '#Window: {start!: string, end!: ' + bounds + '}';
+  const validator = load(schema).compile('#Window');
+  const short = {start: 'a', end: 'aa'};
+  assert.equal(validator.check(short), true);
+  assert.deepEqual(validator.validate(short), {ok: true});
+
+  const long = 'a'.repeat(32_000);
+  const input = {start: long, end: long};
+  assert.equal(validator.check(input), false);
+  const rejected = validator.validate(input);
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.error.code, 'limit');
+  assert.deepEqual(rejected.error.path, ['end']);
 });

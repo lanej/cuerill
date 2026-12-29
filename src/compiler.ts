@@ -1,8 +1,9 @@
 // See NOTICE for attribution.
 import { CueError, fail, limits, wellFormed, present } from "./ast.js";
-import type { Bound, Diagnostic, Path } from "./ast.js";
+import type { Diagnostic, Path } from "./ast.js";
 import { labelRegexWork, labelSteps, testLabel } from "./label.js";
 import type { LabelMatcher } from "./label.js";
+import { satisfiesOrder, stringOrder, stringOrderWork } from "./ordering.js";
 import { listLengthRange } from "./list-length.js";
 import { dataStringOrder } from "./string-list-order.js";
 import { regexConstraintsWork, regexWork } from "./regex.js";
@@ -10,7 +11,7 @@ import { stringTestsWork } from "./string-tests.js";
 import { dataMembership, dataUniqueness } from "./list-equality.js";
 import { DataReader } from "./data.js";
 import { matchesList } from "./list-match.js";
-import { acceptsScalar, Budget, invalidDefinition, isBoundReference, isNumber } from "./value.js";
+import { acceptsScalar, Budget, invalidDefinition, isBoundReference, isNumber, stringBoundsWork } from "./value.js";
 import type { Atom, BoundReference, Choice, Constraint, Struct } from "./value.js";
 
 interface Fuel {
@@ -105,13 +106,16 @@ function matchScalar(atom: Constraint): Check {
       return (input, fuel) => typeof input === "string" && spendText(input, fuel) && input === literal;
     }
 
-    if (stringTests) {
+    if (stringTests || atom.stringLower || atom.stringUpper) {
       return (input, fuel) => {
         if (typeof input !== "string" || !string(input, fuel)) {
           return false;
         }
 
-        fuel.remaining -= stringTestsWork(input, stringTests) + regexConstraintsWork(regex, input);
+        fuel.remaining -=
+          (stringTests ? stringTestsWork(input, stringTests) : 0) +
+          regexConstraintsWork(regex, input) +
+          stringBoundsWork(input, atom);
         return fuel.remaining >= 0 && acceptsScalar(input, atom);
       };
     }
@@ -218,44 +222,40 @@ function dispatchKey(values: readonly Atom[]): string | undefined {
   return undefined;
 }
 
-function withinBound(value: number, op: Bound, boundary: number): boolean {
-  switch (op) {
-    case "<":
-      return value < boundary;
-    case "<=":
-      return value <= boundary;
-    case ">":
-      return value > boundary;
-    case ">=":
-      return value >= boundary;
-  }
-}
-
 function withFieldBounds(shape: Compiled, rules: readonly { key: string; reference: BoundReference }[]): Compiled {
   const checkBounds = (input: Record<string, unknown>, fuel: Fuel, level: number) => {
     for (const { key, reference } of rules) {
+      const limit = "Validation field bound work limit exceeded";
       if (!spend(fuel, level + 1)) {
-        return { key, reference, code: "limit", message: "Validation numeric bound work limit exceeded" } as const;
+        return { key, reference, code: "limit", message: limit } as const;
       }
 
       if (!Object.prototype.propertyIsEnumerable.call(input, key)) continue;
 
       if (!Object.prototype.propertyIsEnumerable.call(input, reference.name)) {
-        return { key, reference, code: "required", message: "Missing source field for a CUE numeric bound" } as const;
+        return { key, reference, code: "required", message: "Missing source field for a CUE bound" } as const;
       }
 
       const actual = input[key];
       const boundary = input[reference.name];
-      if (!isNumber(actual) || !isNumber(boundary)) {
-        return { key, reference, code: "type", message: "Expected numbers for a CUE numeric bound" } as const;
+      let order: number;
+      if (reference.valueType === "string" && typeof actual === "string" && typeof boundary === "string") {
+        fuel.remaining -= stringOrderWork(actual, boundary);
+        if (fuel.remaining < 0) return { key, reference, code: "limit", message: limit } as const;
+
+        order = stringOrder(actual, boundary);
+      } else if (reference.valueType === "number" && isNumber(actual) && isNumber(boundary)) {
+        order = actual - boundary;
+      } else {
+        return { key, reference, code: "type", message: "Incompatible value type for a CUE bound" } as const;
       }
 
-      if (!withinBound(actual, reference.operation, boundary)) {
+      if (!satisfiesOrder(reference.operation, order)) {
         return {
           key,
           reference,
           code: "conflict",
-          message: "Value does not satisfy the cross-field CUE numeric bound",
+          message: "Value does not satisfy the cross-field CUE bound",
         } as const;
       }
     }
@@ -586,8 +586,13 @@ class Compiler {
           if (field.references === undefined) continue;
 
           for (const reference of field.references) {
-            if (!isBoundReference(reference) || reference.scope !== undefined || reference.selectors !== undefined) {
-              fail("unsupported", "A compiled CUE numeric bound must read a sibling field", reference.span);
+            if (
+              !isBoundReference(reference) ||
+              reference.valueType === undefined ||
+              reference.scope !== undefined ||
+              reference.selectors !== undefined
+            ) {
+              fail("unsupported", "A compiled CUE bound must read an ordered sibling field", reference.span);
             }
 
             if (--this.remaining < 0) fail("limit", "CUE compiler work limit exceeded", reference.span);
