@@ -1,6 +1,6 @@
 import { fail, limits, present } from "./ast.js";
 import type { Json } from "./evaluate.js";
-import { Budget, viable } from "./value.js";
+import { Budget } from "./value.js";
 import type { Atom, Choice } from "./value.js";
 
 type Schema = boolean | { [key: string]: Json };
@@ -88,27 +88,27 @@ export function generateSchema(value: Choice): { [key: string]: Json } {
           return 0;
         });
         const required: string[] = [];
-        const properties = Object.fromEntries(
-          fields.map(([key, field]) => {
-            spend(key.length * 2, depth);
-            if (field.presence !== "optional") required.push(key);
+        const entries = fields.map(([key, field]) => {
+          spend(key.length * 2, depth);
+          if (field.presence !== "optional") required.push(key);
 
-            return [key, choice(field.value, depth + 1)];
-          }),
-        );
+          return [key, choice(field.value, depth + 1)] as const;
+        });
         let additionalProperties: Schema = input.closed ? false : jsonValue;
         if (input.pattern) additionalProperties = choice(input.pattern, depth + 1);
 
-        // Some validators skip __proto__ inside properties. Check the name
-        // directly when CUE forbids that own field.
-        const prototype = input.fields.get("__proto__");
-        const forbiddenPrototype =
-          prototype !== undefined && !prototype.value.branches.some((branch) => viable(branch, budget, depth + 1));
+        // Some validators skip __proto__ inside properties. An exact-name
+        // pattern applies its authored constraint without matching a suffix.
+        const prototype = entries.find(([key]) => key === "__proto__")?.[1];
+        const properties = Object.fromEntries(
+          prototype === undefined ? entries : entries.filter(([key]) => key !== "__proto__"),
+        );
 
         return {
           type: "object",
-          propertyNames: forbiddenPrototype ? { allOf: [stringSchema, { not: { const: "__proto__" } }] } : stringSchema,
+          propertyNames: stringSchema,
           properties,
+          ...(prototype === undefined ? {} : { patternProperties: { "^__proto__$(?![\\s\\S])": prototype } }),
           ...(required.length > 0 ? { required } : {}),
           additionalProperties,
         };

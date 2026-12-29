@@ -54,6 +54,22 @@ class Exporter {
       );
     }
 
+    if (value.patternDefaults === "ambiguous" && value.branches.length > 1) {
+      const first = present(value.branches[0]);
+      if (
+        first.kind !== "scalar" ||
+        !("literal" in first) ||
+        !value.branches.every((branch) => this.sameAtom(first, branch, path))
+      ) {
+        throw issue(
+          "unsupported",
+          "Pattern defaults across unresolved alternatives require branch-local evaluation",
+          path,
+          value.sources,
+        );
+      }
+    }
+
     const candidates = value.defaults && value.defaults.length > 0 ? value.defaults : value.branches;
     if (candidates.length === 1) {
       return this.fromAtom(present(candidates[0]), path);
@@ -86,6 +102,7 @@ class Exporter {
       left === right ||
       (left.branches.length === right.branches.length &&
         left.unresolvedDefaults === right.unresolvedDefaults &&
+        left.patternDefaults === right.patternDefaults &&
         left.branches.every((atom, index) => {
           const other = present(right.branches[index]);
 

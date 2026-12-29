@@ -5,6 +5,7 @@ import { bound, Budget, choice, joinSources, meet, viable, withPresence } from "
 import type { Atom, Choice, FieldValue, SiblingReference, Struct } from "./value.js";
 
 type FieldDecl = Extract<Declaration, { kind: "field" }>;
+type PatternDecl = Extract<Declaration, { kind: "pattern" }>;
 type DefDecl = Extract<Declaration, { kind: "definition" | "embedding" }>;
 type StructExpr = Extract<Expr, { kind: "struct" }>;
 type Reference = Extract<Expr, { kind: "reference" }>;
@@ -15,6 +16,7 @@ interface Scope {
   readonly owner: Binding | undefined;
   readonly closed: boolean;
   readonly groups: Map<string, FieldDecl[]>;
+  readonly patterns: readonly PatternDecl[];
   readonly names: ReadonlySet<string>;
   readonly hasEmbeddings: boolean;
   readonly fields: Map<string, FieldValue>;
@@ -55,6 +57,7 @@ function fieldScope(declarations: readonly Declaration[], closed: boolean, paren
     owner,
     closed,
     groups: declarationsByName(fields),
+    patterns: declarations.filter((declaration) => declaration.kind === "pattern"),
     names: new Set(fields.filter((field) => !field.quoted).map((field) => field.name)),
     hasEmbeddings: declarations.some((declaration) => declaration.kind === "embedding"),
     fields: new Map(),
@@ -72,6 +75,7 @@ class Analyzer {
   private readonly shallowClosed = new WeakSet<Choice>();
   private readonly active = new Set<Binding>();
   private readonly scopes = new WeakMap<StructExpr, Scope>();
+  private readonly patterns = new WeakMap<Scope, Choice>();
   private readonly definitions = new Map<string, Choice>();
   private readonly defDecls: Map<string, DefDecl[]>;
   private readonly root: Scope;
@@ -151,6 +155,28 @@ class Analyzer {
     });
   }
 
+  private pattern(scope: Scope): Choice | undefined {
+    const first = scope.patterns[0];
+    if (!first) {
+      return undefined;
+    }
+
+    const known = this.patterns.get(scope);
+    if (known) {
+      return known;
+    }
+
+    return this.resolve(scope.patterns, "[string]", first.span, () => {
+      let value = this.expr(first.value, scope.closed, scope);
+      for (const pattern of scope.patterns.slice(1)) {
+        value = this.meet(value, this.expr(pattern.value, scope.closed, scope), true);
+      }
+
+      this.patterns.set(scope, value);
+      return value;
+    });
+  }
+
   private field(scope: Scope, name: string, span: Span): FieldValue {
     const cached = scope.fields.get(name);
     if (cached) {
@@ -171,6 +197,11 @@ class Analyzer {
         presence = withPresence(presence, declaration.presence);
         value = this.meet(value, this.fieldConstraint(declaration, scope, declarations, references));
       }
+      const pattern = this.pattern(scope);
+      if (pattern) {
+        value = this.meet(value, pattern, true);
+      }
+
       const result = { presence, value, ...(references.length > 0 ? { references } : {}) };
       scope.fields.set(name, result);
       return result;
@@ -284,7 +315,7 @@ class Analyzer {
     let index = start;
     for (; index < selectors.length; index++) {
       const group = scope.groups.get(label.name);
-      if (!group || scope.fields.has(label.name)) {
+      if (!group || scope.fields.has(label.name) || scope.patterns.length > 0) {
         break;
       }
 
@@ -439,18 +470,10 @@ class Analyzer {
 
   private struct(declarations: readonly Declaration[], scope: Scope, span: Span): Struct {
     const fields = new Map<string, FieldValue>();
-    let pattern: Choice | undefined;
+    const pattern = this.pattern(scope);
     for (const declaration of declarations) {
       if (declaration.kind === "definition" && scope.parent !== undefined) {
         fail("unsupported", "Nested definitions are unsupported", declaration.span);
-      }
-
-      if (declaration.kind === "pattern") {
-        if (pattern || declarations.length !== 1) {
-          fail("unsupported", "Only a standalone [string] pattern is supported", declaration.span);
-        }
-
-        pattern = this.expr(declaration.value, scope.closed, scope);
       }
 
       if (declaration.kind === "embedding") {
@@ -469,7 +492,8 @@ class Analyzer {
             fail("unsupported", "Overlapping embedded fields are unsupported", declaration.span);
           }
 
-          fields.set(name, this.shallowClosed.has(value) ? { ...field, value: this.close(field.value, 1) } : field);
+          const embedded = this.shallowClosed.has(value) ? { ...field, value: this.close(field.value, 1) } : field;
+          fields.set(name, pattern ? { ...embedded, value: this.meet(embedded.value, pattern, true) } : embedded);
         }
       }
     }
@@ -501,8 +525,8 @@ class Analyzer {
     return value;
   }
 
-  private meet(left: Choice, right: Choice): Choice {
-    const result = meet(left, right, this.budget);
+  private meet(left: Choice, right: Choice, fromPattern = false): Choice {
+    const result = meet(left, right, this.budget, 0, fromPattern);
     if (this.structOperands.has(left) && this.structOperands.has(right)) {
       this.structOperands.add(result);
     }
@@ -654,6 +678,9 @@ class Analyzer {
         const hasMarks = expr.values.some((operand) => operand.kind === "default");
         let nested = false;
         let unresolved = false;
+        let patternDefaults: Choice["patternDefaults"];
+        let conjunctCount = 0;
+        let markedConjunct = false;
         for (const operand of expr.values) {
           const marked = operand.kind === "default";
           const value = this.expr(marked ? operand.value : operand, closed, scope);
@@ -661,6 +688,22 @@ class Analyzer {
           branches.push(...surviving);
           const inherited = value.branches.length > 1 ? value.defaults : undefined;
           unresolved ||= surviving.length > 0 && value.unresolvedDefaults === true;
+          if (surviving.length > 0 && value.disjunctiveConjuncts) {
+            conjunctCount = Math.max(conjunctCount, value.disjunctiveConjuncts.count);
+            markedConjunct ||= value.disjunctiveConjuncts.marked;
+          }
+
+          const state = value.patternDefaults;
+          if (
+            surviving.length > 0 &&
+            state !== undefined &&
+            (patternDefaults === undefined ||
+              state === "ambiguous" ||
+              (state === "marked" && patternDefaults === "unmarked"))
+          ) {
+            patternDefaults = state;
+          }
+
           if (marked || (!hasMarks && inherited !== undefined)) {
             nested ||= inherited !== undefined;
             defaults.push(...(inherited ?? surviving).filter((atom) => surviving.includes(atom)));
@@ -677,6 +720,10 @@ class Analyzer {
           ...(defaults.length > 0 ? { defaults } : {}),
           ...(nested ? { nestedDefaults: true } : {}),
           ...(unresolved ? { unresolvedDefaults: true } : {}),
+          ...(patternDefaults !== undefined ? { patternDefaults } : {}),
+          ...(conjunctCount > 1
+            ? { disjunctiveConjuncts: { count: conjunctCount, marked: markedConjunct || defaults.length > 0 } }
+            : {}),
         };
       }
     }

@@ -101,7 +101,7 @@ test('unsupported syntax and bounded hostile inputs fail explicitly', () => {
     '#Root: #Missing',
     '"a": 0\nb: a',
     'int: 0\nb: int',
-    '#Root: {field?: int, [string]: string}',
+    '#Root: {field?: int, [=~"^x"]: string}',
     '#Root: string & =~"(?=x)"',
     '#Root: =~"^(a+)+$"',
     '#Root: =~"[^]"',
@@ -741,4 +741,51 @@ test('deferred preparation shares viability checks across nested choices', () =>
   for (let index = 0; index < depth; index++) input = { a: input };
 
   assert.equal(load(source).compile('config').check(input), true);
+});
+
+test('named fields retain pattern provenance and required TypeScript members', () => {
+  const schema = [
+    '#Stats: {',
+    '  [string]: int',
+    '  [string]: >=0',
+    '  count!: <=10',
+    '  forbidden?: string',
+    '}',
+  ].join('\n');
+  const program = load([{ file: 'stats.cue', text: schema }]);
+  const validator = program.compile('#Stats');
+  assert.equal(validator.check({ count: 0, other: 2 }), true);
+  const negative = validator.validate({ count: -1 });
+  assert.deepEqual(negative.error.path, ['count']);
+  assert.ok(negative.error.sources.some(span => span.file === 'stats.cue' && span.line === 3));
+  assert.equal(validator.check({ count: 1, forbidden: 1 }), false);
+  const output = program.types('#Stats');
+  assert.match(output.declaration, /"count": number/);
+  assert.match(output.declaration, /"forbidden"\?: never/);
+  assert.deepEqual(typeDiagnostics(output.declaration + `
+const ok: Stats = { count: 1, extra: 2 };
+// @ts-expect-error count is required
+const missing: Stats = { extra: 2 };
+// @ts-expect-error extra properties must be numeric
+const invalid: Stats = { count: 1, extra: "two" };
+// @ts-expect-error the explicit optional constraint conflicts with the pattern
+const forbidden: Stats = { count: 1, forbidden: 2 };
+`), []);
+});
+
+test('unsupported recursive universal pattern evaluation is bounded', () => {
+  assert.throws(() => load('x: {[string]: a, a: 1, b: int}'), error =>
+    error instanceof CueError && error.diagnostic.code === 'cycle');
+});
+
+test('universal constraints compose with named fields across package files', () => {
+  const sources = [
+    { file: 'limits.cue', text: 'package app\n[string]: int\n[string]: >=0' },
+    { file: 'config.cue', text: 'package app\nquota: 16\ncopy: quota' },
+  ];
+  const expected = '{"copy":16,"quota":16}';
+  assert.equal(load(sources).exportJson(), expected);
+  assert.equal(load([...sources].reverse()).exportJson(), expected);
+  const pattern = { file: 'more.cue', text: 'package app\n[string]: <=10' };
+  assert.equal(load([...sources, pattern]).evaluate('quota').error.code, 'conflict');
 });

@@ -13,6 +13,12 @@ export interface Choice extends Located {
   readonly lastMarked?: readonly Atom[];
   readonly nestedDefaults?: true;
   readonly unresolvedDefaults?: true;
+  readonly patternDefaults?: "unmarked" | "marked" | "ambiguous";
+  readonly disjunctiveConjuncts?: {
+    readonly count: number;
+    readonly marked: boolean;
+    readonly commonDefault?: Constraint;
+  };
 }
 
 export interface Constraint extends Located {
@@ -233,7 +239,14 @@ export function withPresence(a: Presence, b: Presence): Presence {
   return "optional";
 }
 
-function structMeet(a: Struct, b: Struct, sources: readonly Span[], budget: Budget, depth: number): Struct | undefined {
+function structMeet(
+  a: Struct,
+  b: Struct,
+  sources: readonly Span[],
+  budget: Budget,
+  depth: number,
+  patternContext: boolean,
+): Struct | undefined {
   const fields = new Map<string, FieldValue>();
   for (const key of new Set([...a.fields.keys(), ...b.fields.keys()])) {
     const left = a.fields.get(key);
@@ -255,7 +268,7 @@ function structMeet(a: Struct, b: Struct, sources: readonly Span[], budget: Budg
       continue;
     }
 
-    const value = va && vb ? meet(va, vb, budget, depth + 1) : field.value;
+    const value = va && vb ? meet(va, vb, budget, depth + 1, patternContext || !left || !right) : field.value;
     if (value.branches.length === 0 && presence === "regular") {
       return undefined;
     }
@@ -268,7 +281,7 @@ function structMeet(a: Struct, b: Struct, sources: readonly Span[], budget: Budg
   }
   let pattern: Choice | undefined;
   if (a.pattern && b.pattern) {
-    pattern = meet(a.pattern, b.pattern, budget, depth + 1);
+    pattern = meet(a.pattern, b.pattern, budget, depth + 1, true);
   } else if (!a.closed && !b.closed) {
     pattern = a.pattern ?? b.pattern;
   } else if (a.closed && !b.closed) {
@@ -280,7 +293,14 @@ function structMeet(a: Struct, b: Struct, sources: readonly Span[], budget: Budg
   return { kind: "struct", fields, pattern, closed: a.closed || b.closed, sources };
 }
 
-function listMeet(a: List, b: List, sources: readonly Span[], budget: Budget, depth: number): List | undefined {
+function listMeet(
+  a: List,
+  b: List,
+  sources: readonly Span[],
+  budget: Budget,
+  depth: number,
+  patternContext: boolean,
+): List | undefined {
   const length = Math.max(a.prefix.length, b.prefix.length);
   if ((!a.rest && a.prefix.length !== length) || (!b.rest && b.prefix.length !== length)) {
     return undefined;
@@ -294,14 +314,14 @@ function listMeet(a: List, b: List, sources: readonly Span[], budget: Budget, de
       return undefined;
     }
 
-    const item = meet(left, right, budget, depth + 1);
+    const item = meet(left, right, budget, depth + 1, patternContext);
     if (item.branches.length === 0) {
       return undefined;
     }
 
     prefix.push(item);
   }
-  const rest = a.rest && b.rest ? meet(a.rest, b.rest, budget, depth + 1) : undefined;
+  const rest = a.rest && b.rest ? meet(a.rest, b.rest, budget, depth + 1, patternContext) : undefined;
   return { kind: "list", prefix, rest, sources };
 }
 
@@ -309,7 +329,7 @@ export function joinSources(a: readonly Span[], b: readonly Span[]): readonly Sp
   return [...new Set([...a, ...b])].slice(0, 16);
 }
 
-function meetAtom(a: Atom, b: Atom, budget: Budget, depth: number): Atom | undefined {
+function meetAtom(a: Atom, b: Atom, budget: Budget, depth: number, patternContext: boolean): Atom | undefined {
   if (a === b) {
     return a;
   }
@@ -328,11 +348,11 @@ function meetAtom(a: Atom, b: Atom, budget: Budget, depth: number): Atom | undef
   }
 
   if (a.kind === "struct" && b.kind === "struct") {
-    return structMeet(a, b, sources, budget, depth);
+    return structMeet(a, b, sources, budget, depth, patternContext);
   }
 
   if (a.kind === "list" && b.kind === "list") {
-    return listMeet(a, b, sources, budget, depth);
+    return listMeet(a, b, sources, budget, depth, patternContext);
   }
 
   return undefined;
@@ -369,7 +389,30 @@ export function viable(atom: Atom, budget: Budget, depth = 0, memo?: WeakMap<Ato
   return possible;
 }
 
-export function meet(a: Choice, b: Choice, budget: Budget, depth = 0): Choice {
+function sameLiteral(atom: Atom | undefined, expected: Constraint): boolean {
+  return (
+    atom?.kind === "scalar" && "literal" in atom && atom.type === expected.type && atom.literal === expected.literal
+  );
+}
+
+function literalDefault(value: Choice): Constraint | undefined {
+  if (value.disjunctiveConjuncts?.marked === true) {
+    return value.disjunctiveConjuncts.commonDefault;
+  }
+
+  const first = value.defaults?.[0];
+  if (
+    first?.kind === "scalar" &&
+    "literal" in first &&
+    value.defaults?.every((atom) => sameLiteral(atom, first)) === true
+  ) {
+    return first;
+  }
+
+  return undefined;
+}
+
+export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPattern = false): Choice {
   if (a === b) {
     return a;
   }
@@ -386,13 +429,14 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0): Choice {
   }
 
   const hasAlternatives = a.branches.length > 1 || b.branches.length > 1;
+  const patternContext = fromPattern || a.patternDefaults !== undefined || b.patternDefaults !== undefined;
   const preferences: { result: Atom; left: boolean; right: boolean }[] = [];
   let leftSurvives = false;
   let rightSurvives = false;
   for (const left of a.branches) {
     for (const right of b.branches) {
       budget.consume(span);
-      const result = meetAtom(left, right, budget, depth);
+      const result = meetAtom(left, right, budget, depth, patternContext);
       if (!result || (hasAlternatives && !viable(result, budget, depth))) {
         continue;
       }
@@ -412,11 +456,57 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0): Choice {
     }
   }
 
+  const nestedPattern = patternContext && (a.nestedDefaults === true || b.nestedDefaults === true);
   const unresolved =
     a.unresolvedDefaults === true ||
     b.unresolvedDefaults === true ||
-    (a.branches.length > 1 && b.nestedDefaults === true);
-  const combined: Choice = { sources, branches, ...(unresolved ? { unresolvedDefaults: true } : {}) };
+    (a.branches.length > 1 && b.nestedDefaults === true) ||
+    (nestedPattern && a.branches.length > 1 && b.branches.length > 1);
+  const conjunctCount = Math.min(
+    3,
+    (a.branches.length > 1 ? (a.disjunctiveConjuncts?.count ?? 1) : 0) +
+      (b.branches.length > 1 ? (b.disjunctiveConjuncts?.count ?? 1) : 0),
+  );
+  const leftMarked =
+    a.defaults !== undefined || a.disjunctiveConjuncts?.marked === true || a.patternDefaults === "marked";
+  const rightMarked =
+    b.defaults !== undefined || b.disjunctiveConjuncts?.marked === true || b.patternDefaults === "marked";
+  const marked = leftMarked || rightMarked;
+  let commonDefault: Constraint | undefined;
+  if (conjunctCount > 1 && marked) {
+    const leftDefault = literalDefault(a);
+    const rightDefault = literalDefault(b);
+    if (!leftMarked) {
+      commonDefault = rightDefault;
+    } else if (!rightMarked || (leftDefault && sameLiteral(rightDefault, leftDefault))) {
+      commonDefault = leftDefault;
+    }
+  }
+
+  let patternDefaults: Choice["patternDefaults"];
+  if (patternContext) {
+    // When three or more disjunctive conjuncts interact through a wildcard,
+    // folded choices alone cannot recover the branch-local preferences.
+    const ambiguous =
+      a.patternDefaults === "ambiguous" ||
+      b.patternDefaults === "ambiguous" ||
+      (marked && commonDefault === undefined && conjunctCount >= 3);
+    patternDefaults = marked ? "marked" : "unmarked";
+    if (ambiguous) {
+      patternDefaults = "ambiguous";
+    }
+  }
+
+  const combined: Choice = {
+    sources,
+    branches,
+    ...(unresolved ? { unresolvedDefaults: true } : {}),
+    ...(patternDefaults !== undefined ? { patternDefaults } : {}),
+    ...(nestedPattern ? { nestedDefaults: true } : {}),
+    ...(branches.length > 1 && conjunctCount > 1
+      ? { disjunctiveConjuncts: { count: conjunctCount, marked, ...(commonDefault ? { commonDefault } : {}) } }
+      : {}),
+  };
 
   // The most recent disjunction can keep a marked branch alive even when the
   // accumulated conjunction has no default for that branch.
