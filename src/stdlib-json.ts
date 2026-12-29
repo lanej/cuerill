@@ -1,7 +1,8 @@
 import { fail, limits } from "./ast.js";
 import type { Expr, Span } from "./ast.js";
-import { jsonStream, jsonTokens, validJson } from "./json-text.js";
-import { compactJson, parseJsonDocument } from "./json-document.js";
+import { jsonTokens, validJson } from "./json-text.js";
+import { readCallArgument } from "./call-argument.js";
+import { compactJson, decodeJson } from "./json-document.js";
 import { validJsonAgainstSchema } from "./json-validation.js";
 import type { JsonSchemaTest } from "./json-validation.js";
 import { choice } from "./value.js";
@@ -97,6 +98,11 @@ export function callJson(
 
   if (operands.length !== (member === "Indent" ? 3 : 1)) return bottom;
 
+  if (member === "Unmarshal" || member === "UnmarshalStream") {
+    const text = readCallArgument("jsonText", operands[0]);
+    return typeof text === "string" ? decodeJson(text, member === "UnmarshalStream", span, budget, evaluate) : bottom;
+  }
+
   const text = textArgument(operands[0]);
   if (text === undefined) return bottom;
 
@@ -113,35 +119,9 @@ export function callJson(
     return choice({ kind: "scalar", type: "string", literal, sources });
   }
 
-  if (member === "UnmarshalStream") {
-    const documents: string[] = [];
-    const valid = jsonStream(text, (document) => {
-      budget.consume(span);
-      documents.push(document);
-    });
-    if (!valid) return bottom;
-
-    const prefix: Choice[] = [];
-    for (const document of documents) {
-      const value = parseJsonDocument(document, span, budget, prefix.length + 1);
-      if (value === undefined) return bottom;
-
-      prefix.push(evaluate(value));
-    }
-    return choice({ kind: "list", prefix, rest: undefined, sources });
-  }
-
   const valid = validJson(text);
   if (member === "Valid") return choice({ kind: "scalar", type: "bool", literal: valid, sources });
   if (!valid) return bottom;
-
-  if (member === "Unmarshal") {
-    const document = parseJsonDocument(text, span, budget, 1);
-    if (document === undefined) return bottom;
-
-    const value = evaluate(document);
-    return { ...value, sources: [span, ...value.sources] };
-  }
 
   if (member === "Compact") {
     return choice({ kind: "scalar", type: "string", literal: compactJson(text, span, budget), sources });

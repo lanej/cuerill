@@ -143,7 +143,23 @@ export function generate(
   function noteFieldReferences(field: FieldValue, depth: number): void {
     for (const reference of field.references ?? []) {
       consume(field.value, depth);
-      if (isComputationReference(reference)) {
+      if (reference.operation === "stringList") {
+        runtimeOnly.add("string list equality");
+      } else if (reference.operation === "listValidator") {
+        runtimeOnly.add(reference.plan.operator === "Contains" ? "required list members" : "list length bounds");
+      } else if (reference.operation === "listSlice") {
+        runtimeOnly.add("list slice equality");
+      } else if (reference.operation === "jsonMarshal") {
+        runtimeOnly.add("marshaled JSON equality");
+      } else if (reference.operation === "jsonDecode") {
+        runtimeOnly.add("decoded JSON unification");
+      } else if (reference.operation === "scalarCall" && reference.plan.validator !== undefined) {
+        runtimeOnly.add("computed string constraints");
+      } else if (reference.operation === "scalarChoice") {
+        runtimeOnly.add("layered field choice");
+      } else if (reference.operation === "comprehension") {
+        runtimeOnly.add("comprehension expansion");
+      } else if (isComputationReference(reference)) {
         runtimeOnly.add(
           reference.operation === "arithmetic" && reference.bound !== undefined
             ? "computed field bounds"

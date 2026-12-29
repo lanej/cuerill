@@ -69,7 +69,7 @@ export function sameAlternative(
   right: Atom,
   budget: Budget,
   span: Span,
-  mode: "constraints" | "declaredFields" | "final",
+  mode: "constraints" | "declaredFields" | "final" | "orderedProducts" | "crossedProducts" | "partialProducts",
   depth = 0,
 ): boolean {
   budget.consume(span);
@@ -100,6 +100,12 @@ export function sameAlternative(
     }
 
     if ("literal" in left || "literal" in right) {
+      if ((mode === "orderedProducts" || mode === "crossedProducts" || mode === "partialProducts") && (
+        left.numberText !== right.numberText || left.derivedNumberSpelling !== right.derivedNumberSpelling
+      )) {
+        return false;
+      }
+
       const units =
         typeof left.literal === "string" && typeof right.literal === "string"
           ? Math.min(left.literal.length, right.literal.length)
@@ -120,10 +126,11 @@ export function sameAlternative(
       sameStringLimit(left.stringUpper, right.stringUpper, spend) &&
       sameStringTests(left.stringTests, right.stringTests, spend) &&
       left.regex?.length === right.regex?.length &&
-      (left.regex?.every(({ expression }, index) => {
+      (left.regex?.every(({ expression, negated }, index) => {
         budget.consume(span, 1 + Math.ceil(expression.source.length / 32));
 
-        return expression.source === right.regex?.[index]?.expression.source;
+        const other = right.regex?.[index];
+        return expression.source === other?.expression.source && negated === other.negated;
       }) ??
         true)
     );
@@ -137,6 +144,28 @@ export function sameAlternative(
 
     if (!a || !b) {
       return false;
+    }
+
+    if (mode === "orderedProducts" || mode === "crossedProducts" || mode === "partialProducts") {
+      if (mode === "partialProducts" && a.branches.length > 1 && b.branches.length > 1) {
+        budget.consume(span, a.branches.length + b.branches.length);
+        const scalar = (atom: Atom) => atom.kind === "scalar" && atom.labelTerms === undefined;
+        return a.branches.every(scalar) && b.branches.every(scalar);
+      }
+
+      const first = orderedLiteralProducts(a, budget, span, depth + 1);
+      const second = orderedLiteralProducts(b, budget, span, depth + 1);
+      if (first === undefined || second === undefined) return false;
+
+      if (first.length !== second.length) return false;
+
+      if (mode === "crossedProducts" || mode === "partialProducts") {
+        return first.every((item) =>
+          second.some((other) => sameAlternative(item, other, budget, span, mode, depth + 1)),
+        );
+      }
+
+      return first.every((item, index) => sameAlternative(item, present(second[index]), budget, span, mode, depth + 1));
     }
 
     if (mode === "declaredFields") {
@@ -223,6 +252,16 @@ export function sameAlternative(
   };
 
   if (left.kind === "list" && right.kind === "list") {
+    if ((mode === "orderedProducts" || mode === "crossedProducts" || mode === "partialProducts") && (
+      left.lengthBounds !== undefined || right.lengthBounds !== undefined ||
+      left.uniqueItems === true || right.uniqueItems === true ||
+      left.sortedStrings === true || right.sortedStrings === true ||
+      left.contains !== undefined || right.contains !== undefined ||
+      left.matches !== undefined || right.matches !== undefined
+    )) {
+      return false;
+    }
+
     const matchingTail =
       mode !== "declaredFields"
         ? sameChild(left.rest, right.rest)
@@ -248,6 +287,7 @@ export function sameAlternative(
     right.kind !== "struct" ||
     left.closed !== right.closed ||
     left.hasEllipsis !== right.hasEllipsis ||
+    left.generatedClosure !== right.generatedClosure ||
     left.conditionalGuards?.size !== right.conditionalGuards?.size ||
     left.deferredConditionalFields !== right.deferredConditionalFields ||
     left.fields.size !== right.fields.size ||
@@ -256,9 +296,14 @@ export function sameAlternative(
     return false;
   }
 
+  if ((mode === "orderedProducts" || mode === "crossedProducts" || mode === "partialProducts") && (!ordinaryProduct(left) || !ordinaryProduct(right) ||
+    left.recursivelyClosed !== right.recursivelyClosed)) {
+    return false;
+  }
+
   for (const [name, guard] of left.conditionalGuards ?? []) {
     const other = right.conditionalGuards?.get(name);
-    if (other?.regular !== guard.regular || !sameChild(guard.domain, other.domain)) return false;
+    if (other?.regular !== guard.regular || other.ordered !== guard.ordered || !sameChild(guard.domain, other.domain)) return false;
   }
 
   if (mode !== "declaredFields" && !sameChild(left.pattern, right.pattern)) return false;
@@ -284,4 +329,74 @@ export function sameAlternative(
   }
 
   return true;
+}
+
+export function finiteStructProduct(atom: Atom, budget: Budget, depth: number): boolean {
+  const span = present(atom.sources[0]);
+  budget.consume(span);
+  if (depth > limits.depth) fail("limit", "CUE alternative equivalence exceeds the nesting limit", span);
+
+  if (atom.kind === "scalar") return true;
+
+  const finite = (value: Choice) => {
+    if (value.branches.length === 1) return finiteStructProduct(present(value.branches[0]), budget, depth + 1);
+
+    budget.consume(span, value.branches.length);
+    return value.branches.every((item) => item.kind === "scalar" && "literal" in item && item.labelTerms === undefined);
+  };
+
+  if (atom.kind === "struct") {
+    if (!ordinaryProduct(atom)) return false;
+
+    for (const field of atom.fields.values()) {
+      if (field.references !== undefined || !finite(field.value)) return false;
+    }
+
+    return true;
+  }
+
+  return atom.kind === "list" && atom.prefix.every(finite) && (atom.rest === undefined || finite(atom.rest));
+}
+
+function ordinaryProduct(atom: Struct): boolean {
+  return atom.definitions === undefined && atom.hiddenConstraints === undefined &&
+    atom.conditionalGuards === undefined && atom.deferredConditionalFields !== true &&
+    atom.lexicalScopes === undefined && atom.pattern === undefined &&
+    atom.labelRules === undefined && atom.labelClosures === undefined;
+}
+
+function orderedLiteralProducts(value: Choice, budget: Budget, span: Span, depth: number): readonly Atom[] | undefined {
+  if (value.branches.length <= 1) return value.branches;
+
+  if (
+    value.unresolvedDefaults === true || value.unresolvedListDefaults === true ||
+    value.patternDefaults !== undefined || value.pendingListDefaults !== undefined
+  ) {
+    return undefined;
+  }
+
+  const marked = new Set(value.defaults);
+  const alternatives: { atom: Atom; marked: boolean }[] = [];
+  for (const atom of value.branches) {
+    budget.consume(span);
+    if (atom.kind !== "scalar" || !("literal" in atom) || atom.labelTerms !== undefined) return undefined;
+
+    const duplicate = alternatives.find((other) =>
+      sameAlternative(atom, other.atom, budget, span, "orderedProducts", depth),
+    );
+    if (duplicate !== undefined) duplicate.marked ||= marked.has(atom);
+    else alternatives.push({ atom, marked: marked.has(atom) });
+  }
+
+  // Finalizing a disjunction moves default members to the front in order.
+  let preferred = 0;
+  for (const [index, alternative] of alternatives.entries()) {
+    budget.consume(span);
+    if (!alternative.marked) continue;
+
+    alternatives[index] = present(alternatives[preferred]);
+    alternatives[preferred++] = alternative;
+  }
+
+  return alternatives.map(({ atom }) => atom);
 }

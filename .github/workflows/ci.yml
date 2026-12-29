@@ -39,4 +39,13 @@ jobs:
           cache: false
       - run: bun install --frozen-lockfile
       - run: go install cuelang.org/go/cmd/cue@v0.17.0
-      - run: CUE_BIN="$(go env GOPATH)/bin/cue" bun run test:oracle
+      - name: Verify CUE semantics and language version selection
+        run: |
+          version_oracle="$RUNNER_TEMP/cuerill-cue-v0.18.1"
+          mkdir -p "$version_oracle"
+          archive="$version_oracle/cue.tar.gz"
+          curl --fail --silent --show-error --location --retry 2 --max-time 60 \
+            https://dl.cue.dev/v0.18.1/cue_v0.18.1_linux_amd64.tar.gz --output "$archive"
+          printf '%s  %s\n' 303d8a66813b035ad3a35abb7de292f32d039d0a40fb7d42591653480c508235 "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "$version_oracle" cue
+          CUE_BIN="$(go env GOPATH)/bin/cue" CUE_VERSION_ORACLE="$version_oracle/cue" bun run test:oracle

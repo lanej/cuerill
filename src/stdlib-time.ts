@@ -1,9 +1,11 @@
-import { fail } from "./ast.js";
-import type { Span } from "./ast.js";
+import { fail, present } from "./ast.js";
+import type { Scalar, Span } from "./ast.js";
+import { readCallArgument } from "./call-argument.js";
 import { builtinOperand } from "./builtins.js";
 import { formatDuration, parseDuration } from "./duration.js";
 import { packInteger } from "./numeric.js";
 import { matchesStringTests, stringTestsWork } from "./string-tests.js";
+import type { ScalarCall } from "./scalar-call.js";
 import type { StringTest } from "./string-tests.js";
 import { choice, joinSources } from "./value.js";
 import type { Budget, Choice } from "./value.js";
@@ -14,12 +16,60 @@ const layouts = {
   RFC3339Nano: "2006-01-02T15:04:05.999999999Z07:00",
 } as const;
 
+const durationCalls: ReadonlyMap<string, ScalarCall> = new Map<string, ScalarCall>([
+  [
+    "ParseDuration",
+    {
+      module: "time",
+      name: "ParseDuration",
+      parameters: ["string"],
+      result: "int",
+      run: parseDurationCall,
+    },
+  ],
+  [
+    "FormatDuration",
+    {
+      module: "time",
+      name: "FormatDuration",
+      parameters: ["exactInt"],
+      result: "string",
+      run: formatDurationCall,
+    },
+  ],
+]);
+
+export function durationConversion(name: string): ScalarCall | undefined {
+  return durationCalls.get(name);
+}
+
+function parseDurationCall(args: readonly (Scalar | undefined)[], span: Span, budget: Budget) {
+  const value = args[0];
+  if (typeof value !== "string") return undefined;
+
+  budget.consume(span, 1 + value.length);
+  const nanos = parseDuration(value);
+  return nanos === undefined ? undefined : packInteger(nanos);
+}
+
+function formatDurationCall(args: readonly (Scalar | undefined)[]): string | undefined {
+  const value = args[0];
+  if (typeof value === "bigint") return formatDuration(value);
+
+  return typeof value === "number" && Number.isSafeInteger(value) ? formatDuration(BigInt(value)) : undefined;
+}
+
 export function timeMember(name: string, span: Span, budget: Budget): Choice {
   switch (name) {
     case "RFC3339Date":
     case "RFC3339":
     case "RFC3339Nano":
-      return choice({ kind: "scalar", type: "string", literal: layouts[name], sources: [span] });
+      return choice({
+        kind: "scalar",
+        type: "string",
+        literal: layouts[name],
+        sources: [span],
+      });
     case "Time":
     case "Duration":
       return callTime(name, [], span, budget);
@@ -41,24 +91,20 @@ export function callTime(name: string, args: readonly Choice[], span: Span, budg
   };
 
   const bottom: Choice = { branches: [], sources };
-  if (name === "ParseDuration") {
-    const value = text(0);
-    if (args.length !== 1 || value === undefined) return bottom;
+  const conversion = durationConversion(name);
+  if (conversion !== undefined) {
+    if (args.length !== 1) return bottom;
 
-    budget.consume(span, 1 + value.length);
-    const nanos = parseDuration(value);
-    return nanos === undefined ? bottom : choice({ kind: "scalar", type: "int", literal: packInteger(nanos), sources });
-  }
+    const value = conversion.run([readCallArgument(present(conversion.parameters[0]), operands[0])], span, budget);
 
-  if (name === "FormatDuration") {
-    const operand = operands[0];
-    if (args.length !== 1 || operand?.kind !== "scalar" || operand.type !== "int") return bottom;
-
-    const value = operand.literal;
-    if (typeof value !== "number" && typeof value !== "bigint") return bottom;
-
-    const formatted = formatDuration(BigInt(value));
-    return formatted === undefined ? bottom : choice({ kind: "scalar", type: "string", literal: formatted, sources });
+    return value === undefined
+      ? bottom
+      : choice({
+          kind: "scalar",
+          type: conversion.result,
+          literal: value,
+          sources,
+        });
   }
 
   const unaryValidator = name === "Time" || name === "Duration";
@@ -93,7 +139,12 @@ export function callTime(name: string, args: readonly Choice[], span: Span, budg
 
   const tests = [test];
   if (args.length === (unaryValidator ? 0 : 1)) {
-    return choice({ kind: "scalar", type: "string", stringTests: tests, sources });
+    return choice({
+      kind: "scalar",
+      type: "string",
+      stringTests: tests,
+      sources,
+    });
   }
 
   const value = text(0);

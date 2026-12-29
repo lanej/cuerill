@@ -8,6 +8,20 @@ import type { Atom, Choice, List } from "./value.js";
 
 type ConstraintCheck = "present" | "nested" | "final";
 
+export function hasListTests(atom: Atom): boolean {
+  if (atom.kind !== "list") return false;
+
+  const length = atom.lengthBounds;
+
+  return (
+    (length !== undefined && (length.minimum > 0 || length.maximum !== Infinity)) ||
+    atom.uniqueItems === true ||
+    atom.sortedStrings === true ||
+    atom.contains !== undefined ||
+    atom.matches !== undefined
+  );
+}
+
 export function violatesPresentListConstraints(
   list: List,
   spend: (units?: number) => void,
@@ -54,6 +68,25 @@ export function violatesPresentListConstraints(
   });
 
   return result.kind === "duplicate" && (direct || result.stability !== keyStability.provisional);
+}
+
+/** Inspect the list prefix a standard-library call would consume. */
+export function listCallPrefix(
+  list: List,
+  spend: (units?: number) => void,
+  final: boolean,
+): "ready" | "pending" | "invalid" {
+  const length = list.lengthBounds;
+  if (length?.withoutShape === true) return "pending";
+
+  const pendingMinimum =
+    final && list.rest !== undefined && length !== undefined && list.prefix.length < length.minimum;
+  // Final leaves an open minimum pending while checking the other constraints
+  // against the present prefix, even if another bound would prevent extension.
+  const checked = pendingMinimum ? { ...list, lengthBounds: { ...length, minimum: list.prefix.length } } : list;
+  if (violatesPresentListConstraints(checked, spend)) return "invalid";
+
+  return pendingMinimum ? "pending" : "ready";
 }
 
 /** CUE can defer nested composite conflicts even when it prunes duplicate scalar values. */

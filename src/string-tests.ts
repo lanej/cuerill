@@ -90,7 +90,12 @@ export function sameStringTests(
         if (other?.kind !== test.kind) return false;
 
         if (test.kind === "jsonSchema") {
-          return other.kind === "jsonSchema" && test.schema === other.schema && test.deferred === other.deferred;
+          return (
+            other.kind === "jsonSchema" &&
+            test.schema === other.schema &&
+            test.deferred === other.deferred &&
+            test.needsBranchCheck === other.needsBranchCheck
+          );
         }
 
         if ("count" in test) return "count" in other && test.count === other.count;

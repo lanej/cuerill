@@ -3,8 +3,10 @@ import { complete } from "./complete.js";
 import { compile } from "./compiler.js";
 import { prepareDeferred } from "./deferred.js";
 import { evaluate, exportJson } from "./evaluate.js";
-import { loadPackage } from "./load-package.js";
-import type { LoadOptions, Source } from "./load-package.js";
+import { loadModulePackages, loadPackage } from "./load-package.js";
+import type { LoadedProgram, LoadOptions, Source } from "./load-package.js";
+import { readModulePackages } from "./module-loader.js";
+import type { ModuleHost, ModuleOptions } from "./module-loader.js";
 import { generate } from "./types.js";
 import { generateSchema } from "./schema.js";
 import type { TypeOptions } from "./types.js";
@@ -39,7 +41,16 @@ export type { Evaluation, Json } from "./evaluate.js";
 export { parse } from "./parser.js";
 export type { TypeOptions, TypeOutput } from "./types.js";
 
-export type { ImportRequest, LoadOptions, Source } from "./load-package.js";
+export type {
+  CueLanguageVersion,
+  ImportRequest,
+  LoadOptions,
+  ModuleLanguageVersion,
+  ResolvedPackage,
+  Source,
+} from "./load-package.js";
+
+export type { LocalModuleRequest, ModuleFiles, ModuleHost, ModuleOptions, ModuleRequest } from "./module-loader.js";
 
 const qualifiedDefinition = /^(?:#?[A-Za-z_][A-Za-z0-9_]*\.)+#[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -81,7 +92,15 @@ function nestedSelection(
 
 /** Parse and analyze a package and its imports using source text supplied by the host. */
 export function load(source: string | readonly Source[], options: LoadOptions = {}) {
-  const program = loadPackage(source, options);
+  return exposeProgram(loadPackage(source, options));
+}
+
+/** Load a named CUE package instance from a host-supplied module. */
+export function loadModule(host: ModuleHost, options: ModuleOptions = {}) {
+  return exposeProgram(loadModulePackages(readModulePackages(host, options)));
+}
+
+function exposeProgram(program: LoadedProgram) {
   const topLevel = (name: string): Choice | undefined => {
     if (name.startsWith("#")) return program.definitions.get(name);
 
@@ -107,6 +126,8 @@ export function load(source: string | readonly Source[], options: LoadOptions = 
   const prepare = () => (resolve ? prepareDeferred() : (value: Choice) => value);
 
   return {
+    /** Effective CUE language version for the root package. */
+    languageVersion: program.languageVersion,
     /** Project concrete fields and resolve defaults. Omit optional fields. */
     evaluate: (name?: string) => evaluate(select(name), resolve),
     /** Export compact JSON with UTF-16-sorted object keys. Throws CueError on failure. */

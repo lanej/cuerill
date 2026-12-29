@@ -1,22 +1,19 @@
 import { fail, limits, present } from "./ast.js";
 import type { Span } from "./ast.js";
+import { pendingCallArgument, readIntegerArgument as integer } from "./call-argument.js";
 import { builtinOperand } from "./builtins.js";
-import { conflictsAtPresentListConstraints, violatesPresentListConstraints } from "./list-constraints.js";
+import {
+  conflictsAtPresentListConstraints,
+  listCallPrefix,
+  violatesPresentListConstraints,
+} from "./list-constraints.js";
+import { isListLengthOperator, listLengthConstraint, satisfiesListLength } from "./list-length.js";
 import { matchesList } from "./list-match.js";
 import { numericListRange, reduceNumericList } from "./stdlib-list-numeric.js";
 import { authoredStringOrder, compareListStrings } from "./string-list-order.js";
-import { authoredMembership, authoredUniqueness, listNeedle } from "./list-equality.js";
+import { authoredMembership, authoredUniqueness, listMembershipConstraint, listNeedle } from "./list-equality.js";
 import { choice, joinSources, viable } from "./value.js";
 import type { Atom, Budget, Choice, Constraint, List } from "./value.js";
-
-function integer(atom: Atom | undefined): number | undefined {
-  if (atom?.kind !== "scalar" || atom.type !== "int") return undefined;
-  if (typeof atom.literal === "bigint") {
-    fail("unsupported", "CUE standard-library count exceeds the supported JavaScript range", present(atom.sources[0]));
-  }
-
-  return typeof atom.literal === "number" ? atom.literal : undefined;
-}
 
 function flatten(
   prefix: readonly Choice[],
@@ -24,6 +21,7 @@ function flatten(
   output: Choice[],
   budget: Budget,
   span: Span,
+  final: boolean,
   depth = 0,
 ): boolean {
   if (depth > limits.depth) fail("limit", "CUE list.FlattenN nesting limit exceeded", span);
@@ -31,15 +29,24 @@ function flatten(
   for (const item of prefix) {
     budget.consume(span);
     const selected = builtinOperand(item, budget, span);
-    if (remaining !== 0 && selected?.kind === "list" && selected.lengthBounds?.withoutShape !== true) {
-      if (
-        violatesPresentListConstraints(selected, (units) => {
+    if (remaining !== 0 && selected?.kind === "list" && (final || selected.lengthBounds?.withoutShape !== true)) {
+      const state = listCallPrefix(
+        selected,
+        (units) => {
           budget.consume(span, units);
-        }) ||
-        !flatten(selected.prefix, remaining < 0 ? remaining : remaining - 1, output, budget, span, depth + 1)
-      ) {
-        return false;
+        },
+        final,
+      );
+      if (state === "invalid") return false;
+
+      if (state === "pending") {
+        // A nested list with a pending constraint remains one result element.
+        output.push(choice(selected));
+        continue;
       }
+
+      const levels = remaining < 0 ? remaining : remaining - 1;
+      if (!flatten(selected.prefix, levels, output, budget, span, final, depth + 1)) return false;
     } else {
       output.push(selected ? choice(selected) : item);
     }
@@ -50,12 +57,40 @@ function flatten(
 
 type StringLiteral = Constraint & { readonly literal: string };
 
-function stringItems(list: List, budget: Budget, span: Span): StringLiteral[] | undefined {
+function stringItems(
+  list: List,
+  budget: Budget,
+  span: Span,
+  final: boolean,
+): StringLiteral[] | typeof pendingCallArgument | undefined {
   const items: StringLiteral[] = [];
   for (const item of list.prefix) {
     budget.consume(span);
     const selected = builtinOperand(item, budget, span);
-    if (selected?.kind !== "scalar" || typeof selected.literal !== "string") return undefined;
+    if (
+      selected === undefined ||
+      (selected.kind === "scalar" &&
+        selected.literal === undefined &&
+        (selected.type === "string" || selected.type === "any"))
+    ) {
+      return pendingCallArgument;
+    }
+
+    if (
+      final &&
+      selected.kind === "list" &&
+      listCallPrefix(
+        selected,
+        (units) => {
+          budget.consume(span, units);
+        },
+        true,
+      ) === "pending"
+    ) {
+      return pendingCallArgument;
+    }
+
+    if (selected.kind !== "scalar" || typeof selected.literal !== "string") return undefined;
 
     items.push({ ...selected, literal: selected.literal });
   }
@@ -63,12 +98,170 @@ function stringItems(list: List, budget: Budget, span: Span): StringLiteral[] | 
   return items;
 }
 
+export type ListTransform = "Concat" | "Drop" | "FlattenN" | "Repeat" | "Reverse" | "Slice" | "SortStrings" | "Take";
+
+export function isListTransform(name: string | undefined): name is ListTransform {
+  return (
+    name === "Concat" ||
+    name === "Drop" ||
+    name === "FlattenN" ||
+    name === "Repeat" ||
+    name === "Reverse" ||
+    name === "Slice" ||
+    name === "SortStrings" ||
+    name === "Take"
+  );
+}
+
+export function listTransformArity(name: ListTransform): number {
+  if (name === "Concat" || name === "Reverse" || name === "SortStrings") return 1;
+
+  return name === "Slice" ? 3 : 2;
+}
+
+export function transformLiveList(
+  name: ListTransform,
+  first: Atom | undefined,
+  count: number | undefined,
+  end: number | undefined,
+  span: Span,
+  budget: Budget,
+  final = false,
+): Choice | typeof pendingCallArgument | undefined {
+  if (first?.kind !== "list") return undefined;
+
+  const state = listCallPrefix(
+    first,
+    (units) => {
+      budget.consume(span, units);
+    },
+    final,
+  );
+  if (state === "invalid") return undefined;
+
+  if (state === "pending") return pendingCallArgument;
+
+  const result = transformList(name, first, count, end, [span], span, budget, final);
+  return typeof result === "object" ? choice({ ...result, generatedList: true }) : result;
+}
+
+/** Copied struct elements need their source and destination closure to be modeled together. */
+export function checkListTransformOutput(value: Choice, span: Span, budget: Budget, depth = 0): void {
+  if (depth > limits.depth) fail("limit", "CUE list transform output exceeds the nesting limit", span);
+
+  for (const atom of value.branches) {
+    budget.consume(span);
+    if (atom.kind === "struct" || atom.kind === "recursive") {
+      fail("unsupported", "A live CUE list transform cannot establish copied struct closure", span);
+    }
+
+    if (atom.kind === "list") {
+      for (const item of atom.prefix) checkListTransformOutput(item, span, budget, depth + 1);
+
+      if (atom.rest !== undefined) checkListTransformOutput(atom.rest, span, budget, depth + 1);
+    }
+  }
+}
+
+function transformList(
+  name: ListTransform,
+  first: List,
+  count: number | undefined,
+  end: number | undefined,
+  sources: readonly Span[],
+  span: Span,
+  budget: Budget,
+  final = false,
+): List | typeof pendingCallArgument | undefined {
+  const { prefix } = first;
+  const list = (prefix: readonly Choice[]): List => ({ kind: "list", prefix, rest: undefined, sources });
+  switch (name) {
+    case "Take":
+    case "Drop": {
+      if (count === undefined || count < 0) return undefined;
+
+      const split = Math.min(prefix.length, count);
+      budget.consume(span, name === "Take" ? split : prefix.length - split);
+      return list(name === "Take" ? prefix.slice(0, split) : prefix.slice(split));
+    }
+    case "Slice":
+      if (count === undefined || end === undefined || count < 0 || end < count || end > prefix.length) return undefined;
+
+      budget.consume(span, end - count);
+      return list(prefix.slice(count, end));
+    case "Reverse":
+      budget.consume(span, prefix.length);
+      return list([...prefix].reverse());
+    case "Repeat": {
+      if (count === undefined || count < 0) return undefined;
+
+      if (prefix.length === 0) return list([]);
+
+      if (count > Math.floor(budget.remaining / prefix.length)) {
+        fail("limit", "CUE list.Repeat output exceeds the semantic work limit", span);
+      }
+
+      budget.consume(span, count * prefix.length);
+      const output: Choice[] = [];
+      for (let i = 0; i < count; i++) {
+        for (const item of prefix) output.push(item);
+      }
+      return list(output);
+    }
+    case "Concat": {
+      const output: Choice[] = [];
+      for (const item of prefix) {
+        budget.consume(span);
+        const nested = builtinOperand(item, budget, span);
+        if (nested === undefined || (nested.kind === "scalar" && nested.type === "any")) return pendingCallArgument;
+
+        if (nested.kind !== "list") return undefined;
+
+        const state = listCallPrefix(
+          nested,
+          (units) => {
+            budget.consume(span, units);
+          },
+          final,
+        );
+        if (state === "invalid") return undefined;
+
+        if (state === "pending") return pendingCallArgument;
+
+        budget.consume(span, nested.prefix.length);
+        for (const element of nested.prefix) output.push(element);
+      }
+      return list(output);
+    }
+    case "FlattenN": {
+      if (count === undefined) return undefined;
+
+      const output: Choice[] = [];
+
+      return flatten(prefix, count, output, budget, span, final) ? list(output) : undefined;
+    }
+    case "SortStrings": {
+      const items = stringItems(first, budget, span, final);
+      if (typeof items === "symbol") return items;
+
+      if (items === undefined) return undefined;
+
+      const order = (a: StringLiteral, b: StringLiteral) =>
+        present(
+          compareListStrings(a.literal, b.literal, (units) => {
+            budget.consume(span, units);
+            return true;
+          }),
+        );
+
+      return list(items.sort(order).map(choice));
+    }
+  }
+}
+
 const arities = new Map<string, number>([
   ["Avg", 1],
-  ["Concat", 1],
   ["Contains", 2],
-  ["Drop", 2],
-  ["FlattenN", 2],
   ["IsSortedStrings", 1],
   ["Max", 1],
   ["MaxItems", 2],
@@ -76,12 +269,7 @@ const arities = new Map<string, number>([
   ["MinItems", 2],
   ["Product", 1],
   ["Range", 3],
-  ["Repeat", 2],
-  ["Reverse", 1],
-  ["Slice", 3],
-  ["SortStrings", 1],
   ["Sum", 1],
-  ["Take", 2],
   ["UniqueItems", 1],
 ]);
 
@@ -140,7 +328,8 @@ export function callMatchN(args: readonly Choice[], span: Span, budget: Budget):
 }
 
 export function callList(name: string, args: readonly (Atom | undefined)[], span: Span, budget: Budget): Choice {
-  const arity = arities.get(name);
+  const transform = isListTransform(name);
+  const arity = transform ? listTransformArity(name) : arities.get(name);
   if (arity === undefined) fail("unsupported", `Unsupported CUE list function ${name}`, span);
 
   let sources: readonly Span[] = [span];
@@ -151,7 +340,6 @@ export function callList(name: string, args: readonly (Atom | undefined)[], span
 
   const bottom: Choice = { branches: [], sources };
   const boolean = (literal: boolean) => choice({ kind: "scalar", type: "bool", literal, sources });
-  const list = (prefix: readonly Choice[]) => choice({ kind: "list", prefix, rest: undefined, sources });
   const first = args[0];
   const spend = (units: number) => {
     budget.consume(span, units);
@@ -160,14 +348,7 @@ export function callList(name: string, args: readonly (Atom | undefined)[], span
   if (name === "Contains" && args.length === 1) {
     if (!first) return bottom;
 
-    return choice({
-      kind: "list",
-      prefix: [],
-      rest: choice({ kind: "scalar", type: "any", sources }),
-      lengthBounds: { minimum: 0, maximum: Infinity, withoutShape: true },
-      contains: [listNeedle(first, span, spend)],
-      sources,
-    });
+    return choice(listMembershipConstraint(first, span, spend));
   }
 
   if ((name === "UniqueItems" || name === "IsSortedStrings") && args.length === 0) {
@@ -185,21 +366,10 @@ export function callList(name: string, args: readonly (Atom | undefined)[], span
     return args.length === arity ? (numericListRange(args, sources, span, budget) ?? bottom) : bottom;
   }
 
-  if ((name === "MinItems" || name === "MaxItems") && args.length === 1) {
-    const bound = integer(first);
-    if (bound === undefined) return bottom;
+  if (isListLengthOperator(name) && args.length === 1) {
+    const count = integer(first);
 
-    return choice({
-      kind: "list",
-      prefix: [],
-      rest: choice({ kind: "scalar", type: "any", sources }),
-      lengthBounds: {
-        minimum: name === "MinItems" ? Math.max(0, bound) : 0,
-        maximum: name === "MaxItems" ? bound : Infinity,
-        withoutShape: true,
-      },
-      sources,
-    });
+    return count === undefined ? bottom : choice(listLengthConstraint(sources, name, count));
   }
 
   if (
@@ -226,6 +396,11 @@ export function callList(name: string, args: readonly (Atom | undefined)[], span
   const { prefix } = first;
   const count = integer(args[1]);
   const end = integer(args[2]);
+  if (transform) {
+    const result = transformList(name, first, count, end, sources, span, budget);
+    return typeof result === "object" ? choice(result) : bottom;
+  }
+
   switch (name) {
     case "Avg":
     case "Max":
@@ -234,60 +409,8 @@ export function callList(name: string, args: readonly (Atom | undefined)[], span
     case "Sum":
       return reduceNumericList(name, prefix, sources, span, budget) ?? bottom;
     case "MinItems":
-      return count === undefined ? bottom : boolean(prefix.length >= count);
     case "MaxItems":
-      return count === undefined ? bottom : boolean(prefix.length <= count);
-    case "Take":
-    case "Drop": {
-      if (count === undefined || count < 0) return bottom;
-
-      const split = Math.min(prefix.length, count);
-      budget.consume(span, name === "Take" ? split : prefix.length - split);
-      return list(name === "Take" ? prefix.slice(0, split) : prefix.slice(split));
-    }
-    case "Slice":
-      if (count === undefined || end === undefined || count < 0 || end < count || end > prefix.length) return bottom;
-
-      budget.consume(span, end - count);
-      return list(prefix.slice(count, end));
-    case "Reverse":
-      budget.consume(span, prefix.length);
-      return list([...prefix].reverse());
-    case "Repeat": {
-      if (count === undefined || count < 0) return bottom;
-
-      if (prefix.length === 0) return list([]);
-
-      if (count > Math.floor(budget.remaining / prefix.length)) {
-        fail("limit", "CUE list.Repeat output exceeds the semantic work limit", span);
-      }
-
-      budget.consume(span, count * prefix.length);
-      const output: Choice[] = [];
-      for (let i = 0; i < count; i++) {
-        for (const item of prefix) output.push(item);
-      }
-      return list(output);
-    }
-    case "Concat": {
-      const output: Choice[] = [];
-      for (const item of prefix) {
-        budget.consume(span);
-        const nested = builtinOperand(item, budget, span);
-        if (nested?.kind !== "list" || nested.lengthBounds?.withoutShape === true) return bottom;
-
-        budget.consume(span, nested.prefix.length);
-        for (const element of nested.prefix) output.push(element);
-      }
-      return list(output);
-    }
-    case "FlattenN": {
-      if (count === undefined) return bottom;
-
-      const output: Choice[] = [];
-
-      return flatten(prefix, count, output, budget, span) ? list(output) : bottom;
-    }
+      return count === undefined ? bottom : boolean(satisfiesListLength(name, prefix.length, count));
     case "IsSortedStrings": {
       const result = authoredStringOrder(first, (units) => {
         budget.consume(span, units);
@@ -296,20 +419,6 @@ export function callList(name: string, args: readonly (Atom | undefined)[], span
       if (result.kind === "incomplete" || result.kind === "type") return bottom;
 
       return boolean(result.kind === "sorted");
-    }
-    case "SortStrings": {
-      const items = stringItems(first, budget, span);
-      if (!items) return bottom;
-
-      const order = (a: StringLiteral, b: StringLiteral) =>
-        present(
-          compareListStrings(a.literal, b.literal, (units) => {
-            budget.consume(span, units);
-            return true;
-          }),
-        );
-
-      return list(items.sort(order).map(choice));
     }
     case "Contains": {
       const target = args[1];

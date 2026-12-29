@@ -1,6 +1,6 @@
 import { CueError, fail, limits } from "./ast.js";
 import type { Expr, Span } from "./ast.js";
-import { jsonTokens } from "./json-text.js";
+import { jsonStream, jsonTokens, validJson } from "./json-text.js";
 import { parse } from "./parser.js";
 import { choice, joinSources, meet } from "./value.js";
 import type { Budget, Choice, FieldValue, Kind } from "./value.js";
@@ -32,8 +32,50 @@ export function parseJsonDocument(text: string, span: Span, budget: Budget, docu
   }
 }
 
+/** Decode JSON source with the same token, depth, and number limits for authored and supplied text. */
+export function decodeJson(
+  text: string,
+  stream: boolean,
+  span: Span,
+  budget: Budget,
+  lower: (document: Expr) => Choice,
+): Choice {
+  const sources = [span];
+  const bottom: Choice = { branches: [], sources };
+  budget.consume(span, 1 + Math.ceil(text.length / 8));
+  if (!stream) {
+    if (!validJson(text)) return bottom;
+
+    const document = parseJsonDocument(text, span, budget, 1);
+    if (document === undefined) return bottom;
+
+    const value = lower(document);
+    return { ...value, sources: [span, ...value.sources] };
+  }
+
+  const documents: string[] = [];
+  if (!jsonStream(text, (document) => {
+    budget.consume(span);
+    documents.push(document);
+  })) return bottom;
+
+  const prefix: Choice[] = [];
+  for (const text of documents) {
+    const document = parseJsonDocument(text, span, budget, prefix.length + 1);
+    if (document === undefined) return bottom;
+
+    prefix.push(lower(document));
+  }
+  return choice({ kind: "list", prefix, rest: undefined, sources });
+}
+
+interface DecodedShape {
+  readonly closed?: boolean;
+  readonly required?: boolean;
+}
+
 /** Lower an already JSON-checked document without a CUE lexical scope. */
-export function jsonDocumentValue(expr: Expr, budget: Budget, depth = 0): Choice {
+export function jsonDocumentValue(expr: Expr, budget: Budget, depth = 0, shape?: DecodedShape): Choice {
   const sources = [expr.span];
   budget.consume(expr.span);
   if (depth > limits.depth) fail("limit", "JSON document nesting limit exceeded", expr.span);
@@ -52,7 +94,7 @@ export function jsonDocumentValue(expr: Expr, budget: Budget, depth = 0): Choice
     case "list":
       return choice({
         kind: "list",
-        prefix: expr.prefix.map((item) => jsonDocumentValue(item, budget, depth + 1)),
+        prefix: expr.prefix.map((item) => jsonDocumentValue(item, budget, depth + 1, shape)),
         rest: undefined,
         sources,
       });
@@ -64,13 +106,13 @@ export function jsonDocumentValue(expr: Expr, budget: Budget, depth = 0): Choice
         }
 
         const { name } = declaration;
-        const current = jsonDocumentValue(declaration.value, budget, depth + 1);
+        const current = jsonDocumentValue(declaration.value, budget, depth + 1, shape);
         const previous = fields.get(name);
         const value = previous ? meet(previous.value, current, budget, depth + 1) : current;
-        fields.set(name, { presence: "regular", value });
+        fields.set(name, { presence: shape?.required === true ? "required" : "regular", value });
       }
 
-      return choice({ kind: "struct", fields, pattern: undefined, closed: false, authoredFieldOrder: true, sources });
+      return choice({ kind: "struct", fields, pattern: undefined, closed: shape?.closed === true, authoredFieldOrder: true, sources });
     }
     default:
       return fail("unsupported", "Expected a JSON value", expr.span);

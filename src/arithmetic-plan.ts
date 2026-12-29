@@ -12,6 +12,7 @@ import type { ExactNumber } from "./arithmetic.js";
 import { isNumeric, sameScalar } from "./numeric.js";
 import { fail, limits } from "./ast.js";
 import type { ArithmeticOperator, IntegerOperator, Scalar, Span } from "./ast.js";
+import type { NestedScalarCall } from "./scalar-call.js";
 import type { Atom, Budget, Constraint, OperandReference } from "./value.js";
 
 export type ArithmeticValue = ExactNumber | string | CueBytes;
@@ -20,8 +21,19 @@ export type ArithmeticInput = ArithmeticValue | { readonly input: "number" | "st
 export type ArithmeticStep =
   | { readonly kind: "literal"; readonly value: ArithmeticValue; readonly span: Span }
   | { readonly kind: "read"; readonly reference: OperandReference; readonly span: Span }
+  | { readonly kind: "call"; readonly call: NestedScalarCall; readonly span: Span }
   | { readonly kind: "sign"; readonly op: "+" | "-"; readonly span: Span }
   | { readonly kind: "binary"; readonly op: ArithmeticOperator | IntegerOperator; readonly span: Span };
+
+export interface ArithmeticExpression {
+  readonly kind: "arithmetic";
+  readonly steps: readonly ArithmeticStep[];
+  readonly span: Span;
+}
+
+export function arithmeticSource(value: unknown): value is ArithmeticExpression {
+  return typeof value === "object" && value !== null && "steps" in value;
+}
 
 export function arithmeticOperand(literal: Constraint | undefined): ArithmeticValue | undefined {
   if (literal?.labelTerms !== undefined) return undefined;
@@ -33,8 +45,8 @@ export function arithmeticOperand(literal: Constraint | undefined): ArithmeticVa
   return typeof literal?.literal === "string" || literal?.literal instanceof CueBytes ? literal.literal : undefined;
 }
 
-export function scalarArithmeticOperand(value: Scalar | undefined): ArithmeticValue | undefined {
-  if (isNumeric(value)) return exactNumber(value, typeof value !== "bigint" && !Number.isInteger(value), undefined);
+export function scalarArithmeticOperand(value: Scalar | undefined, numberText?: string): ArithmeticValue | undefined {
+  if (isNumeric(value)) return exactNumber(value, typeof value !== "bigint" && !Number.isInteger(value), numberText);
 
   return typeof value === "string" || value instanceof CueBytes ? value : undefined;
 }
@@ -47,6 +59,7 @@ export function concreteArithmeticOperand(
   candidates: readonly Atom[],
   budget: Budget,
   span: Span,
+  numberText?: (atom: Constraint) => string | null | undefined,
 ): ArithmeticValue | undefined {
   const first = candidates[0];
   if (first?.kind !== "scalar" || first.labelTerms !== undefined) return undefined;
@@ -69,7 +82,10 @@ export function concreteArithmeticOperand(
     sameSpelling &&= atom.numberText === first.numberText;
   }
 
-  return arithmeticOperand(sameSpelling ? first : { ...first, numberText: null });
+  if (!sameSpelling) return arithmeticOperand({ ...first, numberText: null });
+
+  const spelling = numberText?.(first);
+  return arithmeticOperand(spelling === undefined ? first : { ...first, numberText: spelling });
 }
 
 export function arithmeticIndexKey(value: ArithmeticInput | undefined): string | number | undefined {
@@ -79,6 +95,15 @@ export function arithmeticIndexKey(value: ArithmeticInput | undefined): string |
 
   const index = authoredNumber(value);
   return typeof index === "number" && Number.isSafeInteger(index) && index >= 0 ? index : undefined;
+}
+
+export function integerArithmeticCount(value: ArithmeticInput | undefined, span: Span): number | undefined {
+  if (typeof value !== "object" || value instanceof CueBytes || "input" in value || value.float) return undefined;
+
+  const count = authoredNumber(value);
+  if (typeof count === "bigint") fail("unsupported", "CUE standard-library count exceeds the supported JavaScript range", span);
+
+  return typeof count === "number" && Number.isSafeInteger(count) ? count : undefined;
 }
 
 export function arithmeticResult(result: ArithmeticValue, span: Span): Constraint {
@@ -175,26 +200,54 @@ function inputType(input: ArithmeticInput): "number" | "string" | "bytes" {
 export const incompleteArithmetic = Symbol("incomplete CUE arithmetic");
 export const invalidArithmeticOperand = Symbol("invalid CUE arithmetic operand");
 
-type FinalArithmeticInput = ArithmeticInput | typeof incompleteArithmetic | typeof invalidArithmeticOperand;
+interface IncompleteArithmeticValue {
+  readonly pendingKind: Constraint["type"];
+}
+
+export type FinalArithmeticInput =
+  | ArithmeticInput
+  | IncompleteArithmeticValue
+  | typeof incompleteArithmetic
+  | typeof invalidArithmeticOperand;
+
+function incomplete(input: FinalArithmeticInput | undefined): input is typeof incompleteArithmetic | IncompleteArithmeticValue {
+  return input === incompleteArithmetic || (typeof input === "object" && "pendingKind" in input);
+}
+
+function rejectsInteger(input: FinalArithmeticInput): boolean {
+  if (input === incompleteArithmetic) return false;
+
+  if (typeof input === "object" && "pendingKind" in input) {
+    return input.pendingKind !== "int" && input.pendingKind !== "number" && input.pendingKind !== "any";
+  }
+
+  if (input === invalidArithmeticOperand || typeof input === "string" || input instanceof CueBytes) return true;
+
+  return dynamic(input) ? input.input !== "number" : input.float;
+}
 
 export function runArithmetic(
   plan: readonly ArithmeticStep[],
   read: (reference: OperandReference) => ArithmeticInput | undefined,
   budget: Budget,
+  call?: (invocation: NestedScalarCall) => ArithmeticInput | undefined,
 ): ArithmeticInput | undefined {
-  const result = runArithmeticSteps(plan, read, budget, false);
+  const result = runArithmeticSteps(plan, read, budget, false, call);
 
-  return typeof result === "symbol" ? undefined : result;
+  return typeof result === "symbol" || incomplete(result) ? undefined : result;
 }
 
 export function runFinalArithmetic(
   plan: readonly ArithmeticStep[],
   read: (reference: OperandReference) => FinalArithmeticInput | undefined,
   budget: Budget,
+  call?: (invocation: NestedScalarCall) => FinalArithmeticInput | undefined,
 ): ArithmeticInput | typeof incompleteArithmetic | undefined {
-  const result = runArithmeticSteps(plan, read, budget, true);
+  const result = runArithmeticSteps(plan, read, budget, true, call);
 
-  return result === invalidArithmeticOperand ? undefined : result;
+  if (result === invalidArithmeticOperand) return undefined;
+
+  return incomplete(result) ? incompleteArithmetic : result;
 }
 
 function runArithmeticSteps(
@@ -202,6 +255,7 @@ function runArithmeticSteps(
   read: (reference: OperandReference) => FinalArithmeticInput | undefined,
   budget: Budget,
   final: boolean,
+  call: ((invocation: NestedScalarCall) => FinalArithmeticInput | undefined) | undefined,
 ): FinalArithmeticInput | undefined {
   const stack: (FinalArithmeticInput | undefined)[] = [];
   for (const step of plan) {
@@ -210,14 +264,23 @@ function runArithmeticSteps(
       case "read":
         stack.push(read(step.reference));
         break;
+      case "call":
+        if (call === undefined) fail("unsupported", "CUE scalar calls are unsupported in this arithmetic context", step.span);
+
+        stack.push(call(step.call));
+        break;
       case "literal":
         stack.push(step.value);
         break;
       case "sign": {
         const operand = stack.pop();
         let result: FinalArithmeticInput | undefined;
-        if (operand === incompleteArithmetic) {
-          result = operand;
+        if (incomplete(operand)) {
+          if (operand === incompleteArithmetic ||
+            operand.pendingKind === "int" || operand.pendingKind === "float" ||
+            operand.pendingKind === "number" || operand.pendingKind === "any") {
+            result = operand;
+          }
         } else if (operand === undefined || operand === invalidArithmeticOperand || inputType(operand) !== "number") {
           if (!final) return undefined;
         } else {
@@ -238,8 +301,11 @@ function runArithmeticSteps(
           if (!final) return undefined;
 
           stack.push(undefined);
-        } else if (left === incompleteArithmetic || right === incompleteArithmetic) {
-          stack.push(incompleteArithmetic);
+        } else if (incomplete(left) || incomplete(right)) {
+          const integer = step.op === "div" || step.op === "mod" || step.op === "quo" || step.op === "rem";
+          const kindsKnown = left !== incompleteArithmetic && right !== incompleteArithmetic;
+          const invalid = integer && kindsKnown && (rejectsInteger(left) || rejectsInteger(right));
+          stack.push(invalid ? undefined : incompleteArithmetic);
         } else if (left === invalidArithmeticOperand || right === invalidArithmeticOperand) {
           stack.push(undefined);
         } else if (dynamic(left) || dynamic(right)) {

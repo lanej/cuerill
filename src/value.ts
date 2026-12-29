@@ -1,10 +1,16 @@
+import { combineAlternatives } from "./disjunction.js";
+import { finiteStructProduct, sameAlternative } from "./equivalence.js";
+import type { Alternative, ScalarAlternativePlan, StructuralAlternativePlan } from "./disjunction.js";
+import type { ListTransform } from "./stdlib-list.js";
+import type { NumericReducer } from "./stdlib-list-numeric.js";
 import { isHiddenFieldKey, memberName } from "./field-name.js";
 import { CueBytes } from "./bytes.js";
 import type { InterpolationPart } from "./interpolation.js";
 import type { PredicatePlan } from "./predicate.js";
-import type { ArithmeticStep } from "./arithmetic-plan.js";
+import type { ScalarCallArgument, ScalarCallPlan } from "./scalar-call.js";
+import type { ArithmeticExpression, ArithmeticStep } from "./arithmetic-plan.js";
 import { fail, limits, present } from "./ast.js";
-import type { Bound, Presence, Scalar, Span } from "./ast.js";
+import type { Bound, Presence, RegexOperator, Scalar, Span } from "./ast.js";
 import { labelRegexWork, labelSteps, testLabel } from "./label.js";
 import { compareNumeric, ExactDecimal, isNumeric, sameScalar } from "./numeric.js";
 import type { CueNumber } from "./numeric.js";
@@ -19,10 +25,10 @@ import {
   pendingDefinitionValidator,
 } from "./list-constraints.js";
 import { intersectListLength, violatesPresentListLength } from "./list-length.js";
-import type { ListLength } from "./list-length.js";
+import type { ListLength, ListLengthOperator } from "./list-length.js";
 import { satisfiesOrder, stringOrder, stringOrderWork } from "./ordering.js";
 import type { StringLimit } from "./ordering.js";
-import { regexConstraintsWork } from "./regex.js";
+import { compileRegex, regexConstraintsWork, testRegex } from "./regex.js";
 import type { RegexConstraint } from "./regex.js";
 import { matchesStringTests, stringTestsWork } from "./string-tests.js";
 import type { StringTest } from "./string-tests.js";
@@ -43,7 +49,17 @@ export interface Choice extends Located {
   readonly nestedDefaults?: true;
   /** A disjunction alternative introduced its own default marks. */
   readonly groupedDefaultMarks?: true;
+  /** Original scalar branches, kept for replay after a later hard constraint. */
+  readonly scalarAlternativePlan?: ScalarAlternativePlan;
   readonly unresolvedDefaults?: true;
+  /** A narrowing exposed distinct scalar preferences in equivalent structural arms. */
+  readonly separatedScalarDefaults?: true;
+  /** Products before equivalent default choices were collapsed for presentation. */
+  readonly structuralProductHistory?: Choice;
+  /** Partially evaluated struct products with identical finite field values have coalesced. */
+  readonly crossedProducts?: true;
+  /** Preserve the enclosing defaults until a later hard struct constraint has filtered their members. */
+  readonly structuralAlternativePlan?: StructuralAlternativePlan;
   /** A default has already interacted with constraints or other preferences. */
   readonly conjoinedDefaults?: "filtered" | "competing";
   /** Reviving these branches can change default inheritance in an enclosing disjunction. */
@@ -98,6 +114,8 @@ export type IndexedStep = string | number | IndexKey;
 export type AliasReference = PathReference & {
   readonly operation?: undefined;
   readonly hidden?: { readonly key: string; readonly index: number };
+  /** Offsets in the source path that select public definitions instead of data fields. */
+  readonly definitionSteps?: readonly number[];
   readonly packageReceiver?: true;
   readonly copiesStruct?: true;
   readonly checkStructCopy?: true;
@@ -111,7 +129,7 @@ export type DirectReference = OperandReference | BoundReference;
 
 export interface ArithmeticReference {
   readonly operation: "arithmetic";
-  readonly bound?: Bound;
+  readonly bound?: Bound | RegexOperator;
   readonly span: Span;
   readonly plan: readonly ArithmeticStep[];
 }
@@ -120,23 +138,181 @@ export interface PredicateReference {
   readonly operation: "predicate";
   readonly span: Span;
   readonly plan: PredicatePlan;
+  readonly hasScalarCalls?: true;
 }
 
 export interface InterpolationReference {
   readonly operation: "interpolation";
   readonly span: Span;
   readonly plan: readonly InterpolationPart[];
+  readonly hasScalarCalls?: true;
   readonly authored?: { readonly text: string; used: boolean };
 }
 
-export type ComputationReference = ArithmeticReference | InterpolationReference | PredicateReference;
+export interface ScalarCallReference {
+  readonly operation: "scalarCall";
+  readonly span: Span;
+  readonly plan: ScalarCallPlan;
+}
+
+export interface ListValidatorReference {
+  readonly operation: "listValidator";
+  readonly span: Span;
+  readonly plan: {
+    readonly operator: ListLengthOperator | "Contains";
+    readonly operand: OperandReference | ArithmeticExpression;
+  };
+}
+
+export interface JsonDecodeReference {
+  readonly operation: "jsonDecode";
+  readonly span: Span;
+  readonly plan: {
+    readonly argument: ScalarCallArgument;
+    readonly stream: boolean;
+    readonly independentShape?: true;
+  };
+  readonly closed?: true;
+}
+
+export interface JsonMarshalReference {
+  readonly operation: "jsonMarshal";
+  readonly span: Span;
+  readonly plan: { readonly operand: AliasReference; readonly stream: boolean };
+  readonly needsSourceRepresentation?: true;
+}
+
+export interface ListSliceReference {
+  readonly operation: "listSlice";
+  readonly span: Span;
+  readonly plan: {
+    readonly source: AliasReference;
+    readonly start: number | IndexKey;
+    readonly end: number | IndexKey | undefined;
+    readonly explicitList: boolean;
+  };
+  readonly needsListClosure?: true;
+}
+
+export interface StringListReference {
+  readonly operation: "stringList";
+  readonly span: Span;
+  readonly plan: {
+    readonly name: "Split" | "Runes";
+    readonly arguments: readonly ScalarCallArgument[];
+  };
+}
+
+export type StringJoinInput =
+  | { readonly kind: "field"; readonly source: AliasReference }
+  | { readonly kind: "list"; readonly items: readonly ScalarCallArgument[] }
+  | { readonly kind: "call"; readonly plan: StringListReference["plan"] }
+  | { readonly kind: "fixed"; readonly value: Choice };
+
+export interface StringJoinReference {
+  readonly operation: "stringJoin";
+  readonly span: Span;
+  readonly plan: {
+    readonly input: StringJoinInput;
+    readonly separator: ScalarCallArgument;
+  };
+}
+
+export interface NumericReductionReference {
+  readonly operation: "numericReduction";
+  readonly span: Span;
+  readonly plan: { readonly name: NumericReducer; readonly input: AliasReference | ListTransformReference };
+}
+
+export interface ListTransformStep {
+  readonly name: ListTransform;
+  readonly span: Span;
+  readonly arguments: readonly ScalarCallArgument[];
+}
+
+export interface ListTransformReference {
+  readonly operation: "listTransform";
+  readonly span: Span;
+  readonly plan: {
+    readonly source: AliasReference | Choice;
+    readonly steps: readonly ListTransformStep[];
+  };
+}
+
+interface ComprehensionStep {
+  readonly sources: readonly AliasReference[];
+  readonly hasAuthoredDestination?: true;
+  expand(
+    inputs: readonly Choice[],
+    closure: "open" | "deferred" | "apply",
+    destination: Choice | undefined,
+    budget: Budget,
+  ): Choice;
+}
+
+export interface ComprehensionReference {
+  readonly operation: "comprehension";
+  readonly span: Span;
+  readonly closed?: true;
+  /** Constraints authored in the same scope, before inheriting its closure. */
+  readonly destination?: Choice;
+  readonly plan: {
+    readonly shape: "list" | "struct";
+    readonly steps: readonly ComprehensionStep[];
+  };
+}
+
+export type ScalarChoicePlan =
+  | { readonly kind: "value"; readonly value: Choice; readonly span: Span }
+  | { readonly kind: "definition"; readonly source: AliasReference; readonly span: Span }
+  | { readonly kind: "arithmetic"; readonly steps: readonly ArithmeticStep[]; readonly span: Span }
+  | { readonly kind: "and"; readonly operands: readonly ScalarChoicePlan[]; readonly span: Span }
+  | {
+      readonly kind: "or";
+      readonly operands: readonly { readonly plan: ScalarChoicePlan; readonly marked: boolean }[];
+      readonly span: Span;
+    };
+
+export interface ScalarChoiceReference {
+  readonly operation: "scalarChoice";
+  readonly span: Span;
+  readonly plan: ScalarChoicePlan;
+  readonly reads: readonly OperandReference[];
+}
+
+export type ComputationReference =
+  | ArithmeticReference
+  | InterpolationReference
+  | PredicateReference
+  | ScalarCallReference
+  | ListValidatorReference
+  | JsonDecodeReference
+  | JsonMarshalReference
+  | ListSliceReference
+  | StringListReference
+  | StringJoinReference
+  | NumericReductionReference
+  | ListTransformReference
+  | ComprehensionReference
+  | ScalarChoiceReference;
 export type FieldReference = DirectReference | ComputationReference;
 
 export function isComputationReference(reference: FieldReference): reference is ComputationReference {
   return (
     reference.operation === "arithmetic" ||
     reference.operation === "interpolation" ||
-    reference.operation === "predicate"
+    reference.operation === "predicate" ||
+    reference.operation === "scalarCall" ||
+    reference.operation === "listValidator" ||
+    reference.operation === "jsonDecode" ||
+    reference.operation === "jsonMarshal" ||
+    reference.operation === "listSlice" ||
+    reference.operation === "stringList" ||
+    reference.operation === "stringJoin" ||
+    reference.operation === "numericReduction" ||
+    reference.operation === "listTransform" ||
+    reference.operation === "comprehension" ||
+    reference.operation === "scalarChoice"
   );
 }
 
@@ -164,6 +340,10 @@ export function fieldReferenceSteps(reference: FieldReference): number {
 }
 
 export function sameFieldReference(left: FieldReference, right: FieldReference): boolean {
+  if (left.operation === "comprehension" && right.operation === "comprehension") {
+    return left.plan === right.plan && left.closed === right.closed && left.destination === right.destination;
+  }
+
   if (isComputationReference(left) || isComputationReference(right)) {
     return (
       isComputationReference(left) &&
@@ -180,7 +360,9 @@ export function sameFieldReference(left: FieldReference, right: FieldReference):
       right.operation !== undefined ||
       (left.packageReceiver === right.packageReceiver &&
         left.hidden?.key === right.hidden?.key &&
-        left.hidden?.index === right.hidden?.index))
+        left.hidden?.index === right.hidden?.index &&
+        left.definitionSteps?.length === right.definitionSteps?.length &&
+        (left.definitionSteps?.every((step, index) => step === right.definitionSteps?.[index]) ?? true)))
   );
 }
 
@@ -239,6 +421,7 @@ export interface ConditionalGuard {
   /** Constraints on the discriminator before selecting any conditional fields. */
   readonly domain: Choice;
   readonly regular: boolean;
+  readonly ordered?: true;
 }
 
 export interface Struct extends Located, NestedDefinitions {
@@ -255,6 +438,10 @@ export interface Struct extends Located, NestedDefinitions {
   readonly hasEllipsis?: true;
   readonly authoredFieldOrder?: true;
   readonly recursivelyClosed?: true;
+  /** A closure emitted by a generator can receive other contributions from its own struct. */
+  readonly generatedClosure?: true;
+  /** Preserve missing-key behavior for generated results during JSON Final. */
+  readonly generatedStruct?: true;
 }
 
 export interface List extends Located {
@@ -267,6 +454,8 @@ export interface List extends Located {
   readonly contains?: readonly ListNeedle[];
   readonly matches?: readonly ListMatch[];
   readonly sliceOrigin?: { readonly span: Span; readonly writtenList: boolean };
+  /** Preserve definite index failures through aliases during JSON Final. */
+  readonly generatedList?: true;
 }
 
 export interface RecursiveDefinition {
@@ -296,6 +485,9 @@ export function recursiveBody(atom: RecursiveStruct): Choice {
 
 export class Budget {
   remaining: number = limits.work;
+  mergeAuthoredDefinitions?: (left: Choice, right: Choice, depth: number) => Choice | undefined;
+  retainScalarDefaultGroups = false;
+  scalarDefaultReplays = 0;
 
   constructor(private readonly charge?: (units: number) => void) {}
 
@@ -334,7 +526,7 @@ export function replaceBranches(
     return mapped;
   };
 
-  return {
+  const result = {
     ...value,
     branches,
     ...(value.defaults ? { defaults: remap(value.defaults) } : {}),
@@ -344,6 +536,20 @@ export function replaceBranches(
       ? { conjunctDefaultGroups: value.conjunctDefaultGroups.map((group) => new Set(remap(group))) }
       : {}),
   };
+  if (
+    result.scalarAlternativePlan !== undefined ||
+    result.structuralProductHistory !== undefined ||
+    result.structuralAlternativePlan !== undefined
+  ) {
+    budget.consume(span, branches.length);
+    if (branches.length !== value.branches.length || branches.some((branch, index) => branch !== value.branches[index])) {
+      delete result.scalarAlternativePlan;
+      delete result.structuralProductHistory;
+      delete result.structuralAlternativePlan;
+    }
+  }
+
+  return result;
 }
 
 export function operandBranches(value: Choice): readonly Atom[] {
@@ -401,7 +607,10 @@ export function activateConditionalGuards(atom: Atom, budget: Budget): Atom | un
 
     const span = present(guard.domain.sources[0]);
     const field = atom.fields.get(name);
-    if (field === undefined || !field.value.branches.some((branch) => sameLiteral(branch, preferred))) return undefined;
+    if (field === undefined) return undefined;
+
+    const value = guard.ordered === true ? meet(field.value, choice(preferred), budget) : field.value;
+    if (value.branches.length === 0 || !value.branches.some((branch) => sameLiteral(branch, preferred))) return undefined;
 
     if (fields === undefined) {
       budget.consume(span, atom.fields.size + conditionalGuards.size);
@@ -409,7 +618,7 @@ export function activateConditionalGuards(atom: Atom, budget: Budget): Atom | un
       pending = new Map(conditionalGuards);
     }
 
-    fields.set(name, { ...field, presence: "regular", defaultedGuard: guard.domain });
+    fields.set(name, { ...field, value, presence: "regular", defaultedGuard: guard.domain });
     present(pending).delete(name);
   }
 
@@ -544,8 +753,22 @@ function satisfiesRefinements(value: unknown, scalar: Constraint, budget?: Budge
 
   return (
     (!scalar.stringTests || (typeof value === "string" && matchesStringTests(value, scalar.stringTests, budget))) &&
-    (!scalar.regex || (typeof value === "string" && scalar.regex.every((regex) => regex.expression.test(value))))
+    (!scalar.regex || (typeof value === "string" && scalar.regex.every((regex) => testRegex(regex, value))))
   );
+}
+
+export function regexBound(op: RegexOperator, pattern: string, span: Span, budget: Budget): Constraint {
+  budget.consume(span, 1 + pattern.length);
+  const regex = compileRegex(pattern, span, (units) => {
+    budget.consume(span, units);
+  });
+
+  return {
+    kind: "scalar",
+    type: "string",
+    regex: [op === "=~" ? regex : { ...regex, asciiOnly: false, negated: true }],
+    sources: [span],
+  };
 }
 
 export function bound(op: Bound, value: CueNumber | string | CueBytes, span: Span): Constraint {
@@ -821,6 +1044,16 @@ export function permitsLabel(atom: Struct, key: string, budget: Budget): boolean
 export const liveNestedDefinitions = new WeakSet<Choice>();
 export const capturedNestedDefinitions = new WeakSet<Choice>();
 
+/** Definition namespaces have no data labels that need coordinated closure. */
+export function isDefinitionNamespace(value: Choice): boolean {
+  const atom = value.branches[0];
+
+  return value.branches.length === 1 && atom?.kind === "struct" &&
+    atom.fields.size === 0 && atom.definitions !== undefined && atom.hiddenConstraints === undefined &&
+    atom.pattern === undefined && atom.labelRules === undefined && atom.hasEllipsis !== true &&
+    atom.conditionalGuards === undefined && atom.lexicalScopes === undefined;
+}
+
 export function combineDefinitions(
   a: NestedDefinitions,
   b: NestedDefinitions,
@@ -885,11 +1118,16 @@ export function combineDefinitions(
     const composite =
       previous.branches.some((branch) => branch.kind !== "scalar") &&
       value.branches.some((branch) => branch.kind !== "scalar");
+    const namespaces = composite && isDefinitionNamespace(previous) && isDefinitionNamespace(value);
+    let shared: Choice | undefined;
     if (composite && fixed?.has(name) !== true && !isHiddenFieldKey(name)) {
-      fail("unsupported", `Combining the nested CUE definition ${memberName(name)} requires shared closure`, span);
+      shared = budget.mergeAuthoredDefinitions?.(previous, value, depth + 1);
+      if (shared === undefined && !namespaces) {
+        fail("unsupported", `Combining the nested CUE definition ${memberName(name)} requires shared closure`, span);
+      }
     }
 
-    const joined = meet(previous, value, budget, depth + 1);
+    const joined = shared ?? meet(previous, value, budget, depth + 1);
     if (composite && pendingDefinitionValidator(joined, budget)) {
       fail("unsupported", `Combining the nested CUE definition ${memberName(name)} requires deferred validator evaluation`, span);
     }
@@ -986,6 +1224,52 @@ export function missingHiddenRequirement(atom: Struct, budget: Budget): [string,
   return undefined;
 }
 
+function hasLiveStringValidator(field: FieldValue | undefined): boolean {
+  return field?.references?.some((reference) =>
+    reference.operation === "scalarCall" && reference.plan.validator !== undefined && reference.plan.fixed === undefined,
+  ) === true;
+}
+
+function preserveFixedStringValidators(field: FieldValue | undefined, budget: Budget): FieldValue | undefined {
+  if (field === undefined) return undefined;
+
+  const { value } = field;
+  const span = present(value.sources[0]);
+  const fixed = value.branches.some((branch) => {
+    const tests = branch.kind === "scalar" ? branch.stringTests : undefined;
+    budget.consume(span, 1 + (tests?.length ?? 0));
+
+    return tests?.some((test) => "count" in test || "text" in test) === true;
+  });
+  if (!fixed) return field;
+
+  const first = present(value.branches[0]);
+  if (value.branches.length !== 1 || first.kind !== "scalar" || first.stringTests === undefined) {
+    fail("unsupported", "A fixed string validator in a disjunction needs branch-local evaluation", span);
+  }
+
+  const { stringTests, ...original } = first;
+  budget.consume(span, 2 * stringTests.length);
+  const tests = stringTests.filter((test) => "count" in test || "text" in test);
+  const remaining = stringTests.filter((test) => !("count" in test) && !("text" in test));
+  const shape = remaining.length === 0 ? original : { ...original, stringTests: remaining };
+  const reference: ScalarCallReference = {
+    operation: "scalarCall",
+    span,
+    plan: {
+      validator: present(tests[0]).kind,
+      fixed: choice({ kind: "scalar", type: "string", stringTests: tests, sources: first.sources }),
+      arguments: [],
+    },
+  };
+
+  return {
+    ...field,
+    value: replaceBranches(value, [shape], new Map([[first, shape]]), budget),
+    references: [...(field.references ?? []), reference],
+  };
+}
+
 function structMeet(
   a: Struct,
   b: Struct,
@@ -993,20 +1277,32 @@ function structMeet(
   budget: Budget,
   depth: number,
   patternContext: boolean,
+  shareClosure: boolean,
 ): Struct | undefined {
   let pendingGuards: Map<string, ConditionalGuard> | undefined;
   const fields = new Map<string, FieldValue>();
   const hasEllipsis = a.hasEllipsis || b.hasEllipsis;
+  const sharedLeft = shareClosure && a.generatedClosure === true;
+  const sharedRight = shareClosure && b.generatedClosure === true;
+  const leftClosed = a.closed && !sharedLeft;
+  const rightClosed = b.closed && !sharedRight;
+  const closed = leftClosed || rightClosed || (!hasEllipsis && (sharedLeft || sharedRight));
   // Preserve universal patterns even when another operand supplies a closed
   // label set. An embedding can later lift that set and expose the pattern.
-  const hasClosedLabels = (a.closed && a.pattern === undefined) || (b.closed && b.pattern === undefined);
+  const hasClosedLabels = (leftClosed && a.pattern === undefined) || (rightClosed && b.pattern === undefined);
   const selective =
     a.labelRules !== undefined ||
     b.labelRules !== undefined ||
     (hasClosedLabels && (a.pattern !== undefined || b.pattern !== undefined));
   for (const key of new Set([...a.fields.keys(), ...b.fields.keys()])) {
-    const left = a.fields.get(key);
-    const right = b.fields.get(key);
+    const authoredLeft = a.fields.get(key);
+    const authoredRight = b.fields.get(key);
+    const left = hasLiveStringValidator(authoredRight)
+      ? preserveFixedStringValidators(authoredLeft, budget)
+      : authoredLeft;
+    const right = hasLiveStringValidator(authoredLeft)
+      ? preserveFixedStringValidators(authoredRight, budget)
+      : authoredRight;
     const field = left ?? right;
     if (!field) {
       continue;
@@ -1023,8 +1319,9 @@ function structMeet(
 
     if (
       selective
-        ? (!left && !permitsLabel(a, key, budget)) || (!right && !permitsLabel(b, key, budget))
-        : (!left && !a.pattern && a.closed) || (!right && !b.pattern && b.closed)
+        ? (!left && !sharedLeft && !permitsLabel(a, key, budget)) ||
+          (!right && !sharedRight && !permitsLabel(b, key, budget))
+        : (!left && !a.pattern && leftClosed) || (!right && !b.pattern && rightClosed)
     ) {
       if (presence === "regular") {
         return undefined;
@@ -1036,7 +1333,7 @@ function structMeet(
 
     const va = left?.value ?? labelConstraint(key, a.pattern, a.labelRules, budget, depth + 1);
     const vb = right?.value ?? labelConstraint(key, b.pattern, b.labelRules, budget, depth + 1);
-    const value = va && vb ? meet(va, vb, budget, depth + 1, patternContext || !left || !right) : field.value;
+    const value = va && vb ? meet(va, vb, budget, depth + 1, patternContext || !left || !right, shareClosure) : field.value;
     const references =
       left?.references && right?.references
         ? [...left.references, ...right.references]
@@ -1066,11 +1363,11 @@ function structMeet(
   let pattern: Choice | undefined;
   if (a.pattern && b.pattern) {
     pattern = meet(a.pattern, b.pattern, budget, depth + 1, true);
-  } else if (selective || (!a.closed && !b.closed)) {
+  } else if (selective || (!leftClosed && !rightClosed)) {
     pattern = a.pattern ?? b.pattern;
-  } else if (a.closed && !b.closed) {
+  } else if (leftClosed && !rightClosed) {
     pattern = a.pattern;
-  } else if (b.closed && !a.closed) {
+  } else if (rightClosed && !leftClosed) {
     pattern = b.pattern;
   }
 
@@ -1088,11 +1385,13 @@ function structMeet(
     kind: "struct",
     fields,
     pattern,
-    closed: a.closed || b.closed,
+    closed,
+    ...(closed && !leftClosed && !rightClosed ? { generatedClosure: true } : {}),
     ...(hasEllipsis ? { hasEllipsis: true } : {}),
     ...(pendingGuards === undefined ? {} : { conditionalGuards: pendingGuards }),
     ...(a.deferredConditionalFields || b.deferredConditionalFields ? { deferredConditionalFields: true } : {}),
     ...(a.recursivelyClosed || b.recursivelyClosed ? { recursivelyClosed: true } : {}),
+    ...(a.generatedStruct || b.generatedStruct ? { generatedStruct: true } : {}),
     sources,
     ...nested,
     ...(scopes ? { lexicalScopes: scopes } : {}),
@@ -1101,17 +1400,20 @@ function structMeet(
     return result;
   }
 
-  const leftClosures = a.labelClosures ?? (a.closed && !a.pattern ? [labelClosure(a)] : []);
-  const rightClosures = b.labelClosures ?? (b.closed && !b.pattern ? [labelClosure(b)] : []);
+  const leftClosures = sharedLeft ? [] : a.labelClosures ?? (leftClosed && !a.pattern ? [labelClosure(a)] : []);
+  const rightClosures = sharedRight ? [] : b.labelClosures ?? (rightClosed && !b.pattern ? [labelClosure(b)] : []);
+  const labelRules = [...(a.labelRules ?? []), ...(b.labelRules ?? [])];
+  const shared = { ...result, labelRules };
+  const generatedLabels = closed && !hasEllipsis && (sharedLeft || sharedRight) && pattern === undefined
+    ? [labelClosure(shared)] : [];
   budget.consume(
     present(sources[0]),
-    (a.labelRules?.length ?? 0) + (b.labelRules?.length ?? 0) + leftClosures.length + rightClosures.length,
+    labelRules.length + leftClosures.length + rightClosures.length + generatedLabels.length,
   );
 
   return {
-    ...result,
-    labelRules: [...(a.labelRules ?? []), ...(b.labelRules ?? [])],
-    labelClosures: [...leftClosures, ...rightClosures],
+    ...shared,
+    labelClosures: [...leftClosures, ...rightClosures, ...generatedLabels],
   };
 }
 
@@ -1179,7 +1481,7 @@ function meetConditionalGuard(
     fail("unsupported", "Grouped defaults in a CUE conditional guard need branch-local evaluation", span);
   }
 
-  return { domain, regular };
+  return { domain, regular, ...(guard.ordered || otherGuard?.ordered ? { ordered: true } : {}) };
 }
 
 function listMeet(
@@ -1189,6 +1491,7 @@ function listMeet(
   budget: Budget,
   depth: number,
   patternContext: boolean,
+  shareClosure: boolean,
 ): List | undefined {
   const length = Math.max(a.prefix.length, b.prefix.length);
   if ((!a.rest && a.prefix.length !== length) || (!b.rest && b.prefix.length !== length)) {
@@ -1204,9 +1507,9 @@ function listMeet(
     }
 
     // Element conflicts retain the list shape for operations such as len().
-    prefix.push(meet(left, right, budget, depth + 1, patternContext));
+    prefix.push(meet(left, right, budget, depth + 1, patternContext, shareClosure));
   }
-  const rest = a.rest && b.rest ? meet(a.rest, b.rest, budget, depth + 1, patternContext) : undefined;
+  const rest = a.rest && b.rest ? meet(a.rest, b.rest, budget, depth + 1, patternContext, shareClosure) : undefined;
   // A list conjunct supplies explicit list structure. Two slice-only
   // conjuncts still need CUE's deferred closure when moved into a definition.
   const sliceOrigin = a.sliceOrigin && b.sliceOrigin && (a.sliceOrigin.writtenList ? a.sliceOrigin : b.sliceOrigin);
@@ -1241,6 +1544,7 @@ function listMeet(
     ...(contains ? { contains } : {}),
     ...(matches ? { matches } : {}),
     ...(sliceOrigin ? { sliceOrigin } : {}),
+    ...(a.generatedList || b.generatedList ? { generatedList: true } : {}),
   };
 }
 
@@ -1248,7 +1552,7 @@ export function joinSources(a: readonly Span[], b: readonly Span[]): readonly Sp
   return [...new Set([...a, ...b])].slice(0, 16);
 }
 
-function meetAtom(a: Atom, b: Atom, budget: Budget, depth: number, patternContext: boolean): Atom | undefined {
+function meetAtom(a: Atom, b: Atom, budget: Budget, depth: number, patternContext: boolean, shareClosure: boolean): Atom | undefined {
   if (a === b) {
     return a;
   }
@@ -1272,11 +1576,11 @@ function meetAtom(a: Atom, b: Atom, budget: Budget, depth: number, patternContex
   }
 
   if (a.kind === "recursive" && b.kind === "struct") {
-    return meetAtom(present(recursiveBody(a).branches[0]), b, budget, depth, patternContext);
+    return meetAtom(present(recursiveBody(a).branches[0]), b, budget, depth, patternContext, shareClosure);
   }
 
   if (b.kind === "recursive" && a.kind === "struct") {
-    return meetAtom(a, present(recursiveBody(b).branches[0]), budget, depth, patternContext);
+    return meetAtom(a, present(recursiveBody(b).branches[0]), budget, depth, patternContext, shareClosure);
   }
 
   const sources = joinSources(a.sources, b.sources);
@@ -1285,11 +1589,11 @@ function meetAtom(a: Atom, b: Atom, budget: Budget, depth: number, patternContex
   }
 
   if (a.kind === "struct" && b.kind === "struct") {
-    return structMeet(a, b, sources, budget, depth, patternContext);
+    return structMeet(a, b, sources, budget, depth, patternContext, shareClosure);
   }
 
   if (a.kind === "list" && b.kind === "list") {
-    return listMeet(a, b, sources, budget, depth, patternContext);
+    return listMeet(a, b, sources, budget, depth, patternContext, shareClosure);
   }
 
   return undefined;
@@ -1376,7 +1680,12 @@ function literalDefault(value: Choice): Constraint | undefined {
   return undefined;
 }
 
-function flatStructDefaultGroups(value: Choice, budget: Budget, span: Span): readonly ReadonlySet<Atom>[] | undefined {
+function flatDefaultGroups(
+  value: Choice,
+  budget: Budget,
+  span: Span,
+  scalar: boolean,
+): readonly ReadonlySet<Atom>[] | undefined {
   if (
     value.patternDefaults !== undefined ||
     value.groupedDefaultMarks === true ||
@@ -1398,16 +1707,231 @@ function flatStructDefaultGroups(value: Choice, budget: Budget, span: Span): rea
     return [];
   }
 
-  if (!value.branches.every((atom) => atom.kind === "struct" && atom.conditionalGuards === undefined)) return undefined;
+  if (scalar) {
+    if (!value.branches.every((atom) => atom.kind === "scalar" && atom.labelTerms === undefined)) return undefined;
+  } else if (!value.branches.every((atom) => atom.kind === "struct" && atom.conditionalGuards === undefined)) {
+    return undefined;
+  }
 
   return value.defaults === undefined ? [] : [new Set(value.defaults)];
 }
 
-export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPattern = false): Choice {
+function hardScalarFilter(value: Choice): boolean {
+  const atom = value.branches[0];
+
+  return value.branches.length === 1 && atom?.kind === "scalar" && atom.labelTerms === undefined &&
+    value.defaults === undefined && value.conjoinedDefaults === undefined && value.groupedDefaultMarks !== true &&
+    value.scalarAlternativePlan === undefined && value.unresolvedDefaults !== true;
+}
+
+function replayScalarAlternatives(
+  plan: ScalarAlternativePlan,
+  extra: Choice,
+  sources: readonly Span[],
+  budget: Budget,
+  depth: number,
+): Choice {
+  budget.scalarDefaultReplays++;
+  const filter = plan.filter === undefined ? extra : meet(plan.filter, extra, budget, depth + 1);
+  if (filter.branches.length === 0) return { branches: [], sources };
+
+  function* alternatives(): Generator<Alternative> {
+    for (const alternative of plan.alternatives) {
+      budget.consume(alternative.span);
+      yield { ...alternative, value: meet(alternative.value, filter, budget, depth + 1) };
+    }
+  }
+
+  const narrowed = combineAlternatives(alternatives(), plan.hasMarks, sources, budget);
+  const scalarAlternativePlan = { ...plan, filter };
+  const first = narrowed.branches[0];
+  if (narrowed.branches.length > 1 && first?.kind === "scalar" && "literal" in first) {
+    const span = present(sources[0]);
+    const sameValue = narrowed.branches.every((branch) =>
+      branch.kind === "scalar" &&
+      branch.numberText === first.numberText && branch.derivedNumberSpelling === first.derivedNumberSpelling &&
+      sameAlternative(first, branch, budget, span, "constraints", depth),
+    );
+    if (sameValue) {
+      // Distinct products can converge to the same concrete value. Operand
+      // readers must see it as concrete, including during JSON Final.
+      const provenance = narrowed.branches.reduce((all, branch) => joinSources(all, branch.sources), sources);
+      return { ...choice({ ...first, sources: provenance }), scalarAlternativePlan };
+    }
+  }
+
+  return { ...narrowed, scalarAlternativePlan };
+}
+
+function hardStructFilter(atom: Atom | undefined, budget: Budget, depth: number): boolean {
+  if (atom?.kind !== "struct" || atom.conditionalGuards !== undefined || atom.definitions !== undefined ||
+    atom.pattern !== undefined || atom.labelRules !== undefined || atom.labelClosures !== undefined ||
+    atom.hiddenConstraints !== undefined || atom.lexicalScopes !== undefined) return false;
+
+  const span = present(atom.sources[0]);
+  if (depth > limits.depth) fail("limit", "CUE struct refinement exceeds the nesting limit", span);
+
+  for (const field of atom.fields.values()) {
+    budget.consume(span);
+    if (field.references !== undefined || !hardProductFilter(field.value, budget, depth + 1)) return false;
+  }
+
+  return true;
+}
+
+function hardProductFilter(value: Choice, budget: Budget, depth: number): boolean {
+  if (hardScalarFilter(value)) return true;
+
+  return value.branches.length === 1 && value.structuralAlternativePlan === undefined && value.defaults === undefined &&
+    value.unresolvedDefaults !== true && hardStructFilter(value.branches[0], budget, depth);
+}
+
+function replayStructuralAlternatives(
+  plan: StructuralAlternativePlan,
+  filter: Choice,
+  sources: readonly Span[],
+  budget: Budget,
+  depth: number,
+): Choice {
+  function* alternatives(): Generator<Alternative> {
+    for (const alternative of plan.alternatives) {
+      budget.consume(alternative.span);
+      yield { ...alternative, value: meet(alternative.value, filter, budget, depth + 1) };
+    }
+  }
+
+  return combineAlternatives(alternatives(), plan.hasMarks, sources, budget);
+}
+
+interface AlternativeProduct {
+  readonly left: Atom;
+  readonly right: Atom;
+  readonly result: Atom;
+}
+
+function compareReplayedProducts(
+  products: readonly AlternativeProduct[],
+  budget: Budget,
+  span: Span,
+  depth: number,
+  replayed: boolean,
+  recovering: boolean,
+  crossing: boolean,
+  crossedFilter: "left" | "right" | undefined,
+  unprovedCrossing: boolean,
+): { substitutions: ReadonlyMap<Atom, Atom>; crossed: ReadonlyMap<Atom, Atom>; separated: boolean } {
+  const substitutions = new Map<Atom, Atom>();
+  const crossed = new Map<Atom, Atom>();
+  let separated = false;
+  for (const [index, first] of products.entries()) {
+    for (let next = index + 1; next < products.length; next++) {
+      const other = present(products[next]);
+      budget.consume(span);
+      const sameLeft = first.left === other.left;
+      const sameRight = first.right === other.right;
+      if (!sameLeft && !sameRight) continue;
+
+      const sameConstraints = sameAlternative(first.result, other.result, budget, span, "constraints", depth);
+      if (sameConstraints && !recovering && crossedFilter === undefined) continue;
+
+      if (unprovedCrossing && sameRight && !sameConstraints && first.result.kind === "struct" &&
+        other.result.kind === "struct" && sameAlternative(first.result, other.result, budget, span, "partialProducts", depth)) {
+        separated = true;
+        continue;
+      }
+
+      if (
+        ((sameRight && (crossing || crossedFilter === "right")) || (sameLeft && crossedFilter === "left")) &&
+        first.result.kind === "struct" && other.result.kind === "struct" &&
+        sameAlternative(first.result, other.result, budget, span, "crossedProducts", depth)
+      ) {
+        if (!crossed.has(other.result)) crossed.set(other.result, crossed.get(first.result) ?? first.result);
+      } else if (
+        first.result.kind === "struct" && other.result.kind === "struct" &&
+        sameAlternative(first.result, other.result, budget, span, "orderedProducts", depth)
+      ) {
+        if (!substitutions.has(other.result)) {
+          substitutions.set(other.result, substitutions.get(first.result) ?? first.result);
+        }
+      } else if (!sameConstraints && replayed && (
+        (sameLeft && sameAlternative(first.right, other.right, budget, span, "declaredFields", depth)) ||
+        (sameRight && sameAlternative(first.left, other.left, budget, span, "declaredFields", depth)) ||
+        sameAlternative(first.result, other.result, budget, span, "declaredFields", depth)
+      )) {
+        separated = true;
+      }
+    }
+  }
+
+  return { substitutions, crossed, separated };
+}
+
+function collapseEquivalentProducts(
+  value: Choice,
+  substitutions: ReadonlyMap<Atom, Atom> | undefined,
+  budget: Budget,
+  retainHistory = true,
+): Choice {
+  if (substitutions === undefined || substitutions.size === 0) return value;
+
+  const replacements = new Map<Atom, Atom>();
+  const sources = new Map<Atom, readonly Span[]>();
+  const span = present(value.sources[0]);
+  for (const branch of value.branches) {
+    budget.consume(span);
+    const representative = substitutions.get(branch) ?? branch;
+    sources.set(representative, joinSources(sources.get(representative) ?? [], branch.sources));
+  }
+
+  const survivors = new Map<Atom, Atom>();
+  for (const [branch, combinedSources] of sources) {
+    budget.consume(span);
+    survivors.set(branch, { ...branch, sources: combinedSources });
+  }
+
+  for (const branch of value.branches) {
+    const representative = substitutions.get(branch) ?? branch;
+    replacements.set(branch, present(survivors.get(representative)));
+  }
+
+  const normalized = replaceBranches(value, [...survivors.values()], replacements, budget);
+
+  return {
+    ...normalized,
+    ...(retainHistory ? { structuralProductHistory: value } : { crossedProducts: true }),
+    ...(normalized.defaults === undefined ? {} : { defaults: [...new Set(normalized.defaults)] }),
+    ...(normalized.lastMarked === undefined ? {} : { lastMarked: [...new Set(normalized.lastMarked)] }),
+  };
+}
+
+function collapsePartialStructs(value: Choice, budget: Budget, depth: number): Choice {
+  const span = present(value.sources[0]);
+  const substitutions = new Map<Atom, Atom>();
+  for (const [index, branch] of value.branches.entries()) {
+    if (substitutions.has(branch)) continue;
+
+    for (let next = index + 1; next < value.branches.length; next++) {
+      const other = present(value.branches[next]);
+      budget.consume(span);
+      if (!substitutions.has(other) && sameAlternative(branch, other, budget, span, "partialProducts", depth)) {
+        substitutions.set(other, branch);
+      }
+    }
+  }
+
+  return collapseEquivalentProducts(value, substitutions, budget, false);
+}
+
+export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPattern = false, shareClosure = false): Choice {
   if (a === b) {
     return a;
   }
 
+  // A later conjunct can distinguish alternatives whose ordered values
+  // coincided under an earlier constraint. Replay the original products.
+  const replayedProducts = a.structuralProductHistory !== undefined || b.structuralProductHistory !== undefined;
+  a = a.structuralProductHistory ?? a;
+  b = b.structuralProductHistory ?? b;
   const sources = joinSources(a.sources, b.sources);
   const branches: Atom[] = [];
   const span = present(sources[0]);
@@ -1419,15 +1943,47 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPatter
     fail("limit", "CUE disjunction product exceeds the alternative limit", span);
   }
 
-  const hasAlternatives = a.branches.length > 1 || b.branches.length > 1;
   const patternContext = fromPattern || a.patternDefaults !== undefined || b.patternDefaults !== undefined;
+  const crossingFilters = !patternContext && a.branches.length > 1 && b.branches.length > 1 &&
+    b.branches.every((branch) => hardStructFilter(branch, budget, depth));
+  const crossing = crossingFilters &&
+    a.branches.every((branch) => branch.kind === "struct" && finiteStructProduct(branch, budget, depth));
+  // CUE compares the left alternatives while their finite field disjunctions are pending.
+  // Keep the first partial struct and transfer marks before applying the right filters.
+  if (crossing) a = collapsePartialStructs(a, budget, depth);
+
+  const hasAlternatives = a.branches.length > 1 || b.branches.length > 1;
+  if (!patternContext) {
+    if (a.structuralAlternativePlan !== undefined && hardProductFilter(b, budget, depth)) {
+      return replayStructuralAlternatives(a.structuralAlternativePlan, b, sources, budget, depth);
+    }
+
+    if (b.structuralAlternativePlan !== undefined && hardProductFilter(a, budget, depth)) {
+      return replayStructuralAlternatives(b.structuralAlternativePlan, a, sources, budget, depth);
+    }
+  }
+
+  const hasScalarPlan = a.scalarAlternativePlan !== undefined || b.scalarAlternativePlan !== undefined;
+  if (hasScalarPlan && !patternContext) {
+    if (a.scalarAlternativePlan !== undefined && hardScalarFilter(b)) {
+      return replayScalarAlternatives(a.scalarAlternativePlan, b, sources, budget, depth);
+    }
+
+    if (b.scalarAlternativePlan !== undefined && hardScalarFilter(a)) {
+      return replayScalarAlternatives(b.scalarAlternativePlan, a, sources, budget, depth);
+    }
+  }
+
   const trackGroups = !patternContext &&
     (a.conjunctDefaultGroups !== undefined || b.conjunctDefaultGroups !== undefined ||
       (hasAlternatives && (a.defaults !== undefined || b.defaults !== undefined)));
-  const leftGroups = trackGroups ? flatStructDefaultGroups(a, budget, span) : undefined;
-  const rightGroups = trackGroups ? flatStructDefaultGroups(b, budget, span) : undefined;
+  const scalarGroups = trackGroups &&
+    (budget.retainScalarDefaultGroups || a.conjunctDefaultGroups !== undefined || b.conjunctDefaultGroups !== undefined) &&
+    a.branches.every((atom) => atom.kind === "scalar") && b.branches.every((atom) => atom.kind === "scalar");
+  const leftGroups = trackGroups ? flatDefaultGroups(a, budget, span, scalarGroups) : undefined;
+  const rightGroups = trackGroups ? flatDefaultGroups(b, budget, span, scalarGroups) : undefined;
   const groupCount = (leftGroups?.length ?? 0) + (rightGroups?.length ?? 0);
-  const groups = leftGroups !== undefined && rightGroups !== undefined && groupCount > 0 && groupCount <= 2
+  const groups = leftGroups !== undefined && rightGroups !== undefined && groupCount > 0 && (scalarGroups || groupCount <= 2)
     ? Array.from({ length: groupCount }, () => new Set<Atom>())
     : undefined;
   const preferences: { result: Atom; left: boolean; right: boolean }[] = [];
@@ -1435,10 +1991,15 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPatter
   let rightSurvives = false;
   let unresolvedListDefaults = a.unresolvedListDefaults === true || b.unresolvedListDefaults === true;
   let pendingListDefaults: Atom[] | undefined;
+  const replaysBefore = budget.scalarDefaultReplays;
+  const products: AlternativeProduct[] | undefined = hasAlternatives && !patternContext &&
+    (a.branches.some((atom) => atom.kind !== "scalar") || b.branches.some((atom) => atom.kind !== "scalar"))
+    ? []
+    : undefined;
   for (const left of a.branches) {
     for (const right of b.branches) {
       budget.consume(span);
-      const result = meetAtom(left, right, budget, depth, patternContext);
+      const result = meetAtom(left, right, budget, depth, patternContext, shareClosure);
       if (!result || (hasAlternatives && !viable(result, budget, depth))) {
         continue;
       }
@@ -1467,6 +2028,7 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPatter
       }
 
       branches.push(branch);
+      products?.push({ left, right, result: branch });
       if (groups !== undefined && leftGroups !== undefined && rightGroups !== undefined) {
         budget.consume(span, groups.length);
         for (const [index, group] of leftGroups.entries()) {
@@ -1489,9 +2051,41 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPatter
   }
 
   const nestedPattern = patternContext && (a.nestedDefaults === true || b.nestedDefaults === true);
+  const needsScalarReplay = hasScalarPlan && !patternContext && hasAlternatives &&
+    (budget.retainScalarDefaultGroups || a.scalarAlternativePlan?.filter !== undefined || b.scalarAlternativePlan?.filter !== undefined) &&
+    branches.every((atom) => atom.kind === "scalar");
+  const recovering = a.separatedScalarDefaults === true || b.separatedScalarDefaults === true;
+  let crossedFilter: "left" | "right" | undefined;
+  if (a.crossedProducts === true && hardProductFilter(b, budget, depth)) crossedFilter = "right";
+
+  if (b.crossedProducts === true && hardProductFilter(a, budget, depth)) crossedFilter = "left";
+
+  const comparison = products !== undefined
+    ? compareReplayedProducts(
+      products, budget, span, depth, replaysBefore !== budget.scalarDefaultReplays, recovering, crossing, crossedFilter,
+      crossingFilters && !crossing,
+    )
+    : undefined;
+  // Products sharing a single opposing conjunct can be compared in order.
+  // Crossing two disjunctions has additional preference groups to resolve.
+  const crossingProducts = a.branches.length > 1 && b.branches.length > 1 &&
+    (replayedProducts || (comparison?.substitutions.size ?? 0) > 0);
+  const first = branches[0];
+  const recoverable = recovering && first !== undefined &&
+    branches.every((branch) => branch === first || comparison?.substitutions.get(branch) === first);
+  const stillSeparated = (crossingProducts || recovering) && !recoverable &&
+    first !== undefined && branches.some((branch) =>
+      !sameAlternative(first, branch, budget, span, "constraints", depth),
+    );
+  const separatesStructuralAlternatives = stillSeparated || comparison?.separated === true;
+  const crossed = comparison?.crossed;
+  const hasCrossed = crossed !== undefined && crossed.size > 0;
+  const ordered = stillSeparated ? undefined : comparison?.substitutions;
+  const substitutions = hasCrossed ? crossed : ordered;
   const unresolved =
-    a.unresolvedDefaults === true ||
-    b.unresolvedDefaults === true ||
+    needsScalarReplay ||
+    (a.unresolvedDefaults === true && a.separatedScalarDefaults !== true) ||
+    (b.unresolvedDefaults === true && b.separatedScalarDefaults !== true) ||
     (a.branches.length > 1 && b.nestedDefaults === true) ||
     (nestedPattern && a.branches.length > 1 && b.branches.length > 1);
   const conjunctCount = Math.min(
@@ -1568,8 +2162,10 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPatter
     sources,
     branches,
     ...(a.foldMayDefer || b.foldMayDefer ? { foldMayDefer: true } : {}),
+    ...(a.crossedProducts || b.crossedProducts ? { crossedProducts: true } : {}),
     ...(importClosure !== undefined && branches.some((atom) => atom.kind !== "scalar") ? { importClosure } : {}),
-    ...(unresolved ? { unresolvedDefaults: true } : {}),
+    ...(unresolved || separatesStructuralAlternatives ? { unresolvedDefaults: true } : {}),
+    ...(separatesStructuralAlternatives && !unresolved ? { separatedScalarDefaults: true } : {}),
     ...(conjoinedDefaults === undefined ? {} : { conjoinedDefaults }),
     ...(pendingListDefaults ? { pendingListDefaults } : {}),
     ...(unresolvedListDefaults && branches.length > 1 ? { unresolvedListDefaults: true } : {}),
@@ -1577,7 +2173,7 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPatter
     ...(patternDefaults !== undefined ? { patternDefaults } : {}),
     ...(nestedPattern ? { nestedDefaults: true } : {}),
     ...(a.groupedDefaultMarks || b.groupedDefaultMarks ? { groupedDefaultMarks: true } : {}),
-    ...(groups === undefined ? {} : { conjunctDefaultGroups: groups }),
+    ...(groups === undefined || (scalarGroups && groups.length > 2) ? {} : { conjunctDefaultGroups: groups }),
     ...(branches.length > 1 && conjunctCount > 1
       ? { disjunctiveConjuncts: { count: conjunctCount, marked, ...(commonDefault ? { commonDefault } : {}) } }
       : {}),
@@ -1587,15 +2183,32 @@ export function meet(a: Choice, b: Choice, budget: Budget, depth = 0, fromPatter
     return resolvedDefaults.length > 0 ? { ...combined, defaults: resolvedDefaults } : combined;
   }
 
+  if (scalarGroups && groups !== undefined) {
+    if (groups.length > 2) {
+      // Further preferences can interact in a different order. Keep the
+      // union available for validation or an explicit value at this field.
+      return { ...combined, unresolvedDefaults: true };
+    }
+
+    // Each preference is active only when one of its marked branches survives.
+    // Keep the groups after they disagree because a later constraint can prune one.
+    const active = groups.filter((group) => group.size > 0);
+    if (active.length === 0) return combined;
+
+    budget.consume(span, branches.length * active.length);
+    const defaults = branches.filter((branch) => active.every((group) => group.has(branch)));
+    return defaults.length === 0 ? combined : { ...combined, defaults };
+  }
+
   // The most recent disjunction can keep a marked branch alive even when the
   // accumulated conjunction has no default for that branch.
   if (!leftSurvives && !rightSurvives) {
-    return combined;
+    return collapseEquivalentProducts(combined, substitutions, budget, !hasCrossed);
   }
 
   const defaults = preferences
     .filter(({ left, right }) => (!leftSurvives || left) && (!rightSurvives || right))
     .map(({ result }) => result);
   const lastMarked = preferences.filter(({ right }) => right).map(({ result }) => result);
-  return { ...combined, defaults, lastMarked };
+  return collapseEquivalentProducts({ ...combined, defaults, lastMarked }, substitutions, budget, !hasCrossed);
 }

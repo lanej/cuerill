@@ -1,10 +1,21 @@
+import { arithmeticResult } from "./arithmetic-plan.js";
+import type { ArithmeticExpression, ArithmeticValue } from "./arithmetic-plan.js";
 import { CueBytes } from "./bytes.js";
 import { fail, limits } from "./ast.js";
 import type { Scalar, Span } from "./ast.js";
 import { isNumeric, parseNumeric } from "./numeric.js";
+import type { NestedScalarCall } from "./scalar-call.js";
 import type { Budget, Constraint, OperandReference } from "./value.js";
 
-export type InterpolationPart = string | OperandReference | undefined;
+export const invalidInterpolationValue = Symbol("unrenderable CUE interpolation value");
+
+export type InterpolationPart =
+  | string
+  | ArithmeticExpression
+  | NestedScalarCall
+  | OperandReference
+  | typeof invalidInterpolationValue
+  | undefined;
 
 export function interpolationScalar(value: Scalar | undefined, span: Span): string | undefined {
   if (value === null || value === undefined) return undefined;
@@ -34,6 +45,10 @@ export function literalInterpolation(
   }
 
   return interpolationScalar(value, span);
+}
+
+export function interpolateArithmetic(value: ArithmeticValue | undefined, span: Span): string | undefined {
+  return value === undefined ? undefined : literalInterpolation(arithmeticResult(value, span), span);
 }
 
 export function renderInterpolation<T>(

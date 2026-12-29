@@ -12,8 +12,13 @@ const domainNamePattern = String.raw`^[a-z][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)*$`;
 
 export interface RegexConstraint {
   readonly expression: RegexExpression;
+  readonly negated?: true;
   /** Every match consumes the whole input and consists solely of ASCII. */
   readonly asciiOnly: boolean;
+}
+
+export function testRegex(constraint: RegexConstraint, text: string): boolean {
+  return constraint.expression.test(text) !== (constraint.negated === true);
 }
 
 export interface RegexExpression {

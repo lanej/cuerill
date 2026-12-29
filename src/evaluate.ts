@@ -123,6 +123,8 @@ class Exporter<T> {
       let message = "Pattern defaults across unresolved alternatives require branch-local evaluation";
       if (value.unresolvedListDefaults === true) {
         message = "A list restored by a later conjunct requires reevaluating inherited defaults";
+      } else if (value.separatedScalarDefaults === true) {
+        message = "Narrowing equivalent CUE alternatives produces different default preferences";
       } else if (value.unresolvedDefaults === true) {
         message = "Nested defaults on the right of an unresolved conjunction require branch-local evaluation";
       }
@@ -281,6 +283,10 @@ class Exporter<T> {
 
   private fromAtom(atom: Atom, path: Path): T {
     if (this.projection.listRoot && path.length === 0 && atom.kind !== "list" && atom.kind !== "recursive") {
+      if (atom.kind === "scalar" && atom.literal === undefined) {
+        throw issue("incomplete", "Cannot export an unconstrained value as a list", path, atom.sources);
+      }
+
       throw issue("type", "Expected a CUE list to export", path, atom.sources);
     }
 

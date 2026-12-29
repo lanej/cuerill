@@ -3,7 +3,7 @@ import { isExtendedNumber } from "./numeric.js";
 import { fail, limits, present } from "./ast.js";
 import type { Scalar, Span } from "./ast.js";
 import { authoredStringOrder } from "./string-list-order.js";
-import { violatesPresentListLength } from "./list-length.js";
+import { listLengthConstraint, violatesPresentListLength } from "./list-length.js";
 import { presentOperandBranches } from "./value.js";
 import type { Atom, Choice, Constraint, List } from "./value.js";
 
@@ -396,6 +396,14 @@ export interface ListNeedle {
   readonly invalid?: true;
   readonly concrete: boolean;
   readonly atom: Atom;
+}
+
+export function listMembershipConstraint(
+  atom: Atom,
+  span: Span,
+  spend: Spend,
+): List & { readonly contains: readonly [ListNeedle] } {
+  return { ...listLengthConstraint([span]), contains: [listNeedle(atom, span, spend)] };
 }
 
 export function listNeedle(atom: Atom, span: Span, spend: Spend): ListNeedle {

@@ -2,38 +2,51 @@ import { compareByteInput, CueBytes, isByteInput } from "./bytes.js";
 // See NOTICE for attribution.
 import { authoredNumber, chargeArithmetic, exactNumber, roundTrip } from "./arithmetic.js";
 import { compareNumeric, sameScalar } from "./numeric.js";
-import { arithmeticIndexKey, runArithmetic, scalarArithmeticOperand } from "./arithmetic-plan.js";
+import { arithmeticIndexKey, arithmeticOperand, arithmeticResult, arithmeticSource, integerArithmeticCount, runArithmetic, scalarArithmeticOperand } from "./arithmetic-plan.js";
 import type { ArithmeticStep } from "./arithmetic-plan.js";
 import { CueError, fail, limits, wellFormed, present } from "./ast.js";
-import type { Diagnostic, Path, Scalar } from "./ast.js";
-import { interpolationScalar, renderInterpolation } from "./interpolation.js";
-import { arithmeticSource, scalarSource } from "./comparison.js";
-import { utf8ByteCount } from "./builtins.js";
+import type { Diagnostic, Path, Scalar, Span } from "./ast.js";
+import { interpolateArithmetic, interpolationScalar, literalInterpolation, renderInterpolation } from "./interpolation.js";
+import { matchOperator, scalarSource } from "./comparison.js";
+import { concreteOperand } from "./concrete.js";
+import { builtinOperand, utf8ByteCount } from "./builtins.js";
 import { mapPredicateOperands, runPredicate } from "./predicate.js";
 import type { GuardDiscriminator } from "./discriminator.js";
 import { discriminator, guardDiscriminator } from "./discriminator.js";
 import { labelRegexWork, labelSteps, testLabel } from "./label.js";
 import type { LabelMatcher } from "./label.js";
 import { satisfiesOrder, stringOrder, stringOrderWork } from "./ordering.js";
-import { listLengthRange } from "./list-length.js";
+import { listLengthRange, satisfiesListLength } from "./list-length.js";
 import { dataStringOrder } from "./string-list-order.js";
-import { regexConstraintsWork, regexWork } from "./regex.js";
+import { readJsonText } from "./call-argument.js";
+import { arithmeticCallArgument, concreteScalarArguments, isNestedScalarCall, resolveScalarArgument, resolveScalarArguments, resolveScalarInvocation, visitScalarCallSources } from "./scalar-call.js";
+import type { NestedScalarCall, ScalarArgumentReaders, ScalarCallArgument } from "./scalar-call.js";
+import { joinCueList, joinStringValues, runStringValidator, visitStringList } from "./stdlib-strings.js";
+import { checkListTransformOutput, transformLiveList } from "./stdlib-list.js";
+import { reduceLiveNumericList } from "./stdlib-list-numeric.js";
+import { regexConstraintsWork, regexWork, testRegex } from "./regex.js";
 import { stringTestsWork } from "./string-tests.js";
-import { dataMembership, dataUniqueness } from "./list-equality.js";
+import { dataMembership, dataUniqueness, listNeedle } from "./list-equality.js";
 import { DataReader } from "./data.js";
+import { marshalJsonText } from "./json-marshal.js";
 import { evaluateExternal } from "./evaluate.js";
 import { changesFieldName, isHiddenFieldKey, memberName } from "./field-name.js";
-import { hasCapturedDefinitions, validateCapturedDefinitions } from "./deferred.js";
+import { hasCapturedDefinitions, resolveCompiledProjection, resolveDeferred, validateCapturedDefinitions } from "./deferred.js";
 import type { CaptureFrame } from "./deferred.js";
+import { decodeJson, jsonDocumentValue } from "./json-document.js";
+import { validFinal } from "./final-validation.js";
 import { matchesList } from "./list-match.js";
 import {
   acceptsScalar,
+  regexBound,
   Budget,
   invalidDefinition,
   missingHiddenRequirement,
   isBoundReference,
   isComputationReference,
   isNumber,
+  joinSources,
+  meet,
   recursiveBody,
   stringBoundsWork,
 } from "./value.js";
@@ -45,8 +58,11 @@ import type {
   Choice,
   Constraint,
   LengthReference,
+  ListTransformReference,
   OperandReference,
   PathReference,
+  ScalarChoiceReference,
+  IndexKey,
   RecursiveDefinition,
   Struct,
 } from "./value.js";
@@ -289,14 +305,14 @@ function matchScalar(atom: Constraint): ScalarCheck {
       const checkText = first.asciiOnly ? spendText : string;
       const expression = first.expression;
       if (expression.work === undefined) {
-        return (input, fuel) => typeof input === "string" && checkText(input, fuel) && expression.test(input);
+        return (input, fuel) => typeof input === "string" && checkText(input, fuel) && testRegex(first, input);
       }
 
       return (input, fuel) => {
         if (typeof input !== "string" || !checkText(input, fuel)) return false;
 
         fuel.remaining -= regexWork(expression, input);
-        return fuel.remaining >= 0 && expression.test(input);
+        return fuel.remaining >= 0 && testRegex(first, input);
       };
     }
 
@@ -547,52 +563,177 @@ function withCapturedDefinitions(shape: Compiled, atom: Struct): Compiled {
   };
 }
 
+function fieldOperandValue(
+  input: Record<string, unknown>,
+  source: OperandReference,
+  fuel: Fuel,
+  level: number,
+  operation: string,
+  limit: string,
+): unknown {
+  const value = source.indexPath === undefined
+    ? readFieldSource(input, source, fuel, level + 1)
+    : readIndexedAlias(input, source, fuel, level, limit);
+  if (value === invalidFieldIndex) fail("type", "A CUE index needs a string or a nonnegative integer", source.span);
+
+  if (value === fieldWorkLimit) fail("limit", limit, source.span);
+
+  if (value === missingFieldSource) {
+    fail("required", `Missing source field for CUE ${operation}`, source.span);
+  }
+
+  if (source.operation === "length") {
+    const size = fieldLength(value, fuel, level + 1);
+    if (size === fieldWorkLimit) fail("limit", limit, source.span);
+
+    if (size === undefined) fail("type", "A CUE length source must be a string, bytes, list, or struct", source.span);
+
+    return size;
+  }
+
+  return value;
+}
+
+function scalarFieldOperand(value: unknown, span: Span, fuel: Fuel, operation: string, limit: string): Scalar {
+  if (value === null || typeof value === "boolean" || isNumber(value)) return value;
+
+  if (isByteInput(value)) {
+    if (!spendBytes(value, fuel)) fail("limit", limit, span);
+
+    return CueBytes.from(value);
+  }
+
+  if (typeof value === "string" && string(value, fuel)) return value;
+
+  if (fuel.text < 0) fail("limit", limit, span);
+
+  if (operation === "arithmetic" || operation === "index") {
+    fail("type", `Invalid source value for CUE ${operation}`, span);
+  }
+
+  return fail("unsupported", `A deferred CUE ${operation} needs a scalar source`, span);
+}
+
 function fieldOperandReader(
   input: Record<string, unknown>,
   fuel: Fuel,
   level: number,
   operation: string,
   limit: string,
+  budget?: Budget,
 ): (source: OperandReference) => Scalar {
-  return (source: OperandReference): Scalar => {
-    const value = source.indexPath === undefined
-      ? readFieldSource(input, source, fuel, level + 1)
-      : readIndexedAlias(input, source, fuel, level, limit);
-    if (value === invalidFieldIndex) fail("type", "A CUE index needs a string or a nonnegative integer", source.span);
-
-    if (value === fieldWorkLimit) fail("limit", limit, source.span);
-
-    if (value === missingFieldSource) {
-      fail("required", `Missing source field for CUE ${operation}`, source.span);
+  return (source) => {
+    if (source.operation === undefined && source.definitionSteps !== undefined && budget !== undefined) {
+      return compiledDefinitionOperand(source, fuel, budget).literal;
     }
 
-    if (source.operation === "length") {
-      const size = fieldLength(value, fuel, level + 1);
-      if (size === fieldWorkLimit) fail("limit", limit, source.span);
-
-      if (size === undefined) fail("type", "A CUE length source must be a string, bytes, list, or struct", source.span);
-
-      return size;
-    }
-
-    if (value === null || typeof value === "boolean" || isNumber(value)) return value;
-
-    if (isByteInput(value)) {
-      if (!spendBytes(value, fuel)) fail("limit", limit, source.span);
-
-      return CueBytes.from(value);
-    }
-
-    if (typeof value === "string" && string(value, fuel)) return value;
-
-    if (fuel.text < 0) fail("limit", limit, source.span);
-
-    if (operation === "arithmetic" || operation === "index") {
-      fail("type", `Invalid source value for CUE ${operation}`, source.span);
-    }
-
-    return fail("unsupported", `A deferred CUE ${operation} needs a scalar source`, source.span);
+    return scalarFieldOperand(fieldOperandValue(input, source, fuel, level, operation, limit), source.span, fuel, operation, limit);
   };
+}
+
+function compiledDefinitionOperand(
+  source: AliasReference,
+  fuel: Fuel,
+  budget: Budget,
+): Constraint & { readonly literal: Scalar } {
+  const value = readDefinitionProjection(source, fuel, budget);
+  const atom = builtinOperand(value, budget, source.span, true);
+  if (atom?.kind !== "scalar" || atom.literal === undefined || atom.labelTerms !== undefined) {
+    return fail("incomplete", "A CUE definition operand needs a concrete scalar", source.span);
+  }
+
+  return { ...atom, literal: atom.literal };
+}
+
+function readCompiledArithmetic(
+  source: OperandReference,
+  read: (source: OperandReference) => Scalar,
+  fuel: Fuel,
+  budget: Budget,
+  preserveSpelling = false,
+) {
+  if (source.operation === undefined && source.definitionSteps !== undefined) {
+    return arithmeticOperand(compiledDefinitionOperand(source, fuel, budget));
+  }
+
+  const value = read(source);
+  const spelling = preserveSpelling && typeof value === "number" ? interpolationScalar(value, source.span) : undefined;
+  return scalarArithmeticOperand(value, spelling);
+}
+
+function scalarCallValue(value: Scalar): string | number | bigint | undefined {
+  return typeof value === "string" || typeof value === "number" || typeof value === "bigint" ? value : undefined;
+}
+
+function compiledScalarArguments(
+  read: (source: OperandReference) => Scalar,
+  budget: Budget,
+): ScalarArgumentReaders {
+  const readers: ScalarArgumentReaders = {
+    read: (source, kind) => {
+      const value = read(source);
+      return kind === "jsonText" ? readJsonText(value, source.span) : scalarCallValue(value);
+    },
+    arithmetic: (expression, kind) => {
+      const result = runArithmetic(
+        expression.steps, (source) => scalarArithmeticOperand(read(source)), budget,
+        (call) => compiledArithmeticCall(call, budget, readers),
+      );
+      if (typeof result === "object" && "input" in result) return undefined;
+
+      return arithmeticCallArgument(result, kind, expression.span);
+    },
+  };
+  return readers;
+}
+
+function compiledScalarCall(call: NestedScalarCall, budget: Budget, readers: ScalarArgumentReaders): Scalar | undefined {
+  const value = resolveScalarInvocation(call, budget, readers, false);
+  return typeof value === "symbol" || isNestedScalarCall(value) ? undefined : value;
+}
+
+function compiledArithmeticCall(call: NestedScalarCall, budget: Budget, readers: ScalarArgumentReaders) {
+  return scalarArithmeticOperand(compiledScalarCall(call, budget, readers));
+}
+
+type ComputationFailure = Pick<Diagnostic, "code" | "message"> & Partial<Pick<Diagnostic, "sources">>;
+
+function runCompiledListTransform(
+  { plan }: ListTransformReference,
+  readList: (source: AliasReference) => unknown,
+  readers: ScalarArgumentReaders,
+  reader: DataReader,
+  budget: Budget,
+): Choice | ComputationFailure {
+  const conflict = { code: "conflict", message: "Value does not match the CUE list transform" } as const;
+  let result: Choice | undefined;
+  for (const step of plan.steps) {
+    budget.consume(step.span);
+    const args = step.arguments.map((argument) => resolveScalarArgument(argument, "int", budget, readers, false));
+    if (!args.every((argument): argument is number => typeof argument === "number" && Number.isSafeInteger(argument))) {
+      return conflict;
+    }
+
+    let original: Atom | undefined;
+    if (result !== undefined) {
+      original = result.branches[0];
+    } else if ("branches" in plan.source) {
+      original = builtinOperand(plan.source, budget, step.span);
+    } else {
+      const source = readList(plan.source);
+      if (!Array.isArray(source)) return { code: "type", message: "A CUE list transform needs a source list" };
+
+      original = reader.read(source, []).branches[0];
+    }
+
+    const output = transformLiveList(step.name, original, args[0], args[1], step.span, budget);
+    if (typeof output !== "object") return conflict;
+
+    checkListTransformOutput(output, step.span, budget);
+    result = output;
+  }
+
+  return result ?? conflict;
 }
 
 function checkFieldComputation(
@@ -601,7 +742,7 @@ function checkFieldComputation(
   reference: ComputationReference,
   fuel: Fuel,
   level: number,
-): Pick<Diagnostic, "code" | "message"> | undefined {
+): ComputationFailure | undefined {
   const operation =
     reference.operation === "predicate" && reference.plan.kind === "comparison" ? "comparison" : reference.operation;
   const limit = `Validation field ${operation} work limit exceeded`;
@@ -610,30 +751,389 @@ function checkFieldComputation(
     if (fuel.remaining < 0) fail("limit", limit, reference.span);
   });
   try {
-    const read = fieldOperandReader(input, fuel, level, operation, limit);
-    if (reference.operation === "predicate") {
-      const expected = runPredicate(reference.plan, read, budget);
+    const read = fieldOperandReader(input, fuel, level, operation, limit, budget);
+    if (reference.operation === "scalarChoice") {
+      const expected = readDefinitionProjection(reference, fuel, budget);
+      const reader = new DataReader(budget, level + 1, (size) => {
+        fuel.text -= size;
+        return fuel.text >= 0;
+      });
+      const value = reader.read(actual, []);
+      if (meet(expected, value, budget, level + 1).branches.length > 0) return undefined;
+
+      return {
+        code: "conflict",
+        message: "Value does not satisfy the layered CUE field choice",
+        sources: joinSources([reference.span], expected.sources),
+      };
+    } else if (reference.operation === "predicate") {
+      let reader: DataReader | undefined;
+      let readers: ScalarArgumentReaders | undefined;
+      const expected = runPredicate(reference.plan, (source, structural) => {
+        if (structural !== true || (source.operation === undefined && source.definitionSteps !== undefined)) return read(source);
+
+        const value = fieldOperandValue(input, source, fuel, level, operation, limit);
+        if (value === null || typeof value !== "object" || isByteInput(value)) {
+          return scalarFieldOperand(value, source.span, fuel, operation, limit);
+        }
+
+        reader ??= new DataReader(budget, level + 1, (size) => {
+          fuel.text -= size;
+          return fuel.text >= 0;
+        });
+        const concrete = concreteOperand(reader.read(value, []), budget, source.span, level + 1);
+        return concrete?.kind === "scalar" ? concrete.literal : concrete;
+      }, budget, reference.hasScalarCalls === true ? (call) => {
+        readers ??= compiledScalarArguments(read, budget);
+        return compiledScalarCall(call, budget, readers);
+      } : undefined, (source) => readCompiledArithmetic(source, read, fuel, budget));
       if (expected !== undefined && expected === actual) return undefined;
     } else if (reference.operation === "interpolation") {
+      let readers: ScalarArgumentReaders | undefined;
+      const readCall = reference.hasScalarCalls === true ? (call: NestedScalarCall) => {
+        readers ??= compiledScalarArguments(read, budget);
+        return compiledScalarCall(call, budget, readers);
+      } : undefined;
       const expected = renderInterpolation(
         reference.plan,
-        (part) => (typeof part === "object" ? interpolationScalar(read(part), part.span) : part),
+        (part) => {
+          if (arithmeticSource(part)) {
+            const result = runArithmetic(part.steps,
+              (source) => readCompiledArithmetic(source, read, fuel, budget, true),
+              budget,
+              readCall === undefined ? undefined : (call) => scalarArithmeticOperand(readCall(call)),
+            );
+            if (typeof result === "object" && "input" in result) return undefined;
+
+            return interpolateArithmetic(result, part.span);
+          }
+
+          if (isNestedScalarCall(part)) return interpolationScalar(readCall?.(part), part.span);
+
+          if (typeof part === "object") {
+            return part.operation === undefined && part.definitionSteps !== undefined
+              ? literalInterpolation(compiledDefinitionOperand(part, fuel, budget), part.span)
+              : interpolationScalar(read(part), part.span);
+          }
+
+          return typeof part === "string" ? part : undefined;
+        },
         reference.span,
         budget,
       );
       if (expected !== undefined && actual === expected) return undefined;
+    } else if (reference.operation === "listValidator") {
+      const { operand, operator } = reference.plan;
+      if (operator === "Contains") {
+        if (!Array.isArray(actual)) return { code: "type", message: "Expected a list" };
+
+        let atom;
+        if (arithmeticSource(operand)) {
+          const result = runArithmetic(operand.steps, (source) => scalarArithmeticOperand(read(source)), budget);
+          if (result !== undefined && !(typeof result === "object" && "input" in result)) {
+            atom = arithmeticResult(result, operand.span);
+          }
+        } else {
+          const member = operand.operation === "length"
+            ? read(operand)
+            : fieldOperandValue(input, operand, fuel, level, operation, limit);
+          if (member !== undefined) {
+            const reader = new DataReader(budget, level + 1, (size) => {
+              fuel.text -= size;
+              return fuel.text >= 0;
+            });
+            atom = reader.read(member, []).branches[0];
+          }
+        }
+
+        if (atom !== undefined) {
+          const spend = (units: number, depth: number) => {
+            budget.consume(reference.span, units);
+            return level + depth + 1 <= limits.depth;
+          };
+          const needle = listNeedle(atom, operand.span, spend);
+          const membership = dataMembership(actual, [needle], spend);
+          if (membership === "match") return undefined;
+
+          if (membership === "limit") fail("limit", limit, reference.span);
+        }
+
+        return { code: "conflict", message: "List does not contain its required value" };
+      }
+
+      const count = arithmeticSource(operand)
+        ? integerArithmeticCount(
+            runArithmetic(operand.steps, (source) => scalarArithmeticOperand(read(source)), budget), operand.span,
+          )
+        : read(operand);
+      if (Array.isArray(actual) && typeof count === "number" && Number.isSafeInteger(count) &&
+        satisfiesListLength(operator, actual.length, count)) {
+        return undefined;
+      }
+
+      return { code: "conflict", message: "List length does not satisfy its CUE bounds" };
+    } else if (reference.operation === "comprehension") {
+      if (fuel.scope === undefined) fail("unsupported", "Compiled CUE comprehension needs its lexical receiver", reference.span);
+
+      const shareText = (size: number) => {
+        fuel.text -= size;
+        return fuel.text >= 0;
+      };
+      const reader = new DataReader(budget, 0, shareText);
+      // Validation needs every generated regular field to be present in the supplied output.
+      const data = new DataReader(budget, level + 1, shareText, true).read(actual, []);
+      const expected = resolveCompiledProjection(reference, fuel.scope, reader, budget, data);
+      const result = resolveDeferred(meet(expected, data, budget, level + 1), budget);
+      if (validFinal(result, budget, level + 1)) return undefined;
+
+      return {
+        code: "conflict",
+        message: "Value does not satisfy the generated CUE comprehension",
+        sources: joinSources([reference.span], expected.sources),
+      };
+    } else if (reference.operation === "listTransform") {
+      if (!Array.isArray(actual)) return { code: "type", message: "A CUE list transform needs a destination list" };
+
+      const reader = new DataReader(budget, level + 1, (size) => {
+        fuel.text -= size;
+        return fuel.text >= 0;
+      });
+      const result = runCompiledListTransform(
+        reference, (source) => fieldOperandValue(input, source, fuel, level, operation, limit),
+        compiledScalarArguments(read, budget), reader, budget,
+      );
+      if (!("branches" in result)) return result;
+
+      const provided = reader.read(actual, []);
+      if (validFinal(meet(result, provided, budget, level + 1), budget, level + 1)) return undefined;
+
+      return { code: "conflict", message: "Value does not match the CUE list transform" };
+    } else if (reference.operation === "numericReduction") {
+      const { span, plan } = reference;
+      const reader = new DataReader(budget, level + 1, (size) => {
+        fuel.text -= size;
+        return fuel.text >= 0;
+      });
+      const readList = (source: AliasReference) => fieldOperandValue(input, source, fuel, level, operation, limit);
+      let value: Choice;
+      if (plan.input.operation === "listTransform") {
+        const transformed = runCompiledListTransform(plan.input, readList, compiledScalarArguments(read, budget), reader, budget);
+        if (!("branches" in transformed)) return transformed;
+
+        value = transformed;
+      } else {
+        const inputList = readList(plan.input);
+        if (!Array.isArray(inputList)) return { code: "type", message: "A CUE list reducer needs a list" };
+
+        value = reader.read(inputList, []);
+      }
+
+      const reduced = reduceLiveNumericList(plan.name, value.branches[0], span, budget);
+      if (typeof reduced === "object") {
+        const atom = reduced.branches[0];
+        if (atom?.kind === "scalar" && "literal" in atom) {
+          if (!isNumber(atom.literal)) {
+            fail("unsupported", "CUE list reduction result cannot round-trip through a JavaScript number", span);
+          }
+
+          if (atom.literal === actual) return undefined;
+        }
+      }
+
+      return { code: "conflict", message: "Value does not match the CUE list reduction" };
+    } else if (reference.operation === "stringJoin") {
+      const { span, plan } = reference;
+      const readers = compiledScalarArguments(read, budget);
+      const resolve = (argument: ScalarCallArgument) =>
+        resolveScalarArgument(argument, "string", budget, readers, false);
+      const separator = resolve(plan.separator);
+      if (typeof separator !== "string") return { code: "type", message: "CUE strings.Join needs a string separator" };
+
+      const strings = (value: unknown) => typeof value === "string" ? value : undefined;
+      const { input: operand } = plan;
+      let joined: ReturnType<typeof joinCueList>;
+      if (operand.kind === "field") {
+        const value = fieldOperandValue(input, operand.source, fuel, level, operation, limit);
+        if (!Array.isArray(value)) return { code: "type", message: "CUE strings.Join needs a list of strings" };
+
+        joined = joinStringValues(value.length, separator, span, budget, (index) => strings(readFieldKey(value, index)));
+      } else if (operand.kind === "list") {
+        joined = joinStringValues(operand.items.length, separator, span, budget, (index) => strings(resolve(operand.items[index])));
+      } else if (operand.kind === "fixed") {
+        joined = joinCueList(builtinOperand(operand.value, budget, span), separator, span, budget);
+      } else {
+        const callInput = resolve(operand.plan.arguments[0]);
+        const splitSeparator = operand.plan.name === "Split" ? resolve(operand.plan.arguments[1]) : "";
+        if (typeof callInput !== "string" || typeof splitSeparator !== "string") {
+          return { code: "type", message: "CUE string list generation needs concrete strings" };
+        }
+
+        const items: string[] = [];
+        const valid = visitStringList(operand.plan.name, callInput, splitSeparator, span, budget, (item) => {
+          if (typeof item !== "string") return false;
+
+          items.push(item);
+          return true;
+        });
+        if (valid) joined = joinStringValues(items.length, separator, span, budget, (index) => items[index]);
+      }
+
+      if (typeof joined !== "string") return { code: "type", message: "CUE strings.Join needs a list of strings" };
+
+      if (typeof actual === "string") {
+        budget.consume(span, stringOrderWork(actual, joined));
+        if (actual === joined) return undefined;
+      }
+
+      return { code: "conflict", message: "Value does not match the CUE strings.Join result" };
+    } else if (reference.operation === "stringList") {
+      const { span, plan } = reference;
+      if (!Array.isArray(actual)) return { code: "type", message: "Expected a list produced by a CUE string function" };
+
+      const readers = compiledScalarArguments(read, budget);
+      const input = resolveScalarArgument(present(plan.arguments[0]), "string", budget, readers, false);
+      const separator = plan.name === "Split"
+        ? resolveScalarArgument(present(plan.arguments[1]), "string", budget, readers, false)
+        : "";
+      if (typeof input !== "string" || typeof separator !== "string") {
+        return { code: "type", message: "CUE string list generation needs concrete strings" };
+      }
+
+      let index = 0;
+      const matches = visitStringList(plan.name, input, separator, span, budget, (expected) => {
+        const item: unknown = readFieldKey(actual, index++);
+        if (typeof item === "string" && typeof expected === "string") {
+          budget.consume(span, stringOrderWork(item, expected));
+        }
+
+        return item === expected;
+      });
+      if (matches && index === actual.length) return undefined;
+
+      return { code: "conflict", message: "Value does not match the list produced by the CUE string function" };
+    } else if (reference.operation === "listSlice") {
+      const { plan, span } = reference;
+      const source = fieldOperandValue(input, plan.source, fuel, level, operation, limit);
+      if (isByteInput(source)) return { code: "unsupported", message: "Live CUE slicing needs a list source" };
+
+      if (!Array.isArray(source) || !Array.isArray(actual)) {
+        return { code: "type", message: "CUE list slicing needs a source and destination list" };
+      }
+
+      const bound = (index: number | IndexKey): unknown => {
+        if (typeof index === "number") return index;
+
+        if ("plan" in index) {
+          const result = runArithmetic(index.plan, (operand) => scalarArithmeticOperand(read(operand)), budget);
+          if (typeof result === "object" && "float" in result && result.float) {
+            fail("unsupported", "Floating-point CUE slice bounds are unsupported", index.span);
+          }
+
+          return integerArithmeticCount(result, index.span);
+        }
+
+        const value = fieldOperandValue(input, index, fuel, level, operation, limit);
+        if (typeof value === "number" && Number.isFinite(value) && !Number.isInteger(value)) {
+          fail("unsupported", "Floating-point CUE slice bounds are unsupported", index.span);
+        }
+
+        return value;
+      };
+      const start = bound(plan.start);
+      const end = plan.end === undefined ? source.length : bound(plan.end);
+      if (typeof start !== "number" || typeof end !== "number" || !Number.isSafeInteger(start) ||
+        !Number.isSafeInteger(end) || start < 0 || start > end || end > source.length) {
+        return { code: "conflict", message: "CUE list slice bounds are out of range" };
+      }
+
+      if (actual.length !== end - start) return { code: "conflict", message: "Value does not match the CUE list slice length" };
+
+      for (let offset = 0; offset < actual.length; offset++) {
+        budget.consume(span);
+        const match = matchesAliasedValue(source[start + offset], actual[offset], fuel, level + 1, false);
+        if (match === fieldWorkLimit) fail("limit", limit, span);
+
+        if (match === unsupportedAlias) {
+          return { code: "unsupported", message: "Live CUE slices of struct elements need copied list closure" };
+        }
+
+        if (!match) return { code: "conflict", message: "Value does not match the CUE list slice" };
+      }
+
+      return undefined;
+    } else if (reference.operation === "jsonMarshal") {
+      const { plan: { operand, stream }, span } = reference;
+      const value = fieldOperandValue(input, operand, fuel, level, operation, limit);
+      const reader = new DataReader(budget, level + 1, (size) => {
+        fuel.text -= size;
+        return fuel.text >= 0;
+      });
+      const expected = marshalJsonText(reader.read(value, []), stream, budget, span);
+      if (typeof actual === "string") {
+        budget.consume(span, stringOrderWork(actual, expected));
+        if (actual === expected) return undefined;
+      }
+
+      return { code: "conflict", message: "Value does not match the marshaled CUE JSON" };
+    } else if (reference.operation === "jsonDecode") {
+      const { plan: { argument, stream }, span } = reference;
+      const text = resolveScalarArgument(argument, "jsonText", budget, compiledScalarArguments(read, budget), false);
+      if (typeof text !== "string") return { code: "type", message: "CUE JSON decoding needs a string or UTF-8 bytes" };
+
+      const decoded = decodeJson(text, stream, span, budget, (document) =>
+        jsonDocumentValue(document, budget, level + 1, { required: true, closed: reference.closed === true }),
+      );
+      if (decoded.branches.length > 0) {
+        const data = new DataReader(budget, level + 1, (size) => {
+          fuel.text -= size;
+          return fuel.text >= 0;
+        }).read(actual, []);
+        if (validFinal(meet(decoded, data, budget, level + 1), budget, level + 1)) return undefined;
+      }
+
+      return { code: "conflict", message: "Value does not unify with the decoded CUE JSON" };
+    } else if (reference.operation === "scalarCall") {
+      const { call, validator, arguments: operands } = reference.plan;
+      if (call === undefined) fail("unsupported", "A fixed CUE string constraint must be resolved before compilation", reference.span);
+
+      const args = resolveScalarArguments(operands, call, validator === undefined ? 0 : 1, reference.span, budget,
+        compiledScalarArguments(read, budget), false,
+      );
+      if (!concreteScalarArguments(args)) return { code: "conflict", message: "A CUE scalar call argument is invalid" };
+
+      if (validator !== undefined) {
+        if (typeof actual === "string" && runStringValidator(validator, actual, args[0], reference.span, budget) === true) {
+          return undefined;
+        }
+
+        return { code: "conflict", message: "Value does not satisfy the computed CUE string constraint" };
+      }
+
+      const expected = call.run(args, reference.span, budget);
+      if (expected !== undefined && expected === actual) return undefined;
     } else {
       const result = runArithmetic(
         reference.plan,
         (source) => {
-          const value = scalarArithmeticOperand(read(source));
+          const value = readCompiledArithmetic(source, read, fuel, budget);
           if (value !== undefined) return value;
 
           return fail("type", "Invalid source value for CUE arithmetic", source.span);
         },
         budget,
+        (call) => compiledArithmeticCall(call, budget, compiledScalarArguments(read, budget)),
       );
       if (reference.bound !== undefined) {
+        if (matchOperator(reference.bound)) {
+          if (typeof result === "string" && typeof actual === "string") {
+            const constraint = regexBound(reference.bound, result, reference.span, budget);
+            budget.consume(reference.span, regexConstraintsWork(constraint.regex, actual));
+            if (acceptsScalar(actual, constraint, budget)) return undefined;
+          }
+
+          return { code: "conflict", message: "Value does not satisfy the computed CUE regex constraint" };
+        }
+
         if (typeof result === "string" && typeof actual === "string") {
           budget.consume(reference.span, stringOrderWork(actual, result));
           if (satisfiesOrder(reference.bound, stringOrder(actual, result))) return undefined;
@@ -760,6 +1260,44 @@ function matchesAliasedValue(
   return source === actual;
 }
 
+function readDefinitionProjection(reference: AliasReference | ScalarChoiceReference, fuel: Fuel, budget: Budget): Choice {
+  const { span } = reference;
+  if (fuel.scope === undefined) fail("unsupported", "Compiled CUE definition projection needs its lexical receiver", span);
+
+  const reader = new DataReader(budget, 0, (size) => {
+    fuel.text -= size;
+    return fuel.text >= 0;
+  });
+  return resolveCompiledProjection(reference, fuel.scope, reader, budget);
+}
+
+function checkDefinitionProjection(
+  input: unknown,
+  reference: AliasReference,
+  fuel: Fuel,
+  level: number,
+): (ComputationFailure & { readonly sources: readonly Span[] }) | undefined {
+  const { span } = reference;
+  const budget = new Budget((units) => {
+    fuel.remaining -= units;
+    if (fuel.remaining < 0) fail("limit", "Validation definition projection work limit exceeded", span);
+  });
+  const shareText = (size: number) => {
+    fuel.text -= size;
+    return fuel.text >= 0;
+  };
+  const expected = readDefinitionProjection(reference, fuel, budget);
+  const actual = new DataReader(budget, level + 1, shareText).read(input, []);
+
+  return meet(expected, actual, budget, level + 1).branches.length > 0
+    ? undefined
+    : {
+        code: "conflict",
+        message: "Value does not satisfy the selected CUE definition",
+        sources: joinSources([span], expected.sources),
+      };
+}
+
 function withFieldRules(
   shape: Compiled,
   rules: readonly {
@@ -785,6 +1323,13 @@ function withFieldRules(
 
       let boundary: unknown;
       try {
+        if (reference.operation === undefined && reference.definitionSteps !== undefined) {
+          const failure = checkDefinitionProjection(input[key], reference, fuel, level);
+          if (failure) return { key, reference, ...failure };
+
+          continue;
+        }
+
         boundary = reference.indexPath !== undefined
           ? readIndexedAlias(input, reference, fuel, level, limit)
           : readFieldSource(input, reference, fuel, level + 1);
@@ -922,7 +1467,7 @@ function withFieldRules(
           code: rule.code,
           message: rule.message,
           path: [...path, rule.key],
-          sources: [rule.reference.span],
+          sources: "sources" in rule ? rule.sources : [rule.reference.span],
         }
       );
     },
@@ -969,7 +1514,31 @@ class Compiler {
       if (--this.remaining < 0) fail("limit", "CUE compiler work limit exceeded", step.span);
 
       if (step.kind === "read") this.registerReferenceScopes(step.reference);
+
+      if (step.kind === "call") {
+        this.registerScalarCallScopes(step.call.arguments, step.span);
+      }
     }
+  }
+
+  private registerListTransformScopes({ plan }: ListTransformReference): void {
+    if (!("branches" in plan.source)) this.registerReferenceScopes(plan.source);
+
+    for (const step of plan.steps) {
+      if (--this.remaining < 0) fail("limit", "CUE compiler work limit exceeded", step.span);
+
+      this.registerScalarCallScopes(step.arguments, step.span);
+    }
+  }
+
+  private registerScalarCallScopes(args: readonly ScalarCallArgument[], span: Span): void {
+    visitScalarCallSources(args, () => {
+      if (--this.remaining < 0) fail("limit", "CUE compiler work limit exceeded", span);
+    }, (source) => {
+      this.registerReferenceScopes(source);
+    }, (steps) => {
+      this.registerArithmeticScopes(steps);
+    });
   }
 
   private registerReferenceScopes(reference: PathReference): void {
@@ -1361,7 +1930,7 @@ class Compiler {
 
           for (const reference of field.references) {
             if (reference.operation === undefined && reference.hidden !== undefined) {
-              fail("unsupported", "A compiled CUE hidden alias requires an authored source", reference.span);
+              fail("unsupported", "A compiled CUE namespace alias requires an authored source", reference.span);
             }
 
             if (
@@ -1378,8 +1947,53 @@ class Compiler {
               for (const part of reference.plan) {
                 if (--this.remaining < 0) fail("limit", "CUE compiler work limit exceeded", reference.span);
 
-                if (typeof part === "object") this.registerReferenceScopes(part);
+                if (arithmeticSource(part)) this.registerArithmeticScopes(part.steps);
+                else if (isNestedScalarCall(part)) this.registerScalarCallScopes(part.arguments, part.span);
+                else if (typeof part === "object") this.registerReferenceScopes(part);
               }
+            } else if (reference.operation === "listValidator") {
+              const { operand } = reference.plan;
+              if (arithmeticSource(operand)) this.registerArithmeticScopes(operand.steps);
+              else this.registerReferenceScopes(operand);
+            } else if (reference.operation === "numericReduction") {
+              if (reference.plan.input.operation === "listTransform") this.registerListTransformScopes(reference.plan.input);
+              else this.registerReferenceScopes(reference.plan.input);
+            } else if (reference.operation === "listTransform") {
+              this.registerListTransformScopes(reference);
+            } else if (reference.operation === "comprehension") {
+              for (const step of reference.plan.steps) {
+                for (const source of step.sources) this.registerReferenceScopes(source);
+              }
+            } else if (reference.operation === "scalarChoice") {
+              for (const read of reference.reads) this.registerReferenceScopes(read);
+            } else if (reference.operation === "stringJoin") {
+              const { input, separator } = reference.plan;
+              this.registerScalarCallScopes([separator], reference.span);
+              if (input.kind === "field") this.registerReferenceScopes(input.source);
+              else if (input.kind === "list") this.registerScalarCallScopes(input.items, reference.span);
+              else if (input.kind === "call") this.registerScalarCallScopes(input.plan.arguments, reference.span);
+            } else if (reference.operation === "scalarCall" || reference.operation === "stringList") {
+              this.registerScalarCallScopes(reference.plan.arguments, reference.span);
+            } else if (reference.operation === "listSlice") {
+              if (reference.needsListClosure) {
+                fail("unsupported", "A live CUE slice in a definition needs an explicit destination list", reference.span);
+              }
+
+              this.registerReferenceScopes(reference.plan.source);
+              for (const bound of [reference.plan.start, reference.plan.end]) {
+                if (typeof bound === "object") {
+                  if ("plan" in bound) this.registerArithmeticScopes(bound.plan);
+                  else this.registerReferenceScopes(bound);
+                }
+              }
+            } else if (reference.operation === "jsonMarshal") {
+              if (reference.needsSourceRepresentation) {
+                fail("unsupported", "Compiled CUE JSON marshaling needs a source with unambiguous input order and number spelling", reference.span);
+              }
+
+              this.registerReferenceScopes(reference.plan.operand);
+            } else if (reference.operation === "jsonDecode") {
+              this.registerScalarCallScopes([reference.plan.argument], reference.span);
             } else if (reference.operation === "predicate") {
               mapPredicateOperands(
                 reference.plan,
@@ -1388,6 +2002,8 @@ class Compiler {
                     this.registerArithmeticScopes(operand.steps);
                   } else if (scalarSource(operand)) {
                     this.registerReferenceScopes(operand);
+                  } else if (isNestedScalarCall(operand)) {
+                    this.registerScalarCallScopes(operand.arguments, operand.span);
                   }
 
                   return operand;

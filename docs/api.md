@@ -4,6 +4,7 @@
 | --- | --- |
 | `parse(text, file?)` | Returns a typed AST with UTF-16 offsets and one-based line and column. Throws `CueError` on malformed or unsupported syntax. |
 | `load(textOrSources, options?)` | Parses and analyzes a source string or array of `{file, text}` values. Multi-file inputs must declare the same package name. Supply `options.resolveImport` to load imported packages from host-provided source files. |
+| `loadModule(host, options?)` | Loads a named entry package from a host-supplied CUE module tree and returns the same program API as `load()`. |
 | `program.evaluate(name?)` | Returns `{ok: true, value}` or `{ok: false, error}`. With no selection, exports the package root. The result can be a struct, list, or scalar. Select a named definition with `#Name` or a regular top-level field by its label. Unknown selectors throw `CueError`. |
 | `program.exportJson(name?)` | Returns compact JSON sorted by UTF-16 key order, including integer-like property names. Conflicts and incomplete output throw `CueError`. Numeric serialization uses the JavaScript representation. |
 | `program.compile(name)` | Specializes the semantic model into reusable closures. `check(input)` returns a boolean. `validate(input)` returns the first failure with an input path and contributing CUE spans. Reuse the compiled result across records. |
@@ -14,9 +15,22 @@
 
 Pass `{ normalizeUnions: true }` to make properties accessible across unions of closed structs without pattern fields. A variant that forbids a property found on another variant receives an optional `never` property. Enable TypeScript's `exactOptionalPropertyTypes` to reject a forbidden property explicitly set to `undefined`. Open structs and pattern maps keep their existing projection. Inherited TypeScript `Object` members such as `constructor` retain their usual projection on other variants. This option affects declaration generation only.
 
+## Language version
+
+Cuerill currently implements a subset of CUE **v0.17.0**. An unversioned source uses v0.17.0 by default. Read `program.languageVersion` for the effective version of the loaded root package.
+
+- An ordinary standalone file can put `@version(v0.17.0)` ahead of its package clause or first declaration. The parsed AST retains the declaration and source span.
+- Supply `load(source, { languageVersion: "v0.17.0" })` to set the fallback for files without version declarations or module metadata.
+- A host that has read a package’s module manifest can pass `moduleLanguageVersion: { version: "v0.17.0", span }`. The optional span points to the declaration in the manifest. A file in a module that declares a language version cannot also declare `@version`, even when the versions match. The conflict diagnostic includes the file declaration first and the manifest declaration second when its span is available.
+- Return `{ sources, moduleLanguageVersion }` from `resolveImport` to convey an imported package’s own module language version. Existing resolvers can still return the source array directly. The same fallback applies to imported files without either declaration.
+
+Effective versions other than v0.17.0 produce an `unsupported` diagnostic during loading, before any configuration or validator is returned. File and module declarations take precedence over the fallback. Package version selection applies to evaluation, completion, compiled validation, and projections.
+
+`loadModule()` checks the placement of file-level `@version` attributes in discovered sources before applying build tags or selecting a named package. This includes test and tool files and attributes after the package clause, imports, or other declarations. Field attributes, nested attributes, comments, and string contents do not declare the file's version.
+
 ## Loading imported packages
 
-Use `resolveImport({ location, packageName })` to supply the selected package’s source files. The callback is synchronous and should return `undefined` for a missing package. Every returned file must declare `packageName`. The caller owns I/O, module and version selection, and trust decisions. Cuerill passes through the authored location, including any major-version suffix, and resolves a location and package-name pair at most once per load.
+Use `resolveImport({ location, packageName })` to supply the selected package’s source files. The callback is synchronous and should return `undefined` for a missing package. Every returned file must declare `packageName`. The caller owns I/O, module dependency selection, and trust decisions. Cuerill passes through the authored location, including any major-version suffix, and resolves a location and package-name pair at most once per load.
 
 ```ts
 import { load } from "cuerill";
@@ -38,6 +52,45 @@ service.complete("#Service", {}); // { ok: true, value: { port: 8080 } }
 ```
 
 Each alias belongs to its source file, so files in one package can use different aliases for the same imported package. The default alias is its package name. Use dot selectors for definitions such as `limits.#Port`, and dot or string-index selection for regular fields. Missing packages, cycles, duplicate aliases and unused imports raise diagnostics. Give each file a distinct source name within any package that declares imports. A missing or nonregular selector is bottom and can be eliminated by a disjunction. Use the import alias as an expression to read the package root. For a list-valued package, a concrete numeric index selects an element. The built-in `strings`, `list`, `time`, and `encoding/json` imports are resolved internally. Other standard-library packages and projections that require re-expanding copied closed definitions remain outside the current subset.
+
+## Loading a CUE module
+
+Use `loadModule(host, { directory, packageName })` when you have a directory tree starting at a modern module’s `cue.mod/module.cue`. It loads the named package in the entry directory and inherits same-package files from ancestors within that module. The entry directory defaults to `"."`. If the entry directory has several named packages, select one with `packageName`.
+
+```ts
+import { loadModule, type ModuleFiles } from "cuerill";
+
+function tree(files: Readonly<Record<string, string>>): ModuleFiles {
+  return {
+    readFile: path => files[path],
+    listFiles(directory) {
+      const prefix = directory === "." ? "" : directory + "/";
+      return Object.keys(files).flatMap(path => {
+        const name = path.slice(prefix.length);
+        return path.startsWith(prefix) && !name.includes("/") ? [name] : [];
+      });
+    },
+  };
+}
+
+const program = loadModule(tree({
+  "cue.mod/module.cue": 'module: "example.test/service@v0"\nlanguage: version: "v0.17.0"',
+  "defaults.cue": 'package service\nport: *8080 | int',
+  "dev/service.cue": 'package service\nname: "dev"',
+}), { directory: "dev" });
+
+program.exportJson(); // {"name":"dev","port":8080}
+```
+
+The host returns module-relative POSIX files and lists immediate file basenames. Use `resolveModule({ module, version })` to provide the exact dependency snapshot, including that snapshot’s `cue.mod/module.cue`. The adapter tries root requirements before consulting the dependency graph as CUE v0.17 does. It opens snapshots as needed, uses each importing module’s major-version defaults, and retries with root defaults when the package is absent. Explicit major versions and package qualifiers participate in package identity. It passes each package’s `language.version` to the existing loader.
+
+Pass `buildTags: ["prod"]` to enable tags in the root module. Files with `@if(prod && !debug)` are selected when that expression holds. Tags are unset by default and stay unset in dependency snapshots, matching official CUE. `@ignore()` excludes a file. Selection runs before files contribute to the package, including inherited files from ancestor directories. The host may supply tags that no loaded file uses. Excluded files still need valid syntax in Cuerill’s supported parser subset. Build tags select files only. Field-value injection with `@tag`, automatic system tags, and other file attributes are unsupported.
+
+If the root host supplies `cue.mod/local-module.cue`, its dependency list takes precedence over `module.cue`. Omitted pins and explicit defaults are inherited for matching entries. A directory replacement such as `deps: "example.test/lib@v1": replaceWith: "../lib"` is resolved by the optional `resolveLocalModule({ module, directory })` host callback. The callback receives the authored path and returns a read-only `ModuleFiles` snapshot whose manifest declares the replaced module. A replacement without a pin can be imported by explicit major version. Dependency snapshots use their published manifests.
+
+A replacement can also name a versioned module such as `example.test/fork@v1.2.0`. A pin for that target in the local dependency list takes precedence over the version in `replaceWith`. A major-only target needs a pin, and a bare target also needs a declared default major. The existing `resolveModule({ module, version })` callback supplies that snapshot. Imports under the replacement target link through the original namespace, including its subpackages. If a direct import of the target has no corresponding original package in the discovered graph, the loader reports a reference error.
+
+The host owns I/O, trust, and snapshot retrieval. The adapter supports named packages and canonical module metadata. Repeated declarations in module manifests unify under CUE’s data-only rules. Struct fields compose, matching values agree, and conflicts report their source spans. Legacy imports discover the requested package in the exact import directory under the root host’s `cue.mod/gen`, `cue.mod/pkg`, and `cue.mod/usr`. Files with the requested package name compose across those directories. A nested `cue.mod` marker in the legacy tree enables same-package ancestor inheritance during linking. Dependencies referenced only by an ancestor must already be discovered elsewhere in the import graph. Use the optional `hasPath(path)` host callback for markers that have no listed files, such as an empty `cue.mod` directory. A vendored package and a selected module that both provide the import cause an ambiguity error. Root build tags and root module language declarations do not apply to vendored files. For a nested module outside the legacy tree, supply a host rooted at that module. Hidden, test, and tool files are skipped under normal package loading.
 
 ## File embeddings and root values
 
@@ -88,6 +141,8 @@ parts: strings.Split("one,two", ",")
 ```
 
 The supported concrete calls also include trimming, conversion to code points, joining, repeating, replacing, counting, and indexing. `Index` and `LastIndex` return UTF-8 byte offsets. Output size and analysis work are bounded. See the [compatibility matrix](compatibility.md) for supported names.
+
+Full scalar-returning calls also accept values supplied later to struct fields. For example, `#Input: {raw!: string, name: strings.TrimSpace(raw)}` derives a name during completion, and compiled validation checks that the supplied name matches. Arguments can use lexical fields, supported selectors, or supported `len` calls. For a constraint, use a partial call such as `#Input: {prefix!: string, name!: strings.HasPrefix(prefix)}`. Evaluation and completion use the resolved prefix to constrain `name`, and compiled validation checks each input against its own prefix. TypeScript projects the string type and records the live constraint in `runtimeOnly`. JSON Schema projects resolved results and fixed constraints. Calls taking or returning a list require resolved arguments.
 
 ## Calendar dates and timestamps
 
@@ -153,11 +208,33 @@ deployments: #Deployments & [{state: "ready"}, {state: "waiting"}, {state: "read
 
 Generated TypeScript reports match counts as a runtime constraint. JSON Schema projects scalar matchers through `contains`, `minContains`, and `maxContains`. Structural matchers report an explicit error during JSON Schema export. Unresolved required fields across structural alternatives and deferred field references in a matcher require more CUE evaluation support.
 
+List length constraints can read counts supplied elsewhere in the struct. For example, `#Order: {min!: int, items!: [...string] & list.MinItems(min)}` checks each order against its supplied minimum. Counts can use supported selectors, lengths, and integer arithmetic. Completion and compiled validation check concrete list lengths, while JSON Final can leave an incomplete count or an open list unresolved. TypeScript projects the list shape and records the length check in `runtimeOnly`. JSON Schema requires a fixed count.
+
 ## Regular expressions
 
-Use CUE's `=~` constraint for strings and pattern-field labels. Concrete comparisons also support `!~`. For example, `=~"^([A-Z]+[0-9]+|none)$"` matches `"AB123"` and `"none"`. An unanchored expression searches for a substring. Matching uses Unicode code points, with RE2's ASCII behavior for Perl classes and word boundaries.
+Use CUE's `=~` and `!~` constraints for strings and pattern-field labels. For example, `=~"^([A-Z]+[0-9]+|none)$"` matches `"AB123"` and `"none"`. An unanchored expression searches for a substring. Matching uses Unicode code points, with RE2's ASCII behavior for Perl classes and word boundaries.
 
 Expanded expressions share the operation's work budget across fields and alternatives. A single match is charged against the pattern size and input length. Budget exhaustion produces a `limit` diagnostic. JSON Schema export supports expressions that can be projected to bounded ECMAScript patterns and reports `unsupported` for the others. The [compatibility matrix](compatibility.md) lists the supported RE2 forms.
+
+Unary `=~pattern` and `!~pattern` constrain a string field. The pattern can be a string literal or, inside a struct, a string supplied through a lexical field reference, a supported selector, or concatenation. For example, `#Rule: {prefix!: string, name!: =~("^" + prefix) & !~"test$"}` checks a field against both bounds. Completion resolves the pattern from authored fields, defaults, or supplied data. Compiled validation checks concrete inputs, including the pattern sources. TypeScript projects the string type and reports live bounds under `runtimeOnly`. JSON Schema projects portable fixed bounds and rejects live bounds it cannot resolve.
+
+## JSON schema validation with CUE
+
+Use `encoding/json.Validate` to check JSON text against a CUE constraint. It checks final validity, which permits incomplete regular fields and enforces missing required fields. For example, with `#Input: {unitPrice: int, total: unitPrice * 2}`, `json.Validate("{}", #Input)` can succeed while the multiplication is incomplete. Once the JSON supplies `unitPrice`, any supplied `total` must match the result. Explicit constraints on `total` apply even while the multiplication is incomplete.
+
+The two-argument call returns `true` or a validation error. The schema-only form creates a reusable string constraint. Use `program.complete()` or `program.exportJson()` when you need to materialize a concrete configuration. CUE checks a bare schema reference for conflicts before applying the JSON. With an inline schema, the JSON can refine the expression directly. Unresolved selectors, guards, and root structural alternatives whose surviving arms all need an operand still report an unsupported diagnostic.
+
+Infix `=~` and `!~` can read a pattern from a field, including a supported selector or a string expression. The value being matched is a string. The pattern can be a string or UTF-8 bytes. Fixed patterns are compiled during analysis. Live patterns use the same grammar, pattern-size limit, and shared work budget when both operands resolve.
+
+```cue
+#Rule: {
+    value!: string
+    pattern!: string
+    matches: value =~ pattern
+}
+```
+
+Completing `#Rule` with `{value: "item-42", pattern: "^item-"}` fills `matches` with `true`. The compiled validator checks the supplied result. JSON final validation can leave the comparison incomplete while one of its operands is missing.
 
 ## Data and trust boundaries
 
@@ -224,7 +301,7 @@ program.complete("#API.#Request", { id: "job-1" });
 program.types("#API.#Request"); // export type Request
 ```
 
-The string selection APIs accept dot-separated identifiers ending in a definition name. An exact package data label takes precedence. Intermediate receivers must be unambiguous structs. Changing a nested definition after an expression has already read it requires deferred reevaluation and reports `unsupported`. Combining separate declarations of the same composite definition can require shared closure. Incomplete list validators that need branch-local evaluation, and definition-bearing operands to `list.Contains`, also report `unsupported`.
+The string selection APIs accept dot-separated identifiers ending in a definition name. An exact package data label takes precedence. Intermediate receivers must be unambiguous structs. Direct scalar reads such as `b: a.#A` resolve after unification, so a later layer can refine the definition. Evaluation and completion can resolve a required or optional receiver once a later layer supplies it. A later layer can also narrow a receiver disjunction or eliminate its preferred arm. Compiled validation can check a statically narrowed receiver or select a scalar definition from a receiver with distinct data tags. Compilation reports `unsupported` if the receiver may be absent or its alternatives lack a provable discriminator. Static definition namespaces can combine across conjuncts and named embeddings. Repeated nested definitions with ordinary literal struct or list bodies combine their fields and elements before applying recursive closure. Ordinary named embeddings also share the nested definition body. An explicit `close()` in an authored conjunct still restricts its own labels, and an ellipsis leaves its receiver open. A hard scalar constraint can eliminate one of two flat preference groups after they combine. Hard scalar conjuncts also narrow nested scalar alternatives before choosing their inherited defaults. When narrowing leaves an inner group with one distinct branch, that group passes no implicit preference outward. An explicit mark on the outer alternative still applies. When three or more groups leave an unresolved choice, compiled validation can check an explicit value and completion can use it. Automatic selection reports `unsupported`. Arithmetic, comparisons, ordering and regex bounds, and string interpolation can read the refined scalar definition in a field expression. For example, with `x: {a: {#A: *1 | int}, b: a.#A + 1} & {a: {#A: 2}}`, `b` is `3`. Compiled expressions require a concrete scalar operand in each identifiable receiver alternative. JSON Final can leave the expression pending while it has no selected receiver. A scalar field can also choose between a live definition read and other scalar alternatives, including marked defaults and arithmetic arms. The choice is assembled after the definition resolves, so a later layer can refine or discard a preferred branch. Tagged input can select the definition during compiled validation. JSON Final can check the choice once its receiver is identified. When ordinary struct alternatives narrow to the same ordered literal constraints, Cuerill keeps the first matching branch’s nested preferences and combines the outer preference marks. Reordering the disjunction can therefore change the result, as in official CUE. The original products remain available when a later conjunct distinguishes them, including through recursive definition closure, ordinary embeddings, or an enclosing disjunction. Crossing disjunctions with competing structural products and other unproved refinements can still need branch-local selection. Cuerill reports these unresolved preferences explicitly and can still accept a value that resolves the choice. Composite definitions with deferred fields or patterns and overlapping embeddings that need to re-expand independent closure remain unsupported. Incomplete list validators that need branch-local evaluation, and definition-bearing operands to `list.Contains`, also report `unsupported`.
 
 Bare references look for an unquoted field in the nearest enclosing struct, then continue toward the package scope. Forward references are allowed. Static selectors such as `local.options.port`, `local."http-port"`, and `#Defaults.port` can traverse unambiguous regular structs. Ordinary lookups require a concrete scalar in the analyzed schema. A direct scalar assignment can defer lookup until conjunctions and external data have been combined. This includes a sibling, a field in an enclosing struct, and a static path such as `settings.port` or `settings["port-number"]`. An integer literal index can select a supplied list element. An alias can also read a supplied key in an open map or through a matching pattern. A selector such as `copyOf: settings.port` can also defer a lookup from inside `settings`.
 
@@ -240,6 +317,27 @@ service: {
     metrics: {target: port}
 }
 ```
+
+## Live list and struct equality
+
+Use `==` or `!=` to compare lists and structs supplied by local fields, static paths, or supported live indexes. For example, `#Pair: {left!: [...int], right!: [...int], equal: left == right}` computes `equal` during completion and checks the supplied boolean during compiled validation.
+
+List order matters. Struct comparison uses regular field names and values independently of field order. Defaults can fill fields before comparison. Nested authored values preserve the distinction between CUE integers and floats, including numeric spellings read by `json.Validate`. TypeScript emits the boolean and lists the equality check in `runtimeOnly`. JavaScript numbers such as `1.0` lose their spelling, so validating a JavaScript projection can produce a different equality result when it contains an integral CUE float. See [Numbers](#numbers).
+
+## Let bindings that read configuration fields
+
+A standalone `let` can name a field, a static selector path, or a supported computation that reads fields supplied during completion. The same binding can be used in several constraints.
+
+```cue
+#Order: {
+    quantity!: int
+    let doubled = quantity * 2
+    total: doubled + 1
+    limit!: >=doubled
+}
+```
+
+Completing `#Order` with `{quantity: 3, limit: 6}` fills `total` with `7`. Compiled validation checks the resulting relationships on concrete input. The bindings stay in CUE’s lexical scope and are omitted from the returned data. Live bindings that require resolving a shadowed capture in a different scope, and computations beyond the existing deferred operators, may report `unsupported`.
 
 ## Recursive struct definitions
 
@@ -289,6 +387,28 @@ A parenthesized field label such as `(key): value` resolves to a string and can 
 
 A label can depend on a local regular or required field with an explicit finite string domain, including one supplied by a named definition. Direct references, string concatenation, and interpolation over those fields are supported. For example, `load('#D: {name: "blue" | "green", ("slot-" + name): *3 | int}').complete('#D', {name: "green"})` fills `"slot-green": 3`. A regular selector’s default can choose a name. Incoming field names alone cannot choose the selector. Compiled validation requires the selected concrete shape, and TypeScript and JSON Schema project its finite alternatives. Nonfinite and optional selectors, overlapping selector patterns, and labels that write any discriminator remain unsupported.
 
+A field can derive a list from a lexical input list using a comprehension. A struct-valued field can derive a map with the source keys as output labels. Supply the inputs in a later CUE conjunct or through `complete()`. Compiled validators check the resulting fields against the same comprehension, including the order of list items and the presence of generated fields.
+
+```cue
+#Routes: {
+  ports!: {[string]: int}
+  routes: {
+    for name, sourcePort in ports if sourcePort > 0 {
+      "\(name)": {port: sourcePort}
+    }
+  }
+}
+
+#Listener: {
+  port!: int
+  if port > 1024 {
+    tls: *true | bool
+  }
+}
+```
+
+Each deferred comprehension supplies a complete list or map constraint and reads one lexical iteration source. A map preserves each retained source key. Within one definition, `&` can combine multiple comprehensions and ordinary authored destination constraints, such as `[for n in items {{value:n}}] & [...{tag!:string}]`. Evaluation combines the authored and generated shapes before recursive closure. Explicit `close()` still restricts its own labels, and supplied data must satisfy the combined shape. Selective destination patterns can contribute overlapping constraints to a generated key before recursive closure. A rule can bind that key, as in `[k = =~"^api-"]: {name: k}`. A map can place deferred generators, static generators, and ordinary fields or patterns in one struct. A colocated deferred generator uses its iteration source from the enclosing scope. A `close()` emitted by a generator can share its labels with sibling contributions in the same map. A closure from a separate conjunct or an authored field or pattern remains independent. Supplied data must fit the resulting closure. Independent named embeddings that require closure replay report `unsupported`. An ordered conditional guard can compare local numeric or string fields with each other or with literals, and combine those comparisons with boolean guards to introduce named fields. The same struct can embed a resolved named definition, including one derived from an imported schema. Guard inputs and generated field names must be disjoint from the embedding’s fields. TypeScript reports comprehension expansion as a runtime constraint. JSON Schema reports `unsupported` for deferred comprehensions. The Final check in `json.Validate` can expand deferred lists and maps with a resolved source, including shared destination constraints. A generated regular field can be absent from the JSON if the schema supplies it. Required fields and definite conflicts still fail Final. A named schema can reject an invalid selector before applying the JSON. A pending generator can still be checked against the scalar list constraints supplied by another generator. Unresolved filters, computations inside an iteration, explicit generated closures combined with selective destination patterns, and partially resolved composite closure can report `unsupported`.
+
 When a selector default activates conditional or dynamic fields, a direct alias can still use the selector’s original constraint. For example, with `#D: {k: *"a" | "b", if k == "a" {p: k}}`, completing `{p: "b"}` yields `{k: "a", p: "b"}`. A computation such as `p: "prefix-" + k` reads `"a"` as its operand. A compiled validator checks each selector in the supplied object, so passing `{k: "a", p: "b"}` back as input conflicts with the alias.
 
 Quoted declaration labels, quoted dot selectors, and object keys supplied through JSON text, `complete()`, or `compile()` use Unicode NFC. Keys that normalize to the same name unify recursively, and conflicting values report an error. Computed field labels, bracket selectors, literal label predicates, and string values preserve their spelling. Use bracket selection to read a computed label whose spelling differs from NFC. Generated TypeScript and JSON Schema describe exact property names. To apply a generated contract to external data, use the value returned by completion or supply keys in canonical form. Authored export can also contain computed labels whose spelling differs from NFC. Quoted and external keys use the host's Unicode data and reject long runs of combining characters that may need CUE’s stream-safe normalization.
@@ -310,6 +430,8 @@ Use `and([a, b])` to unify the present elements of a list, and `or([a, b])` to c
 A struct field can use CUE interpolation with sibling and enclosing scalars or static paths. For example, `url: "http://\(host):\(port)"` can use values supplied by another conjunct or by `complete()`. A length operand such as `len(items)` works in the same position. Compiled validators check that the supplied result matches the rendered string.
 
 External JavaScript numbers use the spelling CUE derives from their JSON decimal tokens. Authored CUE can retain additional precision in the spelling, such as trailing zeros. Compiled validation rejects a live schema that depends on an authored spelling it cannot recover from JavaScript data. TypeScript records live string equality as a runtime constraint and JSON Schema reports `unsupported` for live interpolation. Dynamic labels, deferred arithmetic inside interpolation, live templates that depend on authored numeric spelling from an eagerly derived field or a list element, and unresolved structural alternatives remain outside this subset.
+
+Interpolated arithmetic such as `label: "item-\(start + offset)"` can read live fields, supported selectors, and supported lengths. The same expression runs during completion and compiled validation. Authored and JSON text operands carry CUE decimal spellings, while supplied JavaScript numbers use the shortest decimal spelling of their value. Computations that require choosing between conflicting authored spellings report `unsupported`.
 
 ## Arithmetic
 

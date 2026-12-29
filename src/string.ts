@@ -144,17 +144,28 @@ function multilineBody(body: string, indent: string, span: Span): string {
   return lines.join("\n");
 }
 
-/** Scan a CUE string or byte literal, including hash delimiters and multiline literals. */
-export function scanString<T>(
-  source: string,
-  span: Span,
-  interpolation: (marker: number, start: number) => { readonly end: number; readonly tokens: T },
-):
+type ScannedString<T> =
   | QuotedString
   | { readonly end: number; readonly bytes: CueBytes }
   | { readonly end: number; readonly byteParts: readonly (CueBytes | T)[] }
-  | { readonly end: number; readonly parts: readonly (string | T)[] }
-  | undefined {
+  | { readonly end: number; readonly parts: readonly (string | T)[] };
+
+type ScanInterpolation<T> = (marker: number, start: number) => { readonly end: number; readonly tokens: T };
+
+/** Scan a CUE string or byte literal, including hash delimiters and multiline literals. */
+export function scanString<T>(source: string, span: Span, interpolation: ScanInterpolation<T>): ScannedString<T> | undefined;
+export function scanString<T>(
+  source: string,
+  span: Span,
+  interpolation: ScanInterpolation<T>,
+  mode: "lexical",
+): { readonly end: number } | undefined;
+export function scanString<T>(
+  source: string,
+  span: Span,
+  interpolation: ScanInterpolation<T>,
+  mode?: "lexical",
+): ScannedString<T> | { readonly end: number } | undefined {
   let quote = span.start;
   while (source[quote] === "#") {
     quote++;
@@ -188,6 +199,8 @@ export function scanString<T>(
     const char = source[offset];
     if ((!multiline || indentation) && char === delimiterQuote && source.startsWith(delimiter, offset)) {
       const end = offset + delimiter.length;
+      if (mode === "lexical") return { end };
+
       const location = { ...span, end };
       const bodyEnd = multiline ? Math.max(start, lineStart - 1) : offset;
       fragments.push(source.slice(fragmentStart, bodyEnd));
@@ -248,11 +261,16 @@ export function scanString<T>(
     if (char === "\\" && source.startsWith(marker, offset)) {
       const index = offset + marker.length;
       if (source[index] === "(") {
-        fragments.push(source.slice(fragmentStart, offset));
         const expression = interpolation(offset, index + 1);
-        expressions.push(expression.tokens);
+        if (mode !== "lexical") {
+          fragments.push(source.slice(fragmentStart, offset));
+          expressions.push(expression.tokens);
+        }
+
         fragmentStart = expression.end;
         offset = expression.end - 1;
+      } else if (mode === "lexical") {
+        offset = source[index] === "\n" ? index - 1 : index;
       } else {
         offset = readEscape(source, index, { ...span, end: Math.min(index + 1, source.length) }, delimiterQuote).end - 1;
       }

@@ -17,7 +17,7 @@ import type {
   Selector,
   Span,
 } from "./ast.js";
-import { isNumeric, negateNumeric, parseNumeric } from "./numeric.js";
+import { isNumeric, negateNumeric, numericToken, parseNumeric } from "./numeric.js";
 import { isHiddenName, normalizeFieldName, streamSafeLabelLimit } from "./field-name.js";
 import { CueBytes } from "./bytes.js";
 import { scanString } from "./string.js";
@@ -58,8 +58,12 @@ const specialBindingNames = new Set([
 const definition = /^_?#[A-Za-z_][A-Za-z_0-9]*$/;
 const hiddenField = /^_[A-Za-z0-9][A-Za-z_0-9]*$/;
 
-const lexeme =
-  /[ \t\r\n]+|\/\/[^\r\n]*|_\|_|_?#[A-Za-z_][A-Za-z_0-9]*|[A-Za-z_][A-Za-z_0-9]*|(?:0(?:[xX][0-9a-fA-F_]*|[bo][\d_]*)|(?:\d[\d_]*(?:\.(?!\.)[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?[\d_]+|[KMGTP]i?)?)|\.\.\.|&&|\|\||==|=~|!~|!=|>=|<=|<-|[{}[\]():,!?&|<>=*+./-]/gy;
+const lexeme = new RegExp(
+  /[ \t\r\n]+|\/\/[^\r\n]*|@version\b|_\|_|_?#[A-Za-z_][A-Za-z_0-9]*|[A-Za-z_][A-Za-z_0-9]*|/.source +
+    numericToken.source +
+    /|\.\.\.|&&|\|\||==|=~|!~|!=|>=|<=|<-|[{}[\]():,!?&|<>=*+./-]/.source,
+  "gy",
+);
 
 function isScopedMember(name: string): boolean {
   return definition.test(name) || hiddenField.test(name);
@@ -231,10 +235,61 @@ class Parser {
     return token.value ?? fail("syntax", "Expected a quoted string", token.span);
   }
 
-  file(): CueFile {
+  private fileLanguageVersion(source: string): CueFile["languageVersion"] {
+    const token = this.peek();
+    if (token.text !== "@version") return undefined;
+
+    this.take();
+    const opening = this.expect("(");
+    if (opening.span.start !== token.span.end) {
+      fail("syntax", "Expected '(' immediately after CUE @version", opening.span);
+    }
+
+    const argument = this.take();
+    let end = argument.span.end;
+    let version = argument.value ?? argument.bytes?.data;
+    if (version === undefined) {
+      const parts = [argument.text];
+      while (this.peek().text !== ")") {
+        const part = this.take();
+        if (part.span.start !== end) fail("syntax", "Whitespace inside a CUE language version", part.span);
+
+        parts.push(part.text);
+        end = part.span.end;
+      }
+
+      version = parts.join("");
+    }
+
+    const closing = this.expect(")");
+    const span = this.span(token.span);
+    const whitespace = /^[ \t\r\n]*$/;
+    if (
+      !whitespace.test(source.slice(opening.span.end, argument.span.start)) ||
+      !whitespace.test(source.slice(end, closing.span.start))
+    ) {
+      fail("syntax", "Only whitespace may surround the CUE @version argument", span);
+    }
+
+    const canonical =
+      /^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/.exec(
+        version,
+      );
+    if (canonical === null || canonical[1]?.split(".").some((part) => /^0[0-9]+$/.test(part)) === true) {
+      fail("syntax", "Expected a CUE language version in @version(vMAJOR.MINOR.PATCH)", span);
+    }
+
+    this.separator("");
+
+    return { version, span };
+  }
+
+  file(source: string): CueFile {
     const start = this.peek().span;
+    const languageVersion = this.fileLanguageVersion(source);
     let packageName: string | undefined;
     if (this.accept("package")) {
+      this.sameLine("a package name");
       const name = this.take();
       if (name.text !== "_" && !identifier.test(name.text)) {
         fail("syntax", "Expected package name", name.span);
@@ -267,6 +322,7 @@ class Parser {
     return {
       span: this.span(start),
       packageName,
+      ...(languageVersion === undefined ? {} : { languageVersion }),
       imports,
       declarations,
       ...(this.hasLetDeclarations ? { hasLetDeclarations: true } : {}),
@@ -369,7 +425,7 @@ class Parser {
       this.expect("]");
       this.sameLine(":");
       this.expect(":");
-      const value = this.expression();
+      const value = this.fieldValue();
       return { kind: "pattern", label, ...(binding === undefined ? {} : { binding }), value, span: this.span(span) };
     }
 
@@ -378,7 +434,7 @@ class Parser {
       this.sameLine(")");
       this.expect(")");
       const presence = this.fieldPresence();
-      const value = this.expression();
+      const value = this.fieldValue();
 
       return { kind: "dynamicField", label, presence, value, span: this.span(span) };
     }
@@ -386,7 +442,7 @@ class Parser {
     if (token.parts) {
       const label = this.interpolation(token);
       const presence = this.fieldPresence();
-      const value = this.expression();
+      const value = this.fieldValue();
 
       return { kind: "dynamicField", label, presence, value, span: this.span(span) };
     }
@@ -398,7 +454,7 @@ class Parser {
       }
 
       const presence = this.fieldPresence();
-      const value = this.expression();
+      const value = this.fieldValue();
 
       return {
         kind: "definition",
@@ -424,9 +480,21 @@ class Parser {
 
     const name = quoted ? this.fieldName(this.string(token), span) : text;
     const presence = this.fieldPresence();
-    const value = this.expression();
+    const value = this.fieldValue();
 
     return { kind: "field", name, presence, quoted, value, span: this.span(span) };
+  }
+
+  private fieldValue(): Expr {
+    const token = this.peek();
+    const label = identifier.test(token.text) || isScopedMember(token.text) || token.value !== undefined;
+    if (!label || ![":", "!", "?"].includes(this.peek(1).text)) return this.expression();
+
+    if (++this.depth > limits.depth) fail("limit", "CUE shorthand field nesting limit exceeded", token.span);
+
+    const child = this.declaration();
+    this.depth--;
+    return { kind: "struct", declarations: [child], span: child.span };
   }
 
   private fieldName(name: string, span: Span): string {
@@ -693,6 +761,8 @@ class Parser {
   private operand(): Expr {
     const token = this.take();
     const { text, span } = token;
+    if (text.startsWith("@version")) fail("syntax", "CUE @version must appear once, at the start of the file", span);
+
     switch (text) {
       case "{": {
         const declarations = this.declarations("}");
@@ -779,10 +849,17 @@ class Parser {
       case "true":
       case "false":
         return { kind: "literal", value: text === "true", span };
-      case "=~": {
-        const token = this.take();
-        const pattern = token.parts ? this.interpolation(token) : this.string(token);
-        return { kind: "regex", pattern, span: this.span(span) };
+      case "=~":
+      case "!~": {
+        if (++this.depth > limits.depth) {
+          fail("limit", "CUE syntax nesting limit exceeded", span);
+        }
+
+        const operand = this.unary();
+        this.depth--;
+        const pattern = operand.kind === "literal" && typeof operand.value === "string" ? operand.value : operand;
+
+        return { kind: "regex", pattern, span: this.span(span), ...(text === "!~" ? { negated: true } : {}) };
       }
       case "<":
       case "<=":
@@ -1037,5 +1114,5 @@ class Parser {
 
 /** Parse source text with source coordinates. This stage performs no evaluation. */
 export function parse(source: string, file = "<input>"): CueFile {
-  return new Parser(tokenize(source, file)).file();
+  return new Parser(tokenize(source, file)).file(source);
 }

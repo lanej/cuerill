@@ -1,13 +1,15 @@
+import { combineAlternatives } from "./disjunction.js";
+import type { Alternative } from "./disjunction.js";
 import { CueBytes } from "./bytes.js";
 import { isDefinitionName, isHiddenFieldKey, isHiddenName, isScopedName } from "./field-name.js";
-import { literalInterpolation, renderInterpolation } from "./interpolation.js";
+import { invalidInterpolationValue, literalInterpolation, renderInterpolation } from "./interpolation.js";
 import { cyclicGroups } from "./recursive-graph.js";
 import type { InterpolationPart } from "./interpolation.js";
 import { checkLabelBinding } from "./label-binding.js";
 import type { LabelPart } from "./label-binding.js";
 import { authoredNumber, negate } from "./arithmetic.js";
-import { applyArithmetic, arithmeticOperand, arithmeticResult, runArithmetic } from "./arithmetic-plan.js";
-import type { ArithmeticStep, ArithmeticValue } from "./arithmetic-plan.js";
+import { applyArithmetic, arithmeticOperand, arithmeticResult, arithmeticSource, runArithmetic } from "./arithmetic-plan.js";
+import type { ArithmeticExpression, ArithmeticStep, ArithmeticValue } from "./arithmetic-plan.js";
 import { CueError, fail, limits, present } from "./ast.js";
 import type {
   Bound,
@@ -26,20 +28,22 @@ import type {
   Span,
 } from "./ast.js";
 import { builtinLength, builtinOperand, fixedLength, incompatibleElementKinds } from "./builtins.js";
-import { compare, regexComparison } from "./comparison.js";
+import { compare, equalityOperator, matchOperator, regexComparison } from "./comparison.js";
 import type { ComparisonOperand, ComparisonTermPlan } from "./comparison.js";
 import { checkComprehension, checkDeclarations, checkNames } from "./comprehension.js";
-import { conditionalDomain, conditionalGuard, finiteLabel, stringLabelDomain } from "./conditional.js";
-import type { FiniteLabel } from "./conditional.js";
+import { conditionalDomain, conditionalGuard, finiteLabel, oppositeBound, partitionGuard, reverseBound, stringLabelDomain } from "./conditional.js";
+import type { FiniteLabel, GuardPartition, PartitionTest } from "./conditional.js";
 import { concreteOperand } from "./concrete.js";
 import { booleanValue, combineLogical } from "./predicate.js";
 import { predeclaredType } from "./predeclared.js";
 import type { PredicatePlan } from "./predicate.js";
-import { sameAlternative } from "./equivalence.js";
 import { hasCapturedDefinitions, inspectNestedDefinition, resolveCloseFields } from "./deferred.js";
+import { checkJsonSchemaBeforeData } from "./json-validation.js";
+import { isFinalValidationBudget } from "./final-validation.js";
 import { evaluate } from "./evaluate.js";
 import {
   compileLabelPattern,
+  labelPartition,
   labelPatternSource,
   labelRegexWork,
   labelSteps,
@@ -47,21 +51,26 @@ import {
   testLabel,
 } from "./label.js";
 import { authoredLiteralChoice } from "./literal-defaults.js";
-import { conflictsAtPresentListConstraints, definitionNeedsBranchEvaluation } from "./list-constraints.js";
-import { violatesPresentListLength } from "./list-length.js";
+import { definitionNeedsBranchEvaluation, hasListTests } from "./list-constraints.js";
+import { isListLengthOperator, violatesPresentListLength } from "./list-length.js";
 import { isNumeric, sameScalar } from "./numeric.js";
-import { compileRegex } from "./regex.js";
 import { marshalJson } from "./json-marshal.js";
 import type { FieldOrders } from "./json-marshal.js";
 import { callJson, jsonMember, validateJson } from "./stdlib-json.js";
-import { callList, callMatchN } from "./stdlib-list.js";
-import { callStrings } from "./stdlib-strings.js";
-import { callTime, timeMember } from "./stdlib-time.js";
+import { isNumericReducer } from "./stdlib-list-numeric.js";
+import { callList, callMatchN, isListTransform, listTransformArity } from "./stdlib-list.js";
+import { callStrings, isStringListFunction, scalarStringCall } from "./stdlib-strings.js";
+import { classifyCallArgument, unresolvedCallArgument } from "./call-argument.js";
+import type { CallArgumentKind } from "./call-argument.js";
+import { isNestedScalarCall } from "./scalar-call.js";
+import type { ScalarCallArgument, NestedScalarCall } from "./scalar-call.js";
+import { callTime, durationConversion, timeMember } from "./stdlib-time.js";
 import { authoredUniqueness, keyStability } from "./list-equality.js";
 import {
   activateConditionalDefaults,
   activateConditionalGuards,
   bound,
+  regexBound,
   Budget,
   capturedNestedDefinitions,
   conditionalGuardDefault,
@@ -69,6 +78,7 @@ import {
   choice,
   closeLabels,
   combineDefinitions,
+  isDefinitionNamespace,
   inheritsListClosure,
   isBoundReference,
   isComputationReference,
@@ -89,6 +99,7 @@ import {
 import type {
   Atom,
   Choice,
+  ComprehensionReference,
   ConditionalGuard,
   Constraint,
   FieldValue,
@@ -96,8 +107,15 @@ import type {
   NestedDefinitions,
   AliasReference,
   FieldReference,
+  ScalarCallReference,
+  ScalarChoicePlan,
+  ScalarChoiceReference,
+  StringJoinInput,
+  StringListReference,
   LengthReference,
+  ListTransformReference,
   IndexedStep,
+  IndexKey,
   OperandReference,
   RecursiveDefinition,
   Struct,
@@ -116,11 +134,6 @@ interface LetBinding {
 type StructExpr = Extract<Expr, { kind: "struct" }>;
 type Reference = Extract<Expr, { kind: "reference" }>;
 type BuiltinCall = Extract<Expr, { kind: "builtin" }>;
-interface Alternative {
-  readonly value: Choice;
-  readonly marked: boolean;
-  readonly span: Span;
-}
 type Binding = readonly Declaration[];
 interface ResolvedSlice {
   readonly range: readonly [start: number, end: number | undefined] | undefined;
@@ -180,6 +193,7 @@ interface Scope {
     generatedPatterns?: readonly Patterns[];
     resolvedPatterns?: Patterns;
     producedStruct?: true;
+    orderedPartition?: true;
   };
   readonly dynamic?: {
     readonly pending: readonly DynamicFieldDecl[];
@@ -312,10 +326,16 @@ export type ImportBinding = { readonly spec: ImportDeclaration } & (
 export type FileImports = ReadonlyMap<string, ImportBinding>;
 
 export class AnalysisContext {
-  readonly budget = new Budget();
+  constructor(
+    readonly budget = new Budget(),
+    readonly sharedComprehensionClosure = false,
+  ) {}
+
   readonly closed = new WeakMap<Choice, Choice>();
   /** Named embeddings can recombine a shape before inherited recursive closure. */
   readonly beforeInheritedClosure = new WeakMap<Choice, Choice>();
+  // Direct definition bodies can share one closure across authored layers.
+  readonly authoredDefinitionBodies = new WeakMap<Choice, Choice>();
   // Struct closure and pattern provenance must travel with imported choices.
   readonly structOperands = new WeakSet<Choice>();
   readonly marshalFieldOrders = new WeakMap<Struct, FieldOrders>();
@@ -370,6 +390,7 @@ class Analyzer {
   private readonly importScope = fieldScope([], false);
   private deferred = false;
   private letEvaluation: { readsAuthoredNumber: boolean } | undefined;
+  private hasLetDeclarations = false;
 
   constructor(
     private readonly declarations: readonly Declaration[],
@@ -383,6 +404,8 @@ class Analyzer {
   }
 
   checkBindings(files: readonly CueFile[]): void {
+    this.hasLetDeclarations = files.some((file) => file.hasLetDeclarations === true);
+
     for (const file of files) {
       const imports = this.imports.get(file.span.file);
       if (!imports && !file.hasLetDeclarations) {
@@ -507,19 +530,12 @@ class Analyzer {
     }
 
     // Optional fields and patterns only restrict struct arms of an embedded value.
-    const replacements = new Map<Atom, Atom>();
-    for (const branch of combined.branches) {
-      this.budget.consume(span);
-      if (branch.kind !== "struct") {
-        replacements.set(branch, branch);
-        continue;
-      }
+    const value = this.mapEmbeddingBranches(combined, (branch) => {
+      if (branch.kind !== "struct") return branch;
 
       const merged = this.meet(base, choice(branch));
-      if (this.hasValue(merged)) replacements.set(branch, present(merged.branches[0]));
-    }
-
-    const value = replaceBranches(combined, [...replacements.values()], replacements, this.budget);
+      return this.hasValue(merged) ? present(merged.branches[0]) : undefined;
+    });
     return this.finishEmbedding(value, embeddings.closure);
   }
 
@@ -535,12 +551,35 @@ class Analyzer {
   private finishEmbedding(value: Choice, closure: EmbeddingClosure | undefined): Choice {
     if (!closure) return value;
 
+    return this.mapEmbeddingBranches(value, (branch) =>
+      branch.kind === "struct" ? this.applyEmbeddingClosure(branch, closure) : branch,
+    );
+  }
+
+  private mapEmbeddingBranches(value: Choice, transform: (atom: Atom) => Atom | undefined): Choice {
+    const { structuralProductHistory, structuralAlternativePlan, ...base } = value;
     const replacements = new Map<Atom, Atom>();
     for (const branch of value.branches) {
       this.budget.consume(present(branch.sources[0]));
-      replacements.set(branch, branch.kind === "struct" ? this.applyEmbeddingClosure(branch, closure) : branch);
+      const mapped = transform(branch);
+      if (mapped !== undefined) replacements.set(branch, mapped);
     }
-    return replaceBranches(value, [...replacements.values()], replacements, this.budget);
+
+    const result = replaceBranches(base, [...replacements.values()], replacements, this.budget);
+
+    return {
+      ...result,
+      ...(structuralProductHistory === undefined ? {} :
+        { structuralProductHistory: this.mapEmbeddingBranches(structuralProductHistory, transform) }),
+      ...(structuralAlternativePlan === undefined ? {} : {
+        structuralAlternativePlan: {
+          ...structuralAlternativePlan,
+          alternatives: structuralAlternativePlan.alternatives.map((alternative) => ({
+            ...alternative, value: this.mapEmbeddingBranches(alternative.value, transform),
+          })),
+        },
+      }),
+    };
   }
 
   private checkResidualEmbeddingOverlap(root: Struct, values: readonly Choice[]): void {
@@ -637,6 +676,7 @@ class Analyzer {
         result = this.meet(result, this.expr(declaration.value, closed, scope, declarations));
       }
 
+      const body = result;
       if (closed) result = this.close(result, 0);
 
       const nestedLive = scope.parent !== undefined && this.deferred && this.containsDeferredValues(result);
@@ -676,9 +716,90 @@ class Analyzer {
         this.context.hasDefinitionCaptures = true;
       }
 
+      if (
+        closed && scope.parent !== undefined && !isHiddenName(name) && !nestedLive && recursive === undefined &&
+        declarations.every(({ value }) => this.directDefinitionBody(value, 0))
+      ) {
+        this.context.authoredDefinitionBodies.set(result, body);
+      }
+
       scope.definitions.set(key, result);
       return result;
     });
+  }
+
+  private directDefinitionBody(expr: Expr, depth: number): boolean {
+    this.budget.consume(expr.span);
+    if (depth > limits.depth) fail("limit", "CUE definition nesting limit exceeded", expr.span);
+
+    if (expr.kind === "and") return expr.values.every((value) => this.directDefinitionBody(value, depth + 1));
+
+    return expr.kind === "struct" || expr.kind === "list" || expr.kind === "close";
+  }
+
+  private plainDefinitionBody(value: Choice, depth: number, withinEmbedding = false): boolean {
+    const span = present(value.sources[0]);
+    this.budget.consume(span, 1 + value.branches.length);
+    if (depth > limits.depth) fail("limit", "CUE definition closure nesting limit exceeded", span);
+
+    const atom = value.branches[0];
+    if (value.branches.length !== 1 || atom?.kind === "scalar") {
+      return (value.scalarAlternativePlan !== undefined ||
+        (value.groupedDefaultMarks !== true && value.nestedDefaults !== true && value.unresolvedDefaults !== true &&
+          (value.conjoinedDefaults === undefined || value.conjunctDefaultGroups !== undefined || value.branches.length === 1))) &&
+        value.branches.every((branch) => branch.kind === "scalar" && branch.labelTerms === undefined);
+    }
+
+    if (!atom) return false;
+
+    const plain = (child: Choice) => this.plainDefinitionBody(child, depth + 1, withinEmbedding);
+    if (atom.kind === "list") {
+      return !hasListTests(atom) && atom.sliceOrigin === undefined &&
+        atom.prefix.every(plain) && (atom.rest === undefined || plain(atom.rest));
+    }
+
+    if (
+      atom.kind !== "struct" || (withinEmbedding && atom.closed) ||
+      atom.pattern !== undefined || atom.labelRules !== undefined ||
+      atom.hiddenConstraints !== undefined || atom.lexicalScopes !== undefined ||
+      atom.recursivelyScopedDefinitions !== undefined ||
+      atom.conditionalGuards !== undefined || atom.deferredConditionalFields === true
+    ) {
+      return false;
+    }
+
+    for (const field of atom.fields.values()) {
+      if (field.references !== undefined || field.defaultedGuard !== undefined || !plain(field.value)) return false;
+    }
+
+    for (const definition of atom.definitions?.values() ?? []) {
+      const child = this.context.authoredDefinitionBodies.get(definition) ?? definition;
+      if (liveNestedDefinitions.has(definition) || !plain(child)) return false;
+    }
+
+    return true;
+  }
+
+  mergeAuthoredDefinitions(left: Choice, right: Choice, depth: number): Choice | undefined {
+    const before = this.context.authoredDefinitionBodies;
+    const a = before.get(left);
+    const b = before.get(right);
+    if (!a || !b) return undefined;
+
+    if (!this.plainDefinitionBody(a, depth) || !this.plainDefinitionBody(b, depth)) {
+      fail("unsupported", "The nested CUE definition bodies require shared closure with unsupported constraints", present(a.sources[0]));
+    }
+
+    const retain = this.budget.retainScalarDefaultGroups;
+    this.budget.retainScalarDefaultGroups = true;
+    try {
+      const body = this.meet(a, b, false, depth);
+      const result = this.close(body, 0);
+      before.set(result, body);
+      return result;
+    } finally {
+      this.budget.retainScalarDefaultGroups = retain;
+    }
   }
 
   private registerRecursiveDefinitions(scope: Scope, span: Span): void {
@@ -1177,6 +1298,99 @@ class Analyzer {
     });
   }
 
+  private layeredChoice(
+    declarations: readonly FieldDecl[],
+    scope: Scope,
+  ): ScalarChoiceReference | undefined {
+    if (scope.parent === undefined || !declarations.some(({ value }) => value.kind === "and" || value.kind === "or")) {
+      return undefined;
+    }
+
+    const expressions = declarations.map(({ value }) => value);
+    const references = new Map<Expr, AliasReference>();
+    const collect = (expr: Expr, inChoice: boolean, depth: number): void => {
+      this.budget.consume(expr.span);
+      if (depth > limits.depth) fail("limit", "CUE field choice nesting limit exceeded", expr.span);
+
+      if (expr.kind === "or" || expr.kind === "and") {
+        for (const item of expr.values) collect(item, inChoice || expr.kind === "or", depth + 1);
+
+        return;
+      }
+
+      if (!inChoice) return;
+
+      if (expr.kind === "default" || expr.kind === "sign") {
+        collect(expr.value, true, depth + 1);
+      } else if (expr.kind === "arithmetic") {
+        collect(expr.first, true, depth + 1);
+        for (const term of expr.terms) collect(term.value, true, depth + 1);
+      } else if (expr.kind === "integerArithmetic") {
+        collect(expr.left, true, depth + 1);
+        collect(expr.right, true, depth + 1);
+      } else if (expr.kind === "reference") {
+        const source = this.definitionOperand(expr, scope);
+        if (source !== undefined) references.set(expr, source);
+      }
+    };
+    for (const expr of expressions) collect(expr, false, 0);
+
+    if (references.size === 0) return undefined;
+
+    const reads: OperandReference[] = [];
+    const read = (expr: Expr) => {
+      if (expr.kind !== "reference") return undefined;
+
+      return references.get(expr) ?? this.definitionOperand(expr, scope);
+    };
+    const lower = (expr: Expr, depth: number): ScalarChoicePlan => {
+      const { span } = expr;
+      this.budget.consume(span);
+      if (depth > limits.depth) fail("limit", "CUE field choice nesting limit exceeded", span);
+
+      if (expr.kind === "or") {
+        const operands = expr.values.map((item) => ({
+          marked: item.kind === "default",
+          plan: lower(item.kind === "default" ? item.value : item, depth + 1),
+        }));
+        return { kind: "or", operands, span };
+      }
+
+      if (expr.kind === "and") {
+        const operands = Array.from(this.conjuncts(expr.values), (item) => lower(item, depth + 1));
+        return { kind: "and", operands, span };
+      }
+
+      const source = read(expr);
+      if (source !== undefined) {
+        reads.push(source);
+        return { kind: "definition", source, span };
+      }
+
+      if (expr.kind === "arithmetic" || expr.kind === "integerArithmetic" || expr.kind === "sign") {
+        const arithmetic = this.arithmeticPlan(expr, scope, read);
+        if (arithmetic !== undefined && arithmetic.reads.length > 0) {
+          reads.push(...arithmetic.reads);
+          return { kind: "arithmetic", steps: arithmetic.plan, span };
+        }
+      }
+
+      const value = this.expr(expr, scope.closed, scope);
+      if (value.branches.some((atom) => atom.kind !== "scalar")) {
+        fail("unsupported", "A layered CUE field choice requires scalar alternatives", span);
+      }
+
+      return { kind: "value", value, span };
+    };
+
+    const span = present(declarations[0]).span;
+    const operands = expressions.map((expr) => lower(expr, 0));
+    const plan = operands.length === 1 ? present(operands[0]) : { kind: "and" as const, operands, span };
+    this.registerArithmeticScopes(reads);
+    this.deferred = true;
+    return { operation: "scalarChoice", span, plan, reads };
+  }
+
   private field(scope: Scope, name: string, span: Span, assemblingStruct = false): FieldValue {
     this.materializeComprehensions(scope);
     const embeddings = this.namedEmbeddings(scope);
@@ -1197,7 +1411,7 @@ class Analyzer {
     const declarations = scope.groups.get(name);
     const generated = scope.comprehensions?.fields?.get(name);
     if (embedded && generated) {
-      fail("unsupported", "Overlapping file embeddings and generated fields require shared evaluation", span);
+      fail("unsupported", "Overlapping CUE embeddings and generated fields require shared evaluation", span);
     }
 
 
@@ -1221,11 +1435,23 @@ class Analyzer {
     return this.resolve(declarations, name, span, () => {
       const first = present(declarations[0]);
       let presence = first.presence;
-      const references: FieldReference[] = [];
-      let value = this.fieldConstraint(first, scope, declarations, references);
+      const layered = this.layeredChoice(declarations, scope);
+      const references: FieldReference[] = layered === undefined ? [] : [layered];
+      let value = layered === undefined
+        ? this.fieldConstraint(first, scope, declarations, references)
+        : choice({ kind: "scalar", type: "any", sources: [layered.span] });
       for (const declaration of declarations.slice(1)) {
         presence = withPresence(presence, declaration.presence);
-        value = this.meet(value, this.fieldConstraint(declaration, scope, declarations, references));
+        if (layered === undefined) value = this.meet(value, this.fieldConstraint(declaration, scope, declarations, references));
+      }
+
+      if (
+        references.every((reference): reference is ScalarCallReference =>
+          reference.operation === "scalarCall" && reference.plan.fixed !== undefined)
+      ) {
+        for (const { plan } of references) value = this.meet(value, present(plan.fixed));
+
+        references.length = 0;
       }
 
       const authored = { presence, value, ...(references.length > 0 ? { references } : {}) };
@@ -1257,7 +1483,7 @@ class Analyzer {
           this.checkEmbeddedOverlap(value, contribution.value);
         }
 
-        value = this.meet(value, contribution.value, groupedDefaults);
+        value = this.meet(value, contribution.value, groupedDefaults, 0, true);
         for (const reference of contribution.references ?? []) {
           this.budget.consume(reference.span);
           if (
@@ -1287,7 +1513,17 @@ class Analyzer {
       this.authoredPatterns(scope),
       scope.comprehensions?.generatedPatterns,
       scope.comprehensions?.embeddedClosure,
+      generated !== undefined,
     );
+    if (
+      scope.closed &&
+      (result.value !== value || (scope.groups.get(name)?.length ?? 0) > 1 || generated !== undefined) &&
+      references.some((reference) => reference.operation === "jsonDecode") &&
+      this.containsStruct(result.value, false)
+    ) {
+      fail("unsupported", "Live CUE JSON decoding with overlapping struct fields needs shared recursive closure", present(value.sources[0]));
+    }
+
     const marked = this.markClosedAliasDestination(result);
     scope.fields.set(name, marked);
     return marked;
@@ -1315,6 +1551,7 @@ class Analyzer {
     authored: Patterns | undefined,
     generated?: readonly Patterns[],
     embeddedClosure?: EmbeddingClosure,
+    colocated = false,
   ): FieldValue {
     const constraint = this.fieldPattern(name, authored);
     let value = field.value;
@@ -1330,7 +1567,7 @@ class Analyzer {
         }
       }
 
-      value = this.meet(value, match, true);
+      value = this.meet(value, match, true, 0, colocated || generated !== undefined);
     };
     if (!generated) {
       if (constraint) {
@@ -1391,45 +1628,105 @@ class Analyzer {
     const previous = this.staticLengthArguments;
     this.staticLengthArguments = undefined;
     try {
-      const value = this.lowerFieldConstraint(declaration, scope, owner, references);
-      return this.markDerivedNumberSpelling(value, declaration.value, scope);
+      const expr = this.liveLetExpression(declaration.value, scope) ?? declaration.value;
+      const value = this.lowerFieldConstraint(expr, declaration, scope, owner, references);
+      return this.markDerivedNumberSpelling(value, expr, scope);
     } finally {
       this.staticLengthArguments = previous;
     }
   }
 
   private lowerFieldConstraint(
+    expr: Expr,
     declaration: FieldDecl,
     scope: Scope,
     owner: Binding,
     references: FieldReference[],
   ): Choice {
-    const expr = declaration.value;
-    if (scope.parent !== undefined && (expr.kind === "and" || expr.kind === "bound")) {
-      const operand = (value: Expr) =>
-        this.labelString(value, scope) ??
-        this.fieldBound(value, scope, references) ??
-        this.fieldArithmetic(value, scope, references) ??
-        this.fieldPredicate(value, scope, references) ??
-        this.fieldInterpolation(value, scope, references) ??
-        this.fieldLength(value, scope, references) ??
-        this.fieldAlias(value, scope, references) ??
-        this.expr(value, scope.closed, scope, owner);
-      if (expr.kind === "bound") return operand(expr);
+    const explicitSliceList = expr.kind === "and" && expr.values.some((term) => term.kind === "list");
+    const operand = (value: Expr, allowPackageReceiver = false) =>
+      this.labelString(value, scope) ??
+      (scope.parent === undefined ? undefined : this.fieldBound(value, scope, references)) ??
+      this.fieldRegex(value, scope, references) ??
+      this.fieldArithmetic(value, scope, references) ??
+      this.fieldPredicate(value, scope, references) ??
+      this.fieldInterpolation(value, scope, references) ??
+      this.fieldScalarCall(value, scope, owner, references) ??
+      this.fieldStringList(value, scope, references) ??
+      this.fieldStringJoin(value, scope, references) ??
+      this.fieldJsonDecode(value, scope, references) ??
+      this.fieldJsonMarshal(value, scope, references) ??
+      this.fieldListSlice(value, scope, references, explicitSliceList) ??
+      this.fieldListValidator(value, scope, references) ??
+      this.fieldNumericReduction(value, scope, references) ??
+      this.fieldListTransform(value, scope, references) ??
+      this.fieldComprehension(value, scope, references) ??
+      this.fieldLength(value, scope, references) ??
+      this.fieldAlias(value, scope, references, allowPackageReceiver, expr.kind !== "and");
 
+    if (scope.parent !== undefined && expr.kind === "and") {
       this.budget.consume(expr.span);
-      return this.conjunction(expr.values, operand);
+
+      const grouping = { listAlternatives: 0, hasFixedListTest: false, prunedListTest: false };
+      const jsonClosureOperands: Choice[] = [];
+      const hasListComputation = expr.values.some((term) => {
+        if (term.kind !== "call") return false;
+
+        const name = this.standardMember(term.callee, scope, "list");
+        return isNumericReducer(name) || isListTransform(name);
+      });
+      const result = this.conjunction(expr.values, (value) => {
+        const candidate = this.liveLetExpression(value, scope) ?? value;
+        // A bare self-conjunct contributes no constraint to the computed result.
+        if (hasListComputation && candidate.kind === "reference" && candidate.selectors === undefined &&
+          scope.groups.get(candidate.name) === owner) {
+          return choice({ kind: "scalar", type: "any", sources: [candidate.span] });
+        }
+
+        const constraint = operand(candidate) ?? this.expr(value, scope.closed, scope, owner);
+        if (scope.closed && !(candidate.kind === "reference" && isDefinitionName(candidate.name))) {
+          jsonClosureOperands.push(constraint);
+        }
+
+        if (constraint.branches.length > 1 && constraint.branches.some((branch) => branch.kind === "list")) {
+          grouping.listAlternatives = Math.max(grouping.listAlternatives, constraint.branches.length);
+        }
+
+        grouping.hasFixedListTest ||= constraint.branches.some(hasListTests);
+        grouping.prunedListTest ||= candidate.kind === "or" && constraint.branches.length < candidate.values.length &&
+          this.hasListTestExpression(candidate, scope);
+
+        return constraint;
+      });
+      if (
+        (grouping.prunedListTest || (grouping.hasFixedListTest && grouping.listAlternatives > result.branches.length)) &&
+        references.some((reference) =>
+          reference.operation === "listValidator" || reference.operation === "stringList" || reference.operation === "stringJoin" ||
+          reference.operation === "numericReduction" || reference.operation === "listTransform",
+        )
+      ) {
+        fail("unsupported", "A fixed CUE list test pruned an alternative before a live list computation could resolve", expr.span);
+      }
+
+      if (references.some((reference) => reference.operation === "jsonDecode")) {
+        if (jsonClosureOperands.some((operand) => this.containsStruct(operand, false))) {
+          fail("unsupported", "Live CUE JSON decoding with an inline struct needs shared recursive closure", expr.span);
+        }
+
+        if (this.containsStruct(result, false)) {
+          for (const [index, reference] of references.entries()) {
+            if (reference.operation === "jsonDecode") {
+              references[index] = { ...reference, plan: { ...reference.plan, independentShape: true as const } };
+            }
+          }
+        }
+      }
+
+      return result;
     }
 
-    return (
-      this.labelString(expr, scope) ??
-      this.fieldArithmetic(expr, scope, references) ??
-      this.fieldPredicate(expr, scope, references) ??
-      this.fieldInterpolation(expr, scope, references) ??
-      this.fieldLength(expr, scope, references) ??
-      this.fieldAlias(expr, scope, references, declaration.presence === "regular") ??
-      this.expr(expr, scope.closed, scope, owner)
-    );
+    return operand(expr, declaration.presence === "regular" && expr.kind !== "bound") ??
+      this.expr(declaration.value, scope.closed, scope, owner);
   }
 
   private markDerivedNumberSpelling(value: Choice, expr: Expr, scope: Scope): Choice {
@@ -1485,25 +1782,62 @@ class Analyzer {
     if (expr.kind !== "interpolation" || scope.parent === undefined) return undefined;
 
     const sources = new Map<Expr, OperandReference>();
+    const arithmeticParts = new Map<Expr, ArithmeticExpression>();
+    const calls = new Map<Expr, NestedScalarCall>();
+    let arithmeticCalls = false;
     const authored = new Map<OperandReference, string>();
     const resolved = new Map<Expr, Choice>();
     const derivedSpelling: Span[] = [];
     for (const part of expr.parts) {
-      if (typeof part === "string" || (part.kind !== "reference" && part.kind !== "builtin")) continue;
+      if (typeof part === "string") continue;
+
+      const operand = this.liveLetExpression(part, scope) ?? part;
+      if (operand.kind === "arithmetic" || operand.kind === "integerArithmetic" || operand.kind === "sign") {
+        const arithmetic = this.arithmeticPlan(operand, scope, (node) =>
+          this.deferredOperand(node, scope, {
+            definitions: true,
+            interpolation: { derivedSpelling: () => derivedSpelling.push(node.span) },
+          }),
+          (node, depth) => this.arithmeticCallOperand(node, scope, depth),
+        );
+        if (arithmetic !== undefined) {
+          const hasCall = arithmetic.plan.some((step) => step.kind === "call");
+          if (hasCall || arithmetic.reads.length > 0) {
+            arithmeticCalls ||= hasCall;
+            this.registerArithmeticScopes(arithmetic.reads);
+            arithmeticParts.set(part, { kind: "arithmetic", steps: arithmetic.plan, span: part.span });
+          }
+        }
+
+        continue;
+      }
+
+      if (operand.kind === "call") {
+        const call = this.arithmeticCallOperand(operand, scope, 0);
+        if (call !== undefined) {
+          calls.set(part, call);
+          continue;
+        }
+      }
+
+      if (part.kind !== "reference" && part.kind !== "builtin") continue;
 
       const source = this.deferredOperand(part, scope, {
-        resolved: (value) => {
-          resolved.set(part, value);
+        definitions: true,
+        interpolation: {
+          resolved: (value) => {
+            resolved.set(part, value);
+          },
+          preserveSpelling: (binding, text) => {
+            authored.set(binding, text);
+          },
+          derivedSpelling: () => derivedSpelling.push(part.span),
         },
-        preserveSpelling: (binding, text) => {
-          authored.set(binding, text);
-        },
-        derivedSpelling: () => derivedSpelling.push(part.span),
       });
       if (source !== undefined) sources.set(part, source);
     }
 
-    if (sources.size === 0) return this.interpolate(expr, scope, resolved);
+    if (sources.size === 0 && arithmeticParts.size === 0 && calls.size === 0) return this.interpolate(expr, scope, resolved);
 
     const unstable = derivedSpelling[0];
     if (unstable) {
@@ -1517,6 +1851,9 @@ class Analyzer {
     this.budget.consume(expr.span, expr.parts.length);
     const plan = expr.parts.map((part): InterpolationPart => {
       if (typeof part === "string") return part;
+
+      const expression = arithmeticParts.get(part) ?? calls.get(part);
+      if (expression !== undefined) return expression;
 
       const source = sources.get(part);
       if (source !== undefined) {
@@ -1550,29 +1887,706 @@ class Analyzer {
         );
       }
 
-      return literalInterpolation(
-        this.literalOperand(part, scope, "interpolation operand", resolved.get(part)),
-        part.span,
-      );
+      const literal = this.literalOperand(part, scope, "interpolation operand", resolved.get(part));
+      return literal?.literal === null ? invalidInterpolationValue : literalInterpolation(literal, part.span);
     });
 
     const authoredText =
-      authored.size === sources.size
-        ? renderInterpolation(
-            plan,
-            (part) => (typeof part === "object" ? authored.get(part) : part),
-            expr.span,
-            this.budget,
-          )
+      arithmeticParts.size === 0 && calls.size === 0 && authored.size === sources.size
+        ? renderInterpolation(plan, (part) => {
+            if (typeof part === "string") return part;
+
+            if (typeof part === "object" && !arithmeticSource(part) && !isNestedScalarCall(part)) return authored.get(part);
+
+            return undefined;
+          }, expr.span, this.budget)
         : undefined;
     this.deferred = true;
     references.push({
       operation: "interpolation",
       span: expr.span,
       plan,
+      ...(arithmeticCalls || calls.size > 0 ? { hasScalarCalls: true as const } : {}),
       ...(authoredText === undefined ? {} : { authored: { text: authoredText, used: false } }),
     });
-    return choice({ kind: "scalar", type: "string", sources: [expr.span] });
+    return choice({ kind: "scalar", type: "any", sources: [expr.span] });
+  }
+
+  private standardMember(callee: Expr, scope: Scope, module: "encoding/json" | "list" | "strings" | "time") {
+    if (
+      callee.kind !== "reference" ||
+      callee.selectors?.length !== 1 ||
+      this.lexicalScope(scope, callee.name, callee.span) !== this.importScope
+    ) {
+      return undefined;
+    }
+
+    const binding = this.imports.get(callee.span.file)?.get(callee.name);
+    if (binding === undefined || !("standard" in binding) || binding.standard !== module) return undefined;
+
+    const member = this.selectorField(this.resolveSelector(present(callee.selectors[0]), scope));
+    return member?.name;
+  }
+
+  private scalarFunction(expr: Extract<Expr, { kind: "call" }>, scope: Scope) {
+    const name = this.standardMember(expr.callee, scope, "strings");
+
+    if (name !== undefined) return scalarStringCall(name);
+
+    const time = this.standardMember(expr.callee, scope, "time");
+    return time === undefined ? undefined : durationConversion(time);
+  }
+
+  private listValidatorOperator(expr: Extract<Expr, { kind: "call" }>, scope: Scope) {
+    const name = this.standardMember(expr.callee, scope, "list");
+
+    return name !== undefined && (name === "Contains" || isListLengthOperator(name)) ? name : undefined;
+  }
+
+  private hasListTestExpression(expr: Expr, scope: Scope, depth = 0): boolean {
+    this.budget.consume(expr.span);
+    if (depth > limits.depth) fail("limit", "CUE list validator inspection depth limit exceeded", expr.span);
+
+    if (expr.kind === "and" || expr.kind === "or") {
+      return expr.values.some((term) => this.hasListTestExpression(term, scope, depth + 1));
+    }
+
+    if (expr.kind !== "call" && expr.kind !== "reference") return false;
+
+    const name = this.standardMember(expr.kind === "call" ? expr.callee : expr, scope, "list");
+    if (name === undefined) return false;
+
+    const count = expr.kind === "call" ? expr.arguments.length : 0;
+    if (name === "UniqueItems" || name === "IsSortedStrings") return count === 0;
+
+    return name === "MatchN" ? count === 2 : (name === "Contains" || isListLengthOperator(name)) && count === 1;
+  }
+
+  private fieldListValidator(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
+    if (expr.kind !== "call" || scope.parent === undefined || expr.arguments.length !== 1) return undefined;
+
+    const operator = this.listValidatorOperator(expr, scope);
+    if (operator === undefined) return undefined;
+
+    const argument = present(expr.arguments[0]);
+    const expression = this.liveLetExpression(argument, scope) ?? argument;
+    let operand: OperandReference | ArithmeticExpression | undefined = this.deferredOperand(
+      expression, scope, { structural: operator === "Contains" },
+    );
+    if (operand !== undefined) {
+      this.registerArithmeticScopes([operand]);
+    } else if (expression.kind === "arithmetic" || expression.kind === "integerArithmetic" || expression.kind === "sign") {
+      const arithmetic = this.arithmeticPlan(expression, scope, (node) => this.deferredOperand(node, scope));
+      if (arithmetic !== undefined && arithmetic.reads.length > 0) {
+        this.registerArithmeticScopes(arithmetic.reads);
+        operand = { kind: "arithmetic", steps: arithmetic.plan, span: argument.span };
+      }
+    }
+
+    if (operand === undefined) return undefined;
+
+    this.deferred = true;
+    references.push({ operation: "listValidator", span: expr.span, plan: { operator, operand } });
+
+    return choice({ kind: "scalar", type: "any", sources: [expr.span] });
+  }
+
+  private liveListSource(argument: Expr, scope: Scope): AliasReference | undefined {
+    const candidate = this.liveLetExpression(argument, scope) ?? argument;
+    const indexed = candidate.kind === "reference" ? this.indexedReference(candidate, scope, true) : undefined;
+    const source = indexed !== undefined && !("kind" in indexed)
+      ? indexed
+      : this.deferredOperand(indexed ?? candidate, scope, { structural: true });
+    if (source === undefined || source.operation !== undefined) return undefined;
+
+    this.registerArithmeticScopes([source]);
+    return source;
+  }
+
+  private fieldNumericReduction(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
+    if (expr.kind !== "call" || scope.parent === undefined || expr.arguments.length !== 1) return undefined;
+
+    const name = this.standardMember(expr.callee, scope, "list");
+    if (!isNumericReducer(name)) return undefined;
+
+    const argument = present(expr.arguments[0]);
+    const candidate = this.liveLetExpression(argument, scope) ?? argument;
+    const input = this.liveListSource(candidate, scope) ?? this.listTransformReference(candidate, scope);
+    if (input === undefined) return undefined;
+
+    this.deferred = true;
+    references.push({ operation: "numericReduction", span: expr.span, plan: { name, input } });
+    return choice({ kind: "scalar", type: "any", sources: [expr.span] });
+  }
+
+  private fieldListTransform(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
+    if (scope.parent === undefined) return undefined;
+
+    const reference = this.listTransformReference(expr, scope);
+    if (reference === undefined) return undefined;
+
+    this.deferred = true;
+    references.push(reference);
+    return choice({ kind: "scalar", type: "any", sources: [expr.span] });
+  }
+
+  private listTransformReference(expr: Expr, scope: Scope): ListTransformReference | undefined {
+    try {
+      const plan = this.listTransformPlan(expr, scope, 0);
+      return plan === undefined ? undefined : { operation: "listTransform", span: expr.span, plan };
+    } catch (error) {
+      if (error instanceof CueError && error.diagnostic.code === "cycle") {
+        fail("unsupported", "A cyclic CUE list transform needs a supplied-value fixpoint", expr.span);
+      }
+
+      throw error;
+    }
+  }
+
+  private listTransformPlan(expr: Expr, scope: Scope, depth: number): ListTransformReference["plan"] | undefined {
+    if (expr.kind !== "call") return undefined;
+
+    const name = this.standardMember(expr.callee, scope, "list");
+    if (!isListTransform(name) || expr.arguments.length !== listTransformArity(name)) return undefined;
+
+    if (depth > limits.depth) fail("limit", "CUE list transform exceeds the nesting limit", expr.span);
+
+    this.budget.consume(expr.span);
+    const argument = present(expr.arguments[0]);
+    const candidate = this.liveLetExpression(argument, scope) ?? argument;
+    const nested = this.listTransformPlan(candidate, scope, depth + 1);
+    const source = nested?.source ?? this.liveListSource(candidate, scope);
+    const operands = expr.arguments.slice(1);
+    const reads = operands.map((item) => this.scalarCallRead(item, scope, 0));
+    if (source === undefined && reads.every((read) => read === undefined)) return undefined;
+
+    const args = operands.map((item, index) => reads[index] ?? this.fixedCallArgument(item, scope, "int"));
+
+    return {
+      source: source ?? this.operandValue(argument, scope, true),
+      steps: [...(nested?.steps ?? []), { name, span: expr.span, arguments: args }],
+    };
+  }
+
+  private fieldComprehension(
+    expr: Expr,
+    scope: Scope,
+    references: FieldReference[],
+    destinationFields?: ReadonlySet<string>,
+  ): Choice | undefined {
+    if (scope.parent === undefined || (expr.kind !== "comprehensionList" && expr.kind !== "struct")) return undefined;
+
+    if (
+      expr.kind === "struct" &&
+      expr.declarations.length > 1 &&
+      expr.declarations.some((declaration) => declaration.kind === "comprehension")
+    ) {
+      const deferred: FieldReference[] = [];
+      const authored: Declaration[] = [];
+      const local = new Set<string>();
+      for (const declaration of expr.declarations) {
+        this.budget.consume(declaration.span);
+        if (declaration.kind === "field" && !declaration.quoted) local.add(declaration.name);
+      }
+
+      for (const declaration of expr.declarations) {
+        this.budget.consume(declaration.span);
+        if (
+          declaration.kind !== "comprehension" ||
+          this.fieldComprehension({ ...expr, declarations: [declaration] }, scope, deferred, local) === undefined
+        ) {
+          authored.push(declaration);
+        }
+      }
+
+      if (deferred.length === 0) return undefined;
+
+      if (
+        authored.some(
+          (declaration) =>
+            declaration.kind !== "field" &&
+            declaration.kind !== "pattern" &&
+            declaration.kind !== "ellipsis" &&
+            declaration.kind !== "comprehension",
+        )
+      ) {
+        fail(
+          "unsupported",
+          "A deferred CUE map comprehension needs ordinary fields and patterns in its destination",
+          expr.span,
+        );
+      }
+
+      for (const declaration of authored) {
+        if (declaration.kind !== "comprehension") continue;
+
+        checkComprehension(
+          declaration,
+          (name, span, use) => {
+            if (use === false || predeclaredType(name) !== undefined) return false;
+
+            fail("unsupported", "A colocated CUE comprehension needs a static source", span);
+          },
+          this.budget,
+        );
+      }
+
+      const authoredValue =
+        authored.length > 0
+          ? this.expr({ ...expr, declarations: authored }, scope.closed, scope)
+          : choice({ kind: "scalar", type: "any", sources: [expr.span] });
+      if (!this.plainComprehensionDestination(authoredValue, 0)) {
+        fail("unsupported", "A colocated CUE map needs an ordinary destination to share closure", expr.span);
+      }
+
+      const steps = deferred.flatMap((reference) => reference.operation === "comprehension" ? reference.plan.steps : []);
+      references.push({
+        operation: "comprehension",
+        span: expr.span,
+        plan: {
+          shape: "struct",
+          steps: [{
+            sources: steps.flatMap((step) => step.sources),
+            ...(authored.length === 0 ? {} : { hasAuthoredDestination: true as const }),
+            expand(inputs, closure, destination, budget) {
+              const replay = new Analyzer([], expr.span, new Map(), new AnalysisContext(budget, true));
+              const mode = closure === "open" ? "open" : "deferred";
+              let combined = authoredValue;
+              let position = 0;
+              for (const step of steps) {
+                const end = position + step.sources.length;
+                const generated = step.expand(inputs.slice(position, end), mode, undefined, budget);
+                position = end;
+                combined = replay.meetComprehensionDestination(combined, generated, true);
+              }
+
+              if (destination !== undefined) combined = replay.meetComprehensionDestination(destination, combined);
+
+              return closure === "apply" ? replay.close(combined, 0) : combined;
+            },
+          }],
+        },
+      });
+      return choice({ kind: "scalar", type: "any", sources: [expr.span] });
+    }
+
+    const items = expr.kind === "comprehensionList" ? expr.prefix : expr.declarations;
+    const node = items[0];
+    const first = node?.kind === "comprehension" ? node.clauses[0] : undefined;
+    if (first?.kind !== "for" || first.source.kind !== "reference" || first.source.selectors !== undefined) {
+      return undefined;
+    }
+
+    const input = first.source;
+    if (destinationFields?.has(input.name) === true) return undefined;
+
+    const source = this.scopedReference(input, scope);
+    if (source === undefined || node?.kind !== "comprehension") return undefined;
+
+    const origin = present(this.findLexicalScope(scope, input.name, input.span));
+    const declared = this.field(origin, input.name, input.span);
+    if (declared.presence === "regular" && declared.references === undefined && this.fixedProjection(declared.value)) {
+      return undefined;
+    }
+
+    const shape = expr.kind === "comprehensionList" ? "list" : "struct";
+    if (items.length !== 1 || (expr.kind === "comprehensionList" && expr.rest !== undefined)) {
+      fail("unsupported", "A deferred CUE comprehension must supply the whole destination", expr.span);
+    }
+
+    if (shape === "struct") {
+      // A map from source keys has unique output labels regardless of source iteration order.
+      const field = node.body.kind === "struct" ? node.body.declarations[0] : undefined;
+      const key =
+        field?.kind === "dynamicField" && field.label.kind === "interpolation"
+          ? field.label.parts.filter((part) => part !== "")
+          : [];
+      const label = key[0];
+      if (
+        node.body.kind !== "struct" ||
+        node.body.declarations.length !== 1 ||
+        key.length !== 1 ||
+        first.key === undefined ||
+        first.key === "_" ||
+        typeof label !== "object" ||
+        label.kind !== "reference" ||
+        label.name !== first.key ||
+        label.selectors !== undefined ||
+        node.clauses.slice(1).some((clause) => clause.kind !== "if")
+      ) {
+        fail("unsupported", "A deferred CUE map comprehension must generate one field per source key", expr.span);
+      }
+
+    }
+
+    const imports = this.imports;
+    checkNames(
+      expr,
+      (name, span, use) => {
+        if (use === false) return this.visibleLet(scope, name, span) === undefined ? false : "let";
+
+        if (destinationFields?.has(name) === true) {
+          fail("unsupported", "A deferred CUE comprehension cannot read its destination fields", span);
+        }
+
+        const owner = this.findLexicalScope(scope, name, span);
+        if (owner === undefined) return false;
+
+        const binding = this.imports.get(span.file)?.get(name);
+        const sourceUse = name === input.name && span.start === input.span.start && span.file === input.span.file;
+        if (sourceUse || (owner === this.importScope && binding !== undefined && "standard" in binding)) return true;
+
+        fail("unsupported", "A deferred CUE comprehension can only capture its iteration source", span);
+      },
+      this.budget,
+    );
+
+    this.deferred = true;
+    this.referencedScopes.add(source.scope);
+    references.push({
+      operation: "comprehension",
+      span: expr.span,
+      plan: {
+        shape,
+        steps: [
+          {
+            sources: [source],
+            expand(inputs, closure, destination, budget) {
+              const value = present(inputs[0]);
+              const closed = closure !== "open";
+              const replay = new Analyzer(
+                [],
+                expr.span,
+                imports,
+                new AnalysisContext(budget, destination !== undefined),
+              );
+              const atom = value.branches[0];
+              const iterationValue =
+                atom?.kind === "struct" && value.branches.length === 1
+                  ? choice({ ...atom, authoredFieldOrder: true })
+                  : value;
+              const locals = new Map([[input.name, () => iterationValue]]);
+              const receiver = { ...fieldScope([], closed, replay.root), locals };
+              const result = replay.expr(expr, closed, receiver);
+              if (
+                (destination !== undefined || closure === "deferred") &&
+                !replay.plainComprehensionDestination(result, 0)
+              ) {
+                fail(
+                  "unsupported",
+                  "A generated CUE shape needs branch-local evaluation before sharing closure",
+                  expr.span,
+                );
+              }
+
+              let combined = result;
+              if (destination !== undefined) {
+                if (
+                  isFinalValidationBudget(budget) &&
+                  destination.branches.some((branch) => branch.kind === "struct" && branch.labelRules !== undefined) &&
+                  replay.containsStruct(result, true)
+                ) {
+                  fail(
+                    "unsupported",
+                    "CUE JSON Final needs shared closure for an explicitly closed selective comprehension",
+                    expr.span,
+                  );
+                }
+
+                combined = replay.meetComprehensionDestination(destination, result);
+              }
+
+              return closure === "apply" ? replay.close(combined, 0) : combined;
+            },
+          },
+        ],
+      },
+    });
+
+    return choice({ kind: "scalar", type: "any", sources: [expr.span] });
+  }
+
+  private meetComprehensionDestination(left: Choice, right: Choice, shareClosure = false): Choice {
+    const retain = this.budget.retainScalarDefaultGroups;
+    this.budget.retainScalarDefaultGroups = true;
+    try {
+      return this.meet(left, right, false, 0, shareClosure);
+    } finally {
+      this.budget.retainScalarDefaultGroups = retain;
+    }
+  }
+
+  private fieldListSlice(
+    expr: Expr,
+    scope: Scope,
+    references: FieldReference[],
+    explicitList: boolean,
+  ): Choice | undefined {
+    if (expr.kind !== "reference" || scope.parent === undefined) return undefined;
+
+    const slice = expr.selectors?.at(-1);
+    if (slice === undefined || !("kind" in slice)) return undefined;
+
+    const prefix = expr.selectors?.slice(0, -1) ?? [];
+    const origin = this.findLexicalScope(scope, expr.name, expr.span);
+    if (origin === undefined || isScopedName(expr.name) || this.visibleLet(origin, expr.name, expr.span) !== undefined) return undefined;
+
+    const receiver = prefix.length === 0
+      ? { kind: "reference" as const, name: expr.name, span: expr.span }
+      : { ...expr, selectors: prefix };
+    const indexed = this.indexedReference(receiver, scope);
+    const source = indexed !== undefined && !("kind" in indexed) ? indexed : this.scopedReference(indexed ?? receiver, scope);
+    if (source === undefined) return undefined;
+
+    const start = slice.start === undefined ? 0 : this.liveSliceBound(slice.start, scope);
+    const end = slice.end === undefined ? undefined : this.liveSliceBound(slice.end, scope);
+    if (start === undefined || (slice.end !== undefined && end === undefined)) return undefined;
+
+    if (typeof start === "number" && typeof end !== "object" && this.deferredOperand(receiver, scope, { structural: true }) === undefined) {
+      return undefined;
+    }
+
+    this.registerArithmeticScopes([source]);
+    this.deferred = true;
+    references.push({ operation: "listSlice", span: expr.span, plan: { source, start, end, explicitList } });
+    return choice({ kind: "scalar", type: "any", sources: [expr.span] });
+  }
+
+  private liveSliceBound(expr: Expr, scope: Scope): number | IndexKey | undefined {
+    const candidate = this.liveLetExpression(expr, scope) ?? expr;
+    const read = this.deferredOperand(candidate, scope);
+    if (read !== undefined && read.operation === undefined) {
+      this.registerArithmeticScopes([read]);
+      return read;
+    }
+
+    if (candidate.kind === "arithmetic" || candidate.kind === "integerArithmetic" || candidate.kind === "sign" ||
+      (candidate.kind === "builtin" && candidate.name === "len")) {
+      const arithmetic = this.arithmeticPlan(candidate, scope, (part) => this.deferredOperand(part, scope));
+      if (arithmetic !== undefined && arithmetic.reads.length > 0) {
+        this.registerArithmeticScopes(arithmetic.reads);
+        return { plan: arithmetic.plan, span: expr.span };
+      }
+    }
+
+    const value = this.literalOperand(candidate, scope, "index");
+    if (value?.type === "float") fail("unsupported", "Floating-point CUE slice bounds are unsupported", expr.span);
+
+    return this.nonnegativeInteger(value);
+  }
+
+  private fieldJsonMarshal(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
+    if (expr.kind !== "call" || scope.parent === undefined || expr.arguments.length !== 1) return undefined;
+
+    const name = this.standardMember(expr.callee, scope, "encoding/json");
+    if (name !== "Marshal" && name !== "MarshalStream") return undefined;
+
+    const argument = present(expr.arguments[0]);
+    const operand = this.deferredOperand(this.liveLetExpression(argument, scope) ?? argument, scope, { structural: true });
+    if (operand === undefined || operand.operation !== undefined) return undefined;
+
+    this.registerArithmeticScopes([operand]);
+    this.deferred = true;
+    references.push({ operation: "jsonMarshal", span: expr.span, plan: { operand, stream: name === "MarshalStream" } });
+    return choice({ kind: "scalar", type: "any", sources: [expr.span] });
+  }
+
+  private fieldStringList(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
+    if (scope.parent === undefined) return undefined;
+
+    const plan = this.liveStringListPlan(expr, scope);
+    if (plan === undefined) return undefined;
+
+    this.deferred = true;
+    references.push({ operation: "stringList", span: expr.span, plan });
+    return choice({ kind: "scalar", type: "any", sources: [expr.span] });
+  }
+
+  private liveStringListPlan(expr: Expr, scope: Scope): StringListReference["plan"] | undefined {
+    if (expr.kind !== "call") return undefined;
+
+    const name = this.standardMember(expr.callee, scope, "strings");
+    if (!isStringListFunction(name) || expr.arguments.length !== (name === "Split" ? 2 : 1)) return undefined;
+
+    const reads = expr.arguments.map((argument) => this.scalarCallRead(argument, scope, 0));
+    if (reads.every((read) => read === undefined)) return undefined;
+
+    return { name, arguments: expr.arguments.map((argument, index) =>
+      reads[index] ?? this.fixedCallArgument(argument, scope),
+    ) };
+  }
+
+  private fixedCallArgument(expr: Expr, scope: Scope, kind: CallArgumentKind = "string"): ScalarCallArgument {
+    const value = this.operandValue(expr, scope, true);
+    if (value.branches.length === 0) return undefined;
+
+    const atom = builtinOperand(value, this.budget, expr.span);
+    return atom === undefined ? unresolvedCallArgument : classifyCallArgument(kind, atom);
+  }
+
+  private fieldStringJoin(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
+    if (expr.kind !== "call" || scope.parent === undefined || expr.arguments.length !== 2 ||
+      this.standardMember(expr.callee, scope, "strings") !== "Join") {
+      return undefined;
+    }
+
+    const first = present(expr.arguments[0]);
+    const inputExpr = this.liveLetExpression(first, scope) ?? first;
+    const separatorExpr = present(expr.arguments[1]);
+    const separator = this.scalarCallRead(separatorExpr, scope, 0);
+    const input = this.liveStringJoinInput(inputExpr, scope);
+    if (input === undefined && separator === undefined) return undefined;
+
+    this.deferred = true;
+    references.push({
+      operation: "stringJoin",
+      span: expr.span,
+      plan: {
+        input: input ?? { kind: "fixed", value: this.operandValue(inputExpr, scope, true) },
+        separator: separator ?? this.fixedCallArgument(separatorExpr, scope),
+      },
+    });
+    return choice({ kind: "scalar", type: "any", sources: [expr.span] });
+  }
+
+  private liveStringJoinInput(expr: Expr, scope: Scope): StringJoinInput | undefined {
+    const source = this.deferredOperand(expr, scope, { structural: true });
+    if (source !== undefined && source.operation === undefined) {
+      this.registerArithmeticScopes([source]);
+      return { kind: "field", source };
+    }
+
+    const call = this.liveStringListPlan(expr, scope);
+    if (call !== undefined) return { kind: "call", plan: call };
+
+    if (expr.kind !== "list" || expr.rest !== undefined) return undefined;
+
+    const reads = expr.prefix.map((item) => this.scalarCallRead(item, scope, 0));
+    if (reads.every((read) => read === undefined)) return undefined;
+
+    return { kind: "list", items: expr.prefix.map((item, index) => reads[index] ?? this.fixedCallArgument(item, scope)) };
+  }
+
+  private fieldJsonDecode(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
+    if (expr.kind !== "call" || scope.parent === undefined || expr.arguments.length !== 1) return undefined;
+
+    const name = this.standardMember(expr.callee, scope, "encoding/json");
+    if (name !== "Unmarshal" && name !== "UnmarshalStream") return undefined;
+
+    const argument = this.scalarCallRead(present(expr.arguments[0]), scope, 0);
+    if (argument === undefined) return undefined;
+
+    this.deferred = true;
+    references.push({ operation: "jsonDecode", span: expr.span, plan: { argument, stream: name === "UnmarshalStream" } });
+    return choice({ kind: "scalar", type: "any", sources: [expr.span] });
+  }
+
+  private fieldScalarCall(expr: Expr, scope: Scope, owner: Binding, references: FieldReference[]): Choice | undefined {
+    if (expr.kind !== "call" || scope.parent === undefined) return undefined;
+
+    const call = this.scalarFunction(expr, scope);
+    if (call === undefined) return undefined;
+
+    const validator = expr.arguments.length === 1 ? call.test : undefined;
+    if (validator === undefined && expr.arguments.length !== call.parameters.length) return undefined;
+
+    const offset = validator === undefined ? 0 : 1;
+    const reads = expr.arguments.map((argument) => this.scalarCallRead(argument, scope, 0));
+    const live = reads.some((read) => read !== undefined);
+    if (!live && validator === undefined) return undefined;
+
+    let fixedArgument: Atom | undefined;
+    const args = expr.arguments.map((argument, index) => {
+      const read = reads[index];
+      if (read !== undefined) return read;
+
+      const value = this.operandValue(argument, scope, true);
+      if (value.branches.length === 0) return undefined;
+
+      const atom = builtinOperand(value, this.budget, argument.span);
+      if (!live) fixedArgument = atom;
+
+      return atom === undefined ? unresolvedCallArgument : classifyCallArgument(present(call.parameters[index + offset]), atom);
+    });
+    let fixed: Choice | undefined;
+    if (!live && typeof args[0] !== "symbol") {
+      fixed = callStrings(call.name, [fixedArgument], expr.span, this.budget);
+      if (fixed.branches.length === 0 || !this.hasLocalFieldOperand(owner, scope)) return fixed;
+    }
+
+    if (fixed === undefined) this.deferred = true;
+
+    references.push({
+      operation: "scalarCall",
+      plan: fixed === undefined
+        ? { call, arguments: args, ...(validator === undefined ? {} : { validator }) }
+        : { validator: present(validator), fixed, arguments: [] },
+      span: expr.span,
+    });
+
+    return choice({ kind: "scalar", type: "any", sources: [expr.span] });
+  }
+
+  private scalarCallRead(expr: Expr, scope: Scope, depth: number): OperandReference | NestedScalarCall | ArithmeticExpression | undefined {
+    this.budget.consume(expr.span);
+    if (depth >= limits.depth) fail("limit", "CUE scalar call nesting limit exceeded", expr.span);
+
+    const candidate = this.liveLetExpression(expr, scope) ?? expr;
+    const source = this.deferredOperand(candidate, scope);
+    if (source !== undefined) {
+      this.registerArithmeticScopes([source]);
+      return source;
+    }
+
+    if (candidate.kind === "arithmetic" || candidate.kind === "integerArithmetic" || candidate.kind === "sign") {
+      const arithmetic = this.arithmeticPlan(candidate, scope, (node) => this.deferredOperand(node, scope),
+        (node, level) => this.arithmeticCallOperand(node, scope, level), depth + 1,
+      );
+      if (arithmetic !== undefined && (arithmetic.reads.length > 0 || arithmetic.plan.some((step) => step.kind === "call"))) {
+        this.registerArithmeticScopes(arithmetic.reads);
+        return { kind: "arithmetic", steps: arithmetic.plan, span: candidate.span };
+      }
+
+      return undefined;
+    }
+
+    if (candidate.kind !== "call") return undefined;
+
+    const call = this.scalarFunction(candidate, scope);
+    if (call === undefined || candidate.arguments.length !== call.parameters.length) return undefined;
+
+    const reads = candidate.arguments.map((argument) => this.scalarCallRead(argument, scope, depth + 1));
+    if (reads.every((read) => read === undefined)) return undefined;
+
+    const args = candidate.arguments.map((argument, index): ScalarCallArgument => {
+      const read = reads[index];
+      if (read !== undefined) return read;
+
+      const value = this.operandValue(argument, scope, true);
+      if (value.branches.length === 0) return undefined;
+
+      const atom = builtinOperand(value, this.budget, argument.span);
+      return atom === undefined ? unresolvedCallArgument : classifyCallArgument(present(call.parameters[index]), atom);
+    });
+    return { kind: "call", call, arguments: args, span: candidate.span };
+  }
+
+  private hasLocalFieldOperand(owner: Binding, scope: Scope): boolean {
+    for (const declaration of owner) {
+      if (declaration.kind !== "field") continue;
+
+      const dependency = { local: false };
+      const value = this.liveLetExpression(declaration.value, scope) ?? declaration.value;
+      checkNames(value, (name, span) => {
+        const origin = this.findLexicalScope(scope, name, span);
+        dependency.local ||= origin !== undefined && origin !== this.root && origin !== this.importScope;
+
+        return origin !== undefined;
+      }, this.budget);
+      if (dependency.local) return true;
+    }
+
+    return false;
   }
 
   private lengthSource(expr: Expr, scope: Scope): LengthReference | undefined {
@@ -1586,8 +2600,9 @@ class Analyzer {
       return undefined;
     }
 
-    const operand = expr.arguments[0];
-    if (operand?.kind !== "reference") return undefined;
+    const original = present(expr.arguments[0]);
+    const operand = this.liveLetExpression(original, scope) ?? original;
+    if (operand.kind !== "reference") return undefined;
 
     const binding = this.findLexicalScope(scope, operand.name, operand.span)?.labelBinding;
     if (binding?.name === operand.name) fail("unsupported", "A CUE len() call on a label binding is unsupported", operand.span);
@@ -1622,7 +2637,7 @@ class Analyzer {
 
     this.deferred = true;
     references.push(source);
-    return choice({ kind: "scalar", type: "int", sources: [expr.span] });
+    return choice({ kind: "scalar", type: "any", sources: [expr.span] });
   }
 
   private fieldAlias(
@@ -1630,12 +2645,13 @@ class Analyzer {
     scope: Scope,
     references: FieldReference[],
     allowPackageReceiver = false,
+    allowDefinitionAlias = false,
   ): Choice | undefined {
     if (expr.kind !== "reference" || scope.parent === undefined) return undefined;
 
     const readsHidden = isHiddenName(expr.name) ||
       expr.selectors?.some((selector) => "name" in selector && selector.definition === true && isHiddenName(selector.name)) === true;
-    const privateAlias = readsHidden ? this.scopedReference(expr, scope, true, undefined, true) : undefined;
+    const privateAlias = readsHidden ? this.scopedReference(expr, scope, true, undefined, "hidden") : undefined;
     if (privateAlias?.hidden !== undefined) {
       if (this.fixedHiddenAlias(expr, scope)) {
         return this.reference(expr, scope);
@@ -1645,6 +2661,29 @@ class Analyzer {
       this.referencedScopes.add(privateAlias.scope);
       references.push(privateAlias);
       return choice({ kind: "scalar", type: "any", sources: [expr.span] });
+    }
+
+    const readsDefinition = isDefinitionName(expr.name) ||
+      expr.selectors?.some((selector) => "name" in selector && selector.definition === true) === true;
+    const bareDefinition = expr.selectors === undefined && isDefinitionName(expr.name)
+      ? this.findLexicalScope(scope, expr.name, expr.span)?.definitionGroups.get(expr.name)
+      : undefined;
+    const recursive = bareDefinition !== undefined &&
+      (this.active.has(bareDefinition) || this.recursiveDefinitions?.has(bareDefinition) === true);
+    const schemaAlias = !readsHidden && readsDefinition && !recursive && (allowDefinitionAlias || expr.selectors !== undefined)
+      ? this.scopedReference(expr, scope, true, undefined, "public")
+      : undefined;
+    if (schemaAlias?.definitionSteps !== undefined) {
+      const placeholder = choice({ kind: "scalar", type: "any", sources: [expr.span] });
+      const candidate = this.reference(expr, scope, false, { presence: "regular", value: placeholder }, false, false);
+      if (candidate === placeholder
+        ? this.scalarDefinitionPath(schemaAlias, scope)
+        : this.nonLiveScalar(candidate)) {
+        this.deferred = true;
+        this.referencedScopes.add(schemaAlias.scope);
+        references.push(schemaAlias);
+        return placeholder;
+      }
     }
 
     const packageReceiver =
@@ -1850,7 +2889,7 @@ class Analyzer {
     return choice({ kind: "scalar", type: "any", sources: [expr.span] });
   }
 
-  private indexedReference(expr: Reference, scope: Scope): Reference | AliasReference | undefined {
+  private indexedReference(expr: Reference, scope: Scope, retainInvalidKey = false): Reference | AliasReference | undefined {
     const indexes = new Map<IndexSelector, IndexedStep>();
     const reads: OperandReference[] = [];
     for (const selector of expr.selectors ?? []) {
@@ -1879,7 +2918,15 @@ class Analyzer {
       }
 
       const resolved = this.resolveSelector(selector, scope);
-      if (!("key" in resolved) || resolved.key === undefined) return undefined;
+      if (!("key" in resolved) || resolved.key === undefined) {
+        // A reducer in Final may still defer a wrong key if its receiver is unresolved.
+        const key = retainInvalidKey && operand.kind === "reference" ? this.scopedReference(operand, scope, false) : undefined;
+        if (key === undefined) return undefined;
+
+        indexes.set(selector, key);
+        reads.push(key);
+        continue;
+      }
 
       indexes.set(selector, resolved.key);
     }
@@ -1909,16 +2956,24 @@ class Analyzer {
   private deferredOperand(
     expr: Expr,
     scope: Scope,
-    interpolation?: {
-      readonly resolved: (value: Choice) => void;
-      readonly preserveSpelling: (source: OperandReference, text: string) => void;
-      readonly derivedSpelling: () => void;
-    },
+    options: {
+      readonly structural?: boolean;
+      readonly definitions?: true;
+      readonly interpolation?: {
+        readonly resolved?: (value: Choice) => void;
+        readonly preserveSpelling?: (source: OperandReference, text: string) => void;
+        readonly derivedSpelling: () => void;
+      };
+    } = {},
   ): OperandReference | undefined {
+    const { definitions, interpolation, structural = false } = options;
     if (expr.kind === "builtin") {
       const source = this.lengthSource(expr, scope);
-      const argument = expr.arguments[0];
-      if (!source || argument?.kind !== "reference") return undefined;
+      const original = expr.arguments[0];
+      if (!source || original?.kind !== "reference") return undefined;
+
+      const argument = this.liveLetExpression(original, scope) ?? original;
+      if (argument.kind !== "reference") return undefined;
 
       if (source.indexPath !== undefined) return source;
 
@@ -1944,7 +2999,15 @@ class Analyzer {
       }
     }
 
+    const initializer = this.liveLetExpression(expr, scope);
+    if (initializer?.kind === "reference") expr = initializer;
+
     if (expr.kind !== "reference") return undefined;
+
+    if (definitions === true) {
+      const definition = this.definitionOperand(expr, scope);
+      if (definition !== undefined) return definition;
+    }
 
     const indexed = this.indexedReference(expr, scope);
     if (indexed && !("kind" in indexed)) return indexed;
@@ -1957,7 +3020,7 @@ class Analyzer {
     if (source === undefined) return undefined;
 
     const placeholder = choice({ kind: "scalar", type: "any", sources: [expr.span] });
-    const selected = this.reference(operand, scope, false, { presence: "regular", value: placeholder });
+    const selected = this.reference(operand, scope, false, { presence: "regular", value: placeholder }, structural);
 
     if (selected === placeholder) return source;
 
@@ -1965,14 +3028,14 @@ class Analyzer {
     if (interpolation && atom?.kind === "scalar" && atom.type === "float" && typeof atom.numberText === "string") {
       const listIndex = source.selectors?.some((key) => typeof key === "number") === true;
       if (atom.derivedNumberSpelling !== true && !listIndex) {
-        interpolation.preserveSpelling(source, atom.numberText);
+        interpolation.preserveSpelling?.(source, atom.numberText);
         return source;
       }
 
       interpolation.derivedSpelling();
     }
 
-    interpolation?.resolved(selected);
+    interpolation?.resolved?.(selected);
     return undefined;
   }
 
@@ -1985,15 +3048,22 @@ class Analyzer {
     }
 
     const sources = new Map<Expr, OperandReference>();
+    const calls = new Map<Expr, NestedScalarCall>();
     const liveNodes = new Set<Expr>();
-    const detect = (node: Expr, depth: number, comparisonOperand = false): boolean => {
+    const initializers = new Map<Expr, Expr>();
+    const detect = (node: Expr, depth: number, comparisonOperand = false, structural = false): boolean => {
       this.budget.consume(node.span);
       if (depth > limits.depth) fail("limit", "CUE predicate nesting limit exceeded", node.span);
 
       let live = false;
-      if (!comparisonOperand && node.kind === "comparison") {
-        live = detect(node.first, depth + 1, true);
-        for (const { value } of node.terms) live = detect(value, depth + 1, true) || live;
+      const initializer = this.liveLetExpression(node, scope);
+      if (initializer && initializer.kind !== "reference") {
+        initializers.set(node, initializer);
+        live = detect(initializer, depth + 1, comparisonOperand, structural);
+      } else if (!comparisonOperand && node.kind === "comparison") {
+        const equality = node.terms.every((term) => equalityOperator(term.op));
+        live = detect(node.first, depth + 1, true, equality);
+        for (const { value } of node.terms) live = detect(value, depth + 1, true, equality) || live;
       } else if (!comparisonOperand && node.kind === "not") {
         live = detect(node.value, depth + 1);
       } else if (!comparisonOperand && (node.kind === "logicalAnd" || node.kind === "logicalOr")) {
@@ -2006,8 +3076,14 @@ class Analyzer {
       } else if (comparisonOperand && node.kind === "arithmetic") {
         live = detect(node.first, depth + 1, true);
         for (const { value } of node.terms) live = detect(value, depth + 1, true) || live;
+      } else if (node.kind === "call") {
+        const call = this.arithmeticCallOperand(node, scope, depth);
+        if (call !== undefined) {
+          calls.set(node, call);
+          live = true;
+        }
       } else {
-        const source = this.deferredOperand(node, scope);
+        const source = this.deferredOperand(node, scope, { structural, definitions: true });
         if (source !== undefined) {
           sources.set(node, source);
           live = true;
@@ -2020,7 +3096,8 @@ class Analyzer {
     };
     if (!detect(expr, 0)) return undefined;
 
-    const operand = (node: Expr, scalarOnly: boolean): ComparisonOperand => {
+    const operand = (original: Expr, comparison: boolean, structural = false): ComparisonOperand => {
+      const node = initializers.get(original) ?? original;
       const source = sources.get(node);
       if (source !== undefined) {
         if (source.scope !== undefined) this.referencedScopes.add(source.scope);
@@ -2028,8 +3105,11 @@ class Analyzer {
         return source;
       }
 
-      if (scalarOnly && liveNodes.has(node)) {
-        const arithmetic = this.arithmeticPlan(node, scope, (value) => sources.get(value));
+      const call = calls.get(node);
+      if (call !== undefined) return call;
+
+      if (comparison && liveNodes.has(node)) {
+        const arithmetic = this.arithmeticPlan(node, scope, (value) => sources.get(value), (value) => calls.get(value));
         if (!arithmetic) fail("unsupported", "A deferred CUE comparison needs valid arithmetic", node.span);
 
         this.registerArithmeticScopes(arithmetic.reads);
@@ -2040,13 +3120,16 @@ class Analyzer {
       const literal = concreteOperand(this.operandValue(node, scope), this.budget, node.span);
       if (literal?.kind === "scalar" && literal.labelTerms === undefined) return literal.literal;
 
-      if (scalarOnly) fail("unsupported", "A deferred CUE comparison needs a scalar operand", node.span);
+      if (structural && literal !== undefined && literal.kind !== "scalar") return literal;
+
+      if (comparison) fail("unsupported", "A deferred CUE comparison needs a concrete compatible operand", node.span);
 
       // An already concrete composite is non-boolean but can be ignored by a logical operator.
       return literal === undefined ? undefined : null;
     };
 
-    const lower = (node: Expr): PredicatePlan => {
+    const lower = (original: Expr): PredicatePlan => {
+      const node = initializers.get(original) ?? original;
       const { span } = node;
       if (liveNodes.has(node)) {
         if (node.kind === "not") return { kind: node.kind, value: lower(node.value), span };
@@ -2056,21 +3139,30 @@ class Analyzer {
         }
 
         if (node.kind === "comparison") {
-          const first = operand(node.first, true);
+          const structural = node.terms.every((term) => equalityOperator(term.op));
+          const first = operand(node.first, true, structural);
           const terms = node.terms.map(({ op, span: termSpan, value }): ComparisonTermPlan => {
-            const right = operand(value, true);
-            if (op === "=~" || op === "!~") {
-              if (typeof right !== "string") {
-                fail("unsupported", "A deferred CUE match needs a fixed pattern", value.span);
-              }
+            const right = operand(value, true, structural);
+            if (matchOperator(op) && (typeof right === "string" || right instanceof CueBytes)) {
+              try {
+                return regexComparison(op, right, termSpan, this.budget);
+              } catch (error) {
+                if (!(error instanceof CueError) || (error.diagnostic.code !== "unsupported" && error.diagnostic.code !== "type")) {
+                  throw error;
+                }
 
-              return regexComparison(op, right, termSpan, this.budget);
+                // CUE can leave the match incomplete until its subject is supplied.
+              }
             }
 
             return { op, right, span: termSpan };
           });
 
-          return { kind: "comparison", comparison: { first, terms }, span };
+          return {
+            kind: "comparison",
+            comparison: { first, terms, ...(structural ? { structuralEquality: true } : {}) },
+            span,
+          };
         }
       }
 
@@ -2078,9 +3170,30 @@ class Analyzer {
     };
 
     this.deferred = true;
-    references.push({ operation: "predicate", span: expr.span, plan: lower(expr) });
+    references.push({
+      operation: "predicate", span: expr.span, plan: lower(expr),
+      ...(calls.size === 0 ? {} : { hasScalarCalls: true as const }),
+    });
 
-    return choice({ kind: "scalar", type: "bool", sources: [expr.span] });
+    return choice({ kind: "scalar", type: "any", sources: [expr.span] });
+  }
+
+  private fieldRegex(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
+    if (scope.parent === undefined || expr.kind !== "regex" || typeof expr.pattern === "string") return undefined;
+
+    const arithmetic = this.arithmeticPlan(expr.pattern, scope, (node) => this.deferredOperand(node, scope, { definitions: true }));
+    if (!arithmetic || arithmetic.reads.length === 0) return undefined;
+
+    this.registerArithmeticScopes(arithmetic.reads);
+    this.deferred = true;
+    references.push({
+      operation: "arithmetic",
+      plan: arithmetic.plan,
+      bound: expr.negated === true ? "!~" : "=~",
+      span: expr.span,
+    });
+
+    return choice({ kind: "scalar", type: "any", sources: [expr.span] });
   }
 
   private fieldArithmetic(
@@ -2094,16 +3207,18 @@ class Analyzer {
       (expr.kind !== "arithmetic" &&
         expr.kind !== "integerArithmetic" &&
         expr.kind !== "sign" &&
-        !(order !== undefined && expr.kind === "builtin" && expr.name === "len"))
+        !(order !== undefined && ((expr.kind === "builtin" && expr.name === "len") || expr.kind === "call")))
     ) {
       return undefined;
     }
 
-    const arithmetic = this.arithmeticPlan(expr, scope, (node) => this.deferredOperand(node, scope));
+    const arithmetic = this.arithmeticPlan(expr, scope, (node) => this.deferredOperand(node, scope, { definitions: true }),
+      (node, depth) => this.arithmeticCallOperand(node, scope, depth),
+    );
     if (!arithmetic) return undefined;
 
     const { plan, reads } = arithmetic;
-    if (reads.length === 0) {
+    if (reads.length === 0 && !plan.some((step) => step.kind === "call")) {
       const staticResult = runArithmetic(
         plan,
         () => fail("reference", "Unexpected CUE arithmetic source", expr.span),
@@ -2127,6 +3242,13 @@ class Analyzer {
     return choice({ kind: "scalar", type: "any", sources: [span] });
   }
 
+  private arithmeticCallOperand(node: Expr, scope: Scope, depth: number): NestedScalarCall | undefined {
+    if (node.kind !== "call") return undefined;
+
+    const candidate = this.scalarCallRead(node, scope, depth);
+    return isNestedScalarCall(candidate) ? candidate : undefined;
+  }
+
   private registerArithmeticScopes(reads: readonly OperandReference[]): void {
     for (const read of reads) {
       if (read.scope !== undefined) this.referencedScopes.add(read.scope);
@@ -2137,12 +3259,17 @@ class Analyzer {
     expr: Expr,
     scope: Scope,
     read: (node: Expr) => OperandReference | undefined,
+    readCall?: (node: Expr, depth: number) => NestedScalarCall | undefined,
+    depth = 0,
   ): { plan: ArithmeticStep[]; reads: OperandReference[] } | undefined {
     const plan: ArithmeticStep[] = [];
     const reads: OperandReference[] = [];
     const append = (node: Expr, depth: number): boolean => {
       this.budget.consume(node.span);
       if (depth > limits.depth) fail("limit", "CUE arithmetic nesting limit exceeded", node.span);
+
+      const initializer = this.liveLetExpression(node, scope);
+      if (initializer && initializer.kind !== "reference") return append(initializer, depth + 1);
 
       const { span } = node;
       if (node.kind === "sign") {
@@ -2173,6 +3300,12 @@ class Analyzer {
           return true;
         }
 
+        const call = readCall?.(node, depth);
+        if (call !== undefined) {
+          plan.push({ kind: "call", call, span });
+          return true;
+        }
+
         const literal = arithmeticOperand(this.literalOperand(node, scope, "arithmetic operand"));
         if (literal === undefined) return false;
 
@@ -2182,25 +3315,39 @@ class Analyzer {
       return true;
     };
 
-    return append(expr, 0) ? { plan, reads } : undefined;
+    return append(expr, depth) ? { plan, reads } : undefined;
   }
 
   private fieldBound(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
     if (expr.kind !== "bound" || isNumeric(expr.value)) return undefined;
 
-    if (expr.value.kind !== "reference") {
-      return this.fieldArithmetic(expr.value, scope, references, expr);
+    const argument = this.liveLetExpression(expr.value, scope) ?? expr.value;
+    if (argument.kind !== "reference") {
+      return this.fieldArithmetic(argument, scope, references, expr);
     }
 
     const placeholder = choice({ kind: "scalar", type: "any", sources: [expr.span] });
-    const indexed = this.indexedReference(expr.value, scope);
+    const definition = this.definitionOperand(argument, scope);
+    if (definition !== undefined) {
+      this.registerArithmeticScopes([definition]);
+      this.deferred = true;
+      references.push({
+        operation: "arithmetic",
+        bound: expr.op,
+        span: expr.span,
+        plan: [{ kind: "read", reference: definition, span: argument.span }],
+      });
+      return placeholder;
+    }
+
+    const indexed = this.indexedReference(argument, scope);
     if (indexed && !("kind" in indexed)) {
       this.deferred = true;
       references.push({ ...indexed, span: expr.span, operation: expr.op });
       return placeholder;
     }
 
-    const operand = indexed ?? expr.value;
+    const operand = indexed ?? argument;
     const direct = operand.selectors === undefined && scope.names.has(operand.name) && !isScopedName(operand.name);
     const scoped = direct ? undefined : this.scopedReference(operand, scope, false);
     const packagePath =
@@ -2248,20 +3395,92 @@ class Analyzer {
     return undefined;
   }
 
+  private nonLiveScalar(value: Choice): boolean {
+    this.budget.consume(present(value.sources[0]), value.branches.length);
+
+    return value.branches.length > 0 &&
+      value.branches.every((branch) => branch.kind === "scalar") &&
+      !liveNestedDefinitions.has(value);
+  }
+
+  private definitionOperand(expr: Reference, scope: Scope): AliasReference | undefined {
+    const last = expr.selectors?.at(-1);
+    if (last === undefined ? !isDefinitionName(expr.name) : (!("name" in last) || last.definition !== true)) {
+      return undefined;
+    }
+
+    const source = this.scopedReference(expr, scope, false, undefined, "public");
+    return source !== undefined && this.scalarDefinitionPath(source, scope) ? source : undefined;
+  }
+
+  private scalarDefinitionPath(reference: AliasReference, destination: Scope): boolean {
+    const { name, span, selectors = [], definitionSteps } = reference;
+    if (definitionSteps?.at(-1) !== selectors.length) return false;
+
+    let scope: Scope | undefined = destination;
+    while (scope !== undefined && scope.token !== reference.scope) {
+      this.budget.consume(span);
+      scope = scope.parent;
+    }
+
+    const rootDefinition = definitionSteps[0] === 0;
+    const group = rootDefinition ? scope?.definitionGroups.get(name) : scope?.groups.get(name);
+    if (scope === undefined || group === undefined || this.active.has(group) ||
+      (rootDefinition && this.recursiveDefinitions?.has(group) === true)) return false;
+
+    const check = (field: FieldValue, index: number): boolean => {
+      const { value } = field;
+      this.budget.consume(span, 1 + value.branches.length);
+      if (index >= limits.depth) fail("limit", "CUE definition path exceeds the nesting limit", span);
+
+      if (field.references !== undefined || liveNestedDefinitions.has(value) || value.importClosure === "view") return false;
+
+      if (index === selectors.length) return this.nonLiveScalar(value);
+
+      const step = present(selectors[index]);
+      const definition = definitionSteps.includes(index + 1);
+
+      return value.branches.length > 0 && value.branches.every((atom) => {
+        if (atom.kind === "struct" && typeof step === "string" && atom.conditionalGuards === undefined) {
+          if (definition) {
+            const member = atom.definitions?.get(step);
+            return member !== undefined && check({ presence: "regular", value: member }, index + 1);
+          }
+
+          const member = atom.fields.get(step);
+          return member !== undefined && check(member, index + 1);
+        }
+
+        if (atom.kind === "list" && typeof step === "number" && !definition) {
+          const item = atom.prefix[step] ?? atom.rest;
+          return item !== undefined && check({ presence: "regular", value: item }, index + 1);
+        }
+
+        return false;
+      });
+    };
+
+    const initial = rootDefinition ? { presence: "regular" as const, value: this.definition(scope, name, span) }
+      : this.field(scope, name, span);
+
+    return check(initial, 0);
+  }
+
   private scopedReference(
     expr: Reference,
     destination: Scope,
     allowPackageSelf = true,
     indexed?: ReadonlyMap<IndexSelector, IndexedStep>,
-    allowHidden = false,
+    definitions?: "hidden" | "public",
   ): (AliasReference & { readonly scope: symbol }) | undefined {
-    const hiddenRoot = allowHidden && isHiddenName(expr.name);
-    if (isScopedName(expr.name) && !hiddenRoot) return undefined;
+    const hiddenRoot = definitions === "hidden" && isHiddenName(expr.name);
+    const publicRoot = definitions === "public" && isDefinitionName(expr.name) && !isHiddenName(expr.name);
+    if (isScopedName(expr.name) && !hiddenRoot && !publicRoot) return undefined;
 
     const origin = this.findLexicalScope(destination, expr.name, expr.span);
     if (origin === undefined || (!allowPackageSelf && origin === this.root)) return undefined;
 
-    const group = hiddenRoot ? origin.definitionGroups.get(expr.name) : origin.groups.get(expr.name);
+    const group = hiddenRoot || publicRoot ? origin.definitionGroups.get(expr.name) : origin.groups.get(expr.name);
     if (group === undefined) return undefined;
 
     // A self-qualified path follows the current instance of its authored declaration.
@@ -2269,7 +3488,7 @@ class Analyzer {
     const parts: (string | number)[] = [expr.name];
     for (let scope: Scope | undefined = destination; scope && scope !== origin; scope = scope.parent) {
       this.budget.consume(expr.span);
-      if (!hiddenRoot && scope.owner === group && expr.selectors !== undefined) {
+      if (!hiddenRoot && !publicRoot && scope.owner === group && expr.selectors !== undefined) {
         anchor = scope;
         parts.pop();
         break;
@@ -2280,14 +3499,18 @@ class Analyzer {
     if (anchor === this.root) return undefined;
 
     let hidden = hiddenRoot ? { key: this.definitionKey(expr.name), index: 0 } : undefined;
+    const definitionSteps = publicRoot ? [0] : [];
     const indexPath: IndexedStep[] = [];
     for (const selector of expr.selectors ?? []) {
       this.budget.consume(selector.span);
       let step: IndexedStep | undefined;
       if ("name" in selector && !selector.definition) {
         step = selector.name;
-      } else if ("name" in selector && allowHidden && isHiddenName(selector.name) && hidden === undefined) {
+      } else if ("name" in selector && definitions === "hidden" && isHiddenName(selector.name) && hidden === undefined) {
         hidden = { key: this.definitionKey(selector.name), index: parts.length };
+        step = selector.name;
+      } else if ("name" in selector && definitions === "public" && !isHiddenName(selector.name)) {
+        definitionSteps.push(parts.length);
         step = selector.name;
       } else if ("index" in selector) {
         step = indexed?.get(selector);
@@ -2316,6 +3539,7 @@ class Analyzer {
           scope: anchor.token,
           selectors: parts.slice(1),
           ...(hidden === undefined ? {} : { hidden }),
+          ...(definitionSteps.length === 0 ? {} : { definitionSteps }),
           ...(indexPath.length > 0 ? { indexPath } : {}),
         }
       : undefined;
@@ -2557,6 +3781,89 @@ class Analyzer {
       : binding;
   }
 
+  private liveLetExpression(expr: Expr, scope: Scope): Expr | undefined {
+    if (!this.hasLetDeclarations || scope.parent === undefined || expr.kind !== "reference") return undefined;
+
+    let value: Expr = expr;
+    let lexical = scope;
+    const bindings = new Set<LetBinding>();
+    const selectors: Selector[] = [];
+    while (value.kind === "reference") {
+      const origin = this.findLexicalScope(lexical, value.name, value.span);
+      const binding: LetBinding | undefined = origin === undefined ? undefined : this.visibleLet(origin, value.name, value.span);
+      if (origin === undefined || binding === undefined) break;
+
+      if (bindings.has(binding)) fail("cycle", "Cyclic CUE let reference", value.span);
+
+      if (bindings.size >= limits.depth) fail("limit", "CUE let dependency depth limit exceeded", value.span);
+
+      bindings.add(binding);
+      for (const selector of value.selectors?.slice().reverse() ?? []) {
+        if (!("name" in selector) && (!("index" in selector) || selector.index.kind !== "literal")) return undefined;
+
+        this.budget.consume(selector.span);
+        selectors.push(selector);
+      }
+
+      lexical = origin;
+      value = binding.declaration.value;
+    }
+
+    if (bindings.size === 0) return undefined;
+
+    if (selectors.length > 0) {
+      if (value.kind !== "reference") return undefined;
+
+      value = { ...value, selectors: [...(value.selectors ?? []), ...selectors.reverse()] };
+    }
+
+    const canLower =
+      value.kind === "reference" ||
+      value.kind === "arithmetic" ||
+      value.kind === "integerArithmetic" ||
+      value.kind === "sign" ||
+      value.kind === "comparison" ||
+      value.kind === "regex" ||
+      value.kind === "not" ||
+      value.kind === "logicalAnd" ||
+      value.kind === "logicalOr" ||
+      value.kind === "interpolation" ||
+      (value.kind === "call" &&
+        (this.scalarFunction(value, lexical) !== undefined || this.listValidatorOperator(value, lexical) !== undefined ||
+          isStringListFunction(this.standardMember(value.callee, lexical, "strings")) ||
+          this.standardMember(value.callee, lexical, "strings") === "Join" ||
+          isNumericReducer(this.standardMember(value.callee, lexical, "list")) ||
+          isListTransform(this.standardMember(value.callee, lexical, "list")) ||
+          ["Unmarshal", "UnmarshalStream", "Marshal", "MarshalStream"].some((name) => this.standardMember(value.callee, lexical, "encoding/json") === name))) ||
+      (value.kind === "builtin" && value.name === "len");
+    if (!canLower) return undefined;
+
+    // Lower through the existing field plans only when moving the expression
+    // into the receiver would preserve every lexical lookup.
+    const capture = { usesLiveFields: false, preservesScope: true };
+    checkNames(
+      value,
+      (name, span) => {
+        const origin = this.findLexicalScope(lexical, name, span);
+        if (
+          origin !== undefined &&
+          origin !== this.root &&
+          origin !== this.importScope &&
+          (origin.groups.has(name) || this.visibleLet(origin, name, span) !== undefined)
+        ) {
+          capture.usesLiveFields = true;
+        }
+
+        if (lexical !== scope && this.findLexicalScope(scope, name, span) !== origin) capture.preservesScope = false;
+
+        return true;
+      },
+      this.budget,
+    );
+
+    return capture.usesLiveFields && capture.preservesScope ? value : undefined;
+  }
+
   private letValue(binding: LetBinding, scope: Scope, span: Span): Choice {
     const declaration = binding.declaration;
 
@@ -2638,19 +3945,20 @@ class Analyzer {
     start: number,
     inheritClosure = false,
     late?: FieldValue,
+    trackDefinitionReads = true,
   ): FieldValue {
     const pending: ProjectionCheck[] = [];
     let scope = owner;
     let label = { name, span };
     let selected: FieldValue | undefined;
-    let observeDefinitions = owner.parent !== undefined;
+    let observeDefinitions = trackDefinitionReads && owner.parent !== undefined;
     let index = start;
     for (; index < selectors.length; index++) {
       this.materializeLabels(scope);
       const group = scope.groups.get(label.name);
       if (!group) break;
 
-      observeDefinitions ||= this.active.has(group);
+      observeDefinitions ||= trackDefinitionReads && this.active.has(group);
       if (scope.fields.has(label.name) || scope.patterns.length > 0 || scope.comprehensions || scope.embeddings) break;
 
       const next = present(selectors[index]);
@@ -3106,6 +4414,7 @@ class Analyzer {
     allowStruct: boolean | "closeReference" = false,
     late?: FieldValue,
     allowCompositeAlias = false,
+    trackDefinitionReads = true,
   ): Choice {
     const { name, span } = expr;
     const selectors = expr.selectors?.map((selector) => this.resolveSelector(selector, scope));
@@ -3119,7 +4428,7 @@ class Analyzer {
     }
 
     const scoped = isScopedName(name);
-    if (scoped && origin !== this.root) origin.definitionReads.add(this.definitionKey(name));
+    if (scoped && origin !== this.root && trackDefinitionReads) origin.definitionReads.add(this.definitionKey(name));
 
     if (scoped && selectors === undefined) {
       if (origin.hiddenConstraints?.has(name) === true) {
@@ -3186,7 +4495,7 @@ class Analyzer {
         fail("unsupported", "close() of a field inside its own package binding requires deferred closure", span);
       }
 
-      field = this.fieldSelection(origin, name, span, selectors ?? [], 0, false, late);
+      field = this.fieldSelection(origin, name, span, selectors ?? [], 0, false, late, trackDefinitionReads);
     }
 
     if (late && field === late) return late.value;
@@ -3434,7 +4743,8 @@ class Analyzer {
     const first = present(state.declarations[0]);
     if (
       scope.dynamic ||
-      scope.embeddings?.declarations.some((declaration) => declaration.kind === "embedding") === true
+      (state.orderedPartition !== true &&
+        scope.embeddings?.declarations.some((declaration) => declaration.kind === "embedding") === true)
     ) {
       fail(
         "unsupported",
@@ -3525,7 +4835,8 @@ class Analyzer {
             }
 
             const raw = hasPatterns ? this.context.beforePattern.get(field) : undefined;
-            const contribution = raw ? { ...field, value: raw } : field;
+            const value = this.generatedFieldClosure(raw ?? field.value, 0);
+            const contribution = value === field.value ? field : { ...field, value };
             const previous = fields.get(key);
             if (previous) {
               previous.push(contribution);
@@ -3601,6 +4912,57 @@ class Analyzer {
     } finally {
       state.reads = undefined;
     }
+  }
+
+  private generatedFieldClosure(value: Choice, depth: number): Choice {
+    const span = present(value.sources[0]);
+    this.budget.consume(span, 1 + value.branches.length);
+    if (depth > limits.depth) fail("limit", "CUE generated closure exceeds the nesting limit", span);
+
+    const child = (part: Choice) => this.generatedFieldClosure(part, depth + 1);
+    let replacements: Map<Atom, Atom> | undefined;
+    for (const atom of value.branches) {
+      if (atom.kind === "struct") {
+        let fields: Map<string, FieldValue> | undefined;
+        for (const [name, field] of atom.fields) {
+          this.budget.consume(span);
+          const part = child(field.value);
+          if (part === field.value) continue;
+
+          if (fields === undefined) {
+            this.budget.consume(span, atom.fields.size);
+            fields = new Map(atom.fields);
+          }
+
+          fields.set(name, { ...field, value: part });
+        }
+
+        if (fields !== undefined || (atom.closed && atom.generatedClosure !== true)) {
+          (replacements ??= new Map()).set(atom, {
+            ...atom,
+            fields: fields ?? atom.fields,
+            ...(atom.closed ? { generatedClosure: true } : {}),
+          });
+        }
+      } else if (atom.kind === "list") {
+        const prefix = atom.prefix.map(child);
+        const rest = atom.rest === undefined ? undefined : child(atom.rest);
+        if (rest !== atom.rest || prefix.some((part, index) => part !== atom.prefix[index])) {
+          (replacements ??= new Map()).set(atom, { ...atom, prefix, rest });
+        }
+      }
+    }
+
+    if (replacements === undefined) return value;
+
+    const branches: Atom[] = [];
+    for (const atom of value.branches) {
+      const branch = replacements.get(atom) ?? atom;
+      replacements.set(atom, branch);
+      branches.push(branch);
+    }
+
+    return replaceBranches(value, branches, replacements, this.budget);
   }
 
   private repeatsConcreteField(original: FieldValue | undefined, contribution: FieldValue): boolean {
@@ -3682,7 +5044,8 @@ class Analyzer {
           shallow ||= !recursive;
         }
 
-        if (atom?.kind !== "struct" || atom.conditionalGuards !== undefined || atom.pattern || atom.labelRules) {
+        if (value.structuralProductHistory !== undefined || atom?.kind !== "struct" ||
+          atom.conditionalGuards !== undefined || atom.pattern || atom.labelRules) {
           if (nested && value.branches.some((branch) =>
             branch.kind === "struct" &&
             (branch.conditionalGuards !== undefined || (branch.closed && (atom === undefined || branch.hasEllipsis || scope.hasEllipsis))),
@@ -3741,14 +5104,9 @@ class Analyzer {
   }
 
   private openEmbedding(value: Choice, scope: Scope): Choice {
-    const replacements = new Map<Atom, Atom>();
-    for (const branch of value.branches) {
+    return this.mapEmbeddingBranches(value, (branch) => {
       const span = present(branch.sources[0]);
-      this.budget.consume(span);
-      if (branch.kind !== "struct" || !branch.closed) {
-        replacements.set(branch, branch);
-        continue;
-      }
+      if (branch.kind !== "struct" || !branch.closed) return branch;
 
       if ([...branch.fields].some(([name, field]) =>
         scope.groups.has(name) && field.value.branches.some((member) => member.kind !== "scalar"),
@@ -3759,10 +5117,8 @@ class Analyzer {
       const structure = { ...branch, closed: false };
       delete structure.labelClosures;
       delete structure.recursivelyClosed;
-      replacements.set(branch, structure);
-    }
-
-    return replaceBranches(value, [...replacements.values()], replacements, this.budget);
+      return structure;
+    });
   }
 
   private checkEmbeddedClosures(atom: Struct): void {
@@ -3795,6 +5151,30 @@ class Analyzer {
     };
     for (const field of atom.fields.values()) visit(field.value, 0);
     this.checkedEmbeddedClosures.add(atom);
+  }
+
+  private plainEmbeddingNamespace(value: Choice, depth: number): boolean {
+    if (this.nonLiveScalar(value)) {
+      return value.branches.every((atom) => atom.kind === "scalar" && atom.labelTerms === undefined);
+    }
+
+    if (!isDefinitionNamespace(value) || liveNestedDefinitions.has(value)) return false;
+
+    const span = present(value.sources[0]);
+    if (depth > limits.depth) fail("limit", "CUE embedding definition overlap exceeds the nesting limit", span);
+
+    const atom = value.branches[0];
+    if (atom?.kind !== "struct" || atom.definitions === undefined) return false;
+
+    this.budget.consume(span, atom.definitions.size);
+    for (const definition of atom.definitions.values()) {
+      const body = this.context.authoredDefinitionBodies.get(definition);
+      if (body && this.plainDefinitionBody(body, depth + 1, true)) continue;
+
+      if (!this.plainEmbeddingNamespace(definition, depth + 1)) return false;
+    }
+
+    return true;
   }
 
   private plainEmbeddingValue(value: Choice, depth = 0, merged = false): boolean {
@@ -3836,8 +5216,8 @@ class Analyzer {
         atom.closed ||
         atom.pattern ||
         atom.labelRules ||
-        atom.definitions ||
-        atom.conditionalGuards !== undefined
+        atom.conditionalGuards !== undefined ||
+        (atom.definitions !== undefined && !this.plainEmbeddingNamespace(value, depth))
       ) {
         return false;
       }
@@ -4053,8 +5433,8 @@ class Analyzer {
     return value;
   }
 
-  private meet(left: Choice, right: Choice, fromPattern = false): Choice {
-    const result = meet(left, right, this.budget, 0, fromPattern);
+  private meet(left: Choice, right: Choice, fromPattern = false, depth = 0, shareClosure = false): Choice {
+    const result = meet(left, right, this.budget, depth, fromPattern, shareClosure);
     const leftDisjunction = this.context.closeDisjunctions.has(left);
     const rightDisjunction = this.context.closeDisjunctions.has(right);
     if (this.context.structOperands.has(left) && this.context.structOperands.has(right)) {
@@ -4419,6 +5799,10 @@ class Analyzer {
         }
       }
       if (overlaps) {
+        if (this.context.sharedComprehensionClosure) {
+          return this.closeComprehensionPatterns([...byMatcher.values()], remaining, depth, span);
+        }
+
         fail("unsupported", "Overlapping structural label patterns under recursive closure are unsupported", span);
       }
 
@@ -4428,6 +5812,57 @@ class Analyzer {
     return {
       pattern: remaining && this.close(remaining, depth + 1),
       labelRules: [...byMatcher.values()].map((rule) => ({ ...rule, value: this.close(rule.value, depth + 1) })),
+    };
+  }
+
+  private closeComprehensionPatterns(
+    rules: readonly LabelRule[],
+    universal: Choice | undefined,
+    depth: number,
+    span: Span,
+  ): Patterns {
+    const catchAll = rules.find((rule) => rule.matcher.kind === "all");
+    const base = universal ?? catchAll?.value;
+    const selective = rules.filter((rule) => rule.matcher.kind !== "all");
+    const combinations = 2 ** selective.length;
+    if (combinations > limits.alternatives) {
+      fail("limit", "CUE comprehension destination exceeds the label partition limit", span);
+    }
+
+    const matchers = selective.map((rule) => rule.matcher);
+    const closed: LabelRule[] = [];
+    for (let index = 0; index < combinations; index++) {
+      if (index === 0 && base === undefined) continue;
+
+      this.budget.consume(span, 1 + selective.length);
+      const included = selective.map((_, position) => (index & (1 << position)) !== 0);
+      const matcher = labelPartition(matchers, included, span, (at, units) => {
+        this.budget.consume(at, units);
+      });
+      if (matcher === undefined) continue;
+
+      let value = base;
+      this.budget.consume(span, catchAll?.bindings?.size ?? 0);
+      const bindings = new Set(catchAll?.bindings);
+      for (const [position, rule] of selective.entries()) {
+        if (included[position] !== true) continue;
+
+        value = value === undefined ? rule.value : this.meet(value, rule.value, true);
+        this.budget.consume(span, rule.bindings?.size ?? 0);
+        for (const binding of rule.bindings ?? []) bindings.add(binding);
+      }
+
+      // Unify the constraints for a key while their structures still share recursive closure.
+      closed.push({
+        matcher,
+        value: this.close(present(value), depth + 1),
+        ...(bindings.size === 0 ? {} : { bindings }),
+      });
+    }
+
+    return {
+      pattern: base === undefined ? undefined : choice({ kind: "scalar", type: "any", sources: base.sources }),
+      labelRules: closed,
     };
   }
 
@@ -4535,10 +5970,21 @@ class Analyzer {
       mapped.set(atom, closed);
       inheritedClosure ||= atom !== closed;
     }
-    const { importClosure, ...base } = value;
+    const { importClosure, structuralProductHistory, structuralAlternativePlan, ...base } = value;
     const result: Choice = {
       ...replaceBranches(base, [...mapped.values()], mapped, this.budget),
       ...(importClosure !== undefined && importClosure !== "shallow" ? { importClosure } : {}),
+      ...(structuralProductHistory === undefined
+        ? {}
+        : { structuralProductHistory: this.close(structuralProductHistory, depth) }),
+      ...(structuralAlternativePlan === undefined ? {} : {
+        structuralAlternativePlan: {
+          ...structuralAlternativePlan,
+          alternatives: structuralAlternativePlan.alternatives.map((alternative) => ({
+            ...alternative, value: this.close(alternative.value, depth),
+          })),
+        },
+      }),
     };
     if (this.context.closedConjunctions.has(value)) {
       this.context.closedConjunctions.add(result);
@@ -4551,10 +5997,136 @@ class Analyzer {
     return result;
   }
 
+  private plainComprehensionDestination(value: Choice, depth: number, bindings?: ReadonlySet<symbol>): boolean {
+    const span = present(value.sources[0]);
+    this.budget.consume(span, 1 + value.branches.length);
+    if (depth > limits.depth) fail("limit", "CUE comprehension destination exceeds the nesting limit", span);
+
+    if (
+      value.groupedDefaultMarks === true ||
+      value.unresolvedDefaults === true ||
+      value.conjoinedDefaults !== undefined
+    ) {
+      return false;
+    }
+
+    if (value.branches.every((branch) => branch.kind === "scalar")) {
+      return value.branches.every((branch) => {
+        if (branch.labelTerms === undefined) return true;
+
+        if (bindings === undefined || value.branches.length !== 1) return false;
+
+        for (const term of branch.labelTerms) {
+          this.budget.consume(span);
+          if (typeof term === "symbol") {
+            if (!bindings.has(term)) return false;
+          } else {
+            this.budget.consume(span, term.length);
+            if (term.some((part) => typeof part === "symbol" && !bindings.has(part))) return false;
+          }
+        }
+
+        return true;
+      });
+    }
+
+    const atom = value.branches[0];
+    if (value.branches.length !== 1 || !atom) return false;
+
+    const plain = (child: Choice) => this.plainComprehensionDestination(child, depth + 1, bindings);
+    if (atom.kind === "list") {
+      return (
+        inheritsListClosure(atom) &&
+        !hasListTests(atom) &&
+        atom.sliceOrigin === undefined &&
+        atom.prefix.every(plain) &&
+        (atom.rest === undefined || plain(atom.rest))
+      );
+    }
+
+    if (
+      atom.kind !== "struct" ||
+      atom.definitions !== undefined ||
+      atom.lexicalScopes !== undefined ||
+      atom.conditionalGuards !== undefined ||
+      atom.deferredConditionalFields === true
+    ) {
+      return false;
+    }
+
+    for (const field of atom.fields.values()) {
+      if (field.references !== undefined || field.defaultedGuard !== undefined || !plain(field.value)) return false;
+    }
+
+    for (const rule of atom.labelRules ?? []) {
+      if (rule.bindings === undefined) {
+        if (!plain(rule.value)) return false;
+      } else {
+        this.budget.consume(span, rule.bindings.size + (bindings?.size ?? 0));
+        const visible = bindings === undefined ? rule.bindings : new Set([...bindings, ...rule.bindings]);
+        if (!this.plainComprehensionDestination(rule.value, depth + 1, visible)) return false;
+      }
+    }
+
+    return atom.pattern === undefined || plain(atom.pattern);
+  }
+
+  private sharedComprehension(field: FieldValue, depth: number): FieldValue | undefined {
+    const references = field.references;
+    const first = references?.[0];
+    if (first?.operation !== "comprehension" || first.closed === true) return undefined;
+
+    if (references?.length === 1 && !this.containsStruct(field.value, false)) return undefined;
+
+    const steps: ComprehensionReference["plan"]["steps"][number][] = [];
+    for (const reference of present(references)) {
+      this.budget.consume(reference.span);
+      if (
+        reference.operation !== "comprehension" || reference.closed === true ||
+        reference.plan.shape !== first.plan.shape
+      ) {
+        return undefined;
+      }
+
+      this.budget.consume(reference.span, reference.plan.steps.length);
+      for (const step of reference.plan.steps) steps.push(step);
+    }
+
+    if (!this.plainComprehensionDestination(field.value, depth)) return undefined;
+
+    // Only the generated shapes and this authored destination share inherited
+    // closure. Subsequent data must satisfy the result without adding labels.
+    return {
+      ...field,
+      value: choice({ kind: "scalar", type: "any", sources: field.value.sources }),
+      references: [{
+        ...first,
+        closed: true as const,
+        destination: field.value,
+        plan: { shape: first.plan.shape, steps },
+      }],
+    };
+  }
+
   private closeStructAtom(atom: Struct, depth: number): Struct {
     const fields = new Map<string, FieldValue>();
     for (const [name, field] of atom.fields) {
-      fields.set(name, this.markClosedAliasDestination({ ...field, value: this.close(field.value, depth + 1) }));
+      const shared = this.sharedComprehension(field, depth + 1);
+      if (shared !== undefined) {
+        fields.set(name, shared);
+        continue;
+      }
+
+      const references = field.references?.some((reference) => reference.operation === "comprehension") === true
+        ? field.references.map((reference): FieldReference =>
+          reference.operation === "comprehension" ? { ...reference, closed: true as const } : reference,
+        )
+        : field.references;
+      fields.set(name, this.markClosedAliasDestination({
+        ...field,
+        value: this.close(field.value, depth + 1),
+        ...(references === undefined ? {} : { references }),
+      }));
     }
     const patterns = this.closePatterns(atom, depth);
     let definitions = atom.definitions;
@@ -4668,37 +6240,6 @@ class Analyzer {
     return presentOperandBranches(value, (units) => {
       this.budget.consume(span, units);
     });
-  }
-
-  private inheritedDefaults(value: Choice, span: Span): { selected?: readonly Atom[]; pending?: readonly Atom[] } {
-    if (!value.defaults || value.branches.length <= 1) {
-      return {};
-    }
-
-    const presentBranches: Atom[] = [];
-    const pending: Atom[] = [];
-    for (const branch of value.branches) {
-      const conflicts = conflictsAtPresentListConstraints(branch, (units) => {
-        this.budget.consume(span, units);
-      });
-      (conflicts ? pending : presentBranches).push(branch);
-    }
-
-    const first = presentBranches[0];
-    if (!first || presentBranches.every((branch) => sameAlternative(first, branch, this.budget, span, "constraints"))) {
-      // A group that collapses to one present alternative has no preference to pass outward.
-      return pending.length > 0 ? { pending } : {};
-    }
-
-    if (presentBranches.every((branch) => sameAlternative(first, branch, this.budget, span, "declaredFields"))) {
-      fail(
-        "unsupported",
-        "Inheriting a CUE default from equivalent shapes with distinct constraints or provenance is unsupported",
-        span,
-      );
-    }
-
-    return { selected: value.defaults };
   }
 
   private negation(expr: Expr, scope: Scope): boolean | undefined {
@@ -4892,10 +6433,32 @@ class Analyzer {
   private foldConjunction(values: Iterable<Choice>): Choice {
     let result: Choice | undefined;
     let needsClosure = false;
+    let rejectedValidatorFields: ReadonlySet<string> | undefined;
     for (const value of values) {
       this.budget.consume(present(value.sources[0]));
       needsClosure ||= value.branches.some((atom) => atom.kind === "struct" && atom.closed);
+      const next = value.branches[0];
+      if (rejectedValidatorFields !== undefined && next?.kind === "struct" && value.branches.length === 1) {
+        for (const key of rejectedValidatorFields) {
+          this.budget.consume(present(value.sources[0]));
+          if (next.fields.get(key)?.references?.some(
+            (reference) => reference.operation === "scalarCall" && reference.plan.validator !== undefined,
+          ) === true) {
+            fail("unsupported", "A later CUE string validator needs to revisit a rejected struct conjunct", present(value.sources[0]));
+          }
+        }
+      }
+
+      const prior = result?.branches[0];
+      const previous = result;
       result = result ? this.meet(result, value) : value;
+      if (
+        result.branches.length === 0 &&
+        previous?.branches.length === 1 && prior?.kind === "struct" &&
+        value.branches.length === 1 && next?.kind === "struct"
+      ) {
+        rejectedValidatorFields = this.fixedStringValidatorOverlaps(prior, next);
+      }
     }
 
     const choice = present(result);
@@ -4921,6 +6484,24 @@ class Analyzer {
     this.context.hasShallowDefinitionsOrClosedConjunctions = true;
     this.context.closedConjunctions.add(combined);
     return combined;
+  }
+
+  private fixedStringValidatorOverlaps(left: Struct, right: Struct): ReadonlySet<string> | undefined {
+    let found: Set<string> | undefined;
+    const span = present(left.sources[0]);
+    const hasTest = (field: FieldValue): boolean => field.value.branches.some((atom) => {
+      const tests = atom.kind === "scalar" ? atom.stringTests : undefined;
+      this.budget.consume(span, 1 + (tests?.length ?? 0));
+
+      return tests?.some((test) => "count" in test || "text" in test) === true;
+    });
+    for (const [name, field] of left.fields) {
+      this.budget.consume(span);
+      const other = right.fields.get(name);
+      if (other !== undefined && (hasTest(field) || hasTest(other))) (found ??= new Set()).add(name);
+    }
+
+    return found;
   }
 
   private embeddingValue(expr: Expr, scope: Scope, receivingStruct: boolean): Choice {
@@ -5031,12 +6612,18 @@ class Analyzer {
       if (member.name === "Validate") {
         if (expr.arguments.length !== 1 && expr.arguments.length !== 2) return { branches: [], sources: [span] };
 
-        const schema = this.operandValue(present(expr.arguments.at(-1)), scope, true);
+        const argument = present(expr.arguments.at(-1));
+        const schema = this.operandValue(argument, scope, true);
+        const deferred = this.containsDeferredValues(schema) || this.context.hasConditionalFields;
+        const beforeData = deferred ? checkJsonSchemaBeforeData(schema, span, this.budget, argument.kind === "reference") : undefined;
+        if (beforeData === "conflict") return { branches: [], sources: [span] };
+
         const test = {
           kind: "jsonSchema" as const,
           schema,
           span,
-          deferred: this.containsDeferredValues(schema) || this.context.hasConditionalFields,
+          deferred,
+          ...(beforeData === "unsupported" ? { needsBranchCheck: true as const } : {}),
         };
         if (expr.arguments.length === 1) {
           return choice({ kind: "scalar", type: "string", stringTests: [test], sources: [span] });
@@ -5390,6 +6977,189 @@ class Analyzer {
     return value;
   }
 
+  private orderedConditionalFields(expr: StructExpr, child: Scope, scope: Scope): Choice | undefined {
+    const nodes = child.comprehensions?.declarations;
+    if (
+      nodes === undefined ||
+      child.dynamic !== undefined ||
+      child.embeddings?.declarations.some((declaration) => declaration.kind !== "embedding") === true ||
+      child.patterns.length > 0 ||
+      child.definitionGroups.size > 0 ||
+      child.lets !== undefined
+    ) {
+      return undefined;
+    }
+
+    const tests: PartitionTest[] = [];
+    const predicates = new Map<Comprehension, GuardPartition>();
+    for (const node of nodes) {
+      const clause = node.clauses[0];
+      if (node.clauses.length !== 1 || clause?.kind !== "if" || node.body.kind !== "struct") return undefined;
+
+      const predicate = partitionGuard(clause.condition, tests, this.budget);
+      if (predicate === undefined) return undefined;
+
+      predicates.set(node, predicate);
+    }
+
+    if (!tests.some((test) => test.kind === "ordered")) return undefined;
+
+    const names = new Set<string>();
+    for (const test of tests) {
+      names.add(test.field.name);
+      if (test.kind === "ordered" && test.bound.kind === "reference") names.add(test.bound.name);
+    }
+
+    for (const node of nodes) {
+      if (
+        node.body.kind !== "struct" ||
+        node.body.declarations.some((member) => member.kind !== "field" || names.has(member.name))
+      ) {
+        return undefined;
+      }
+
+      checkComprehension(node, (name, span) => this.findLexicalScope(child, name, span) !== undefined, this.budget);
+    }
+
+    const fields = new Set<FieldDecl>();
+    const families = new Map<string, "number" | "string" | "bool">();
+    const guards = new Map<string, ConditionalGuard>();
+    const family = (kind: string) => (kind === "int" || kind === "float" ? "number" : kind);
+    for (const name of names) {
+      const group = child.groups.get(name);
+      const field = group?.[0];
+      if (group?.length !== 1 || field === undefined || field.quoted || field.presence === "optional") return undefined;
+
+      checkNames(
+        field.value,
+        (reference, span) => {
+          if (this.findLexicalScope(child, reference, span) === undefined) return false;
+
+          fail("unsupported", "An ordered CUE guard needs an independent scalar domain", span);
+        },
+        this.budget,
+      );
+      const domain = this.expr(field.value, child.closed, scope);
+      const type = domain.branches[0];
+      if (type?.kind !== "scalar") return undefined;
+
+      const kind = family(type.type);
+      if (
+        (kind !== "number" && kind !== "string" && kind !== "bool") ||
+        !domain.branches.every((atom) => atom.kind === "scalar" && family(atom.type) === kind)
+      ) {
+        return undefined;
+      }
+
+      const guard: ConditionalGuard = { domain, regular: field.presence === "regular", ordered: true };
+      fields.add(field);
+      families.set(name, kind);
+      if (field.presence !== "regular" || domain.branches.length !== 1 || type.literal === undefined) {
+        guards.set(name, guard);
+      }
+    }
+
+    if (guards.size === 0) return undefined;
+
+    for (const test of tests) {
+      const left = families.get(test.field.name);
+      if (test.kind === "boolean") {
+        if (left !== "bool") return undefined;
+
+        continue;
+      }
+
+      const { bound } = test;
+      const literalFamily = bound.kind === "literal" && isNumeric(bound.value) ? "number" : "string";
+      const right = bound.kind === "reference" ? families.get(bound.name) : literalFamily;
+      if (left === "bool" || left !== right) return undefined;
+    }
+
+    const combinations = 2 ** tests.length;
+    if (combinations > limits.alternatives) fail("limit", "Too many CUE conditional field alternatives", expr.span);
+
+    const embedded = this.namedEmbeddings(child);
+    if (embedded !== undefined) {
+      if (embedded.remaining.length > 0) {
+        fail("unsupported", "CUE ordered guards require resolved embedded constraints", expr.span);
+      }
+
+      for (const name of names) {
+        this.budget.consume(expr.span);
+        if (embedded.fields.has(name)) {
+          fail("unsupported", "CUE ordered guards require fields independent of embedded constraints", expr.span);
+        }
+      }
+    }
+
+    const partitions = tests.map((test): PartitionTest => {
+      // Keep the check on a live field when the other operand is already concrete.
+      if (
+        test.kind === "ordered" &&
+        test.bound.kind === "reference" &&
+        !guards.has(test.field.name) &&
+        guards.has(test.bound.name)
+      ) {
+        return { ...test, field: test.bound, op: reverseBound[test.op], bound: test.field };
+      }
+
+      return test;
+    });
+
+    const branches: Alternative[] = [];
+    for (let index = 0; index < combinations; index++) {
+      const outcomes = tests.map((_, position) => (index & (1 << position)) === 0);
+      const constraints = new Map<string, Expr[]>();
+      for (const [position, test] of partitions.entries()) {
+        const span = test.kind === "ordered" ? test.span : test.field.span;
+        this.budget.consume(span);
+        const active = outcomes[position] === true;
+        const constraint: Expr =
+          test.kind === "boolean"
+            ? { kind: "literal", value: active, span }
+            : { kind: "bound", op: active ? test.op : oppositeBound[test.op], value: test.bound, span };
+        const list = constraints.get(test.field.name) ?? [];
+        list.push(constraint);
+        constraints.set(test.field.name, list);
+      }
+
+      const declarations = expr.declarations.map((declaration): Declaration => {
+        this.budget.consume(declaration.span);
+        if (declaration.kind === "field" && fields.has(declaration)) {
+          const value: Expr = {
+            kind: "and",
+            values: [declaration.value, ...(constraints.get(declaration.name) ?? [])],
+            span: declaration.value.span,
+          };
+          return { ...declaration, presence: guards.has(declaration.name) ? "required" : declaration.presence, value };
+        }
+
+        if (declaration.kind !== "comprehension") return declaration;
+
+        const span = declaration.span;
+        const condition: Expr = { kind: "literal", value: present(predicates.get(declaration))(outcomes), span };
+        return { ...declaration, clauses: [{ kind: "if", condition, span }] };
+      });
+      const branch: StructExpr = { ...expr, declarations };
+      const branchScope = this.structScope(branch, scope, child.closed, child.owner);
+      if (embedded !== undefined) {
+        // Named definitions resolve in their original scope, independently of the synthetic guards.
+        present(branchScope.embeddings).value = embedded;
+        present(branchScope.comprehensions).orderedPartition = true;
+      }
+
+      const value = this.structValue(branch, branchScope, guards);
+      branches.push({ marked: false, span: expr.span, value });
+    }
+
+    this.context.hasConditionalFields = true;
+    const value = this.combineAlternatives(branches, false, [expr.span]);
+    this.context.closeDisjunctions.delete(value);
+    this.context.structOperands.add(value);
+
+    return value;
+  }
+
   private structValue(expr: StructExpr, child: Scope, conditionalGuards?: ReadonlyMap<string, ConditionalGuard>): Choice {
     const atom = this.struct(expr.declarations, child, expr.span);
     const failure = child.comprehensions?.failure;
@@ -5545,18 +7315,13 @@ class Analyzer {
             ? expr.pattern
             : this.literalOperand(expr.pattern, scope, "regex operand")?.literal;
 
-        return typeof pattern === "string"
-          ? choice({
-              kind: "scalar",
-              type: "string",
-              regex: [
-                compileRegex(pattern, expr.span, (units) => {
-                  this.budget.consume(expr.span, units);
-                }),
-              ],
-              sources,
-            })
-          : { branches: [], sources };
+        if (pattern === undefined) return { branches: [], sources };
+
+        if (typeof pattern !== "string") {
+          fail("unsupported", "A fixed unary CUE regex bound requires a string pattern", expr.span);
+        }
+
+        return choice(regexBound(expr.negated === true ? "!~" : "=~", pattern, expr.span, this.budget));
       }
       case "reference":
         return this.recursiveReference(expr, scope) ?? this.reference(expr, scope, allowStructReference);
@@ -5583,7 +7348,7 @@ class Analyzer {
       case "struct": {
         const child = this.structScope(expr, scope, closed, owner);
         const finite = (child.comprehensions || child.dynamic) && this.finiteFields(expr, closed, scope, owner);
-        return finite ?? this.structValue(expr, child);
+        return finite ?? this.orderedConditionalFields(expr, child, scope) ?? this.structValue(expr, child);
       }
       case "close":
         return this.closeStruct(expr, closed, scope, owner);
@@ -5679,25 +7444,8 @@ class Analyzer {
     hasMarks: boolean,
     sources: readonly Span[],
   ): Choice {
-    const branches: Atom[] = [];
-    const defaults: Atom[] = [];
-    const pendingListDefaults: Atom[] = [];
-    let unresolvedListDefaults = false;
-    let nested = false;
-    let groupedDefaultMarks = false;
-    let conjoinedDefaults: Choice["conjoinedDefaults"];
-    let unresolved = false;
-    let patternDefaults: Choice["patternDefaults"];
-    let conjunctCount = 0;
-    let markedConjunct = false;
-    let needsClosure = false;
-    let embedsShallowDefinition = false;
-    let importClosure: Choice["importClosure"];
-    let closeOperand = true;
-    for (const { value, marked, span } of alternatives) {
-      this.budget.consume(span);
-      groupedDefaultMarks ||= value.defaults !== undefined || value.groupedDefaultMarks === true;
-      const surviving = value.branches.filter((atom) => viable(atom, this.budget));
+    const closure = { needsClosure: false, embedsShallowDefinition: false, closeOperand: true };
+    const result = combineAlternatives(alternatives, hasMarks, sources, this.budget, (value, surviving, span) => {
       if (
         this.context.hasNestedDefinitions &&
         surviving.some((atom) => definitionNeedsBranchEvaluation(atom, this.budget))
@@ -5709,80 +7457,21 @@ class Analyzer {
         );
       }
 
-      closeOperand &&=
+      closure.closeOperand &&=
         this.context.structOperands.has(value) ||
         this.context.closeDisjunctions.has(value) ||
         surviving.every((atom) => atom.kind === "scalar" || atom.kind === "list");
-      needsClosure ||= this.context.closedConjunctions.has(value);
-      embedsShallowDefinition ||= surviving.length > 0 && this.context.shallowDefinitions.has(value);
-      if (surviving.length > 0 && value.importClosure !== undefined) {
-        importClosure =
-          importClosure === undefined || importClosure === value.importClosure ? value.importClosure : "merged";
-      }
-
-      branches.push(...surviving);
-      const inheritance = marked || !hasMarks ? this.inheritedDefaults(value, span) : {};
-      const inherited = inheritance.selected;
-      for (const pending of [...(value.pendingListDefaults ?? []), ...(inheritance.pending ?? [])]) {
-        if (surviving.includes(pending) && !pendingListDefaults.includes(pending)) pendingListDefaults.push(pending);
-      }
-      unresolvedListDefaults ||= surviving.length > 0 && value.unresolvedListDefaults === true;
-      unresolved ||= surviving.length > 0 && value.unresolvedDefaults === true;
-      if (surviving.length > 0 && conjoinedDefaults !== "competing") {
-        conjoinedDefaults = value.conjoinedDefaults ?? conjoinedDefaults;
-      }
-
-      if (surviving.length > 0 && value.disjunctiveConjuncts) {
-        conjunctCount = Math.max(conjunctCount, value.disjunctiveConjuncts.count);
-        markedConjunct ||= value.disjunctiveConjuncts.marked;
-      }
-
-      const state = value.patternDefaults;
-      if (
-        surviving.length > 0 &&
-        state !== undefined &&
-        (patternDefaults === undefined ||
-          state === "ambiguous" ||
-          (state === "marked" && patternDefaults === "unmarked"))
-      ) {
-        patternDefaults = state;
-      }
-
-      if (marked || (!hasMarks && inherited !== undefined)) {
-        nested ||= inherited !== undefined;
-        defaults.push(...(inherited ?? surviving).filter((atom) => surviving.includes(atom)));
-      }
-
-      if (branches.length > limits.alternatives) {
-        fail("limit", "Too many disjunction alternatives", span);
-      }
-    }
-
-    const result: Choice = {
-      branches,
-      sources,
-      foldMayDefer: true,
-      ...(defaults.length > 0 ? { defaults } : {}),
-      ...(nested ? { nestedDefaults: true } : {}),
-      ...(groupedDefaultMarks ? { groupedDefaultMarks: true } : {}),
-      ...(unresolved ? { unresolvedDefaults: true } : {}),
-      ...(conjoinedDefaults === undefined ? {} : { conjoinedDefaults }),
-      ...(pendingListDefaults.length > 0 ? { pendingListDefaults } : {}),
-      ...(unresolvedListDefaults ? { unresolvedListDefaults: true } : {}),
-      ...(patternDefaults !== undefined ? { patternDefaults } : {}),
-      ...(importClosure !== undefined ? { importClosure } : {}),
-      ...(conjunctCount > 1
-        ? { disjunctiveConjuncts: { count: conjunctCount, marked: markedConjunct || defaults.length > 0 } }
-        : {}),
-    };
-    if (needsClosure) {
+      closure.needsClosure ||= this.context.closedConjunctions.has(value);
+      closure.embedsShallowDefinition ||= surviving.length > 0 && this.context.shallowDefinitions.has(value);
+    });
+    if (closure.needsClosure) {
       this.context.closedConjunctions.add(result);
     }
-    if (closeOperand && branches.some((atom) => atom.kind === "struct")) {
+    if (closure.closeOperand && result.branches.some((atom) => atom.kind === "struct")) {
       this.context.closeDisjunctions.add(result);
     }
 
-    if (embedsShallowDefinition && branches.length === 1) {
+    if (closure.embedsShallowDefinition && result.branches.length === 1) {
       this.context.shallowDefinitions.add(result);
     }
 
@@ -5805,6 +7494,14 @@ export function analyze(
     declarations.push(...file.declarations.filter((declaration) => declaration.kind !== "let"));
   }
   const analyzer = new Analyzer(declarations, first.span, imports, context);
-  analyzer.checkBindings(files);
-  return analyzer.model();
+  const budget = context.budget;
+  const previous = budget.mergeAuthoredDefinitions;
+  budget.mergeAuthoredDefinitions = (left, right, depth) => analyzer.mergeAuthoredDefinitions(left, right, depth);
+  try {
+    analyzer.checkBindings(files);
+    return analyzer.model();
+  } finally {
+    if (previous === undefined) delete budget.mergeAuthoredDefinitions;
+    else budget.mergeAuthoredDefinitions = previous;
+  }
 }

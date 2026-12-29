@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import fc from 'fast-check';
 import ts from 'typescript';
-import { compileCueValidator, CueError, load, parse } from 'cuerill';
+import { compileCueValidator, CueError, load, loadModule, parse } from 'cuerill';
 
 test('struct ellipses retain source spans and remain distinct from quoted labels and list tails', () => {
   const source = 'options: {..., "...": 1, values: [...int]}';
@@ -1428,6 +1428,22 @@ test('compiled regex comparisons share the work budget', () => {
   assert.equal(v.validate(input).error.code, 'limit');
 });
 
+test('live CUE regular expressions share compilation and match fuel across a batch', () => {
+  const validator = load('#D: [...{value!: string, pattern!: string, matched!: value =~ pattern}]').compile('#D');
+  const row = {value: 'ab'.repeat(600), pattern: '^(a|b)+$', matched: true};
+  assert.equal(validator.check([row]), true);
+  assert.equal(validator.validate([row]).ok, true);
+
+  const batch = Array(240).fill(row);
+  assert.equal(validator.check(batch), false);
+  const explain = validator.validate(batch);
+  assert.equal(explain.error.code, 'limit');
+  assert.equal(explain.error.path.at(-1), 'matched');
+
+  const oversized = [{value: 'a', pattern: 'a'.repeat(513), matched: false}];
+  assert.equal(validator.check(oversized), false);
+  assert.equal(validator.validate(oversized).error.code, 'limit');
+});
 test('preparation charges repeated comparison plans before specializing their operands', () => {
   const source = '#Item: {x!: int, ok: x >= 0' + ' == true'.repeat(1024) + '}\n'
     + '#Batch: [' + Array(300).fill('#Item').join(',') + ']';
@@ -1506,6 +1522,24 @@ test('compiled arithmetic comparisons charge repeated concatenation to the share
   assert.equal(result.error.code, 'limit');
   assert.match(result.error.message, /comparison work limit/);
   assert.equal(result.error.path.at(-1), 'matches');
+});
+
+test('compiled structural comparisons share the validation budget across fields', () => {
+  const fields = ['left!: {message!:string}', 'right!: {message!:string}'];
+  const equalities = Object.fromEntries(Array.from({length: 56}, (_, index) => ['equal' + index, true]));
+  for (const key of Object.keys(equalities)) fields.push(key + ': left == right');
+
+  const schema = '#D: {' + fields.join(', ') + '}';
+  const validator = load(schema).compile('#D');
+  const small = {message: 'sample'};
+  assert.equal(validator.check({left: small, right: small, ...equalities}), true);
+
+  const text = {message: 'x'.repeat(80_000)};
+  const input = {left: text, right: text, ...equalities};
+  assert.equal(validator.check(input), false);
+  const validation = validator.validate(input);
+  assert.equal(validation.error.code, 'limit');
+  assert.match(validation.error.path.at(-1), /^equal\d+$/);
 });
 
 test('untagged deferred branches spend one shared validation budget', () => {
@@ -1667,4 +1701,551 @@ test('repeated heterogeneous live indexes reuse the bounded shape inspection', (
   const data = {key:250,items,...values};
   assert.equal(validator.check(data), true);
   assert.equal(validator.validate(data).ok, true);
+});
+
+test('portable negative unary regex bounds project to JSON Schema', async () => {
+  const { default: Ajv2020 } = await import('ajv/dist/2020.js');
+  const program = load('#Rule: {name!: !~"^bad", tag!: !~"^a$" & =~"[[:alpha:]]"}');
+  const compiled = program.compile('#Rule');
+  const validate = new Ajv2020({strict: false, ownProperties: true}).compile(program.jsonSchema('#Rule'));
+  for (const [name, tag] of [['badger', 'ab'], ['good', 'a'], ['good', 'b'], ['good', 'é'], ['good', 'ab']]) {
+    assert.equal(validate({name, tag}), compiled.check({name, tag}), JSON.stringify({name, tag}));
+  }
+});
+
+test('resolved unary regex constraints preserve source diagnostics and share the work limit', () => {
+  const program = load([{file: 'pattern.cue', text: '#Rule: {pattern!:string, value!: =~pattern}'}]);
+  const validator = program.compile('#Rule');
+  for (const [pattern, value, code] of [
+    ['[', 'x', 'unsupported'],
+    ['x'.repeat(513), 'x', 'limit'],
+    ['^(x|xx)+$', 'x'.repeat(50_000), 'limit'],
+  ]) {
+    const input = {pattern, value};
+    assert.equal(validator.check(input), false);
+    for (const result of [validator.validate(input), program.complete('#Rule', input)]) {
+      assert.equal(result.ok, false);
+      assert.equal(result.error.code, code);
+      assert.deepEqual(result.error.path, ['value']);
+      assert.ok(result.error.sources.some(source => source.file === 'pattern.cue'));
+    }
+  }
+});
+
+test('fixed non-string unary regex patterns fail explicitly', () => {
+  for (const bound of ["=~2", "!~'a'"]) {
+    assert.throws(() => load('#Rule: {value?: ' + bound + '}'), error => {
+      return error.diagnostic?.code === 'unsupported' && /string pattern/.test(error.diagnostic.message);
+    });
+  }
+});
+
+test('live arithmetic interpolation shares validation work limits and reports the destination', () => {
+  const denominator = '9'.repeat(480);
+  const source = '#Rule: {n!:int, text:"\\(n/' + denominator + ')"}\n#Batch:[...#Rule]';
+  const program = load([{file: 'arithmetic.cue', text: source}]);
+  const compiled = program.compile('#Batch');
+  const record = {n: 1, text: '1E-480'};
+  assert.equal(compiled.check([record]), true);
+  const records = Array.from({length: 8000}, () => record);
+  assert.equal(compiled.check(records), false);
+  for (const result of [compiled.validate(records), program.complete('#Batch', records)]) {
+    assert.equal(result.ok, false);
+    assert.equal(result.error.code, 'limit');
+    assert.equal(typeof result.error.path[0], 'number');
+    assert.equal(result.error.path[1], 'text');
+    assert.ok(result.error.sources.some(source => source.file === 'arithmetic.cue'));
+  }
+});
+
+test('computed interpolation uses the spelling of supplied JavaScript numbers', () => {
+  const program = load(String.raw`#Rule: {n:*1.20 | number, text:"\(n+0.2)"}`);
+  const compiled = program.compile('#Rule');
+  assert.equal(program.complete('#Rule', {}).value.text, '1.40');
+  assert.equal(program.complete('#Rule', {n: 1.2}).value.text, '1.4');
+  assert.equal(compiled.check({n: 1.2, text: '1.4'}), true);
+  assert.equal(compiled.check({n: 1.2, text: '1.40'}), false);
+});
+
+test('live string calls charge their output and report the associated field', () => {
+  const source = 'import "strings"\n#Rule: {raw!:string, n!:int, text: strings.Repeat(raw,n)}';
+  const program = load([{file: 'strings.cue', text: source}]);
+  const compiled = program.compile('#Rule');
+  assert.equal(compiled.check({raw: 'abc', n: 2, text: 'abcabc'}), true);
+  const data = {raw: 'éé', n: 500_001, text: ''};
+  assert.equal(compiled.check(data), false);
+  for (const outcome of [compiled.validate(data), program.complete('#Rule', data)]) {
+    assert.equal(outcome.ok, false);
+    assert.equal(outcome.error.code, 'limit');
+    assert.deepEqual(outcome.error.path, ['text']);
+    assert.ok(outcome.error.sources.some(source => source.file === 'strings.cue'));
+  }
+});
+
+test('live strings validators use the shared work budget and field diagnostics', () => {
+  const source = 'import "strings"\n#Rule: {part!:string, name!:strings.Contains(part)}';
+  const program = load([{file: 'pattern.cue', text: source}]);
+  const validator = program.compile('#Rule');
+  assert.equal(validator.check({part: 'é', name: 'xéy'}), true);
+  const wrong = validator.validate({part: 'é', name: 'xy'});
+  assert.equal(wrong.error.code, 'conflict');
+  assert.deepEqual(wrong.error.path, ['name']);
+  assert.equal(wrong.error.sources[0].file, 'pattern.cue');
+
+  const data = {part: 'a'.repeat(2048), name: 'a'.repeat(4096)};
+  assert.equal(validator.check(data), false);
+  for (const result of [validator.validate(data), program.complete('#Rule', data)]) {
+    assert.equal(result.ok, false);
+    assert.equal(result.error.code, 'limit');
+    assert.deepEqual(result.error.path, ['name']);
+  }
+});
+
+test('live list length validation shares the arithmetic work budget', () => {
+  const source = 'import "list"\n#Rule:{n!: int, xs!: list.MaxItems(n' +
+    ' + 0'.repeat(160) + ')}\n#Batch:[...#Rule]';
+  const program = load([{file: 'list.cue', text: source}]);
+  const compiled = program.compile('#Batch');
+  const example = {n: 1, xs: [1]};
+  assert.equal(compiled.check([example]), true);
+
+  const records = Array.from({length: 600}, () => example);
+  assert.equal(compiled.check(records), false);
+  for (const result of [compiled.validate(records), program.complete('#Batch', records)]) {
+    assert.equal(result.ok, false);
+    assert.equal(result.error.code, 'limit');
+    assert.equal(typeof result.error.path[0], 'number');
+    assert.equal(result.error.path[1], 'xs');
+    assert.ok(result.error.sources.some(source => source.file === 'list.cue'));
+  }
+});
+
+test('language version selection preserves the existing fallback and tracks file source locations', () => {
+  const source = '// Configuration\r\n@version(\r\n  v0.17.0\r\n), package app\r\nx: 1';
+  const file = parse(source, 'app.cue');
+  assert.equal(file.packageName, 'app');
+  assert.equal(file.languageVersion.version, 'v0.17.0');
+  const { span } = file.languageVersion;
+  assert.equal(span.file, 'app.cue');
+  assert.equal(span.line, 2);
+  assert.equal(span.column, 1);
+  assert.equal(source.slice(span.start, span.end), '@version(\r\n  v0.17.0\r\n)');
+  const explicit = load([{file: 'app.cue',text: source}], {languageVersion:'v0.18.0'});
+  assert.equal(explicit.languageVersion, 'v0.17.0');
+  assert.deepEqual(explicit.evaluate('x'), {ok: true, value: 1});
+  assert.equal(load('x:1').languageVersion, 'v0.17.0');
+  assert.equal(parse('x:"@version(v0.18.0)"').languageVersion, undefined);
+
+  for (const malformed of [
+    '@version()\nx:1',
+    '@version (v0.17.0)\nx:1',
+    '@version(v0.17)\nx:1',
+    '@version(v0.17.0-alpha.01)\nx:1',
+    '@version(// comment\n v0.17.0)\nx:1',
+    '@version("v0.17.0" // comment\n)\nx:1',
+    '@version(v0.17.0) x:1',
+    '@version(v0.17.0)\n@version(v0.17.0)\nx:1',
+    'package p\n@version(v0.17.0)\nx:1',
+  ]) {
+    assert.throws(() => parse(malformed), error => error.diagnostic?.code === 'syntax', malformed);
+  }
+
+  assert.throws(() => load('@version(v0.17.0\u00a0)\nx:1'), error => error.diagnostic?.code === 'unsupported');
+  assert.throws(() => load('x:1', {languageVersion:'v0.18.0'}), error =>
+    error.diagnostic?.code === 'unsupported' && /v0\.18\.0/.test(error.diagnostic.message));
+  assert.throws(() => load([{file:'future.cue',text:'@version(v0.18.0)\nx:1'}]), error =>
+    error.diagnostic?.code === 'unsupported' && error.diagnostic.sources[0].file === 'future.cue');
+});
+
+test('module language version is authoritative for the root and each resolved import', () => {
+  const range = {file:'dep/cue.mod/module.cue',start:27,end:36,line:2,column:18};
+  const source = 'package app\nimport "example.test/dep"\nx:dep.value';
+  const sources = [{file:'dep/config.cue',text:'package dep\nvalue:3'}];
+  const moduleLanguageVersion = {version:'v0.17.0',span:range};
+  const loaded = load(source, {
+    languageVersion:'v0.18.0',
+    moduleLanguageVersion: {version:'v0.17.0'},
+    resolveImport: () => ({sources,moduleLanguageVersion}),
+  });
+  assert.equal(loaded.languageVersion, 'v0.17.0');
+  assert.deepEqual(loaded.evaluate('x'), {ok:true,value:3});
+  assert.deepEqual(load(source, {resolveImport: () => sources}).evaluate('x'), loaded.evaluate('x'));
+
+  const checkModuleError = error => {
+    assert.equal(error.diagnostic?.code, 'unsupported');
+    assert.deepEqual(error.diagnostic.sources, [range]);
+    return true;
+  };
+  assert.throws(() => load(source, {
+    resolveImport: () => ({sources,moduleLanguageVersion:{version:'v0.18.0',span:range}}),
+  }), checkModuleError);
+  assert.throws(() => load('x:1', {moduleLanguageVersion:{version:'v0.18.0',span:range}}), checkModuleError);
+
+  const marked = {file:'dep/config.cue',text:'@version(v0.17.0)\npackage dep\nvalue:3'};
+  for (const run of [
+    () => load([marked], {moduleLanguageVersion}),
+    () => load(source, {resolveImport: () => ({sources:[marked],moduleLanguageVersion})}),
+  ]) {
+    assert.throws(run, error => {
+      assert.equal(error.diagnostic?.code, 'conflict');
+      assert.match(error.diagnostic.message, /v0\.17\.0/);
+      assert.deepEqual(error.diagnostic.sources, [parse(marked.text, marked.file).languageVersion.span, range]);
+      return true;
+    });
+  }
+
+  assert.throws(() => load([
+    {file:'ready.cue',text:'@version(v0.17.0)\npackage app\nx:1'},
+    {file:'future.cue',text:'package app\ny:2'},
+  ], {languageVersion: 'v0.18.0'}), error =>
+    error.diagnostic?.code === 'unsupported' && error.diagnostic.sources[0].file === 'future.cue');
+});
+
+function moduleTree(files) {
+  return {
+    readFile: path => files[path],
+    listFiles: directory => Object.keys(files).reverse().flatMap(path => {
+      const parts = path.split('/');
+      const file = parts.pop();
+      return (parts.join('/') || '.') === directory ? [file] : [];
+    }),
+  };
+}
+
+test('module host loads named entry instances, pins dependencies and inherits only matching ancestor files', () => {
+  const host = moduleTree({
+    'cue.mod/module.cue': 'module: "example.test/app@v0"\nlanguage: version: "v0.17.0"\ndeps: "dep.test/net@v1": {v:"v1.2.0",default:true}',
+    'defaults.cue': 'package app\n#Config: {port!: int, name: *"default" | string}',
+    'env/policy.cue': 'package app\nlabel:"enforced"',
+    'env/dev/app.cue': 'package app\nimport "dep.test/net/ports:limits"\nx: #Config & {port:limits.#HTTPS}',
+    'env/dev/other.cue': 'package other\nfuture: @notImplemented',
+    'env/dev/_ignored.cue': 'package app\n@notImplemented',
+    'env/dev/unit_test.cue': 'package app\n@notImplemented',
+    'env/dev/dev_tool.cue': 'package app\n@notImplemented',
+  });
+  const dependency = moduleTree({
+    'cue.mod/module.cue':'module:"dep.test/net@v1"\nlanguage: version:"v0.17.0"',
+    'root.cue':'package limits\n#HTTPS:443',
+    'ports/package.cue':'package limits\n#HTTP:80',
+  });
+  const requests = [];
+  const input = {...host,resolveModule: req => { requests.push(req); return dependency; }};
+  assert.throws(() => loadModule(input, {directory:'env/dev'}), error => error.diagnostic?.code === 'conflict');
+  for (const index of [0, 1]) {
+    const program = loadModule(input, {directory:'env/dev',packageName:'app'});
+    assert.deepEqual(requests[index], {module:'dep.test/net@v1',version:'v1.2.0'});
+    assert.equal(program.languageVersion, 'v0.17.0');
+    assert.equal(program.exportJson(), '{"label":"enforced","x":{"name":"default","port":443}}');
+    assert.equal(program.compile('#Config').check({port:443,name:'default'}), true);
+  }
+  assert.equal(requests.length, 2);
+  assert.throws(() => loadModule(input, {directory:'env/no-package',packageName:'app'}), error =>
+    error.diagnostic?.code === 'reference');
+});
+
+test('module build attributes select inherited root files before parsing the package', () => {
+  const host = moduleTree({
+    'cue.mod/module.cue': 'module:"example.test/app@v0"\nlanguage: version:"v0.17.0"',
+    'defaults.cue': '@if(prod && (!debug || trace))\npackage app\nselectedPort:443',
+    'env/main.cue': 'package app\nservice: {port:selectedPort}',
+    'env/dev.cue': '@if(!prod || (debug && !trace)),package app\nselectedPort:80',
+    'env/alt.cue': '@if(alt)\npackage alternative\nvalue: unresolvedOther',
+    'env/bom.cue': '\uFEFF@if(!prod)\npackage app\nbom:2',
+    'env/ignored.cue': '@ignore(")")\npackage unrelated\nvalue: unresolvedIgnored',
+  });
+  for (const [buildTags, port] of [[[],80],[['prod'],443],[['prod','debug'],80],[['debug','trace','prod'],443]]) {
+    const options = {directory:'env',buildTags};
+    const actual = loadModule(host, options);
+    assert.equal(actual.exportJson(), JSON.stringify({...(!buildTags.includes('prod') ? {bom:2} : {}),selectedPort:port,service:{port}}));
+    assert.equal(loadModule(host, options).exportJson(), actual.exportJson());
+  }
+  assert.throws(() => loadModule(host,{directory:'env',buildTags:['alt']}), error =>
+    error.diagnostic?.code === 'conflict');
+});
+
+test('module build attributes report source positions and bound nested conditions', () => {
+  const source = (text) => moduleTree({
+    'cue.mod/module.cue': 'module:"example.test/app@v0"\nlanguage: version:"v0.17.0"',
+    'base.cue': 'package app\nbase:1',
+    'tagged.cue': text,
+  });
+  for (const [text, code, line] of [
+    ['// file header\n@if(prod || 5)\npackage app', 'syntax', 2],
+    ['@if(prod && 5)\npackage app', 'syntax', 1],
+    ['@if(prod)\n@if(debug)\npackage app', 'syntax', 2],
+    ['@if(!prod) package app', 'syntax', 1],
+    ['@if((prod\n))\npackage app', 'syntax', 1],
+    ['@if(' + '!'.repeat(100) + 'prod)\npackage app', 'limit', 1],
+    ['@if(!prod)\npackage app\nvalue: @unsupported', 'unsupported', 3],
+    ['@if(prod)\npackage app\nvalue:{', 'syntax', 3],
+    ['@ignore()\npackage app\nimport (', 'syntax', 3],
+    ['@ignore(0x)\npackage app', 'syntax', 1],
+    ['@ignore(2e)\npackage app', 'syntax', 1],
+    ['@if(prod)\npackage\napp', 'syntax', 3],
+    ['@if(!prod)\npackage app\nvalue: \uFEFF1', 'syntax', 3],
+    ['@if(!prod)\n@unknown()\npackage app', 'unsupported', 2],
+    ['@if(!prod)\n@version(v0.17.0)\npackage app', 'syntax', 2],
+  ]) {
+    assert.throws(() => loadModule(source(text)), error =>
+      error.diagnostic?.code === code && error.diagnostic.sources[0].file === 'tagged.cue' &&
+      error.diagnostic.sources[0].line === line, text);
+  }
+  assert.throws(() => loadModule(source('package app'),{buildTags:['prod=true']}), error =>
+    error.diagnostic?.code === 'syntax');
+  const tagged = '@if(!prod),package app\nvalue: @unsupported';
+  const offset = tagged.indexOf('@unsupported');
+  assert.throws(() => loadModule(source(tagged)), error =>
+    error.diagnostic?.code === 'unsupported' && error.diagnostic.sources[0].start === offset &&
+    error.diagnostic.sources[0].column === offset - tagged.indexOf('\n'));
+});
+
+test('module header version diagnostics run before build and package selection', () => {
+  const manifest = 'module:"example.test/app@v0"\nlanguage: version:"v0.17.0"';
+  for (const header of ['@version(v0.17.0)\n@if(prod)', '@version(v0.18.0)\n@ignore()', '@version(v0.17.0)']) {
+    const host = moduleTree({
+      'cue.mod/module.cue': manifest,
+      'main.cue': 'package app\nx:1',
+      'peer.cue': header + '\npackage other\ny:2',
+    });
+    assert.throws(() => loadModule(host,{packageName:'app'}), error => {
+      assert.equal(error.diagnostic?.code, 'conflict');
+      const [attribute, version] = error.diagnostic.sources;
+      assert.equal(attribute.file,'peer.cue');
+      assert.equal(attribute.line,1);
+      assert.match(header.slice(attribute.start,attribute.end), /^@version\(v0\.1[78]\.0\)$/);
+      assert.equal(version.file,'cue.mod/module.cue');
+      assert.equal(manifest.slice(version.start,version.end),'"v0.17.0"');
+      return true;
+    }, header);
+  }
+});
+
+test('module version placement inspection bounds nested lexical input', () => {
+  const host = moduleTree({
+    'cue.mod/module.cue': 'module:"example.test/app@v0"\nlanguage:version:"v0.17.0"',
+    'main.cue': 'package app\nx:1',
+    'peer_tool.cue': 'package other\nx:' + '['.repeat(100) + '"@version(v0.17.0)"' + ']'.repeat(100),
+  });
+  assert.throws(() => loadModule(host,{packageName:'app'}), error =>
+    error.diagnostic?.code === 'limit' && error.diagnostic.sources[0].file === 'peer_tool.cue');
+});
+
+test('module host reports unsupported versions, pin mismatches, missing sources, and import cycles', () => {
+  const root = moduleTree({
+    'cue.mod/module.cue':'module:"example.test/root@v0"\nlanguage: version:"v0.17.0"\ndeps: "dep.test/lib@v1": v:"v1.2.0"',
+    'root.cue':'package root\nimport "dep.test/lib@v1"\nx:lib.value',
+  });
+  assert.throws(() => loadModule(root), error =>
+    error.diagnostic?.code === 'reference' && /v1\.2\.0/.test(error.diagnostic.message));
+  const invalid = (module,version) => ({...root, resolveModule: () => moduleTree({
+    'cue.mod/module.cue':'module:'+JSON.stringify(module)+'\nlanguage: version:' + JSON.stringify(version),
+    'lib.cue':'package lib\nvalue:3',
+  })});
+  assert.throws(() => loadModule(invalid('dep.test/wrong@v1','v0.17.0')), error => error.diagnostic?.code === 'conflict');
+  assert.throws(() => loadModule(invalid('dep.test/lib@v1','v0.18.0')), error =>
+    error.diagnostic?.code === 'unsupported' && error.diagnostic.sources[0].file === 'dep.test/lib@v1.2.0/cue.mod/module.cue');
+  assert.throws(() => loadModule(moduleTree({
+    'cue.mod/module.cue':'module:"example.test/root@v0"\nlanguage: version:"v0.17.0"\ndeps: "dep.test/lib@v1": v:"v2.0.0"',
+    'root.cue':'package root\nx:1',
+  })), error => error.diagnostic?.code === 'conflict');
+  assert.throws(() => loadModule(moduleTree({
+    'cue.mod/module.cue':'module:"example.test/root@v0"\nlanguage: version:"v0.17.0"',
+    'root.cue':'package root\nimport "example.test/root/sub"\nx:sub.value',
+    'sub/sub.cue':'package sub\nimport "example.test/root@v0:root"\nvalue:root.x',
+  })), error => error.diagnostic?.code === 'cycle' && error.diagnostic.sources[0].file === 'sub/sub.cue');
+});
+
+test('module host leaves unused dependency snapshots unopened and checks module metadata', () => {
+  const base = 'module:"example.test/root@v0"\nlanguage: version:"v0.17.0"';
+  const input = moduleTree({
+    'cue.mod/module.cue': base + '\ndeps: "dep.test/unused@v0": v:"v0.1.0"',
+    'root.cue':'package root\nx:1',
+  });
+  assert.equal(loadModule({...input,resolveModule: () => assert.fail('unused dependency was opened')}).exportJson('x'), '1');
+  assert.throws(() => loadModule(moduleTree({
+    'cue.mod/module.cue': base + '\ncustom: x: 42',
+    'root.cue':'package root\nx:1',
+  })), error => error.diagnostic?.code === 'type');
+});
+
+test('local module overlays change pins through the host and validate replacements', () => {
+  const manifest = 'module:"example.test/app@v0"\nlanguage:version:"v0.17.0"\ndeps:"dep.test/lib@v1":v:"v1.0.0"';
+  const root = (local,body = 'import "dep.test/lib"\nout:lib.x') => moduleTree({
+    'cue.mod/module.cue': manifest,
+    'cue.mod/local-module.cue': local,
+    'app.cue': 'package app\n'+body,
+  });
+  const dep = (identity) => moduleTree({
+    'cue.mod/module.cue': 'module:'+JSON.stringify(identity)+'\nlanguage:version:"v0.17.0"',
+    'cue.mod/local-module.cue': 'this nested local override is ignored',
+    'lib.cue': 'package lib\nx:8',
+  });
+  const pin = root('deps:"dep.test/lib@v1":v:"v1.2.0"');
+  assert.equal(loadModule({...pin,resolveModule: req => {
+    assert.deepEqual(req,{module:'dep.test/lib@v1',version:'v1.2.0'});
+    return dep('dep.test/lib@v1');
+  }}).exportJson('out'),'8');
+
+  const replacement = 'deps:"dep.test/lib@v1":replaceWith:"../dep"';
+  assert.equal(loadModule(root(replacement,'out:1')).exportJson('out'),'1');
+  const malformed = () => moduleTree({'cue.mod/module.cue':'{'});
+  assert.equal(loadModule({...root(replacement,'out:1'),resolveLocalModule:malformed}).exportJson('out'),'1');
+  assert.throws(() => loadModule({...root(replacement),resolveLocalModule:malformed}),error =>
+    error.diagnostic?.code === 'syntax' && error.diagnostic.sources[0].file === '../dep/cue.mod/module.cue');
+  for (const directory of ['\\foo','\\\\server','\\\\server\\.share']) {
+    const invalid = 'deps:"dep.test/lib@v1":replaceWith:'+JSON.stringify(directory);
+    assert.throws(() => loadModule(root(invalid,'out:1')),error => error.diagnostic?.code === 'unsupported');
+  }
+  const unc = '\\\\server\\share';
+  const remoteDirectory = 'deps:"dep.test/lib@v1":replaceWith:'+JSON.stringify(unc);
+  assert.equal(loadModule({...root(remoteDirectory),resolveLocalModule: request => {
+    assert.equal(request.directory,unc);
+    return dep('dep.test/lib@v1');
+  }}).exportJson('out'),'8');
+  assert.throws(() => loadModule({...root(replacement,'out:1'),resolveLocalModule: () => dep('wrong.test/dep@v1')}),error =>
+    error.diagnostic?.code === 'conflict' && error.diagnostic.sources[0].file === '../dep/cue.mod/module.cue');
+
+  const local = root(replacement);
+  assert.equal(loadModule({...local,resolveLocalModule: request => {
+    assert.deepEqual(request,{module:'dep.test/lib@v1',directory:'../dep'});
+    return dep('dep.test/lib@v1');
+  },resolveModule: () => assert.fail('registry resolution must not bypass a local replacement')}).exportJson('out'),'8');
+  assert.throws(() => loadModule(root('deps:"dep.test/lib@v1": replaceWith:"alt.test/lib@v1.2.0"')),error =>
+    error.diagnostic?.code === 'reference' && error.diagnostic.sources[0].file === 'cue.mod/local-module.cue');
+});
+
+test('manifest data unifies repeated root and local dependency declarations', () => {
+  const identity = 'module:"example.test/app@v0"';
+  const manifest = [
+    identity,
+    'language:version:"v0.17.0"',
+    identity,
+    'language:{version:"v0.17.0"}',
+    'deps:"dep.test/lib@v1":v:"v1.2.0"',
+    'deps:"dep.test/lib@v1":default:true',
+    'custom:"example.test/tool":{items:[{a:1}], hidden?:_|_}',
+    'custom:"example.test/tool":{items:[{b:2}], _owner:true}',
+  ].join('\n');
+  const local = [
+    'deps:"dep.test/lib@v1":{}',
+    'deps:"dep.test/lib@v1":v:"v1.2.0"',
+    'deps:"dep.test/lib@v1":replaceWith:"./lib"',
+  ].join('\n');
+  const files = moduleTree({
+    'cue.mod/module.cue': manifest,
+    'cue.mod/local-module.cue': local,
+    'app.cue': 'package app\nimport "dep.test/lib"\nvalue:lib.value',
+  });
+  const replacement = moduleTree({
+    'cue.mod/module.cue': '{module:"dep.test/lib@v1",language:{version:"v0.17.0"}}',
+    'lib.cue': 'package lib\nvalue:42',
+  });
+  const host = {...files,resolveLocalModule(request) {
+    assert.deepEqual(request,{module:'dep.test/lib@v1',directory:'./lib'});
+    return replacement;
+  }};
+  assert.equal(loadModule(host).exportJson(),'{"value":42}');
+  assert.equal(loadModule(host).exportJson(),'{"value":42}');
+
+  const invalid = {...host,readFile(path) {
+    if (path === 'cue.mod/local-module.cue') return local+'\ndeps:"dep.test/lib@v1":v:"v1.3.0"';
+    return files.readFile(path);
+  }};
+  assert.throws(() => loadModule(invalid),error => {
+    const {code,path,sources} = error.diagnostic;
+    assert.equal(code,'conflict');
+    assert.deepEqual(path,['deps']);
+    assert.ok(sources.every(span => span.file === 'cue.mod/local-module.cue'));
+    assert.ok(sources.some(span => span.line === 2));
+    assert.ok(sources.some(span => span.line === 4));
+    return true;
+  });
+  const incompatibleLanguage = {...host,readFile(path) {
+    if (path === 'cue.mod/local-module.cue') return local+'\nlanguage?:version:"v0.16.0"';
+    return files.readFile(path);
+  }};
+  assert.throws(() => loadModule(incompatibleLanguage),error => {
+    assert.equal(error.diagnostic.code,'conflict');
+    assert.deepEqual(error.diagnostic.path,['language']);
+    assert.deepEqual(new Set(error.diagnostic.sources.map(({file}) => file)),
+      new Set(['cue.mod/local-module.cue','cue.mod/module.cue']));
+    return true;
+  });
+});
+
+test('module manifests reject expressions even in ignored metadata and keep declaration provenance', () => {
+  const base = 'module:"example.test/app@v0"\nlanguage:version:"v0.17.0"';
+  const inputs = (manifest) => moduleTree({'cue.mod/module.cue':manifest,'app.cue':'package app\nvalue:42'});
+  for (const source of [
+    'package _\n'+base,
+    base+'\ndescription:"a"+"b"',
+    base+'\ndeps:"dep.test/lib@v1":{v:"v1.0.0"} & {default:true}',
+    base+'\ncustom:"example.test/tool":{value?:(1)}',
+    base+'\ncustom:"example.test/tool":{value:--1}',
+  ]) {
+    assert.throws(() => loadModule(inputs(source)),error =>
+      error.diagnostic?.code === 'unsupported' && error.diagnostic.sources[0].file === 'cue.mod/module.cue');
+  }
+  const signed = base+'\ncustom:"example.test/tool":{value:-//'+'/'.repeat(30000)+'\n1}';
+  assert.equal(loadModule(inputs(signed)).exportJson(),'{"value":42}');
+  assert.throws(() => loadModule(inputs(base+'\nmodule:"example.test/other@v0"')),error => {
+    assert.equal(error.diagnostic.code,'conflict');
+    assert.deepEqual(error.diagnostic.path,['module']);
+    assert.deepEqual(error.diagnostic.sources.map(({line}) => line),[1,3]);
+    return true;
+  });
+});
+
+test('module hosts compose legacy vendor directories and preserve exact import identity', () => {
+  const manifest = 'module:"example.test/app@v0"\nlanguage:version:"v0.17.0"\ndeps:"unused.test/lib@v1":v:"v1.0.0"';
+  const files = {
+    'cue.mod/module.cue': manifest,
+    'app.cue': 'package app\nimport "dep.test/lib@v1:rules"\nconfig:rules.#Config',
+    'cue.mod/gen/dep.test/lib/rules.cue': 'package rules\n#Config:{name:*"vendor"|string,...}',
+    'cue.mod/pkg/dep.test/lib/rules.cue': 'package rules\nimport "dep.test/helper"\n#Config:{port:helper.port,...}',
+    'cue.mod/usr/dep.test/lib/rules.cue': '@if(!prod)\npackage rules\n#Config:{enabled:true,...}',
+    'cue.mod/pkg/dep.test/helper/dep.cue': 'package helper\nport:443',
+    'cue.mod/pkg/dep.test/lib/_ignored.cue': 'package rules\n@bad',
+    'cue.mod/pkg/dep.test/lib/ignored_test.cue': 'package rules\n#Config:{testOnly:true,...}',
+    'cue.mod/pkg/dep.test/lib/ignored_tool.cue': 'package rules\n#Config:{toolOnly:true,...}',
+  };
+  const resolveModule = () => assert.fail('an unrelated snapshot was opened');
+  const host = {...moduleTree(files),resolveModule};
+  const program = loadModule(host,{buildTags:['prod']});
+  assert.equal(program.exportJson(),'{"config":{"enabled":true,"name":"vendor","port":443}}');
+  assert.equal(program.exportJson(),loadModule(host).exportJson());
+  const invalid = {...files,'cue.mod/usr/dep.test/lib/rules.cue':'package rules\n#Config:{port:80,...}'};
+  assert.throws(() => loadModule({...moduleTree(invalid),resolveModule}).exportJson(),error => {
+    assert.equal(error.diagnostic.code,'conflict');
+    assert.ok(error.diagnostic.sources.some(({file}) => file === 'cue.mod/pkg/dep.test/lib/rules.cue'));
+    assert.ok(error.diagnostic.sources.some(({file}) => file === 'cue.mod/usr/dep.test/lib/rules.cue'));
+    return true;
+  });
+});
+
+test('module lookup tries root pins before the transitive minimum version graph', () => {
+  const common = value => moduleTree({
+    'cue.mod/module.cue':'module:"dep.test/common@v1"\nlanguage: version:"v0.17.0"',
+    'common.cue':'package common\nvalue:' + value,
+  });
+  const bridge = (name, required) => moduleTree({
+    'cue.mod/module.cue':`module:"dep.test/${name}@v0"\nlanguage: version:"v0.17.0"\ndeps: {"dep.test/common@v1": v:"${required}", "dep.test/unused@v0": v:"v0.2.0"}`,
+    [name+'.cue']:`package ${name}\nimport "dep.test/common"\nvalue:common.value`,
+  });
+  const mounts = new Map([
+    ['dep.test/left@v0:v0.1.0',bridge('left','v1.2.0')],
+    ['dep.test/right@v0:v0.1.0',bridge('right','v1.10.0')],
+    ['dep.test/common@v1:v1.2.0',common(12)],
+    ['dep.test/common@v1:v1.10.0',common(110)],
+  ]);
+  for (const pinned of [true, false]) {
+    const root = moduleTree({
+      'cue.mod/module.cue': 'module:"example.test/root@v0"\nlanguage: version:"v0.17.0"\n' +
+        'deps: {"dep.test/left@v0": v:"v0.1.0","dep.test/right@v0": v:"v0.1.0"' +
+        (pinned ? ',"dep.test/common@v1": v:"v1.2.0"' : '') + '}',
+      'root.cue':'package root\nimport ("dep.test/left"\n"dep.test/right")\nx:left.value & right.value',
+    });
+    const program = loadModule({...root,resolveModule: ({module,version}) => mounts.get(module+':'+version)});
+    assert.equal(program.exportJson('x'), pinned ? '12' : '110');
+  }
 });
