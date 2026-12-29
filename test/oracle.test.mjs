@@ -8416,6 +8416,108 @@ test('live interpolation explicitly rejects numeric spelling lost through eager 
   }
 });
 
+test('indexed bounds match CUE for numeric and string thresholds, defaults, and lexical scope', () => {
+  const cases = [
+    ['{tier!:string, limits!:{[string]:int}, amount:>=limits[tier]}', [
+      {tier:'small',limits:{small:5},amount:7}, {tier:'small',limits:{small:5},amount:4},
+      {tier:'missing',limits:{small:5},amount:7},
+    ]],
+    ['{tier!:string, edges!:{[string]:[int,int]}, i!:int, amount:>=edges[tier][i] & <edges[tier][i+1]}', [
+      {tier:'small',edges:{small:[4,10]},i:0,amount:4}, {tier:'small',edges:{small:[4,10]},i:0,amount:10},
+      {tier:'small',edges:{small:[4,10]},i:1,amount:11},
+    ]],
+    ['{tier!:string, floors!:{[string]:string}, name!:>=floors[tier] & <"zzz"}', [
+      {tier:'small',floors:{small:'café'},name:'caff'}, {tier:'small',floors:{small:'café'},name:'cafe'},
+    ]],
+    ['{tier:*"small"|string, limits!:{[string]:int}, amount:(*5|7) & >=limits[tier]}', [
+      {limits:{small:4}}, {limits:{small:6}}, {tier:'large',limits:{large:7}},
+      {limits:{small:8},amount:7},
+    ]],
+    ['{i!:int,items!:[...{points!:[...int], value!:>points[i]}]}', [
+      {i:0,items:[{points:[2],value:3},{points:[4],value:5}]},
+      {i:0,items:[{points:[2],value:3},{points:[4],value:4}]},
+    ]],
+    ['{key:"a",tab:{a:1},out:>tab[key]}', [
+      {out:2}, {out:1},
+    ]],
+    ['*{tag:"a",key:string,limits:{a:2},out:>=limits[key],out:3} | {tag:"b",out:4}', [
+      {}, {tag:'a',key:'a'}, {tag:'a',key:'missing',out:3},
+    ]],
+    ['*{tag:"a",key:"missing",limits:{a:2},out:>=limits[key],out:3} | {tag:"b",out:4}', [
+      {}, {tag:'a',key:'missing',out:3},
+    ]],
+    ['{key?:string, limits!:{[string]:int}, amount?:>=limits[key]}', [
+      {limits:{a:2}}, {limits:{a:2},amount:2}, {key:'a',limits:{a:2},amount:2},
+    ]],
+  ];
+  for (const [shape, inputs] of cases) {
+    const schema = '#D:' + shape;
+    const model = load(schema);
+    const validator = model.compile('#D');
+    for (const input of inputs) {
+      const source = schema + '\nx:#D & ' + JSON.stringify(input);
+      const official = reference(source, ['export','-e','x','-']);
+      const completed = model.complete('#D', input);
+      const valid = official.status === 0;
+      assert.equal(completed.ok, valid, source + '\n' + official.stderr);
+      if (completed.ok) {
+        const expected = JSON.parse(official.stdout);
+        assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected, source);
+        assert.deepEqual(JSON.parse(load(source).exportJson('x')), expected, source);
+        assert.equal(validator.check(expected), true, source);
+        assert.equal(validator.validate(expected).ok, true, source);
+      } else {
+        assert.equal(validator.check(input), false, source);
+        assert.equal(validator.validate(input).ok, false, source);
+      }
+    }
+  }
+
+  const model = load([{file:'limits.cue',text:'#D:{tier!:string, limits!:{[string]:int}, amount!:>=limits[tier]}'}]);
+  const validator = model.compile('#D');
+  const error = validator.validate({tier:'missing',limits:{small:5},amount:7}).error;
+  assert.equal(error.code, 'required');
+  assert.deepEqual(error.path, ['amount']);
+  assert.equal(error.sources[0].file, 'limits.cue');
+  assert.ok(model.types('#D').runtimeOnly.includes('cross-field numeric bounds'));
+  assert.throws(() => model.jsonSchema('#D'), error => error.diagnostic?.code === 'unsupported');
+});
+
+test('JSON final validation distinguishes incomplete indexed bounds from invalid indexes', () => {
+  for (const [shape, inputs] of [
+    ['{tier?:string,limits!:{[string]:int},amount:>=limits[tier]}', [
+      {limits:{small:5},amount:7}, {tier:'missing',limits:{small:5},amount:7},
+      {tier:'small',limits:{small:5},amount:7}, {tier:'small',limits:{small:5},amount:4},
+    ]],
+    ['{tier!:string,limits:{small:5},amount:>=limits[tier]}', [
+      {tier:'missing',limits:{small:5},amount:7}, {tier:'small',limits:{small:5},amount:7},
+    ]],
+    ['{tier!:string,limits:{small:5,...},amount:>=limits[tier]}', [
+      {tier:'missing',limits:{small:5},amount:7},
+    ]],
+    ['{tier!:string,limits:{[=~"^small"]:int},amount:>=limits[tier]}', [
+      {tier:'missing',limits:{small:5},amount:7}, {tier:'small-new',limits:{small:5},amount:7},
+    ]],
+    ['{i?:int,limits!:[...int],amount:>=limits[i]}', [
+      {limits:[5],amount:7}, {i:-1,limits:[5],amount:7},
+      {i:1,limits:[5],amount:7}, {i:0,limits:[5],amount:4}, {i:0,limits:[5],amount:7},
+    ]],
+  ]) {
+    const schema = 'import "encoding/json"\n#D:' + shape + '\n#Wrap:{doc!:json.Validate(#D)}';
+    const parser = load(schema);
+    const validator = parser.compile('#Wrap');
+    for (const data of inputs) {
+      const input = {doc:JSON.stringify(data)};
+      const source = schema + '\nx:#Wrap & ' + JSON.stringify(input);
+      const official = reference(source, ['export','-e','x','-']);
+      const valid = official.status === 0;
+      assert.equal(parser.complete('#Wrap', input).ok, valid, source + '\n' + official.stderr);
+      assert.equal(validator.check(input), valid, source);
+      assert.equal(validator.validate(input).ok, valid, source);
+    }
+  }
+});
+
 test('live lookups supply operands to arithmetic, predicates, length, and interpolation', () => {
   const cases = [
     ['{sku!:string,prices!:{[string]:int},count!:int,total:prices[sku]*count}', [

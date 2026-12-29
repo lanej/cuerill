@@ -29,6 +29,7 @@ import {
   joinSources,
   labelConstraint,
   meet,
+  permitsLabel,
   presentOperandBranches,
   replaceBranches,
   sameFieldReference,
@@ -172,6 +173,7 @@ interface Source {
   readonly parent: StructFrame;
   readonly mayBeAbsent: boolean;
   readonly projected?: true;
+  readonly pendingIndex?: true;
 }
 
 interface UntaggedAlternatives {
@@ -1005,7 +1007,18 @@ class DeferredFields {
       }
 
       const { span, operation } = reference;
-      const located = this.source(frame, reference, path);
+      let located: Source;
+      try {
+        located = this.source(frame, reference, path);
+      } catch (error) {
+        if (reference.indexPath === undefined || !(error instanceof CueError) || error.diagnostic.code !== "incomplete") {
+          throw error;
+        }
+
+        if (this.finalValidation) continue;
+
+        throw new IncompleteBound(frame.atom, error.diagnostic.message, path, present(error.diagnostic.sources[0]));
+      }
       this.checkAlternativeSource(reference, path, located);
       const source = located.value;
       const candidates = this.requireConcrete
@@ -1078,7 +1091,9 @@ class DeferredFields {
       if (!inside && !source.mayBeAbsent) continue;
 
       const selectors = source.path.slice(prefix);
-      if (inside && alternative.branches.every((branch) => this.requiresPath(branch, selectors, 0, reference.span))) {
+      if (source.pendingIndex !== true && inside &&
+        alternative.branches.every((branch) => this.requiresPath(branch, selectors, 0, reference.span))
+      ) {
         continue;
       }
 
@@ -1732,7 +1747,7 @@ class DeferredFields {
     frame: StructFrame,
     reference: DirectReference,
     destination: Path,
-    preparePath?: "alias" | "arithmetic" | "indexReceiver" | "interpolation" | "length" | "predicate",
+    preparePath?: "alias" | "arithmetic" | "bound" | "indexReceiver" | "interpolation" | "length" | "predicate",
   ): Source {
     if (reference.indexPath !== undefined) {
       const selected = this.indexedAlias(frame, reference, destination);
@@ -1742,10 +1757,16 @@ class DeferredFields {
           ? { branches: [], sources }
           : selected.value ?? choice({ kind: "scalar", type: "any", sources });
 
-        return { value, path: destination, parent: frame, mayBeAbsent: true };
+        return {
+          value,
+          path: destination,
+          parent: frame,
+          mayBeAbsent: true,
+          ...(selected === undefined ? {} : { pendingIndex: true }),
+        };
       }
 
-      return this.source(frame, selected, destination, preparePath);
+      return this.source(frame, selected, destination, isBoundReference(reference) ? "bound" : preparePath);
     }
 
     const { scope, span, name } = reference;
@@ -1838,9 +1859,17 @@ class DeferredFields {
 
         if (atom.kind === "struct" && typeof key === "string") {
           parent = this.frame(atom, path, parent);
-          const field =
-            atom.fields.get(key) ??
-            (prepareSelector || projecting ? this.patternSource(atom, key, path.length, span) : undefined);
+          let field = atom.fields.get(key);
+          if (field === undefined) {
+            if (preparePath === "bound" && this.finalValidation) {
+              const pattern = labelConstraint(key, atom.pattern, atom.labelRules, this.budget, path.length);
+              if (!permitsLabel(atom, key, this.budget) || (pattern === undefined && !atom.hasEllipsis)) {
+                return { value: { branches: [], sources: [span] }, path: [...path, key], parent, mayBeAbsent: true };
+              }
+            }
+
+            if (prepareSelector || projecting) field = this.patternSource(atom, key, path.length, span);
+          }
           if (!available(field)) return unavailable(`CUE field ${key} has no supplied value`);
 
           mayBeAbsent ||= field.presence === "optional";
@@ -1848,7 +1877,7 @@ class DeferredFields {
         } else if (atom.kind === "list" && typeof key === "number") {
           const [minimum, maximum] = listLengthRange(atom);
           const item = atom.prefix[key] ?? (acceptShape && key < maximum ? atom.rest : undefined);
-          if (item === undefined && (prepareSelector || projecting) && key >= maximum) {
+          if (item === undefined && (prepareSelector || projecting || preparePath === "bound") && key >= maximum) {
             return { value: { branches: [], sources: [span] }, path: [...path, key], parent, mayBeAbsent: true };
           }
 

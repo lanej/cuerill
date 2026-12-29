@@ -751,7 +751,7 @@ export function requireResolvedConditionalFields(atom: Struct, span: Span): void
   }
 }
 
-function permitsLabel(atom: Struct, key: string, budget: Budget): boolean {
+export function permitsLabel(atom: Struct, key: string, budget: Budget): boolean {
   if (atom.labelClosures) {
     const span = present(atom.sources[0]);
 
