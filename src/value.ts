@@ -158,13 +158,21 @@ export interface JsonDecodeReference {
   readonly closed?: true;
 }
 
+export interface JsonMarshalReference {
+  readonly operation: "jsonMarshal";
+  readonly span: Span;
+  readonly plan: { readonly operand: AliasReference; readonly stream: boolean };
+  readonly needsSourceRepresentation?: true;
+}
+
 export type ComputationReference =
   | ArithmeticReference
   | InterpolationReference
   | PredicateReference
   | ScalarCallReference
   | ListValidatorReference
-  | JsonDecodeReference;
+  | JsonDecodeReference
+  | JsonMarshalReference;
 export type FieldReference = DirectReference | ComputationReference;
 
 export function isComputationReference(reference: FieldReference): reference is ComputationReference {
@@ -174,7 +182,8 @@ export function isComputationReference(reference: FieldReference): reference is 
     reference.operation === "predicate" ||
     reference.operation === "scalarCall" ||
     reference.operation === "listValidator" ||
-    reference.operation === "jsonDecode"
+    reference.operation === "jsonDecode" ||
+    reference.operation === "jsonMarshal"
   );
 }
 

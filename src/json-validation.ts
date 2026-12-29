@@ -72,7 +72,7 @@ function checkFinalValidatorGroups(schema: Choice, budget: Budget, seen = new We
         if (
           field.value.branches.some((branch) => branch.kind === "scalar" && branch.stringTests !== undefined) &&
           field.references.some((reference) => {
-            if (reference.operation === "jsonDecode") return true;
+            if (reference.operation === "jsonDecode" || reference.operation === "jsonMarshal") return true;
 
             if (reference.operation === "scalarCall") {
               return (

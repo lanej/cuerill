@@ -281,6 +281,10 @@ class Exporter<T> {
 
   private fromAtom(atom: Atom, path: Path): T {
     if (this.projection.listRoot && path.length === 0 && atom.kind !== "list" && atom.kind !== "recursive") {
+      if (atom.kind === "scalar" && atom.literal === undefined) {
+        throw issue("incomplete", "Cannot export an unconstrained value as a list", path, atom.sources);
+      }
+
       throw issue("type", "Expected a CUE list to export", path, atom.sources);
     }
 

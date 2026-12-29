@@ -1441,6 +1441,7 @@ class Analyzer {
       this.fieldInterpolation(value, scope, references) ??
       this.fieldScalarCall(value, scope, owner, references) ??
       this.fieldJsonDecode(value, scope, references) ??
+      this.fieldJsonMarshal(value, scope, references) ??
       this.fieldListValidator(value, scope, references) ??
       this.fieldLength(value, scope, references) ??
       this.fieldAlias(value, scope, references, allowPackageReceiver);
@@ -1750,6 +1751,22 @@ class Analyzer {
     this.deferred = true;
     references.push({ operation: "listValidator", span: expr.span, plan: { operator, operand } });
 
+    return choice({ kind: "scalar", type: "any", sources: [expr.span] });
+  }
+
+  private fieldJsonMarshal(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
+    if (expr.kind !== "call" || scope.parent === undefined || expr.arguments.length !== 1) return undefined;
+
+    const name = this.standardMember(expr.callee, scope, "encoding/json");
+    if (name !== "Marshal" && name !== "MarshalStream") return undefined;
+
+    const argument = present(expr.arguments[0]);
+    const operand = this.deferredOperand(this.liveLetExpression(argument, scope) ?? argument, scope, undefined, true);
+    if (operand === undefined || operand.operation !== undefined) return undefined;
+
+    this.registerArithmeticScopes([operand]);
+    this.deferred = true;
+    references.push({ operation: "jsonMarshal", span: expr.span, plan: { operand, stream: name === "MarshalStream" } });
     return choice({ kind: "scalar", type: "any", sources: [expr.span] });
   }
 
@@ -2985,7 +3002,7 @@ class Analyzer {
       value.kind === "interpolation" ||
       (value.kind === "call" &&
         (this.scalarFunction(value, lexical) !== undefined || this.listValidatorOperator(value, lexical) !== undefined ||
-          ["Unmarshal", "UnmarshalStream"].some((name) => this.standardMember(value.callee, lexical, "encoding/json") === name))) ||
+          ["Unmarshal", "UnmarshalStream", "Marshal", "MarshalStream"].some((name) => this.standardMember(value.callee, lexical, "encoding/json") === name))) ||
       (value.kind === "builtin" && value.name === "len");
     if (!canLower) return undefined;
 

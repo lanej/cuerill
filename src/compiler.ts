@@ -26,6 +26,7 @@ import { regexConstraintsWork, regexWork, testRegex } from "./regex.js";
 import { stringTestsWork } from "./string-tests.js";
 import { dataMembership, dataUniqueness, listNeedle } from "./list-equality.js";
 import { DataReader } from "./data.js";
+import { marshalJsonText } from "./json-marshal.js";
 import { evaluateExternal } from "./evaluate.js";
 import { changesFieldName, isHiddenFieldKey, memberName } from "./field-name.js";
 import { hasCapturedDefinitions, validateCapturedDefinitions } from "./deferred.js";
@@ -772,6 +773,20 @@ function checkFieldComputation(
       }
 
       return { code: "conflict", message: "List length does not satisfy its CUE bounds" };
+    } else if (reference.operation === "jsonMarshal") {
+      const { plan: { operand, stream }, span } = reference;
+      const value = fieldOperandValue(input, operand, fuel, level, operation, limit);
+      const reader = new DataReader(budget, level + 1, (size) => {
+        fuel.text -= size;
+        return fuel.text >= 0;
+      });
+      const expected = marshalJsonText(reader.read(value, []), stream, budget, span);
+      if (typeof actual === "string") {
+        budget.consume(span, stringOrderWork(actual, expected));
+        if (actual === expected) return undefined;
+      }
+
+      return { code: "conflict", message: "Value does not match the marshaled CUE JSON" };
     } else if (reference.operation === "jsonDecode") {
       const { plan: { argument, stream }, span } = reference;
       const text = resolveScalarArgument(argument, "jsonText", budget, compiledScalarArguments(read, budget), false);
@@ -1599,6 +1614,12 @@ class Compiler {
               else this.registerReferenceScopes(operand);
             } else if (reference.operation === "scalarCall") {
               this.registerScalarCallScopes(reference.plan.arguments, reference.span);
+            } else if (reference.operation === "jsonMarshal") {
+              if (reference.needsSourceRepresentation) {
+                fail("unsupported", "Compiled CUE JSON marshaling needs a source with unambiguous input order and number spelling", reference.span);
+              }
+
+              this.registerReferenceScopes(reference.plan.operand);
             } else if (reference.operation === "jsonDecode") {
               this.registerScalarCallScopes([reference.plan.argument], reference.span);
             } else if (reference.operation === "predicate") {
