@@ -2596,6 +2596,118 @@ test('repeated generated defaults cannot replace an eliminated field default amb
   assert.deepEqual(JSON.parse(load(single).exportJson()), JSON.parse(official.stdout));
 });
 
+test('overlapping named embeddings share closure inside one receiver', () => {
+  const schema = `
+#Base: {
+  port!: int
+  settings: {active: *true | bool}
+  workers!: [...{name!: string}]
+}
+#Limits: {
+  port!: >0
+  settings: {workers: *2 | int}
+  workers!: [...{threads!: int & >0}]
+}
+#Service: {#Base, #Limits, port!: <=65535, settings: {mode: "local"}}
+`;
+  const program = load(schema);
+  const { check } = program.compile('#Service');
+  for (const input of [
+    { port: 80, workers: [{ name: 'one', threads: 2 }] },
+    { port: 80, workers: [{ name: 'one', threads: 2 }], settings: { active: false } },
+    { port: 80, workers: [{ name: 'one', threads: 2 }], settings: { unknown: true } },
+    { port: 80, workers: [{ name: 'one', threads: 2, extra: true }] },
+    { port: 80, workers: [{ name: 'one' }] },
+    { port: 0, workers: [] },
+    { port: 65536, workers: [] },
+    { workers: [] },
+  ]) {
+    const data = JSON.stringify(input);
+    const official = reference(schema + '\nx: #Service & ' + data, ['export', '-e', 'x', '-']);
+    const result = program.complete('#Service', input);
+    assert.equal(result.ok, official.status === 0, data + '\n' + official.stderr);
+    if (result.ok) {
+      const expected = JSON.parse(official.stdout);
+      assert.deepEqual(JSON.parse(JSON.stringify(result.value)), expected, data);
+      assert.equal(check(expected), true, data);
+      assert.equal(check({ ...expected, settings: { ...expected.settings, unknown: 1 } }), false, data);
+    } else {
+      assert.equal(check(input), false, data);
+    }
+  }
+
+  const declaration = program.types('#Service').declaration;
+  assert.match(declaration, /"port": number/);
+  assert.match(declaration, /"name": string; "threads": number/);
+  const projected = program.jsonSchema('#Service');
+  assert.equal(projected.properties.port.maximum, 65535);
+  assert.equal(projected.properties.settings.additionalProperties, false);
+  assert.deepEqual(projected.properties.workers.items.required, ['name', 'threads']);
+});
+
+test('named embedding overlaps follow CUE defaults, references, and conjunction boundaries', () => {
+  for (const source of [
+    '#A:{p?:int}\n#B:{p?:string}\n#D:{#A,#B}\nx:#D',
+    '#A:{p?:int}\n#B:{p?:string}\n#D:{#A,#B}\nx:#D & {p:1}',
+    '#A:{p!:int}\n#B:{p!:string}\n#D:{#A,#B}\nx:#D',
+    '#A:{p:*1|int}\n#B:{p:*2|int}\n#D:{#A,#B}\nx:#D',
+    '#A:{p:*1|int}\n#B:{p:*2|int}\n#D:{#A,#B,p:3}\nx:#D',
+    '#A:{p:*1|int}\n#B:{p:*2|int}\n#D:{#A,#B,p:<2}\nx:#D',
+    '#A:{p:*2|int}\n#B:{p:*1|int}\n#D:{#A,#B,p:<2}\nx:#D',
+    '#A:{p:*1|int}\n#B:{p:>1}\n#D:{#A,#B}\nx:#D',
+    '#A:{p:*1|int}\n#B:{p:>1}\n#D:{#A,#B}\nx:#D & {p:2}',
+    '#A:{n:*1|int,a:n}\n#D:{#A,n:2}\nx:#D',
+    '#A:{n:*1|int}\n#D:{#A,n:int,v:n}\nx:#D',
+    '#A:{p:{a:1}}\n#D:{#A,p:{b:2}}\nx:#D.p.a',
+    '#A:{p:{a:1}}\n#D:{#A,p:{b:2}}\nx:{#D,p:{c:3}}',
+    '#A:{p:{a:1}}\n#D:{#A,p:{b:2}}\nx:{#D,p:{c:3}}\nx:{p:{d:4}}',
+    '#A:{p:{a:1}}\n#D:{#A} & {p:{b:2}}\nx:#D',
+    '#A:{p:{a:1}}\n#B:{p:{b:2}}\n#D:{#A,#B,[string]:{c:3}}\nx:#D',
+    '#A:{p:{a:1}}\nx:{#A,["p"]:{c:1}}',
+    '#A:{p:*1|int}\n#B:{p:*2|int}\n#D:{#A,#B,["p"]:<2}\nx:#D',
+  ]) {
+    const official = reference(source, ['export', '-e', 'x', '-']);
+    const program = load(source);
+    assert.equal(program.evaluate('x').ok, official.status === 0, source + '\n' + official.stderr);
+    if (official.status === 0) {
+      assert.deepEqual(JSON.parse(program.exportJson('x')), JSON.parse(official.stdout), source);
+    }
+  }
+});
+
+test('named embedding overlaps reject previously grouped or nested competing defaults', () => {
+  for (const source of [
+    '#A:{p:*2|int}\n#B:{p:*2|int}\n#D:{#A,#B,p:(*1|int)&>1}\nx:#D',
+    '#A:{p:int}\n#B:{p:(*1|2)|3}\n#D:{#A,#B,p:*(1|2)|int}\nx:#D',
+  ]) {
+    const official = reference(source, ['export', '-e', 'x', '-']);
+    assert.match(official.stderr, /incomplete value/, source);
+    assert.throws(() => load(source), (error) => error instanceof CueError && error.diagnostic.code === 'unsupported', source);
+  }
+
+  const source = '#A:{p:{x:*1|int}}\n#B:{p:{x:*2|int}}\n#D:{#A,#B,p:{x:<2}}\nx:#D';
+  const official = reference(source, ['export', '-e', 'x', '-']);
+  assert.equal(official.status, 0, official.stderr);
+  assert.throws(() => load(source), (error) => error instanceof CueError && error.diagnostic.code === 'unsupported');
+});
+
+test('unproven named embedding closure remains explicitly unsupported', () => {
+  for (const source of [
+    '#A:{p:close({a:1})}\n#B:{p:{b:2}}\n#D:{#A,#B}\nx:#D',
+    '#A:{p:{[string]:int}}\n#B:{p:{b:2}}\n#D:{#A,#B}\nx:#D',
+    '#A:{p:{a:1}|{a:2}}\n#B:{p:{b:2}}\n#D:{#A,#B}\nx:#D & {p:{a:1}}',
+    '#A:{p:[{a:1}]}\n#D:{#A,["p"]:_}\nx:#D & {p:[{c:3}]}',
+    '#A:{p:[[{a:1}]]}\n#D:{#A,[string]:_}\nx:#D & {p:[[{c:3}]]}',
+    '#A:{p:[{a:1}]}\n#D:{#A,["p"]:[{z:4}],p:_}\nx:#D & {p:[{c:3}]}',
+    '#A:{p:{list:[{a:1}]}}\n#D:{#A,p:{list:_}}\nx:#D & {p:{list:[{c:3}]}}',
+    '#A:{p:{list:[{a:1}]}}\n#D:{#A,["p"]:{list:_}}\nx:#D & {p:{list:[{c:3}]}}',
+  ]) {
+    const official = reference(source, ['export', '-e', 'x', '-']);
+    assert.equal(official.status, 0, source + '\n' + official.stderr);
+    assert.throws(() => load(source), (error) => error instanceof CueError && error.diagnostic.code === 'unsupported', source);
+  }
+});
+
 test('closed comprehension embeddings join fields in the receiver and constrain later conjuncts', () => {
   const cases = [
     'if true {close({a:1})}, b:2',

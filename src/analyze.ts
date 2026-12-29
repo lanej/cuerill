@@ -80,6 +80,7 @@ type FieldDecl = Extract<Declaration, { kind: "field" }>;
 type DynamicFieldDecl = Extract<Declaration, { kind: "dynamicField" }>;
 type PatternDecl = Extract<Declaration, { kind: "pattern" }>;
 type DefDecl = Extract<Declaration, { kind: "definition" }>;
+type EmbeddingDecl = Extract<Declaration, { kind: "embedding" }>;
 type LetDecl = Extract<Declaration, { kind: "let" }>;
 interface LetBinding {
   readonly declaration: LetDecl;
@@ -108,6 +109,12 @@ interface EmbeddingClosure {
   readonly recursive: boolean;
 }
 
+interface NamedEmbeddings {
+  readonly fields: ReadonlyMap<string, readonly FieldValue[]>;
+  readonly definitions: readonly Struct[];
+  readonly lexicalScopes: ReadonlySet<symbol>;
+}
+
 interface Scope {
   readonly token: symbol;
   readonly parent: Scope | undefined;
@@ -116,7 +123,11 @@ interface Scope {
   readonly groups: Map<string, FieldDecl[]>;
   readonly patterns: readonly PatternDecl[];
   readonly names: ReadonlySet<string>;
-  readonly hasEmbeddings: boolean;
+  readonly embeddings?: {
+    readonly declarations: readonly EmbeddingDecl[];
+    value?: NamedEmbeddings;
+    reads?: Set<string>;
+  };
   readonly fields: Map<string, FieldValue>;
   readonly definitionGroups: ReadonlyMap<string, DefDecl[]>;
   readonly definitions: Map<string, Choice>;
@@ -207,6 +218,7 @@ function fieldScope(declarations: readonly Declaration[], closed: boolean, paren
   }
   const fields = ordered.filter((field) => field.kind === "field");
   const comprehensions = declarations.filter((declaration) => declaration.kind === "comprehension");
+  const embeddings = declarations.filter((declaration) => declaration.kind === "embedding");
 
   return {
     token: Symbol(),
@@ -217,7 +229,7 @@ function fieldScope(declarations: readonly Declaration[], closed: boolean, paren
     groups: declarationsByName(fields),
     patterns: declarations.filter((declaration) => declaration.kind === "pattern"),
     names: new Set(fields.filter((field) => !field.quoted).map((field) => field.name)),
-    hasEmbeddings: declarations.some((declaration) => declaration.kind === "embedding"),
+    ...(embeddings.length > 0 ? { embeddings: { declarations: embeddings } } : {}),
     fields: new Map(),
     definitionGroups: declarationsByName(declarations.filter((declaration) => declaration.kind === "definition")),
     definitions: new Map(),
@@ -242,6 +254,8 @@ export type FileImports = ReadonlyMap<string, ImportBinding>;
 export class AnalysisContext {
   readonly budget = new Budget();
   readonly closed = new WeakMap<Choice, Choice>();
+  /** Named embeddings can recombine a shape before inherited recursive closure. */
+  readonly beforeInheritedClosure = new WeakMap<Choice, Choice>();
   // Struct closure and pattern provenance must travel with imported choices.
   readonly structOperands = new WeakSet<Choice>();
   readonly shallowClosed = new WeakSet<Choice>();
@@ -643,9 +657,11 @@ class Analyzer {
 
   private field(scope: Scope, name: string, span: Span): FieldValue {
     this.materializeComprehensions(scope);
+    const embedded = this.namedEmbeddings(scope)?.fields.get(name);
     this.materializeLabels(scope);
     scope.dynamic?.reads?.add(name);
     scope.comprehensions?.reads?.add(name);
+    scope.embeddings?.reads?.add(name);
     const cached = scope.fields.get(name);
     if (cached) {
       return cached;
@@ -654,6 +670,10 @@ class Analyzer {
     const declarations = scope.groups.get(name);
     const generated = scope.comprehensions?.fields?.get(name);
     if (!declarations) {
+      if (embedded) {
+        return this.storeNamedField(scope, name, embedded);
+      }
+
       if (generated) {
         const first = present(generated[0]);
         return this.storeField(scope, name, first, generated.slice(1));
@@ -676,12 +696,11 @@ class Analyzer {
         value = this.meet(value, this.fieldConstraint(declaration, scope, declarations, references));
       }
 
-      return this.storeField(
-        scope,
-        name,
-        { presence, value, ...(references.length > 0 ? { references } : {}) },
-        generated,
-      );
+      const authored = { presence, value, ...(references.length > 0 ? { references } : {}) };
+
+      return embedded
+        ? this.storeNamedField(scope, name, embedded, authored)
+        : this.storeField(scope, name, authored, generated);
     });
   }
 
@@ -1812,7 +1831,7 @@ class Analyzer {
 
     // Resolve a declared child before evaluating unrelated siblings.
     const scope = this.structScope(expr, parent, closed, owner);
-    if (scope.comprehensions) {
+    if (scope.comprehensions || scope.embeddings) {
       return undefined;
     }
 
@@ -1822,7 +1841,7 @@ class Analyzer {
       return scope;
     }
 
-    if (reportMissing && !scope.hasEmbeddings && !scope.dynamic?.reads) {
+    if (reportMissing && !scope.dynamic?.reads) {
       const kind = label.definition ? "definition" : "field";
       fail("reference", `Unknown CUE ${kind} ${label.name}`, label.span);
     }
@@ -1851,7 +1870,7 @@ class Analyzer {
       if (!group) break;
 
       observeDefinitions ||= this.active.has(group);
-      if (scope.fields.has(label.name) || scope.patterns.length > 0 || scope.comprehensions) break;
+      if (scope.fields.has(label.name) || scope.patterns.length > 0 || scope.comprehensions || scope.embeddings) break;
 
       const next = present(selectors[index]);
       const declaration = group.length === 1 ? group[0] : undefined;
@@ -2538,7 +2557,7 @@ class Analyzer {
     }
 
     const first = present(state.declarations[0]);
-    if (scope.dynamic || scope.hasEmbeddings) {
+    if (scope.dynamic || scope.embeddings) {
       fail(
         "unsupported",
         "Combining a CUE struct comprehension with computed labels or definition embeddings in the same scope is unsupported",
@@ -2720,25 +2739,22 @@ class Analyzer {
     );
   }
 
-  private struct(declarations: readonly Declaration[], scope: Scope, span: Span): Struct {
-    if (scope.dynamic?.reads) {
-      fail("unsupported", "A dynamic label cannot read its containing struct before its labels resolve", span);
-    }
+  private namedEmbeddings(scope: Scope): NamedEmbeddings | undefined {
+    const state = scope.embeddings;
+    if (state === undefined || state.reads !== undefined) return undefined;
 
-    this.materializeComprehensions(scope);
-    this.materializeLabels(scope);
-    const fields = new Map<string, FieldValue>();
-    const patterns = this.pattern(scope);
-    const embeddedDefinitions: Struct[] = [];
+    if (state.value) return state.value;
+
+    const fields = new Map<string, FieldValue[]>();
+    const definitions: Struct[] = [];
     const lexicalScopes = new Set<symbol>();
-    for (const [name, group] of scope.definitionGroups) {
-      this.definition(scope, name, present(group[0]).span);
-    }
-
-    for (const declaration of declarations) {
-      if (declaration.kind === "embedding") {
+    const reads = new Set<string>();
+    state.reads = reads;
+    try {
+      for (const declaration of state.declarations) {
+        this.budget.consume(declaration.span);
         const origin = this.lexicalScope(scope, declaration.name, declaration.span);
-        if (scope.parent === undefined || (!scope.closed && origin !== scope)) {
+        if (scope.parent === undefined) {
           fail("unsupported", "Embedding requires a closed struct definition", declaration.span);
         }
 
@@ -2756,7 +2772,7 @@ class Analyzer {
           fail("unsupported", "Embedding requires an unambiguous named struct with explicit fields", declaration.span);
         }
 
-        if (atom.definitions) embeddedDefinitions.push(atom);
+        if (atom.definitions) definitions.push(atom);
 
         for (const token of atom.lexicalScopes ?? []) {
           this.budget.consume(declaration.span);
@@ -2764,24 +2780,196 @@ class Analyzer {
         }
 
         for (const [name, field] of atom.fields) {
-          if (fields.has(name)) {
-            fail("unsupported", "Overlapping embedded fields are unsupported", declaration.span);
-          }
-
+          this.budget.consume(declaration.span, 1 + Math.ceil(name.length / 32));
           const embedded = this.context.shallowClosed.has(value)
             ? { ...field, value: this.close(field.value, 1) }
             : field;
-          fields.set(name, this.applyFieldPattern(name, embedded, patterns));
+          const group = fields.get(name);
+          if (group) group.push(embedded);
+          else fields.set(name, [embedded]);
         }
+      }
+
+      for (const name of reads) {
+        const group = fields.get(name);
+        if (group) {
+          fail(
+            "unsupported",
+            "A CUE embedding cannot change a receiver field it read before expansion",
+            present(present(group[0]).value.sources[0]),
+          );
+        }
+      }
+
+      return (state.value = { fields, definitions, lexicalScopes });
+    } finally {
+      delete state.reads;
+    }
+  }
+
+  private plainEmbeddingValue(value: Choice, depth = 0, merged = false): boolean {
+    const span = present(value.sources[0]);
+    this.budget.consume(span, 1 + value.branches.length);
+    if (depth > limits.depth) fail("limit", "CUE embedding overlap exceeds the nesting limit", span);
+
+    if (
+      merged
+        ? depth > 0 && value.conjoinedDefaults === "competing"
+        : value.conjoinedDefaults !== undefined ||
+          value.nestedDefaults === true ||
+          value.unresolvedDefaults === true ||
+          value.patternDefaults === "ambiguous"
+    ) {
+      return false;
+    }
+
+    return value.branches.every((atom) => {
+      if (atom.kind === "scalar") return atom.labelKeys === undefined;
+
+      if (value.branches.length !== 1) return false;
+
+      const plain = (child: Choice) => this.plainEmbeddingValue(child, depth + 1, merged);
+      if (atom.kind === "list") {
+        return (
+          inheritsListClosure(atom) &&
+          atom.sortedStrings !== true &&
+          atom.contains === undefined &&
+          atom.matches === undefined &&
+          atom.sliceOrigin === undefined &&
+          atom.prefix.every(plain) &&
+          (atom.rest === undefined || plain(atom.rest))
+        );
+      }
+
+      if (atom.closed || atom.pattern || atom.labelRules || atom.definitions || atom.conditionalGuard !== undefined) {
+        return false;
+      }
+
+      for (const field of atom.fields.values()) {
+        if (field.references !== undefined || !plain(field.value)) return false;
+      }
+
+      return true;
+    });
+  }
+
+  private checkEmbeddingListClosure(fields: readonly FieldValue[], hasPattern: boolean): void {
+    const traits = { wildcard: false, listStruct: false };
+    const inspect = (value: Choice, inList: boolean, depth: number): void => {
+      const span = present(value.sources[0]);
+      this.budget.consume(span, 1 + value.branches.length);
+      if (depth > limits.depth) fail("limit", "CUE embedding overlap exceeds the nesting limit", span);
+
+      traits.wildcard ||= this.isWildcard(value);
+      for (const atom of value.branches) {
+        if (atom.kind === "list") {
+          for (const item of atom.prefix) inspect(item, true, depth + 1);
+          if (atom.rest && !this.isWildcard(atom.rest)) inspect(atom.rest, true, depth + 1);
+        } else if (atom.kind === "struct") {
+          traits.listStruct ||= inList;
+          for (const field of atom.fields.values()) inspect(field.value, inList, depth + 1);
+        }
+      }
+    };
+    for (const field of fields) inspect(field.value, false, 0);
+    if (traits.listStruct && (hasPattern || traits.wildcard)) {
+      fail(
+        "unsupported",
+        "Patterns or wildcards overlapping embedded lists of CUE structs need deferred closure",
+        present(present(fields[0]).value.sources[0]),
+      );
+    }
+  }
+
+  private storeNamedField(
+    scope: Scope,
+    name: string,
+    embedded: readonly FieldValue[],
+    authored?: FieldValue,
+  ): FieldValue {
+    const pattern = this.fieldPattern(name, this.authoredPatterns(scope));
+    if (
+      embedded.length === 1 &&
+      authored === undefined &&
+      (pattern === undefined ||
+        (!this.isWildcard(pattern) && !pattern.branches.some((branch) => branch.kind !== "scalar")))
+    ) {
+      return this.storeField(scope, name, present(embedded[0]));
+    }
+
+    const open = (field: FieldValue) => this.context.beforeInheritedClosure.get(field.value) ?? field.value;
+    const fields = [...embedded.map((field) => ({ ...field, value: open(field) })), ...(authored ? [authored] : [])];
+    if (pattern) fields.push({ presence: "optional", value: pattern });
+
+    for (const field of fields) {
+      if (field.references !== undefined || !this.plainEmbeddingValue(field.value)) {
+        fail(
+          "unsupported",
+          "Overlapping CUE embeddings need ordinary fields without deferred references or independent closure",
+          present(field.value.sources[0]),
+        );
       }
     }
 
+    this.checkEmbeddingListClosure(fields, pattern !== undefined);
+
+    const marked = (field: FieldValue) =>
+      field.value.defaults !== undefined ||
+      field.value.disjunctiveConjuncts?.marked === true ||
+      field.value.patternDefaults === "marked";
+    // Apply hard constraints before combining preferences. A constraint can
+    // remove one preference and leave another valid even when both defaults
+    // would be ambiguous in isolation.
+    const ordered = [...fields.filter((field) => !marked(field)), ...fields.filter(marked)];
+    const first = present(ordered[0]);
+    let { presence, value } = first;
+    for (const field of ordered.slice(1)) {
+      presence = withPresence(presence, field.presence);
+      value = this.meet(
+        value,
+        field.value,
+        pattern !== undefined ||
+          value.disjunctiveConjuncts?.marked === true ||
+          field.value.disjunctiveConjuncts?.marked === true,
+      );
+    }
+
+    if (!this.plainEmbeddingValue(value, 0, true)) {
+      fail("unsupported", "This overlapping CUE embedding requires branch-local evaluation", present(value.sources[0]));
+    }
+
+    if (value.conjoinedDefaults === "competing" && value.defaults === undefined && value.branches.length > 1) {
+      value = { ...value, unresolvedDefaults: true };
+    }
+
+    // The receiver supplies named fields and patterns before recursive closure.
+    const result = this.markClosedAliasDestination({ presence, value: this.close(value, 1) });
+    scope.fields.set(name, result);
+    return result;
+  }
+
+  private struct(declarations: readonly Declaration[], scope: Scope, span: Span): Struct {
+    if (scope.dynamic?.reads) {
+      fail("unsupported", "A dynamic label cannot read its containing struct before its labels resolve", span);
+    }
+
+    this.materializeComprehensions(scope);
+    const embeddings = this.namedEmbeddings(scope);
+    this.materializeLabels(scope);
+    const fields = new Map<string, FieldValue>();
+    const patterns = this.pattern(scope);
+    const lexicalScopes = new Set(embeddings?.lexicalScopes);
+    for (const [name, group] of scope.definitionGroups) {
+      this.definition(scope, name, present(group[0]).span);
+    }
+
+    for (const [name, group] of embeddings?.fields ?? []) {
+      if (!scope.groups.has(name)) {
+        fields.set(name, this.field(scope, name, present(present(group[0]).value.sources[0])));
+      }
+    }
     for (const [name, group] of scope.groups) {
       const first = present(group[0]);
-      if (fields.has(name)) {
-        fail("unsupported", "Overlapping embedded fields are unsupported", first.span);
-      }
-
       fields.set(name, this.field(scope, name, first.span));
     }
     for (const [name, generated] of scope.comprehensions?.fields ?? []) {
@@ -2797,7 +2985,9 @@ class Analyzer {
 
     let nested: NestedDefinitions =
       scope.definitions.size > 0 ? { definitions: scope.definitions, definitionReads: scope.definitionReads } : {};
-    for (const embedded of embeddedDefinitions) nested = combineDefinitions(nested, embedded, this.budget, 0, span);
+    for (const embedded of embeddings?.definitions ?? []) {
+      nested = combineDefinitions(nested, embedded, this.budget, 0, span);
+    }
 
     if (scope.comprehensions?.nestedDefinitions) {
       nested = combineDefinitions(nested, scope.comprehensions.nestedDefinitions, this.budget, 0, span);
@@ -2817,7 +3007,7 @@ class Analyzer {
       ...(authoredFieldOrder ? { authoredFieldOrder: true } : {}),
     };
     const embeddedClosure = scope.comprehensions?.embeddedClosure;
-    if (!scope.closed && scope.hasEmbeddings && scope.parent !== undefined) {
+    if (!scope.closed && scope.embeddings && scope.parent !== undefined) {
       return this.closeStructAtom(atom, 0);
     }
 
@@ -3110,6 +3300,7 @@ class Analyzer {
     }
 
     const mapped = new Map<Atom, Atom>();
+    let inheritedClosure = false;
     for (const atom of value.branches) {
       let closed: Atom = atom;
       if (atom.kind === "struct") {
@@ -3138,6 +3329,7 @@ class Analyzer {
       }
 
       mapped.set(atom, closed);
+      inheritedClosure ||= atom !== closed;
     }
     const { importClosure, ...base } = value;
     const result: Choice = {
@@ -3156,6 +3348,8 @@ class Analyzer {
 
     this.context.closed.set(value, result);
     this.context.closed.set(result, result);
+    if (inheritedClosure) this.context.beforeInheritedClosure.set(result, value);
+
     return result;
   }
 
@@ -3987,6 +4181,7 @@ class Analyzer {
     const pendingListDefaults: Atom[] = [];
     let unresolvedListDefaults = false;
     let nested = false;
+    let conjoinedDefaults: Choice["conjoinedDefaults"];
     let unresolved = false;
     let patternDefaults: Choice["patternDefaults"];
     let conjunctCount = 0;
@@ -4023,6 +4218,10 @@ class Analyzer {
       }
       unresolvedListDefaults ||= surviving.length > 0 && value.unresolvedListDefaults === true;
       unresolved ||= surviving.length > 0 && value.unresolvedDefaults === true;
+      if (surviving.length > 0 && conjoinedDefaults !== "competing") {
+        conjoinedDefaults = value.conjoinedDefaults ?? conjoinedDefaults;
+      }
+
       if (surviving.length > 0 && value.disjunctiveConjuncts) {
         conjunctCount = Math.max(conjunctCount, value.disjunctiveConjuncts.count);
         markedConjunct ||= value.disjunctiveConjuncts.marked;
@@ -4056,6 +4255,7 @@ class Analyzer {
       ...(defaults.length > 0 ? { defaults } : {}),
       ...(nested ? { nestedDefaults: true } : {}),
       ...(unresolved ? { unresolvedDefaults: true } : {}),
+      ...(conjoinedDefaults === undefined ? {} : { conjoinedDefaults }),
       ...(pendingListDefaults.length > 0 ? { pendingListDefaults } : {}),
       ...(unresolvedListDefaults ? { unresolvedListDefaults: true } : {}),
       ...(patternDefaults !== undefined ? { patternDefaults } : {}),
