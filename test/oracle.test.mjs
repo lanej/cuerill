@@ -747,6 +747,69 @@ test('shallow close() agrees with official CUE for values, conjunctions, and pac
   }
 });
 
+test('close() materializes a selected struct from a disjunction before applying outer constraints', () => {
+  for (const source of [
+    'x: close(*{a:1} | {b:2})',
+    'x: close(*{a:1} | {b:2}) & {b:9, extra:5}',
+    'x: close(*{a:1} | {b:2}) & {a:3}',
+    'x: close(*{a:1} | {b:2}) | {ok:1}',
+    'x: close({a:1} | {b:2}) & {b:2}',
+    'x: close({a:1} | {b:2}) | {ok:1}',
+    'x: close((*{a:1} | {b:2}) & {a:2, b:2}) & {extra:5}',
+    'x: close(({a:1} | {a:2}) & {a:1}) & {extra:5}',
+    'x: close({a:1} | {a:1}) & {extra:5}',
+    'x: close(*{a:1} | 3) & {extra:5}',
+    'x: close(*3 | {a:1}) | {ok:1}',
+    'x: close(*{n:{a:1}} | {b:2}) & {n:{b:2}}',
+    'x: close(*{n:close({a:1})} | {b:2}) & {n:{b:2}}',
+    'x: close(*{a:1, [=~"^b"]: int} | {c:2}) & {b0:"bad"}',
+    'x: close(*{a:1, b?:int, c!:string} | {d:2}) & {b:"free"}',
+    'x: close(*{a:1, n:{b!:int}} | {d:2})',
+    'x: close(*{a:1, n:{b?:int}} | {d:2}) & {n:{b:"bad"}}',
+    'x: close(*{a:1, [=~"^b"]: int} | {c:2}) & {b0:2, extra:3}',
+    'base: *{a:1} | {b:2}\nx: close(base) & {extra:5}',
+    'base: ({a:1} | {a:2}) & {a:1}\nx: close(base) & {extra:5}',
+    'base: close(*{a:1} | {b:2})\nx: close(base) & {extra:5}',
+    'x: close(close(*{a:1} | {b:2})) & {extra:5}',
+    'x: close(close(*{a:1} | {b:2}) & {q:2}) & {extra:5}',
+    'x: close(or([{a:1}])) & {extra:5}',
+    '#T: close(*{a:1} | {b:2})\nx: #T & {extra:5}',
+    '#T: close(*{a:1} | {b:2}) & {a:3}\nx: #T | {ok:1}',
+    '#T: close(*{n:{a:1}} | {b:2}) & {s:3}\nx: #T & {n:{extra:5}}',
+    '#T: {config: close(*{n:{a:1}} | {b:2})}\nx: #T & {config:{n:{extra:5}}}',
+    '#T: close(*{n:{a:1}} | {b:2})\nx: {#T} & {n:{extra:5}}',
+  ]) {
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    const program = load(source);
+    const result = program.evaluate('x');
+    assert.equal(result.ok, oracle.status === 0, source + '\n' + oracle.stderr);
+    if (result.ok) assert.deepEqual(JSON.parse(program.exportJson('x')), JSON.parse(oracle.stdout), source);
+  }
+});
+
+test('close() with selected structs agrees with CUE during completion and compiled validation', () => {
+  const schema = 'base: close(*{name: string, settings: {level: int}, count: *2 | int} | {fallback: true})\n#Config: close(*{name: string, settings: {level: int}, count: *2 | int} | {fallback: true})';
+  const program = load(schema);
+  for (const selection of ['base', '#Config']) {
+    const validator = program.compile(selection);
+    for (const input of [
+      { name: 'service', settings: {level: 1}, count: 2 },
+      { name: 'service', settings: {level: 1, note: 'extra'}, count: 2 },
+      { name: 'service', settings: {level: 1}, count: 2, extra: true },
+      { name: 'service', settings: {level: 'bad'}, count: 2 },
+      { fallback: true },
+    ]) {
+      const source = schema + '\nx: ' + selection + ' & ' + JSON.stringify(input);
+      const oracle = reference(source, ['export', '-e', 'x', '-']);
+      assert.equal(validator.check(input), oracle.status === 0, source + '\n' + oracle.stderr);
+      assert.equal(validator.validate(input).ok, oracle.status === 0, source);
+      const completed = program.complete(selection, input);
+      assert.equal(completed.ok, oracle.status === 0, source);
+      if (completed.ok) assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), JSON.parse(oracle.stdout), source);
+    }
+  }
+});
+
 test('close() agrees with official CUE for external shapes', () => {
   const schema = '#Config: close({nested!: {name!: string}, count?: int})';
   const program = load(schema);
