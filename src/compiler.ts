@@ -880,9 +880,9 @@ function checkFieldComputation(
         return fuel.text >= 0;
       };
       const reader = new DataReader(budget, 0, shareText);
-      const expected = resolveCompiledProjection(reference, fuel.scope, reader, budget);
       // Validation needs every generated regular field to be present in the supplied output.
       const data = new DataReader(budget, level + 1, shareText, true).read(actual, []);
+      const expected = resolveCompiledProjection(reference, fuel.scope, reader, budget, data);
       const result = resolveDeferred(meet(expected, data, budget, level + 1), budget);
       if (validFinal(result, budget, level + 1)) return undefined;
 
@@ -1961,7 +1961,9 @@ class Compiler {
             } else if (reference.operation === "listTransform") {
               this.registerListTransformScopes(reference);
             } else if (reference.operation === "comprehension") {
-              for (const step of reference.plan.steps) this.registerReferenceScopes(step.source);
+              for (const step of reference.plan.steps) {
+                for (const source of step.sources) this.registerReferenceScopes(source);
+              }
             } else if (reference.operation === "scalarChoice") {
               for (const read of reference.reads) this.registerReferenceScopes(read);
             } else if (reference.operation === "stringJoin") {

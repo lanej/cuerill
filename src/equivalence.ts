@@ -287,6 +287,7 @@ export function sameAlternative(
     right.kind !== "struct" ||
     left.closed !== right.closed ||
     left.hasEllipsis !== right.hasEllipsis ||
+    left.generatedClosure !== right.generatedClosure ||
     left.conditionalGuards?.size !== right.conditionalGuards?.size ||
     left.deferredConditionalFields !== right.deferredConditionalFields ||
     left.fields.size !== right.fields.size ||
