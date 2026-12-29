@@ -129,6 +129,7 @@ class ModuleHeader {
   private readonly word = /[A-Za-z_][A-Za-z_0-9]*/y;
   private readonly attributeName = /[\p{L}\p{Nd}_$]+/uy;
   private readonly payloadToken = /[\p{L}\p{Nd}_$]+|[,:;.!?=<>*+\-/&|]/uy;
+  private readonly lineEndToken = /_\|_|\.\.\.|[\p{L}\p{N}_#$]+|[;?]/uy;
 
   constructor(
     private readonly source: Source,
@@ -207,35 +208,101 @@ class ModuleHeader {
       if (repeated !== undefined) fail("syntax", "Repeated CUE @version attribute", repeated.span);
     }
 
-    this.checkVersionAfterPackage();
+    this.checkVersionBody();
     if (version !== undefined && moduleVersion !== undefined) conflictingFileVersion(version.span, moduleVersion);
   }
 
-  private checkVersionAfterPackage(): void {
-    if (!this.source.text.includes("@version(", this.offset)) return;
+  private checkVersionBody(): void {
+    const last = this.source.text.lastIndexOf("@version(");
+    if (last < this.offset) return;
 
-    // A version placed directly after the package clause is still a file attribute.
+    // Inspect declaration boundaries without evaluating or composing the file.
     const start = this.position();
-    if (this.readWord() === "package") {
-      this.skipTrivia();
-      this.readWord();
-      this.skipTrivia();
-      if (this.source.text[this.offset] === ",") {
-        this.advance(this.offset + 1);
-        this.skipTrivia();
-      }
-
-      while (this.source.text[this.offset] === "@") {
-        const attribute = this.attribute();
-        if (attribute.name === "version") {
-          fail("syntax", "CUE @version must be the first file attribute", attribute.span);
-        }
-      }
-    }
-
+    this.scanVersionBody(0, start, last);
     this.offset = start.start;
     this.line = start.line;
     this.column = start.column;
+  }
+
+  private scanVersionBody(depth: number, opening: Span, last: number, closing?: string): void {
+    if (depth > limits.depth) fail("limit", "CUE version inspection exceeds the nesting limit", opening);
+
+    const text = this.source.text;
+    let declaration = true;
+    let canEndLine = false;
+    let field = false;
+    while (this.offset <= last) {
+      const previousLine = this.line;
+      this.skipTrivia();
+      if (this.offset > last) break;
+
+      const char = text[this.offset];
+      if (char === undefined) break;
+
+      if (closing !== undefined && char === closing) {
+        this.advance(this.offset + 1);
+        return;
+      }
+
+      // CUE inserts a comma at a newline after a token that can end a declaration.
+      declaration ||= canEndLine && this.line > previousLine;
+      if (declaration) field = false;
+
+      const span = this.position();
+      if (char === "@") {
+        const attribute = this.attributeToken(depth, true);
+        if (depth === 0 && attribute.name === "version" && (!field || !canEndLine)) {
+          fail("syntax", "CUE @version must be the first file attribute", attribute.span);
+        }
+
+        canEndLine = true;
+      } else {
+        field ||= char === ":";
+        canEndLine = this.scanVersionToken(char, span, depth);
+      }
+
+      declaration = char === ",";
+    }
+
+    if (closing !== undefined) fail("syntax", `Expected '${closing}' when checking CUE version placement`, opening);
+  }
+
+  private scanVersionToken(char: string, span: Span, depth: number): boolean {
+    const text = this.source.text;
+    if (char === '"' || char === "'" || char === "#") {
+      const literal = scanString(
+        text,
+        span,
+        (_marker, start) => {
+          this.advance(start);
+          this.scanVersionBody(depth + 1, span, text.length, ")");
+          return { end: this.offset, tokens: undefined };
+        },
+        "lexical",
+      );
+      if (literal !== undefined) {
+        this.advance(literal.end);
+        return true;
+      }
+    }
+
+    const closing = delimiters.get(char);
+    if (closing !== undefined) {
+      this.advance(this.offset + 1);
+      this.scanVersionBody(depth + 1, span, text.length, closing);
+      return true;
+    }
+
+    numericToken.lastIndex = this.offset;
+    if (numericToken.test(text)) {
+      this.advance(numericToken.lastIndex);
+      return true;
+    }
+
+    this.lineEndToken.lastIndex = this.offset;
+    const token = this.lineEndToken.exec(text)?.[0];
+    this.advance(token === undefined ? this.offset + 1 : this.lineEndToken.lastIndex);
+    return token !== undefined;
   }
 
   private checkAnonymous(attributes: readonly Attribute[], checkSyntax: boolean): void {
@@ -307,7 +374,7 @@ class ModuleHeader {
     return { ...attribute, separator };
   }
 
-  private attributeToken(depth: number): AttributeToken {
+  private attributeToken(depth: number, lexical = false): AttributeToken {
     const start = this.position();
     this.budget.consume(start);
     this.advance(this.offset + 1);
@@ -324,8 +391,13 @@ class ModuleHeader {
 
     const bodyStart = this.offset + 1;
     this.advance(bodyStart);
-    this.attributeBody(start, ")", depth);
-    const body = this.source.text.slice(bodyStart, this.offset - 1);
+    if (lexical) {
+      this.scanVersionBody(depth + 1, start, this.source.text.length, ")");
+    } else {
+      this.attributeBody(start, ")", depth);
+    }
+
+    const body = lexical ? "" : this.source.text.slice(bodyStart, this.offset - 1);
     const span = { ...start, end: this.offset };
     // Attribute keys include any whitespace before '(' in the CUE loader.
     return { name: nameEnd === bodyStart - 1 ? name : undefined, span, body };

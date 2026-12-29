@@ -26,7 +26,7 @@ Cuerill currently implements a subset of CUE **v0.17.0**. An unversioned source 
 
 Effective versions other than v0.17.0 produce an `unsupported` diagnostic during loading, before any configuration or validator is returned. File and module declarations take precedence over the fallback. Package version selection applies to evaluation, completion, compiled validation, and projections.
 
-`loadModule()` checks version attributes in discovered file preambles before applying build tags or selecting a named package. This includes test and tool files and a misplaced attribute immediately after the package clause. Attributes later in the body of an unselected file are outside this check.
+`loadModule()` checks the placement of file-level `@version` attributes in discovered sources before applying build tags or selecting a named package. This includes test and tool files and attributes after the package clause, imports, or other declarations. Field attributes, nested attributes, comments, and string contents do not declare the file's version.
 
 ## Loading imported packages
 
