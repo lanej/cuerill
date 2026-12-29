@@ -1754,7 +1754,7 @@ class Analyzer {
     return choice({ kind: "scalar", type: "any", sources: [expr.span] });
   }
 
-  private scalarCallRead(expr: Expr, scope: Scope, depth: number): OperandReference | NestedScalarCall | undefined {
+  private scalarCallRead(expr: Expr, scope: Scope, depth: number): OperandReference | NestedScalarCall | ArithmeticExpression | undefined {
     this.budget.consume(expr.span);
     if (depth >= limits.depth) fail("limit", "CUE scalar call nesting limit exceeded", expr.span);
 
@@ -1763,6 +1763,18 @@ class Analyzer {
     if (source !== undefined) {
       this.registerArithmeticScopes([source]);
       return source;
+    }
+
+    if (candidate.kind === "arithmetic" || candidate.kind === "integerArithmetic" || candidate.kind === "sign") {
+      const arithmetic = this.arithmeticPlan(candidate, scope, (node) => this.deferredOperand(node, scope),
+        (node, level) => this.arithmeticCallOperand(node, scope, level), depth + 1,
+      );
+      if (arithmetic !== undefined && (arithmetic.reads.length > 0 || arithmetic.plan.some((step) => step.kind === "call"))) {
+        this.registerArithmeticScopes(arithmetic.reads);
+        return { kind: "arithmetic", steps: arithmetic.plan, span: candidate.span };
+      }
+
+      return undefined;
     }
 
     if (candidate.kind !== "call") return undefined;
@@ -2373,12 +2385,9 @@ class Analyzer {
       return undefined;
     }
 
-    const arithmetic = this.arithmeticPlan(expr, scope, (node) => this.deferredOperand(node, scope), (node) => {
-      if (node.kind !== "call") return undefined;
-
-      const candidate = this.scalarCallRead(node, scope, 0);
-      return isNestedScalarCall(candidate) ? candidate : undefined;
-    });
+    const arithmetic = this.arithmeticPlan(expr, scope, (node) => this.deferredOperand(node, scope),
+      (node, depth) => this.arithmeticCallOperand(node, scope, depth),
+    );
     if (!arithmetic) return undefined;
 
     const { plan, reads } = arithmetic;
@@ -2406,6 +2415,13 @@ class Analyzer {
     return choice({ kind: "scalar", type: "any", sources: [span] });
   }
 
+  private arithmeticCallOperand(node: Expr, scope: Scope, depth: number): NestedScalarCall | undefined {
+    if (node.kind !== "call") return undefined;
+
+    const candidate = this.scalarCallRead(node, scope, depth);
+    return isNestedScalarCall(candidate) ? candidate : undefined;
+  }
+
   private registerArithmeticScopes(reads: readonly OperandReference[]): void {
     for (const read of reads) {
       if (read.scope !== undefined) this.referencedScopes.add(read.scope);
@@ -2416,7 +2432,8 @@ class Analyzer {
     expr: Expr,
     scope: Scope,
     read: (node: Expr) => OperandReference | undefined,
-    readCall?: (node: Expr) => NestedScalarCall | undefined,
+    readCall?: (node: Expr, depth: number) => NestedScalarCall | undefined,
+    depth = 0,
   ): { plan: ArithmeticStep[]; reads: OperandReference[] } | undefined {
     const plan: ArithmeticStep[] = [];
     const reads: OperandReference[] = [];
@@ -2456,7 +2473,7 @@ class Analyzer {
           return true;
         }
 
-        const call = readCall?.(node);
+        const call = readCall?.(node, depth);
         if (call !== undefined) {
           plan.push({ kind: "call", call, span });
           return true;
@@ -2471,7 +2488,7 @@ class Analyzer {
       return true;
     };
 
-    return append(expr, 0) ? { plan, reads } : undefined;
+    return append(expr, depth) ? { plan, reads } : undefined;
   }
 
   private fieldBound(expr: Expr, scope: Scope, references: FieldReference[]): Choice | undefined {
