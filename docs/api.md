@@ -155,7 +155,7 @@ The string selection APIs accept dot-separated identifiers ending in a definitio
 
 Bare references look for an unquoted field in the nearest enclosing struct, then continue toward the package scope. Forward references are allowed. Static selectors such as `local.options.port`, `local."http-port"`, and `#Defaults.port` can traverse unambiguous regular structs. Ordinary lookups require a concrete scalar in the analyzed schema. A direct scalar assignment can defer lookup until conjunctions and external data have been combined. This includes a sibling, a field in an enclosing struct, and a static path such as `settings.port` or `settings["port-number"]`. An integer literal index can select a supplied list element. A selector such as `copyOf: settings.port` can also defer a lookup from inside `settings`.
 
-For example, `load('#Config: {settings!: {port!: int}, client: {listen: settings.port}}').complete('#Config', { settings: { port: 8080 } })` completes `client.listen` to `8080`. The source remains in its original lexical scope, and setting the destination alone does not supply it. Evaluation and completion report missing and conflicting values at the affected field. Compilation and schema generation require a single statically determined source and cannot turn a receiver's default branch into a fixed validation rule. Definition-qualified references, deferred compound expressions, unresolved structural alternatives, and reference cycles that need fixpoint evaluation remain outside this subset.
+For example, `load('#Config: {settings!: {port!: int}, client: {listen: settings.port}}').complete('#Config', { settings: { port: 8080 } })` completes `client.listen` to `8080`. The source remains in its original lexical scope, and setting the destination alone does not supply it. Evaluation and completion report missing and conflicting values at the affected field. For a direct scalar assignment, compilation and schema generation require a single statically determined source. Definition-qualified references, deferred compound expressions, unresolved structural alternatives, and reference cycles that need fixpoint evaluation remain outside this subset.
 
 ```cue
 service: {
@@ -165,6 +165,12 @@ service: {
     metrics: {target: port}
 }
 ```
+
+## Bounds from sibling fields
+
+A field can use a numeric sibling as the operand of `<`, `<=`, `>`, or `>=`. For example, `#Window: {start!: number, end!: number & >=start}` checks that `end` is at least `start`. Completion resolves the source from the unified object and can use a concrete authored default. The reusable compiled validator checks the two supplied numbers, including when the schema is used for elements of a list. Two bounds can read each other when both fields have concrete values, or when both fields declare numeric types in a compiled schema. An absent optional destination imposes no bound. A supplied destination still needs its source, even if the source declaration is optional.
+
+TypeScript emits the fields and lists the cross-field bound in `runtimeOnly`. JSON Schema exports the corresponding numeric limit if the source is fixed and present. JSON Schema export reports `unsupported` for a live sibling bound, which the compiled validator can check. Bounds that read a qualified selector, combine with a deferred alias or length on the same field, or require evaluation within unresolved structural alternatives remain outside this subset.
 
 ## Labels and selection
 

@@ -7,7 +7,7 @@ import {
   permanentStringConflict,
   sortedListElements,
 } from "./string-list-order.js";
-import { Budget, invalidDefinition, viable } from "./value.js";
+import { Budget, invalidDefinition, isBoundReference, viable } from "./value.js";
 import type { Choice } from "./value.js";
 
 export interface TypeOptions {
@@ -121,6 +121,33 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
     }
   }
 
+  const inspectedPatterns = new WeakSet<Choice>();
+  function notePatternBounds(value: Choice, depth: number): void {
+    consume(value, depth);
+    if (runtimeOnly.has("cross-field numeric bounds") || inspectedPatterns.has(value)) return;
+
+    inspectedPatterns.add(value);
+    for (const atom of value.branches) {
+      consume(value, depth);
+      if (atom.kind === "struct") {
+        for (const field of atom.fields.values()) {
+          if (field.references?.some(isBoundReference) === true) {
+            runtimeOnly.add("cross-field numeric bounds");
+            return;
+          }
+
+          notePatternBounds(field.value, depth + 1);
+        }
+        if (atom.pattern) notePatternBounds(atom.pattern, depth + 1);
+
+        for (const rule of atom.labelRules ?? []) notePatternBounds(rule.value, depth + 1);
+      } else if (atom.kind === "list") {
+        for (const item of atom.prefix) notePatternBounds(item, depth + 1);
+        if (atom.rest) notePatternBounds(atom.rest, depth + 1);
+      }
+    }
+  }
+
   function unionFields(choice: Choice, depth: number): ReadonlySet<string> | undefined {
     if (options?.normalizeUnions !== true || choice.branches.length < 2) {
       return undefined;
@@ -219,11 +246,14 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
               continue;
             }
 
+            if (field.references?.some(isBoundReference) === true) runtimeOnly.add("cross-field numeric bounds");
+
             const type = render(field.value, depth + 1);
             parts.push(`${JSON.stringify(key)}${field.presence === "optional" ? "?" : ""}: ${type}`);
           }
           if (atom.labelRules) {
             runtimeOnly.add("selective field patterns");
+            for (const rule of atom.labelRules) notePatternBounds(rule.value, depth + 1);
           }
 
           if (atom.pattern) {

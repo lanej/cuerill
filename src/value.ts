@@ -68,7 +68,13 @@ export interface FieldReference {
   readonly span: Span;
   readonly scope?: symbol;
   readonly selectors?: readonly (string | number)[];
-  readonly operation?: "length";
+  readonly operation?: "length" | Bound;
+}
+
+export type BoundReference = FieldReference & { readonly operation: Bound };
+
+export function isBoundReference(reference: FieldReference): reference is BoundReference {
+  return reference.operation !== undefined && reference.operation !== "length";
 }
 
 export function sameFieldReference(left: FieldReference, right: FieldReference): boolean {
