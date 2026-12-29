@@ -1,6 +1,7 @@
 import { fail, limits } from "./ast.js";
 import type { Span } from "./ast.js";
-import type { Source } from "./load-package.js";
+import { conflictingFileVersion } from "./load-package.js";
+import type { ModuleLanguageVersion, Source } from "./load-package.js";
 import { numericToken, parseNumeric } from "./numeric.js";
 import { parse } from "./parser.js";
 import { scanString } from "./string.js";
@@ -134,10 +135,18 @@ class ModuleHeader {
     private readonly budget: Budget,
   ) {}
 
-  read(tags: ReadonlySet<string>, checkAnonymous: boolean): PackageFile | undefined {
+  read(
+    tags: ReadonlySet<string>,
+    moduleVersion: ModuleLanguageVersion | undefined,
+    versionOnly: boolean,
+  ): PackageFile | undefined {
     const attributes: Attribute[] = [];
     this.skipTrivia();
     while (this.source.text[this.offset] === "@") attributes.push(this.attribute());
+
+    this.checkVersion(attributes, moduleVersion);
+
+    if (versionOnly) return undefined;
 
     let condition: Attribute | undefined;
     let ignore: Attribute | undefined;
@@ -168,7 +177,7 @@ class ModuleHeader {
 
     const start = this.position();
     if (this.readWord() !== "package") {
-      this.checkAnonymous(attributes, checkAnonymous);
+      this.checkAnonymous(attributes, moduleVersion === undefined);
       return undefined;
     }
 
@@ -179,13 +188,54 @@ class ModuleHeader {
     if (name === undefined) fail("syntax", "Expected CUE package name", this.position());
 
     if (name === "_") {
-      this.checkAnonymous(attributes, checkAnonymous);
+      this.checkAnonymous(attributes, moduleVersion === undefined);
       return undefined;
     }
 
     if (!packageIdentifier.test(name)) fail("unsupported", "Unsupported CUE package name", start);
 
     return { name, source: condition === undefined ? this.source : this.maskAttributes([condition]) };
+  }
+
+  private checkVersion(attributes: readonly Attribute[], moduleVersion: ModuleLanguageVersion | undefined): void {
+    const version = attributes.find((attribute) => attribute.name === "version");
+    if (version !== undefined) {
+      if (version !== attributes[0]) fail("syntax", "CUE @version must be the first file attribute", version.span);
+
+      parse(this.source.text.slice(0, version.span.end), this.source.file);
+      const repeated = attributes.slice(1).find((attribute) => attribute.name === "version");
+      if (repeated !== undefined) fail("syntax", "Repeated CUE @version attribute", repeated.span);
+    }
+
+    this.checkVersionAfterPackage();
+    if (version !== undefined && moduleVersion !== undefined) conflictingFileVersion(version.span, moduleVersion);
+  }
+
+  private checkVersionAfterPackage(): void {
+    if (!this.source.text.includes("@version(", this.offset)) return;
+
+    // A version placed directly after the package clause is still a file attribute.
+    const start = this.position();
+    if (this.readWord() === "package") {
+      this.skipTrivia();
+      this.readWord();
+      this.skipTrivia();
+      if (this.source.text[this.offset] === ",") {
+        this.advance(this.offset + 1);
+        this.skipTrivia();
+      }
+
+      while (this.source.text[this.offset] === "@") {
+        const attribute = this.attribute();
+        if (attribute.name === "version") {
+          fail("syntax", "CUE @version must be the first file attribute", attribute.span);
+        }
+      }
+    }
+
+    this.offset = start.start;
+    this.line = start.line;
+    this.column = start.column;
   }
 
   private checkAnonymous(attributes: readonly Attribute[], checkSyntax: boolean): void {
@@ -347,7 +397,8 @@ export function readModuleHeader(
   source: Source,
   tags: ReadonlySet<string>,
   budget: Budget,
-  checkAnonymous = false,
+  moduleVersion: ModuleLanguageVersion | undefined,
+  versionOnly: boolean,
 ): PackageFile | undefined {
   const start = { file: source.file, start: 0, end: 0, line: 1, column: 1 };
   budget.consume(start, 1 + Math.ceil(source.text.length / 32));
@@ -366,5 +417,5 @@ export function readModuleHeader(
   }
 
   const normalized = source.text.startsWith("\uFEFF") ? { ...source, text: " " + source.text.slice(1) } : source;
-  return new ModuleHeader(normalized, budget).read(tags, checkAnonymous);
+  return new ModuleHeader(normalized, budget).read(tags, moduleVersion, versionOnly);
 }

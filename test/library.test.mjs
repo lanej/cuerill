@@ -1886,8 +1886,12 @@ test('module language version is authoritative for the root and each resolved im
     () => load([marked], {moduleLanguageVersion}),
     () => load(source, {resolveImport: () => ({sources:[marked],moduleLanguageVersion})}),
   ]) {
-    assert.throws(run, error =>
-      error.diagnostic?.code === 'conflict' && error.diagnostic.sources[0].file === marked.file);
+    assert.throws(run, error => {
+      assert.equal(error.diagnostic?.code, 'conflict');
+      assert.match(error.diagnostic.message, /v0\.17\.0/);
+      assert.deepEqual(error.diagnostic.sources, [parse(marked.text, marked.file).languageVersion.span, range]);
+      return true;
+    });
   }
 
   assert.throws(() => load([
@@ -1980,7 +1984,7 @@ test('module build attributes report source positions and bound nested condition
     ['@if(prod)\npackage\napp', 'syntax', 3],
     ['@if(!prod)\npackage app\nvalue: \uFEFF1', 'syntax', 3],
     ['@if(!prod)\n@unknown()\npackage app', 'unsupported', 2],
-    ['@if(!prod)\n@version(v0.17.0)\npackage app', 'conflict', 2],
+    ['@if(!prod)\n@version(v0.17.0)\npackage app', 'syntax', 2],
   ]) {
     assert.throws(() => loadModule(source(text)), error =>
       error.diagnostic?.code === code && error.diagnostic.sources[0].file === 'tagged.cue' &&
@@ -1993,6 +1997,27 @@ test('module build attributes report source positions and bound nested condition
   assert.throws(() => loadModule(source(tagged)), error =>
     error.diagnostic?.code === 'unsupported' && error.diagnostic.sources[0].start === offset &&
     error.diagnostic.sources[0].column === offset - tagged.indexOf('\n'));
+});
+
+test('module header version diagnostics run before build and package selection', () => {
+  const manifest = 'module:"example.test/app@v0"\nlanguage: version:"v0.17.0"';
+  for (const header of ['@version(v0.17.0)\n@if(prod)', '@version(v0.18.0)\n@ignore()', '@version(v0.17.0)']) {
+    const host = moduleTree({
+      'cue.mod/module.cue': manifest,
+      'main.cue': 'package app\nx:1',
+      'peer.cue': header + '\npackage other\ny:2',
+    });
+    assert.throws(() => loadModule(host,{packageName:'app'}), error => {
+      assert.equal(error.diagnostic?.code, 'conflict');
+      const [attribute, version] = error.diagnostic.sources;
+      assert.equal(attribute.file,'peer.cue');
+      assert.equal(attribute.line,1);
+      assert.match(header.slice(attribute.start,attribute.end), /^@version\(v0\.1[78]\.0\)$/);
+      assert.equal(version.file,'cue.mod/module.cue');
+      assert.equal(manifest.slice(version.start,version.end),'"v0.17.0"');
+      return true;
+    }, header);
+  }
 });
 
 test('module host reports unsupported versions, pin mismatches, missing sources, and import cycles', () => {

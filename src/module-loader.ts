@@ -366,14 +366,13 @@ class ModuleReader {
       if (!name.endsWith(".cue") || name.startsWith(".") || name.startsWith("_")) continue;
 
       const special = name.endsWith("_test.cue") || name.endsWith("_tool.cue");
-      if (special && module !== this.legacy) continue;
-
       const path = directory === "." ? name : `${directory}/${name}`;
       const source = this.sourceFile(module, path);
       if (source === undefined) fail("reference", `Unable to read listed CUE source ${path}`, span);
 
       const tags = module === this.root ? this.tags : this.dependencyTags;
-      const candidate = readModuleHeader(source, tags, this.budget, module === this.legacy);
+      const version = module === this.legacy ? undefined : module.manifest.language;
+      const candidate = readModuleHeader(source, tags, this.budget, version, special && version !== undefined);
       if (candidate !== undefined) {
         files.push(special && candidate.source !== undefined ? { ...candidate, special: true } : candidate);
       }

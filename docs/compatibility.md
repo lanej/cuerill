@@ -1,6 +1,6 @@
 # CUE compatibility
 
-The v0.17.0 binary is the semantic oracle. CI also uses v0.18.1 to check version declarations, precedence, and version-sensitive embedding behavior. Supported syntax is exercised against the upstream CUE CLI in CI. Rejections due to scope or resource limits are part of the release-candidate contract.
+The v0.17.0 binary is the semantic oracle. CI also uses v0.18.1 to check version declarations, precedence, and version-sensitive embedding behavior. The v0.18.1 binary retains its exact integer division and list reducer result kinds even with a v0.17.0 file declaration. Supported syntax is exercised against the upstream CUE CLI in CI. Rejections due to scope or resource limits are part of the release-candidate contract.
 
 | Area | Supported in 0.1.0-rc.1 | Explicit exclusions and boundaries |
 | --- | --- | --- |
