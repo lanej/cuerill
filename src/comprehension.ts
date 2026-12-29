@@ -1,5 +1,6 @@
 import { CueBytes } from "./bytes.js";
 import { isNumeric } from "./numeric.js";
+import { predeclaredType } from "./predeclared.js";
 import { fail, limits } from "./ast.js";
 import type { Comprehension, Declaration, Expr, Selector, Span } from "./ast.js";
 import type { Budget } from "./value.js";
@@ -165,7 +166,7 @@ export function checkNames(expr: Expr, known: KnownName, budget: Budget, allowDe
     case "bottom":
       return;
     case "reference":
-      if (known(expr.name, expr.span) === false && (expr.name !== "bytes" || expr.selectors !== undefined)) {
+      if (known(expr.name, expr.span) === false && (expr.selectors !== undefined || !predeclaredType(expr.name))) {
         fail("reference", `Unknown CUE name ${expr.name}`, expr.span);
       }
 
