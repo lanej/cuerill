@@ -11,6 +11,7 @@ import {
   Budget,
   choice,
   isBoundReference,
+  labelConstraint,
   meet,
   presentOperandBranches,
   sameFieldReference,
@@ -438,7 +439,7 @@ class DeferredFields {
 
   private arithmeticInput(frame: StructFrame, reference: PathReference, path: Path): ArithmeticInput | undefined {
     const { span } = reference;
-    const located = this.source(frame, reference, path, true);
+    const located = this.source(frame, reference, path, "arithmetic");
     const candidates = this.requireConcrete
       ? located.value.branches
       : presentOperandBranches(located.value, (units) => {
@@ -593,8 +594,15 @@ class DeferredFields {
       );
     }
 
-    const source = this.source(frame, reference, path);
+    if (this.requireConcrete && reference.operation === undefined && reference.packageReceiver === true) {
+      return reject("unsupported", "A live package-qualified CUE alias requires its original package receiver", path, [
+        span,
+      ]);
+    }
+
+    const source = this.source(frame, reference, path, reference.operation === undefined ? "alias" : undefined);
     let constraint = source.value;
+    let live = false;
     if (reference.operation === "length") {
       const binding = this.resolve(source.value, source.path, source.parent, source.path.length);
       const selected = builtinOperand(binding, this.budget, span);
@@ -613,26 +621,37 @@ class DeferredFields {
 
       constraint = builtinLength(selected, span, this.budget);
     } else {
+      this.budget.consume(span, constraint.branches.length);
       if (constraint.branches.some((branch) => branch.kind !== "scalar")) {
         return reject("unsupported", "Deferred field references require a scalar source", path, [span]);
       }
 
-      const first = constraint.branches[0];
-      if (this.requireConcrete && first && (constraint.branches.length !== 1 || !("literal" in first))) {
-        return reject(
-          "unsupported",
-          "Deferred field references need a concrete source for compilation or type generation",
-          path,
-          [span],
-        );
+      if (this.requireConcrete && constraint.branches.length > 0) {
+        const first = present(constraint.branches[0]);
+        live =
+          source.mayBeAbsent ||
+          constraint.branches.length !== 1 ||
+          first.kind !== "scalar" ||
+          first.labelKeys !== undefined ||
+          !("literal" in first);
       }
     }
 
     const value = meet(constraint, field.value, this.budget, path.length);
-    return { presence: field.presence, value };
+
+    return {
+      presence: field.presence,
+      value,
+      ...(live && value.branches.length > 0 ? { references: [reference] } : {}),
+    };
   }
 
-  private source(frame: StructFrame, reference: DirectReference, destination: Path, arithmetic = false): Source {
+  private source(
+    frame: StructFrame,
+    reference: DirectReference,
+    destination: Path,
+    preparePath?: "alias" | "arithmetic",
+  ): Source {
     const { scope, span, name } = reference;
     let owner = frame;
     while (scope !== undefined && owner.atom.lexicalScopes?.has(scope) !== true) {
@@ -650,7 +669,8 @@ class DeferredFields {
       owner = parent;
     }
 
-    const acceptShape = this.requireConcrete && (arithmetic || isBoundReference(reference));
+    const prepareAlias = this.requireConcrete && preparePath === "alias";
+    const acceptShape = this.requireConcrete && (preparePath !== undefined || isBoundReference(reference));
     const acceptRequired = this.requireConcrete && (scope !== undefined || reference.operation === "length");
     const available = (field: FieldValue | undefined): field is FieldValue =>
       field !== undefined &&
@@ -689,7 +709,8 @@ class DeferredFields {
 
       if (atom.kind === "struct" && typeof key === "string") {
         owner = this.frame(atom, path, owner);
-        const field = atom.fields.get(key);
+        const field =
+          atom.fields.get(key) ?? (prepareAlias ? this.aliasPatternSource(atom, key, path.length, span) : undefined);
         if (!available(field)) return unavailable(`CUE field ${key} has no supplied value`);
 
         mayBeAbsent ||= field.presence === "optional";
@@ -697,6 +718,10 @@ class DeferredFields {
       } else if (atom.kind === "list" && typeof key === "number") {
         const [minimum, maximum] = listLengthRange(atom);
         const item = atom.prefix[key] ?? (acceptShape && key < maximum ? atom.rest : undefined);
+        if (item === undefined && prepareAlias && key >= maximum) {
+          return { value: { branches: [], sources: [span] }, path: [...path, key], parent: owner, mayBeAbsent: true };
+        }
+
         if (!item) return unavailable("A deferred CUE index needs a supplied element");
 
         mayBeAbsent ||= key >= minimum;
@@ -709,6 +734,14 @@ class DeferredFields {
     }
 
     return { value, path, parent: owner, mayBeAbsent };
+  }
+
+  private aliasPatternSource(atom: Struct, key: string, depth: number, span: Span): FieldValue {
+    const value =
+      labelConstraint(key, atom.pattern, atom.labelRules, this.budget, depth + 1) ??
+      (atom.closed ? { branches: [], sources: [span] } : choice({ kind: "scalar", type: "any", sources: [span] }));
+
+    return { presence: "optional", value };
   }
 
   private referencedValue(

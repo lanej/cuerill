@@ -77,7 +77,8 @@ export interface PathReference {
   readonly selectors?: readonly (string | number)[];
 }
 
-export type DirectReference = PathReference & { readonly operation?: "length" | Bound };
+export type AliasReference = PathReference & { readonly operation?: undefined; readonly packageReceiver?: true };
+export type DirectReference = AliasReference | BoundReference | (PathReference & { readonly operation: "length" });
 
 export interface ArithmeticReference {
   readonly operation: "arithmetic";
@@ -105,6 +106,7 @@ export function sameFieldReference(left: FieldReference, right: FieldReference):
   return (
     left.name === right.name &&
     left.operation === right.operation &&
+    (left.operation !== undefined || right.operation !== undefined || left.packageReceiver === right.packageReceiver) &&
     left.scope === right.scope &&
     left.selectors?.length === right.selectors?.length &&
     (left.selectors?.every((part, index) => part === right.selectors?.[index]) ?? true)

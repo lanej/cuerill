@@ -15,7 +15,16 @@ import { dataMembership, dataUniqueness } from "./list-equality.js";
 import { DataReader } from "./data.js";
 import { matchesList } from "./list-match.js";
 import { acceptsScalar, Budget, invalidDefinition, isBoundReference, isNumber, stringBoundsWork } from "./value.js";
-import type { ArithmeticReference, Atom, BoundReference, Choice, Constraint, PathReference, Struct } from "./value.js";
+import type {
+  AliasReference,
+  ArithmeticReference,
+  Atom,
+  BoundReference,
+  Choice,
+  Constraint,
+  PathReference,
+  Struct,
+} from "./value.js";
 
 interface Fuel {
   remaining: number;
@@ -358,7 +367,7 @@ function checkFieldArithmetic(
 
 function withFieldRules(
   shape: Compiled,
-  rules: readonly { key: string; reference: BoundReference | ArithmeticReference }[],
+  rules: readonly { key: string; reference: AliasReference | BoundReference | ArithmeticReference }[],
 ): Compiled {
   const checkRules = (input: Record<string, unknown>, fuel: Fuel, level: number) => {
     for (const { key, reference } of rules) {
@@ -380,10 +389,38 @@ function withFieldRules(
       if (boundary === fieldWorkLimit) return { key, reference, code: "limit", message: limit } as const;
 
       if (boundary === missingFieldSource) {
-        return { key, reference, code: "required", message: "Missing source field for a CUE bound" } as const;
+        return {
+          key,
+          reference,
+          code: "required",
+          message:
+            reference.operation === undefined
+              ? "Missing source field for a CUE alias"
+              : "Missing source field for a CUE bound",
+        } as const;
       }
 
       const actual = input[key];
+      if (reference.operation === undefined) {
+        if (boundary !== null && typeof boundary === "object") {
+          return { key, reference, code: "unsupported", message: "Live CUE alias sources must be scalar" } as const;
+        }
+
+        if (typeof boundary === "string" && typeof actual === "string") {
+          fuel.remaining -= Math.ceil(Math.min(boundary.length, actual.length) / 32);
+          if (fuel.remaining < 0) return { key, reference, code: "limit", message: limit } as const;
+        }
+
+        if (
+          (boundary === null || typeof boundary === "boolean" || typeof boundary === "string" || isNumber(boundary)) &&
+          actual === boundary
+        ) {
+          continue;
+        }
+
+        return { key, reference, code: "conflict", message: "Value does not match the CUE alias source" } as const;
+      }
+
       let order: number;
       if (reference.valueType === "string" && typeof actual === "string" && typeof boundary === "string") {
         fuel.remaining -= stringOrderWork(actual, boundary);
@@ -416,14 +453,14 @@ function withFieldRules(
       const failure = shape.explain(input, fuel, path);
       if (failure || !record(input)) return failure;
 
-      const bound = checkRules(input, fuel, path.length);
+      const rule = checkRules(input, fuel, path.length);
 
       return (
-        bound && {
-          code: bound.code,
-          message: bound.message,
-          path: [...path, bound.key],
-          sources: [bound.reference.span],
+        rule && {
+          code: rule.code,
+          message: rule.message,
+          path: [...path, rule.key],
+          sources: [rule.reference.span],
         }
       );
     },
@@ -729,7 +766,7 @@ class Compiler {
 
         const fields = new Map<string, Compiled & { readonly required: boolean }>();
         const required: string[] = [];
-        const rulesByField: { key: string; reference: BoundReference | ArithmeticReference }[] = [];
+        const rulesByField: { key: string; reference: AliasReference | BoundReference | ArithmeticReference }[] = [];
         for (const [key, field] of atom.fields) {
           const mandatory = field.presence !== "optional";
           if (mandatory) required.push(key);
@@ -746,7 +783,10 @@ class Compiler {
                   this.liveScopes.add(step.reference.scope);
                 }
               }
-            } else if (!isBoundReference(reference) || reference.valueType === undefined) {
+            } else if (
+              reference.operation === "length" ||
+              (isBoundReference(reference) && reference.valueType === undefined)
+            ) {
               fail("unsupported", "A compiled CUE bound needs an ordered source field", reference.span);
             } else if (reference.scope !== undefined) {
               this.liveScopes.add(reference.scope);
