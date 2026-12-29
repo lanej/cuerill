@@ -264,6 +264,15 @@ export function generateSchema(value: Choice): { [key: string]: Json } {
         let minimum = 0;
         let maximum: number | undefined;
         for (const test of input.stringTests ?? []) {
+          if (test.kind === "validJson") {
+            spend(1, depth);
+            if (!("literal" in input)) {
+              fail("unsupported", "JSON Schema export does not support CUE JSON text validity", present(input.sources[0]));
+            }
+
+            continue;
+          }
+
           if (isTimeTest(test)) {
             spend(1, depth);
             if (!("literal" in input)) {

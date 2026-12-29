@@ -1,11 +1,12 @@
 import { isCalendarDate, isTimestamp } from "./calendar.js";
+import { validJson } from "./json-text.js";
 
 export type ContentTest =
   | { readonly kind: "minRunes" | "maxRunes"; readonly count: number }
   | { readonly kind: "prefix" | "suffix" | "contains"; readonly text: string };
 
 export type TimeTest = { readonly kind: "calendarDate" | "timestamp" };
-export type StringTest = ContentTest | TimeTest;
+export type StringTest = ContentTest | TimeTest | { readonly kind: "validJson" };
 
 export function isTimeTest(test: StringTest): test is TimeTest {
   return test.kind === "calendarDate" || test.kind === "timestamp";
@@ -25,6 +26,8 @@ export function stringTestsWork(value: string, tests: readonly StringTest[]): nu
   for (const test of tests) {
     if (test.kind === "calendarDate") {
       units++;
+    } else if (test.kind === "validJson") {
+      units += 1 + Math.ceil(value.length / 8);
     } else if (test.kind === "contains") {
       units += 1 + Math.ceil((value.length * test.text.length) / 32);
     } else {
@@ -45,6 +48,8 @@ export function matchesStringTests(value: string, tests: readonly StringTest[]):
       }
     } else if (isTimeTest(test)) {
       if (!(test.kind === "calendarDate" ? isCalendarDate(value) : isTimestamp(value))) return false;
+    } else if (test.kind === "validJson") {
+      if (!validJson(value)) return false;
     } else if (test.kind === "contains") {
       if (!value.includes(test.text)) return false;
     } else if (test.kind === "prefix") {

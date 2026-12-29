@@ -105,8 +105,13 @@ export function loadPackage(source: string | readonly Source[], options: LoadOpt
       for (const spec of file.imports) {
         context.budget.consume(spec.span, 1 + Math.ceil(spec.path.length / 32));
         const standard =
-          spec.path === "strings" || spec.path === "list" || spec.path === "time" ? spec.path : undefined;
-        const request = standard !== undefined ? { location: standard, packageName: standard } : importRequest(spec);
+          spec.path === "strings" || spec.path === "list" || spec.path === "time" || spec.path === "encoding/json"
+            ? spec.path
+            : undefined;
+        const request =
+          standard === undefined
+            ? importRequest(spec)
+            : { location: standard, packageName: standard === "encoding/json" ? "json" : standard };
         const alias = spec.alias ?? request.packageName;
         if (localNames.has(alias) || bindings.has(alias)) {
           fail("reference", `CUE import name ${alias} is already declared in this file`, spec.span);
