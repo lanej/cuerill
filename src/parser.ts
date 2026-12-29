@@ -13,7 +13,7 @@ interface Token {
 const identifier = /^[A-Za-z][A-Za-z_0-9]*$/;
 const definition = /^#[A-Za-z_][A-Za-z_0-9]*$/;
 const lexeme =
-  /[ \t\r\n]+|\/\/[^\r\n]*|#[A-Za-z_][A-Za-z_0-9]*|[A-Za-z_][A-Za-z_0-9]*|-?(?:0(?:[xX][0-9a-fA-F_]*|[bo][\d_]*)|(?:\d[\d_]*(?:\.(?!\.)[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?[\d_]+|[KMGTP]i?)?)|\.\.\.|=~|!~|!=|>=|<=|<-|[{}[\]():,!?&|<>*.]/gy;
+  /[ \t\r\n]+|\/\/[^\r\n]*|_\|_|#[A-Za-z_][A-Za-z_0-9]*|[A-Za-z_][A-Za-z_0-9]*|-?(?:0(?:[xX][0-9a-fA-F_]*|[bo][\d_]*)|(?:\d[\d_]*(?:\.(?!\.)[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?[\d_]+|[KMGTP]i?)?)|\.\.\.|=~|!~|!=|>=|<=|<-|[{}[\]():,!?&|<>*.]/gy;
 
 function tokenize(source: string, file: string): Token[] {
   const tokens: Token[] = [];
@@ -300,6 +300,8 @@ class Parser {
       case "bool":
       case "_":
         return { kind: "primitive", type: text, span };
+      case "_|_":
+        return { kind: "bottom", span };
       case "null":
         return { kind: "literal", value: null, span };
       case "true":

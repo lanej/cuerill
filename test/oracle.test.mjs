@@ -169,6 +169,10 @@ test('local references and static selectors agree with official CUE export', () 
     'x: {inner: {child: {v: 1}}, b: inner.child.v}',
     'x: {a: 1, b: x.a}',
     'x: {l: {a: r.b, c: 2}, r: {b: l.c}}',
+    'x: b.port\nb: {port: 2, copy: x}',
+    'b: {port: 2, copy: x}\nx: b.port',
+    'x: #B.port\n#B: {port: 2, copy: x}',
+    'x: {r: {b: l.c}, l: {a: r.b, c: 2}}',
     '#Defaults: {port: 80}\nx: {port: #Defaults.port}',
     '#Defaults: {port: 80, alias: #Defaults.port}\nx: #Defaults',
     'a: 7\nx: {a: 1}\nx: {b: a}',
@@ -644,5 +648,118 @@ test('combined configuration agrees across CUE, completion, compiled validation,
     assert.equal(compiled.check(value), oracle.status === 0, input);
     assert.equal(compiled.validate(value).ok, oracle.status === 0, input);
     assert.equal(checkJson(value), oracle.status === 0, input);
+  }
+});
+
+test('explicit bottom agrees with official CUE in selection, conjunctions, and alternatives', () => {
+  for (const [source, selection, valid] of [
+    ['x: _|_\ny: 2', undefined, false],
+    ['x: _|_\ny: 2', 'y', true],
+    ['x: _|_\ny: 2', 'x', false],
+    ['#B: _|_\nx: 1', undefined, false],
+    ['#B: _|_\nx: 1', 'x', true],
+    ['#B: _|_\nx: 1', '#B', false],
+    ['#B: 1 & 2\nx: 1', undefined, false],
+    ['#B: 1 & 2\nx: 1', 'x', true],
+    ['#B: {blocked!: _|_}\nx: 1', undefined, false],
+    ['#B: {blocked!: _|_}\nx: 1', 'x', true],
+    ['#B: _|_\nx: #B | 2', 'x', true],
+    ['base: _|_\nx: base | 2', 'x', true],
+    ['#B: {leaf: _|_}\nx: #B.leaf | 2', 'x', true],
+    ['x: {base: _|_, copy: base | 2}', 'x', false],
+    ['#A: _|_\nx: #A.unknown | 3', 'x', true],
+    ['#B: {bad?: _|_, leaf: 2}\nx: #B.leaf', 'x', true],
+    ['#B: {nested: {leaf: 2, copy: #B.nested.leaf}}\nx: #B.nested.leaf', 'x', true],
+    ['x: _|_ | 2', undefined, true],
+    ['x: * _|_ | 2', undefined, true],
+    ['x: *_|_ | 2 | 3', undefined, false],
+    ['x: *2 | _|_', undefined, true],
+    ['x: _|_ & 0', undefined, false],
+    ['x: _|_ | _|_', undefined, false],
+    ['x: {bad?: _|_}', undefined, true],
+    ['x: {bad?: _|_} & {bad: 1}', undefined, false],
+    ['x: {bad!: _|_} | {safe: 2}', undefined, true],
+    ['x: {bad!: _|_}', undefined, false],
+    ['x: [1, ..._|_]', undefined, true],
+    ['x: [1, ..._|_] & [1, 2]', undefined, false],
+    ['x: {[string]: _|_}', undefined, true],
+    ['x: {[string]: _|_} & {a: 3}', undefined, false],
+    ['x: _ | _ | 1', undefined, false],
+  ]) {
+    const args = selection ? ['export', '-e', selection, '-'] : ['export', '-'];
+    const expected = reference(source, args);
+    assert.equal(expected.status === 0, valid, source + '\n' + expected.stderr);
+    const program = load(source);
+    assert.equal(program.evaluate(selection).ok, valid, source);
+    if (valid) assert.deepEqual(JSON.parse(program.exportJson(selection)), JSON.parse(expected.stdout), source);
+  }
+});
+
+test('selectors through an impossible struct reject order-sensitive projections', () => {
+  for (const [source, valid] of [
+    ['#B: {bad: _|_, leaf: 2}\nx: #B.leaf', false],
+    ['#B: {bad!: _|_, leaf: 2}\nx: #B.leaf | 3', true],
+    ['#B: {nested: {bad: _|_, leaf: 2}}\nx: #B.nested.leaf', false],
+    ['#A: #B\n#B: close({bad: _|_, leaf: 2})\nx: #A.leaf | 3', true],
+    ['#B: {bad: 1 & 2, leaf: 2}\nx: #B.leaf', false],
+    ['base: {bad: _|_, leaf: 2}\nx: base.leaf | 3', true],
+    ['x: base.leaf | 3\nbase: {bad: _|_, leaf: 2}', false],
+  ]) {
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    assert.equal(oracle.status === 0, valid, source + '\n' + oracle.stderr);
+    assert.throws(() => load(source), error =>
+      error instanceof CueError && error.diagnostic.code === 'unsupported', source);
+  }
+});
+
+test('external values agree with official CUE for forbidden fields and bottom list tails', async () => {
+  const { default: Ajv2020 } = await import('ajv/dist/2020.js');
+  const schema = '#Shape: {kind!: "other", blocked?: _|_, values: [1, ..._|_]} | {kind!: "known", blocked!: int}';
+  const program = load(schema);
+  const validator = program.compile('#Shape');
+  const jsonCheck = new Ajv2020({ strict: false, ownProperties: true }).compile(program.jsonSchema('#Shape'));
+  for (const [data, valid] of [
+    [{ kind: 'other' }, true],
+    [{ kind: 'other', values: [1] }, true],
+    [{ kind: 'known', blocked: 0 }, true],
+    [{ kind: 'other', blocked: 0 }, false],
+    [{ kind: 'other', blocked: null, values: [1] }, false],
+    [{ kind: 'other', values: [1, 2] }, false],
+    [{ kind: 'known' }, false],
+  ]) {
+    const input = JSON.stringify(data);
+    const oracle = reference(schema + '\nx: #Shape & ' + input, ['export', '-e', 'x', '-']);
+    assert.equal(oracle.status === 0, valid, input);
+    const completed = program.complete('#Shape', data);
+    assert.equal(completed.ok, valid, input);
+    const value = completed.ok ? JSON.parse(JSON.stringify(completed.value)) : data;
+    assert.equal(validator.check(value), valid, input);
+    assert.equal(validator.validate(value).ok, valid, input);
+    assert.equal(jsonCheck(value), valid, input);
+    if (completed.ok) assert.deepEqual(value, JSON.parse(oracle.stdout), input);
+  }
+});
+
+test('an open struct still forbids an own __proto__ property constrained to bottom', async () => {
+  const { default: Ajv2020 } = await import('ajv/dist/2020.js');
+  for (const shape of ['_|_', '{bad: _|_}', '[_|_]']) {
+    const source = 'shape: {"__proto__"?: ' + shape + ', id!: int}';
+    const program = load(source);
+    const validator = program.compile('shape');
+    const jsonCheck = new Ajv2020({ strict: false, ownProperties: true }).compile(program.jsonSchema('shape'));
+    for (const [input, valid] of [
+      ['{"id":1,"extension":true}', true],
+      ['{"id":1,"__proto__\\n":true}', true],
+      ['{"id":1,"__proto__":{"bad":1}}', false],
+      ['{"id":1,"__proto__":[1]}', false],
+    ]) {
+      const data = JSON.parse(input);
+      const oracle = reference(source + '\nx: shape & ' + input, ['export', '-e', 'x', '-']);
+      assert.equal(oracle.status === 0, valid, input + '\n' + oracle.stderr);
+      assert.equal(validator.check(data), valid, input);
+      assert.equal(validator.validate(data).ok, valid, input);
+      assert.equal(program.complete('shape', data).ok, valid, input);
+      assert.equal(jsonCheck(data), valid, input);
+    }
   }
 });

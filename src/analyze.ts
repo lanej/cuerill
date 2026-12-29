@@ -1,7 +1,7 @@
 import { fail, limits, present } from "./ast.js";
 import type { CueFile, Declaration, Expr, FieldSelector, Span } from "./ast.js";
 import { compileRegex } from "./regex.js";
-import { bound, Budget, choice, conflict, joinSources, meet, viable, withPresence } from "./value.js";
+import { bound, Budget, choice, joinSources, meet, viable, withPresence } from "./value.js";
 import type { Atom, Choice, FieldValue, SiblingReference, Struct } from "./value.js";
 
 type FieldDecl = Extract<Declaration, { kind: "field" }>;
@@ -18,6 +18,13 @@ interface Scope {
   readonly names: ReadonlySet<string>;
   readonly hasEmbeddings: boolean;
   readonly fields: Map<string, FieldValue>;
+}
+
+interface ProjectionCheck {
+  readonly binding: Binding;
+  readonly parent: Scope | undefined;
+  readonly name: string;
+  readonly span: Span;
 }
 
 export interface ProgramModel {
@@ -57,6 +64,8 @@ function fieldScope(declarations: readonly Declaration[], closed: boolean, paren
 class Analyzer {
   private readonly budget = new Budget();
   private readonly closed = new Map<Choice, Choice>();
+  private readonly viability = new WeakMap<Choice, boolean>();
+  private readonly pendingProjections = new Map<Binding, ProjectionCheck>();
   // An ordinary struct operand retains its shape through aliases and conjunctions.
   // CUE treats closing a recursively closed reference or a disjunction differently.
   private readonly structOperands = new WeakSet<Choice>();
@@ -77,14 +86,30 @@ class Analyzer {
   }
 
   model(): ProgramModel {
+    let invalidDefinition: Choice | undefined;
     for (const [name, declarations] of this.defDecls) {
       const value = this.definition(name, present(declarations[0]).span);
-      if (!value.branches.some((atom) => viable(atom, this.budget))) {
-        conflict(value);
+      if (!invalidDefinition && !this.hasValue(value)) {
+        invalidDefinition = { branches: [], sources: value.sources };
       }
     }
+
+    // Package export validates definitions. A named selection can still be
+    // evaluated independently, or use bottom to prune an alternative.
     const root = this.struct(this.declarations, this.root, this.span);
-    return { root: choice(root), fields: root.fields, definitions: this.definitions, deferred: this.deferred };
+    for (const { parent, name, span } of this.pendingProjections.values()) {
+      const value = parent ? parent.fields.get(name)?.value : this.definitions.get(name);
+      if (!value || !this.hasValue(value)) {
+        fail("unsupported", "Selecting through an impossible or unresolved CUE struct is unsupported", span);
+      }
+    }
+
+    return {
+      root: invalidDefinition ?? choice(root),
+      fields: root.fields,
+      definitions: this.definitions,
+      deferred: this.deferred,
+    };
   }
 
   private resolve<T>(binding: Binding, name: string, span: Span, get: () => T): T {
@@ -167,9 +192,8 @@ class Analyzer {
         if (
           known?.presence === "regular" &&
           known.references === undefined &&
-          known.value.branches.length === 1 &&
-          literal?.kind === "scalar" &&
-          "literal" in literal
+          (known.value.branches.length === 0 ||
+            (known.value.branches.length === 1 && literal?.kind === "scalar" && "literal" in literal))
         ) {
           return known.value;
         }
@@ -254,13 +278,18 @@ class Analyzer {
     selectors: readonly FieldSelector[],
     start: number,
   ): FieldValue {
+    const pending: ProjectionCheck[] = [];
     let scope = owner;
     let label = { name, span };
     let index = start;
     for (; index < selectors.length; index++) {
       const group = scope.groups.get(label.name);
-      const declaration = group?.length === 1 ? group[0] : undefined;
+      if (!group || scope.fields.has(label.name)) {
+        break;
+      }
+
       const next = present(selectors[index]);
+      const declaration = group.length === 1 ? group[0] : undefined;
       const child = this.declaredChild(
         declaration?.presence === "regular" ? declaration.value : undefined,
         scope,
@@ -272,6 +301,7 @@ class Analyzer {
         break;
       }
 
+      pending.push({ binding: group, parent: scope, name: label.name, span: next.span });
       scope = child;
       label = next;
     }
@@ -281,27 +311,91 @@ class Analyzer {
       fail("unsupported", "Selecting from a CUE field still being unified is unsupported", label.span);
     }
 
-    return this.select(this.field(scope, label.name, label.span), selectors, index);
+    const field = this.select(this.field(scope, label.name, label.span), selectors, index);
+    if (field.value.branches.length > 0) {
+      for (const projection of pending) {
+        this.pendingProjections.set(projection.binding, projection);
+      }
+    }
+
+    return field;
+  }
+
+  private hasValue(value: Choice): boolean {
+    const known = this.viability.get(value);
+    if (known !== undefined) {
+      return known;
+    }
+
+    const possible = value.branches.some((atom) => viable(atom, this.budget));
+    this.viability.set(value, possible);
+    return possible;
   }
 
   private select(initial: FieldValue, selectors: readonly FieldSelector[], start: number): FieldValue {
     let field = initial;
+    let impossibleParent: Span | undefined;
     for (let index = start; index < selectors.length; index++) {
       const { name, span } = present(selectors[index]);
       this.budget.consume(span);
+      if (field.presence === "regular" && field.value.branches.length === 0) {
+        return field;
+      }
+
       const atom = field.value.branches[0];
       if (field.presence !== "regular" || field.value.branches.length !== 1 || atom?.kind !== "struct") {
         fail("unsupported", "A CUE field selector requires an unambiguous regular struct", span);
       }
 
+      if (!this.hasValue(field.value)) {
+        impossibleParent ??= span;
+      }
+
       const next = atom.fields.get(name);
       if (!next) {
+        if (impossibleParent) {
+          fail("unsupported", "Selecting through an impossible CUE struct is unsupported", impossibleParent);
+        }
+
         fail("reference", `Unknown CUE field ${name}`, span);
       }
 
       field = next;
     }
+
+    // A child that is itself bottom stays bottom regardless of which enclosing
+    // constraints have been evaluated. Other projections can depend on order.
+    if (impossibleParent && field.value.branches.length !== 0) {
+      fail("unsupported", "Selecting through an impossible CUE struct is unsupported", impossibleParent);
+    }
+
     return field;
+  }
+
+  private definitionSelection(name: string, span: Span, path: readonly FieldSelector[]): FieldValue {
+    const cached = this.definitions.get(name);
+    if (cached) {
+      return this.select({ presence: "regular", value: cached }, path, 0);
+    }
+
+    const group = this.defDecls.get(name);
+    const declaration = group?.length === 1 ? group[0] : undefined;
+    const first = present(path[0]);
+    const scope = this.declaredChild(declaration?.value, this.root, true, first, group);
+    if (scope && group) {
+      const field = this.fieldSelection(scope, first.name, first.span, path, 1);
+      if (field.value.branches.length > 0) {
+        this.pendingProjections.set(group, { binding: group, parent: undefined, name, span });
+      }
+
+      return field;
+    }
+
+    if (group && this.active.has(group)) {
+      fail("unsupported", "Selecting from a CUE definition still being unified is unsupported", span);
+    }
+
+    return this.select({ presence: "regular", value: this.definition(name, span) }, path, 0);
   }
 
   private reference(expr: Reference, scope: Scope, allowStruct = false): Choice {
@@ -313,22 +407,15 @@ class Analyzer {
     let field: FieldValue;
     let packageField = false;
     if (name.startsWith("#")) {
-      const group = this.defDecls.get(name);
-      const declaration = group?.length === 1 ? group[0] : undefined;
-      const path = present(selectors);
-      const first = present(path[0]);
-      const scope = this.declaredChild(declaration?.value, this.root, true, first, group);
-      if (!scope && group && this.active.has(group)) {
-        fail("unsupported", "Selecting from a CUE definition still being unified is unsupported", span);
-      }
-
-      field = scope
-        ? this.fieldSelection(scope, first.name, first.span, path, 1)
-        : this.select({ presence: "regular", value: this.definition(name, span) }, path, 0);
+      field = this.definitionSelection(name, span, present(selectors));
     } else {
       const origin = this.lexicalScope(scope, name, span);
       packageField = origin === this.root;
       field = this.fieldSelection(origin, name, span, selectors ?? [], 0);
+    }
+
+    if (field.presence === "regular" && field.references === undefined && field.value.branches.length === 0) {
+      return field.value;
     }
 
     const atom = field.value.branches[0];
@@ -523,6 +610,8 @@ class Analyzer {
 
         return choice({ kind: "scalar", type, literal: value, sources });
       }
+      case "bottom":
+        return { branches: [], sources };
       case "primitive":
         return choice({ kind: "scalar", type: expr.type === "_" ? "any" : expr.type, sources });
       case "bound":
@@ -608,10 +697,5 @@ export function analyze(files: readonly CueFile[]): ProgramModel {
 
     declarations.push(...file.declarations);
   }
-  const model = new Analyzer(declarations, first.span).model();
-  if (model.root.branches.length === 0) {
-    conflict(model.root);
-  }
-
-  return model;
+  return new Analyzer(declarations, first.span).model();
 }
