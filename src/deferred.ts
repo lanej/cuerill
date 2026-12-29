@@ -648,7 +648,7 @@ class DeferredFields {
 
       const value = field.value;
       this.budget.consume(span, value.branches.length);
-      if (value.branches.some((atom) => atom.kind !== "scalar" || atom.labelKeys !== undefined)) {
+      if (value.branches.some((atom) => atom.kind !== "scalar" || atom.labelTerms !== undefined)) {
         return reject("unsupported", "A CUE scalar alias cycle needs scalar constraints", path, value.sources);
       }
 
@@ -864,7 +864,7 @@ class DeferredFields {
     let fixed: string | undefined;
     for (const candidate of candidates) {
       this.budget.consume(span);
-      if (candidate.kind !== "scalar" || candidate.labelKeys !== undefined) {
+      if (candidate.kind !== "scalar" || candidate.labelTerms !== undefined) {
         return reject("unsupported", "A deferred CUE interpolation requires scalar operands", path, [span]);
       }
 
@@ -956,7 +956,7 @@ class DeferredFields {
         first.literal !== undefined &&
         !located.mayBeAbsent &&
         candidates.every((item) => {
-          if (item.kind !== "scalar" || item.labelKeys !== undefined) return false;
+          if (item.kind !== "scalar" || item.labelTerms !== undefined) return false;
 
           if (typeof item.literal === "string" && typeof first.literal === "string") {
             this.budget.consume(operand.span, Math.ceil(Math.min(item.literal.length, first.literal.length) / 32));
@@ -1378,7 +1378,7 @@ class DeferredFields {
         source.mayBeAbsent ||
         constraint.branches.length !== 1 ||
         first.kind !== "scalar" ||
-        first.labelKeys !== undefined ||
+        first.labelTerms !== undefined ||
         !("literal" in first));
     const transferred =
       copy.copiesStruct && !this.requireConcrete && this.copyUsesRecursiveClosure(frame, span)
@@ -1499,7 +1499,7 @@ class DeferredFields {
         if (atom.rest) visit(atom.rest);
       } else if (atom.kind === "recursive") {
         reject("unsupported", "A composite CUE alias cannot copy a recursive schema", path, [span]);
-      } else if (atom.type === "any" || atom.labelKeys !== undefined) {
+      } else if (atom.type === "any" || atom.labelTerms !== undefined) {
         copy.unsupportedShape = true;
       }
     }
@@ -1656,10 +1656,10 @@ class DeferredFields {
     const key = first.kind === "scalar" ? first.literal : undefined;
     const fixed =
       first.kind === "scalar" &&
-      first.labelKeys === undefined &&
+      first.labelTerms === undefined &&
       key !== undefined &&
       candidates.every((candidate) => {
-        if (candidate.kind !== "scalar" || candidate.type !== first.type || candidate.labelKeys !== undefined) {
+        if (candidate.kind !== "scalar" || candidate.type !== first.type || candidate.labelTerms !== undefined) {
           return false;
         }
 
@@ -1716,7 +1716,7 @@ class DeferredFields {
     if (sameAlternative(a, b, this.budget, span, "constraints")) return left;
 
     // Different scalar contracts can still establish the kind of an operand.
-    if (a.kind !== "scalar" || b.kind !== "scalar" || a.labelKeys !== undefined || b.labelKeys !== undefined) {
+    if (a.kind !== "scalar" || b.kind !== "scalar" || a.labelTerms !== undefined || b.labelTerms !== undefined) {
       return undefined;
     }
 

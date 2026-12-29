@@ -7502,11 +7502,117 @@ test('label bindings fill values and validate exact keys against official CUE', 
   }
 });
 
-test('computed label binding uses fail explicitly and conflicting declarations match CUE', () => {
-  for (const value of ['K + "-suffix"', 'K | "alt"', '\\(K)', 'K[0]']) {
-    const source = '#D: {[K=string]: {value: ' + (value === '\\(K)' ? '"\\(K)"' : value) + '}}';
-    assert.throws(() => load(source), error => error.diagnostic?.code === 'unsupported', source);
+test('label-bound strings compose from map keys and concrete text', () => {
+  const cases = [
+    [String.raw`{[K=string]: {name: "item-\(K)", tag: "[" + K + "]" + K}}`, [
+      [{blue:{}}, false],
+      [{blue:{name:'item-blue',tag:'[blue]blue'}}, true],
+      [{blue:{name:'item-red',tag:'[blue]blue'}}, false],
+      [{blue:{name:'item-blue',tag:'[blue]red'}}, false],
+      [{é:{name:'item-é',tag:'[é]é'},'🐈':{name:'item-🐈',tag:'[🐈]🐈'}}, true],
+      [{'':{name:'item-',tag:'[]'}}, true],
+    ]],
+    [String.raw`{[K= =~"^api"]: {id!: "v\(2)-\(K)", tags:["prefix-" + K, "\(K)-\(true)"]}}`, [
+      [{api:{id:'v2-api',tags:['prefix-api','api-true']}}, true],
+      [{api:{id:'v2-api'}}, false],
+      [{api:{id:'wrong',tags:['prefix-api','api-true']}}, false],
+      [{other:{id:'v2-other',tags:['prefix-other','other-true']}}, false],
+      [{api:{}}, false],
+    ]],
+    [String.raw`{[K=string]: {nested:{[J=string]: {id: K + ":" + J, both: "\(J)/\(K)"}}}}`, [
+      [{outer:{nested:{inner:{}}}}, false],
+      [{outer:{nested:{inner:{id:'outer:inner',both:'inner/outer'}}}}, true],
+      [{outer:{nested:{inner:{id:'outer:inner',both:'outer/inner'}}}}, false],
+      [{outer:{nested:{inner:{id:'inner:outer',both:'inner/outer'}}}}, false],
+    ]],
+    [String.raw`{[K=string]: "/" + K & =~"^/api", [J= =~"^api"]: "/\(J)"}`, [
+      [{api:'/api'}, true],
+      [{api:'/wrong'}, false],
+      [{other:'/other'}, false],
+    ]],
+    [String.raw`{[K=string]: "/" + K, [J= =~"^api"]: "-\(J)"}`, [
+      [{api:'/api'}, false],
+      [{api:'-api'}, false],
+      [{other:'/other'}, true],
+    ]],
+  ];
+  for (const [shape, casesForShape] of cases) {
+    const schema = '#D: ' + shape;
+    const program = load([{file:'labels.cue', text:schema}]);
+    const validator = program.compile('#D');
+    for (const [input, valid] of casesForShape) {
+      const source = schema + '\nx: #D & ' + JSON.stringify(input);
+      const official = reference(source, ['export', '-e', 'x', '-']);
+      const completed = program.complete('#D', input);
+      assert.equal(completed.ok, official.status === 0, source + '\n' + official.stderr);
+      if (completed.ok) {
+        const expected = JSON.parse(official.stdout);
+        assert.deepEqual(JSON.parse(JSON.stringify(completed.value)), expected, source);
+        assert.deepEqual(JSON.parse(load(source).exportJson('x')), expected, source);
+        assert.equal(validator.check(expected), true, source);
+        if (valid) assert.deepEqual(expected, input, source);
+      }
+
+      assert.equal(validator.check(input), valid, source);
+      assert.equal(validator.validate(input).ok, valid, source);
+    }
+    assert.ok(program.types('#D').runtimeOnly.includes('field label equality'));
+    assert.throws(() => program.jsonSchema('#D'), error => error.diagnostic?.code === 'unsupported');
   }
+
+  const model = load([{file:'labels.cue', text:String.raw`#D:{[K=string]: {name:"item-\(K)"}}`}]);
+  const error = model.compile('#D').validate({blue:{name:'item-red'}}).error;
+  assert.deepEqual(error.path, ['blue','name']);
+  assert.equal(error.sources[0].file, 'labels.cue');
+});
+
+test('computed label bindings reject keys whose NFC spelling changes', () => {
+  const schema = String.raw`#D: {[K=string]: {id:"item-\(K)"}}`;
+  const decomposed = 'e\u0301';
+  const source = schema + '\nx: #D & ' + JSON.stringify({[decomposed]:{}});
+  const official = reference(source, ['export', '-e', 'x', '-']);
+  assert.equal(official.status, 0, official.stderr);
+  assert.deepEqual(JSON.parse(official.stdout), {'é':{id:'item-é'}});
+
+  const model = load(schema);
+  assert.equal(model.complete('#D', {[decomposed]:{}}).error.code, 'unsupported');
+  const validator = model.compile('#D');
+  const supplied = {[decomposed]:{id:'item-' + decomposed}};
+  assert.equal(validator.check(supplied), false);
+  assert.equal(validator.validate(supplied).error.code, 'unsupported');
+
+  const open = String.raw`#D:{[K= =~"^é"]:{id:"item-\(K)"},...}`;
+  const invalid = {[decomposed]:{id:'wrong'}};
+  const openSource = open + '\nx: #D & ' + JSON.stringify(invalid);
+  assert.notEqual(reference(openSource, ['export', '-e', 'x', '-']).status, 0);
+  const openModel = load(open);
+  assert.equal(openModel.complete('#D', invalid).error.code, 'unsupported');
+  assert.equal(openModel.compile('#D').validate(invalid).error.code, 'unsupported');
+});
+
+test('JSON validation uses the same label-bound constraints', () => {
+  const schema = String.raw`import "encoding/json"
+#D: {[K=string]: {id: "api-" + K, route: "/\(K)"}}
+#Wrap: {doc!:json.Validate(#D)}`;
+  const model = load(schema);
+  const validator = model.compile('#Wrap');
+  for (const row of [{green:{}}, {green:{id:'api-green',route:'/green'}}, {green:{id:'api-red'}}, {green:{route:'/red'}}]) {
+    const input = {doc:JSON.stringify(row)};
+    const source = schema + '\nx:#Wrap & ' + JSON.stringify(input);
+    const official = reference(source, ['export', '-e', 'x', '-']);
+    const valid = official.status === 0;
+    assert.equal(model.complete('#Wrap', input).ok, valid, source + '\n' + official.stderr);
+    assert.equal(validator.check(input), valid, source);
+    assert.equal(validator.validate(input).ok, valid, source);
+  }
+});
+
+test('unsupported label binding uses and conflicting declarations fail explicitly', () => {
+  for (const value of ['K | "alt"', 'K[0]', 'len(K)', '"a" * K']) {
+    assert.throws(() => load('#D: {[K=string]: {value: ' + value + '}}'),
+      error => error.diagnostic?.code === 'unsupported', value);
+  }
+
   const conflict = '#D: {[K=string]: {K: "field", value: K}}';
   assert.notEqual(reference(conflict, ['eval', '-']).status, 0);
   assert.throws(() => load(conflict), error => error.diagnostic?.code === 'reference');

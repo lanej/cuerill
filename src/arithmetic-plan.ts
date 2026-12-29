@@ -23,7 +23,7 @@ export type ArithmeticStep =
   | { readonly kind: "binary"; readonly op: ArithmeticOperator | IntegerOperator; readonly span: Span };
 
 export function arithmeticOperand(literal: Constraint | undefined): ArithmeticValue | undefined {
-  if (literal?.labelKeys !== undefined) return undefined;
+  if (literal?.labelTerms !== undefined) return undefined;
 
   if (isNumeric(literal?.literal)) {
     return exactNumber(literal.literal, literal.type === "float", literal.numberText);
@@ -48,7 +48,7 @@ export function concreteArithmeticOperand(
   span: Span,
 ): ArithmeticValue | undefined {
   const first = candidates[0];
-  if (first?.kind !== "scalar" || first.labelKeys !== undefined) return undefined;
+  if (first?.kind !== "scalar" || first.labelTerms !== undefined) return undefined;
 
   const literal = first.literal;
   if (typeof literal !== "string" && !isNumeric(literal)) return undefined;
@@ -58,7 +58,7 @@ export function concreteArithmeticOperand(
     budget.consume(span, typeof literal === "string" ? 1 + Math.ceil(literal.length / 32) : 1);
     if (
       atom.kind !== "scalar" ||
-      atom.labelKeys !== undefined ||
+      atom.labelTerms !== undefined ||
       atom.type !== first.type ||
       !sameScalar(atom.literal, literal)
     ) {

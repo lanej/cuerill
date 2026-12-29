@@ -207,7 +207,7 @@ export function generateSchema(value: Choice, prepare: (value: Choice) => Choice
         return { $ref: `#/$defs/${name}` };
       }
       case "scalar": {
-        if (input.labelKeys !== undefined) {
+        if (input.labelTerms !== undefined) {
           fail("unsupported", "JSON Schema cannot express a live CUE label binding", present(input.sources[0]));
         }
 

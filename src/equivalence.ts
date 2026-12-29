@@ -1,3 +1,4 @@
+import { sameLabelTerm } from "./label-binding.js";
 import { sameScalar } from "./numeric.js";
 import { sameStringLimit } from "./ordering.js";
 import { sameStringTests } from "./string-tests.js";
@@ -83,11 +84,17 @@ export function sameAlternative(
   if (left.kind === "recursive") return right.kind === "recursive" && left.definition === right.definition;
 
   if (left.kind === "scalar" && right.kind === "scalar") {
-    budget.consume(span, (left.labelKeys?.length ?? 0) * (right.labelKeys?.length ?? 0));
+    budget.consume(span, (left.labelTerms?.length ?? 0) * (right.labelTerms?.length ?? 0));
+    const compares = (a: typeof left.labelTerms, b: typeof right.labelTerms) =>
+      a === undefined ||
+      a.every((term) => b?.some((other) => sameLabelTerm(term, other, (units) => {
+        budget.consume(span, units);
+      })) === true);
     if (
       left.type !== right.type ||
-      left.labelKeys?.length !== right.labelKeys?.length ||
-      left.labelKeys?.some((binding) => right.labelKeys?.includes(binding) !== true) === true
+      left.labelTerms?.length !== right.labelTerms?.length ||
+      !compares(left.labelTerms, right.labelTerms) ||
+      !compares(right.labelTerms, left.labelTerms)
     ) {
       return false;
     }

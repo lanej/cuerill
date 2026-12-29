@@ -6,7 +6,8 @@ import type { Bound, Presence, Scalar, Span } from "./ast.js";
 import { labelRegexWork, labelSteps, testLabel } from "./label.js";
 import { compareNumeric, ExactDecimal, isNumeric, sameScalar } from "./numeric.js";
 import type { CueNumber } from "./numeric.js";
-import { bindLabel } from "./label-binding.js";
+import { bindLabel, nonCanonicalLabel } from "./label-binding.js";
+import type { LabelTerm } from "./label-binding.js";
 import type { LabelMatcher } from "./label.js";
 import { joinLiteralDefaultClauses, resolveLiteralDefaults } from "./literal-defaults.js";
 import type { LiteralDefaultClause } from "./literal-defaults.js";
@@ -67,7 +68,7 @@ export interface Constraint extends Located {
   readonly literal?: Scalar;
   readonly numberText?: string | null;
   readonly derivedNumberSpelling?: true;
-  readonly labelKeys?: readonly symbol[];
+  readonly labelTerms?: readonly LabelTerm[];
   readonly lower?: Limit;
   readonly upper?: Limit;
   readonly stringLower?: StringLimit;
@@ -212,6 +213,7 @@ export interface FieldValue {
 export interface LabelRule {
   readonly matcher: LabelMatcher;
   readonly bindings?: ReadonlySet<symbol>;
+  readonly computedBinding?: true;
   readonly value: Choice;
 }
 
@@ -682,19 +684,19 @@ function scalarMeet(a: Constraint, b: Constraint, sources: readonly Span[], budg
     stringTests = [...new Set([...a.stringTests, ...b.stringTests])];
   }
 
-  if (a.labelKeys && b.labelKeys) {
-    budget.consume(present(sources[0]), a.labelKeys.length + b.labelKeys.length);
+  if (a.labelTerms && b.labelTerms) {
+    budget.consume(present(sources[0]), a.labelTerms.length + b.labelTerms.length);
   }
 
-  const labelKeys =
-    a.labelKeys && b.labelKeys ? [...new Set([...a.labelKeys, ...b.labelKeys])] : (a.labelKeys ?? b.labelKeys);
+  const labelTerms =
+    a.labelTerms && b.labelTerms ? [...new Set([...a.labelTerms, ...b.labelTerms])] : (a.labelTerms ?? b.labelTerms);
   const result: Constraint = {
     kind: "scalar",
     type,
     sources,
     ...literalOf(a, b),
     ...(a.derivedNumberSpelling || b.derivedNumberSpelling ? { derivedNumberSpelling: true } : {}),
-    ...(labelKeys ? { labelKeys } : {}),
+    ...(labelTerms ? { labelTerms } : {}),
     ...(lower ? { lower } : {}),
     ...(upper ? { upper } : {}),
     ...(stringLower ? { stringLower } : {}),
@@ -747,8 +749,17 @@ export function labelConstraint(
   }
 
   let value = pattern;
+  let checkedKey = false;
   for (const rule of rules) {
-    if (matchesLabel(rule.matcher, key, budget, present(rule.value.sources[0]))) {
+    const span = present(rule.value.sources[0]);
+    if (rule.computedBinding === true && !checkedKey) {
+      budget.consume(span, 1 + Math.ceil(key.length / 32));
+      if (key.normalize("NFC") !== key) fail("unsupported", nonCanonicalLabel, span);
+
+      checkedKey = true;
+    }
+
+    if (matchesLabel(rule.matcher, key, budget, span)) {
       const selected =
         rule.bindings === undefined ? rule.value : bindLabel(rule.value, rule.bindings, key, budget, depth);
       value = value ? meet(value, selected, budget, depth, true) : selected;

@@ -1525,6 +1525,19 @@ test('live interpolation has required source diagnostics and type projection', (
   assert.throws(() => program.jsonSchema('#D'), error => error.diagnostic?.code === 'unsupported');
 });
 
+test('computed label bindings bound the rendered string', () => {
+  const program = load(String.raw`#D: {[K=string]: {name: "\(K)\(K)"}}`);
+  const validator = program.compile('#D');
+  assert.equal(validator.check({item:{name:'itemitem'}}), true);
+
+  const key = 'x'.repeat(510_000);
+  const completed = program.complete('#D', {[key]:{}});
+  assert.equal(completed.error.code, 'limit');
+  const input = {[key]:{name:key + key}};
+  assert.equal(validator.check(input), false);
+  assert.equal(validator.validate(input).ok, false);
+});
+
 test('compiled interpolation bounds generated text', () => {
   const program = load(String.raw`#D: {text!: string, value: "\(text)\(text)"}`);
   const validator = program.compile('#D');
