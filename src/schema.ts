@@ -48,6 +48,8 @@ export function generateSchema(value: Choice): { [key: string]: Json } {
   function constant(value: Concrete, depth: number): Json | undefined {
     spend(12, depth);
     if (value.kind === "scalar") {
+      if (typeof value.literal === "bigint") return undefined;
+
       if (value.type === "float" && typeof value.literal === "number" && Number.isInteger(value.literal)) {
         return undefined;
       }
@@ -106,6 +108,10 @@ export function generateSchema(value: Choice): { [key: string]: Json } {
       }
 
       const { lower, upper, literal } = count;
+      if (typeof literal === "bigint" || typeof lower?.value === "bigint" || typeof upper?.value === "bigint") {
+        fail("unsupported", "JSON Schema export cannot represent a wide CUE integer", present(count.sources[0]));
+      }
+
       let minimum = 0;
       let maximum = Infinity;
       if (typeof literal === "number") {
@@ -205,6 +211,11 @@ export function generateSchema(value: Choice): { [key: string]: Json } {
 
         if (input.type === "any") return jsonValue;
 
+        const { lower, upper, literal } = input;
+        if (typeof literal === "bigint" || typeof lower?.value === "bigint" || typeof upper?.value === "bigint") {
+          fail("unsupported", "JSON Schema export cannot represent a wide CUE integer", present(input.sources[0]));
+        }
+
         let type: string = input.type;
         if (input.type === "bool") type = "boolean";
 
@@ -217,16 +228,12 @@ export function generateSchema(value: Choice): { [key: string]: Json } {
           Object.assign(result, numberRange);
           if (input.type === "float") result["not"] = { type: "integer" };
 
-          if (input.lower) {
-            if (input.lower.value >= numberRange.minimum) {
-              result[input.lower.inclusive ? "minimum" : "exclusiveMinimum"] = input.lower.value;
-            }
+          if (lower && lower.value >= numberRange.minimum) {
+            result[lower.inclusive ? "minimum" : "exclusiveMinimum"] = lower.value;
           }
 
-          if (input.upper) {
-            if (input.upper.value <= numberRange.maximum) {
-              result[input.upper.inclusive ? "maximum" : "exclusiveMaximum"] = input.upper.value;
-            }
+          if (upper && upper.value <= numberRange.maximum) {
+            result[upper.inclusive ? "maximum" : "exclusiveMaximum"] = upper.value;
           }
         }
 
@@ -242,9 +249,9 @@ export function generateSchema(value: Choice): { [key: string]: Json } {
           Object.assign(result, unicode);
         }
 
-        if ("literal" in input) {
-          spend(JSON.stringify(input.literal).length, depth);
-          result["const"] = input.literal;
+        if (literal !== undefined) {
+          spend(JSON.stringify(literal).length, depth);
+          result["const"] = literal;
         }
 
         const patterns: { pattern: string }[] = [];

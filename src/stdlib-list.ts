@@ -10,7 +10,12 @@ import { choice, joinSources, viable } from "./value.js";
 import type { Atom, Budget, Choice, Constraint, List } from "./value.js";
 
 function integer(atom: Atom | undefined): number | undefined {
-  return atom?.kind === "scalar" && atom.type === "int" && typeof atom.literal === "number" ? atom.literal : undefined;
+  if (atom?.kind !== "scalar" || atom.type !== "int") return undefined;
+  if (typeof atom.literal === "bigint") {
+    fail("unsupported", "CUE standard-library count exceeds the supported JavaScript range", present(atom.sources[0]));
+  }
+
+  return typeof atom.literal === "number" ? atom.literal : undefined;
 }
 
 function flatten(

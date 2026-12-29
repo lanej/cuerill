@@ -3,6 +3,7 @@ import type { Path, Span } from "./ast.js";
 import { resolveDeferred } from "./deferred.js";
 import { encodeJson, issue, projectExport } from "./evaluate.js";
 import type { ExportProjection, Json } from "./evaluate.js";
+import { isNumeric } from "./numeric.js";
 import { stringOrder, stringOrderWork } from "./ordering.js";
 import { choice } from "./value.js";
 import type { Budget, Choice, Struct } from "./value.js";
@@ -156,7 +157,7 @@ export function marshalJson(
     ...(stream ? { listRoot: true } : {}),
     scalar(value, constraint, path) {
       let text: string;
-      if (typeof value === "number") {
+      if (isNumeric(value)) {
         if (constraint.numberText === null || (constraint.type === "float" && constraint.numberText === undefined)) {
           throw issue("unsupported", "JSON marshaling cannot establish the CUE number spelling", path, constraint.sources);
         }

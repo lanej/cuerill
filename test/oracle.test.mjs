@@ -559,7 +559,7 @@ test('decimal validators agree with CUE at numeric boundary values', () => {
 });
 
 test('decimals beyond the supported round-trip boundary fail explicitly', () => {
-  const outside = ['0.10000000000000001', '9007199254740991.1', '9007199254740992.0', '0.' + '0'.repeat(400) + '1'];
+  const outside = ['0.10000000000000001', '9007199254740991.1', '0.' + '0'.repeat(400) + '1'];
   for (const decimal of outside) {
     const source = 'x: ' + decimal;
     assert.equal(reference(source).status, 0, source);
@@ -593,11 +593,98 @@ test('base-10 exponents and digit separators agree with official CUE', () => {
     assert.throws(() => load(source), CueError, source);
   }
 
-  for (const expr of ['1e-324', '1.0000000000000001e0', '9.007199254740992e15']) {
+  for (const expr of ['1e-324', '1.0000000000000001e0']) {
     const source = 'x: ' + expr;
     assert.equal(reference(source).status, 0, source);
     assert.throws(() => load(source), error => error instanceof CueError && error.diagnostic.code === 'unsupported', source);
   }
+});
+
+test('wide integral values agree with official CUE without decoding oracle numbers as JavaScript numbers', () => {
+  const cases = [
+    ['9007199254740993', '9007199254740993'],
+    ['0x20_0000_0000_0001', '9007199254740993'],
+    ['0o' + (9007199254740993n).toString(8), '9007199254740993'],
+    ['0b' + (9007199254740993n).toString(2), '9007199254740993'],
+    ['-0x20000000000000', '-9007199254740992'],
+    ['9.007199254740992P', '9007199254740992'],
+    ['10Pi', '11258999068426240'],
+    ['9007199254740993 & int', '9007199254740993'],
+    ['9007199254740993 & >9007199254740992', '9007199254740993'],
+    ['-9007199254740993 & < -9007199254740992', '-9007199254740993'],
+    ['9007199254740993 & <=9007199254740992', undefined],
+    ['int & >9007199254740992 & <9007199254740993', undefined],
+    ['9007199254740993 == 9007199254740992', 'false'],
+    ['9007199254740993 == 9007199254740993.0', 'true'],
+    ['[9007199254740993] == [9007199254740992]', 'false'],
+    ['9007199254740993.0 & int', undefined],
+    ['9007199254740993.0 <= 9007199254740993', 'true'],
+    ['9007199254740994 + 1', '9007199254740995'],
+    ['9007199254740993 - 9007199254740992', '1'],
+    ['9007199254740993 + 1 > 9007199254740993', 'true'],
+    ['div(9007199254740995, 2)', '4503599627370497'],
+    ['"n=\\(9007199254740993)"', '"n=9007199254740993"'],
+    ['list.Sum([9007199254740993, 1])', '9007199254740994'],
+    ['list.Product([9007199254740993, 2])', '18014398509481986'],
+    ['list.Max([9007199254740993, 9007199254740992])', '9007199254740993'],
+    ['list.Range(9007199254740992,9007199254740995,1)', '[9007199254740992,9007199254740993,9007199254740994]'],
+    ['list.Avg([9007199254740993, 9007199254740995])', '9007199254740994'],
+    ['list.UniqueItems & [9007199254740993,9007199254740992]', '[9007199254740993,9007199254740992]'],
+    ['list.Contains(9007199254740993) & [9007199254740993]', '[9007199254740993]'],
+    ['json.Marshal([9007199254740993,9.007199254740992e15,9007199254740993 / 1])', '"[9007199254740993,9007199254740992,9007199254740993.0]"'],
+    ['json.Validate("9007199254740993", >9007199254740992)', 'true'],
+    ['json.Validate(>9007199254740992) & "9007199254740993"', '"9007199254740993"'],
+    ['json.Unmarshal("9007199254740993")', '9007199254740993'],
+  ];
+  for (const [expression, expected] of cases) {
+    const imports = expression.startsWith('list.') ? 'import "list"\n' : expression.startsWith('json.') ? 'import "encoding/json"\n' : '';
+    const source = imports + 'x: ' + expression;
+    const oracle = reference(source, ['export', '-e', 'x', '-']);
+    assert.equal(oracle.status === 0, expected !== undefined, source + '\n' + oracle.stderr);
+    const model = load(source);
+    if (expected === undefined) {
+      assert.equal(model.evaluate('x').ok, false, source);
+    } else {
+      const output = oracle.stdout.trim();
+      assert.equal(output.startsWith('[') ? output.replace(/\s/g, '') : output, expected, source);
+      assert.equal(model.exportJson('x'), expected, source);
+    }
+  }
+
+  for (const expression of ['9007199254740993.0', '9.007199254740992e15', '9007199254740993 / 1']) {
+    const source = 'x: ' + expression;
+    assert.equal(reference(source, ['export', '-e', 'x', '-']).status, 0, source);
+    const model = load(source);
+    assert.equal(model.evaluate().error.code, 'unsupported', source);
+    assert.match(model.exportJson('x'), /^900719925474099[23]$/, source);
+  }
+
+  for (const expression of ['1e1025', '9'.repeat(513)]) {
+    assert.throws(() => load('x:' + expression), (error) => error.diagnostic.code === 'limit');
+  }
+});
+
+test('wide integer bounds preserve the safe external JavaScript validation contract', () => {
+  const safe = [Number.MIN_SAFE_INTEGER, -1, 0, 1, Number.MAX_SAFE_INTEGER];
+  for (const expr of ['int & <9007199254740993', 'int & >=9007199254740993', 'number & > -9007199254740993', 'int & <= -9007199254740993']) {
+    const source = '#Bound: ' + expr;
+    const program = load(source);
+    const compiled = program.compile('#Bound');
+    for (const n of safe) {
+      const oracle = reference(source + '\nx: #Bound & ' + String(n), ['export', '-e', 'x', '-']);
+      const expected = oracle.status === 0;
+      assert.equal(compiled.check(n), expected, source + ' / ' + n);
+      assert.equal(compiled.validate(n).ok, expected, source);
+      assert.equal(program.complete('#Bound', n).ok, expected, source);
+    }
+    assert.equal(compiled.check(9007199254740992), false, source);
+    assert.equal(compiled.check(9007199254740993n), false, source);
+  }
+  const schema = load('#Record: {n: *9007199254740993 | int}');
+  assert.equal(schema.exportJson('#Record'), '{"n":9007199254740993}');
+  assert.equal(schema.complete('#Record', {}).error.code, 'unsupported');
+  assert.equal(schema.complete('#Record', {n:9007199254740992}).error.code, 'type');
+  assert.equal(schema.complete('#Record', {n:1}).ok, true);
 });
 
 test('closed unions projected to TypeScript still agree with CUE validation', () => {
@@ -667,9 +754,8 @@ test('malformed bases and multipliers fail explicitly, including precision loss'
     assert.throws(() => load(source), CueError, source);
   }
 
-  // Official CUE accepts the extended range and can round the product at 34 significant digits.
-  for (const form of ['0x20_0000_0000_0000', '-0x20000000000000', '9.007199254740992P',
-    '0.0009765625000000000000000000000000001Ki']) {
+  // Official CUE can round the product at 34 significant digits.
+  for (const form of ['0.0009765625000000000000000000000000001Ki']) {
     const source = 'x: ' + form;
     assert.equal(reference(source).status, 0, source);
     assert.throws(() => load(source), error =>
@@ -1867,7 +1953,6 @@ test('arithmetic requiring rounding, excess range, or late data fails explicitly
     'x: 1+1e-40',
     'x: (9007199254740991*9007199254740991*9007199254740991) - (9007199254740991*9007199254740991*9007199254740991+1)',
     'x: 0.12345678901234567 + .7',
-    'x: 9007199254740991+1',
     'x: 1e-320*1e-20',
     'config: {count!: int, amount: count * 2}\nx: config & {count: 4}',
     'div: 4\nx: div(3, 2) | 9',
@@ -4123,7 +4208,7 @@ test('encoding/json text functions and decoders agree with official CUE', () => 
     if (oracle.status === 0) assert.deepEqual(JSON.parse(program.exportJson('x')), JSON.parse(oracle.stdout), expression);
   }
 
-  for (const text of ['9007199254740993', '1e-400', '0.10000000000000001']) {
+  for (const text of ['1e-400', '0.10000000000000001']) {
     const prefix = 'import "encoding/json"\nx: json.';
     const arg = JSON.stringify(text);
     const valid = prefix + 'Valid(' + arg + ')';
@@ -4302,7 +4387,7 @@ test('partial json.Validate shares typed decoding and final validation with comp
 test('partial json.Validate shares work budgets and preserves structured errors', () => {
   const program = load([{file:'record.cue', text:'import "encoding/json"\n#Envelope: {doc!: json.Validate([...int])}\n#Batch: [...#Envelope]'}]);
   const validator = program.compile('#Envelope');
-  const unrepresentable = {doc:'[9007199254740993]'};
+  const unrepresentable = {doc:'[0.10000000000000001]'};
   assert.equal(validator.check(unrepresentable), false);
   const result = validator.validate(unrepresentable);
   assert.equal(result.error.code, 'unsupported');
@@ -4326,7 +4411,7 @@ test('encoding/json.Validate reports unsupported and bounded cases explicitly', 
     (error) => error.diagnostic.code === 'limit' && error.diagnostic.sources[0].line >= 1);
   const exact = importJson + 'json.Validate("9007199254740993", number)';
   assert.equal(reference(exact, ['export', '-e', 'x', '-']).status, 0);
-  assert.throws(() => load(exact), (error) => error.diagnostic.code === 'unsupported');
+  assert.equal(load(exact).evaluate('x').value, true);
 });
 
 test('encoding/json.Valid is a bounded reusable validator', () => {
@@ -4909,7 +4994,6 @@ import l "list"
 test('numeric list operations reject rounding and bound range expansion', () => {
   for (const expression of [
     'l.Avg([1,2,2])',
-    'l.Sum([9007199254740991,1])',
     'l.Product([0.00000000000000000000000000000001,9007199254740991,9007199254740991,9007])',
     'l.Range(0.1,1,1e-40)',
   ]) {

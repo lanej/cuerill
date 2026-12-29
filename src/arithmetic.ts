@@ -1,6 +1,7 @@
 import { fail, present } from "./ast.js";
 import type { ArithmeticOperator, IntegerOperator, Span } from "./ast.js";
-import { decimalKey, decimalScale, formatDecimal } from "./numeric.js";
+import { decimalKey, decimalScale, formatDecimal, packInteger } from "./numeric.js";
+import type { CueNumber } from "./numeric.js";
 import type { Budget } from "./value.js";
 
 export interface ExactNumber {
@@ -10,7 +11,7 @@ export interface ExactNumber {
   readonly display?: { readonly scale: number; readonly negativeZero: boolean };
 }
 
-export function exactNumber(value: number, float: boolean, numberText: string | null | undefined): ExactNumber {
+export function exactNumber(value: CueNumber, float: boolean, numberText: string | null | undefined): ExactNumber {
   const [digits, scale] = decimalKey(String(value)).split(":");
   const exact = { coefficient: BigInt(present(digits)), scale: Number(scale ?? 0), float };
   if (numberText === null || (float && numberText === undefined)) {
@@ -207,6 +208,13 @@ export function calculateInteger(
   }
 
   return { ...normalized(result, 0, false, span), display: { scale: 0, negativeZero: false } };
+}
+
+export function authoredNumber(value: ExactNumber, span: Span): CueNumber {
+  if (value.scale === 0) return packInteger(value.coefficient);
+  if (value.scale < 0) return packInteger(value.coefficient * 10n ** BigInt(-value.scale));
+
+  return roundTrip(value, span);
 }
 
 export function roundTrip(value: ExactNumber, span: Span): number {

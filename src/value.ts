@@ -4,6 +4,8 @@ import type { ArithmeticStep } from "./arithmetic-plan.js";
 import { fail, limits, present } from "./ast.js";
 import type { Bound, Presence, Scalar, Span } from "./ast.js";
 import { labelRegexWork, labelSteps, testLabel } from "./label.js";
+import { isNumeric } from "./numeric.js";
+import type { CueNumber } from "./numeric.js";
 import { bindLabel } from "./label-binding.js";
 import type { LabelMatcher } from "./label.js";
 import { joinLiteralDefaultClauses, resolveLiteralDefaults } from "./literal-defaults.js";
@@ -73,7 +75,7 @@ export interface Constraint extends Located {
 }
 
 export interface Limit {
-  readonly value: number;
+  readonly value: CueNumber;
   readonly inclusive: boolean;
 }
 
@@ -471,7 +473,7 @@ function satisfiesRefinements(value: unknown, scalar: Constraint, budget?: Budge
     return false;
   }
 
-  if (typeof value === "number") {
+  if (isNumeric(value)) {
     if (scalar.lower && (value < scalar.lower.value || (value === scalar.lower.value && !scalar.lower.inclusive))) {
       return false;
     }
@@ -498,7 +500,7 @@ function satisfiesRefinements(value: unknown, scalar: Constraint, budget?: Budge
   );
 }
 
-export function bound(op: Bound, value: number | string, span: Span): Constraint {
+export function bound(op: Bound, value: CueNumber | string, span: Span): Constraint {
   const inclusive = op.length === 2;
   const upper = op.startsWith("<");
   if (typeof value === "string") {
@@ -558,6 +560,17 @@ function moreRestrictive(first: Limit | undefined, second: Limit | undefined, hi
   return first.value > second.value === higher ? first : second;
 }
 
+function integerLimit(limit: Limit, lower: boolean): CueNumber {
+  const { value, inclusive } = limit;
+  if (typeof value === "bigint") {
+    return inclusive ? value : value + (lower ? 1n : -1n);
+  }
+
+  if (lower) return inclusive ? Math.ceil(value) : Math.floor(value) + 1;
+
+  return inclusive ? Math.floor(value) : Math.ceil(value) - 1;
+}
+
 function literalOf(a: Constraint, b: Constraint): Pick<Constraint, "literal" | "numberText"> {
   if (!("literal" in a)) {
     return "literal" in b
@@ -569,7 +582,7 @@ function literalOf(a: Constraint, b: Constraint): Pick<Constraint, "literal" | "
 
   return {
     literal: a.literal,
-    ...(typeof a.literal === "number" && numberText !== undefined ? { numberText } : {}),
+    ...(isNumeric(a.literal) && numberText !== undefined ? { numberText } : {}),
   };
 }
 
@@ -595,8 +608,8 @@ function scalarMeet(a: Constraint, b: Constraint, sources: readonly Span[], budg
   const upper = moreRestrictive(a.upper, b.upper, false);
   if (lower && upper) {
     if (type === "int") {
-      const min = lower.inclusive ? Math.ceil(lower.value) : Math.floor(lower.value) + 1;
-      const max = upper.inclusive ? Math.floor(upper.value) : Math.ceil(upper.value) - 1;
+      const min = integerLimit(lower, true);
+      const max = integerLimit(upper, false);
       if (min > max) {
         return undefined;
       }

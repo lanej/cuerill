@@ -1,6 +1,6 @@
 import { fail, limits } from "./ast.js";
 import type { Scalar, Span } from "./ast.js";
-import { parseNumeric } from "./numeric.js";
+import { isNumeric, parseNumeric } from "./numeric.js";
 import type { Budget, Constraint, OperandReference } from "./value.js";
 
 export type InterpolationPart = string | OperandReference | undefined;
@@ -23,7 +23,7 @@ export function literalInterpolation(
   if (!operand) return undefined;
 
   const value = operand.literal;
-  if (typeof value === "number") {
+  if (isNumeric(value)) {
     if (typeof operand.numberText === "string") return operand.numberText;
 
     if (!externalNumber && (operand.numberText === null || operand.type === "float")) {

@@ -97,7 +97,15 @@ test('conflicts, required fields, and incompleteness are distinct', () => {
 
 test('numeric boundaries never truncate a CUE integer literal', () => {
   assert.equal(load('x: 9007199254740991').exportJson(), '{"x":9007199254740991}');
-  for (const literal of ['9007199254740992', '1e-400', '010']) {
+  const wide = load('#Wide: 9007199254740993\nx: #Wide');
+  assert.equal(wide.exportJson(), '{"x":9007199254740993}');
+  assert.equal(wide.evaluate().error.code, 'unsupported');
+  assert.deepEqual(wide.evaluate().error.path, ['x']);
+  assert.equal(wide.compile('#Wide').check(9007199254740992), false);
+  assert.equal(wide.compile('#Wide').check(9007199254740993n), false);
+  assert.match(wide.types('#Wide').declaration, /type Wide = never/);
+  assert.throws(() => wide.jsonSchema('#Wide'), error => error.diagnostic.code === 'unsupported');
+  for (const literal of ['1e-400', '010']) {
     assert.throws(() => load('x: ' + literal), { name: 'CueError' });
   }
   const { check } = load('#N: int').compile('#N');
@@ -606,8 +614,7 @@ test('numeric bases and multipliers preserve source spans, integer kind, and res
     assert.throws(() => parse('x: ' + form), error =>
       error instanceof CueError && error.diagnostic.code === 'limit');
   }
-  assert.throws(() => parse('x: 9.007199254740992P'), error =>
-    error instanceof CueError && error.diagnostic.code === 'unsupported');
+  assert.equal(parse('x: 9.007199254740992P').declarations[0].value.value, 9007199254740992n);
 });
 
 test('close() marks an outer struct, preserving optional fields, source locations and nested openness', () => {

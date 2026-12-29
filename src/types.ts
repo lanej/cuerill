@@ -238,6 +238,11 @@ export function generate(selections: readonly TypeSelection[], options?: TypeOpt
           }
 
           if ("literal" in atom) {
+            if (typeof atom.literal === "bigint") {
+              runtimeOnly.add("literals outside the safe JavaScript integer range");
+              return "never";
+            }
+
             return JSON.stringify(atom.literal);
           }
 
